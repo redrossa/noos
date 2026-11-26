@@ -15,6 +15,7 @@ use crate::common::SPECS;
 enum Call {
     Invite,
     Join(JoinArgs),
+    Leave,
     Net,
     Ping(PingArgs),
 }
@@ -24,6 +25,7 @@ impl Call {
         match self {
             Call::Invite => "invite",
             Call::Join(_) => "join",
+            Call::Leave => "leave",
             Call::Net => "net",
             Call::Ping(_) => "ping",
         }
@@ -44,6 +46,11 @@ impl Handler for Recorder {
 
     fn join(&mut self, args: &JoinArgs, _out: &mut dyn Write) -> io::Result<()> {
         self.calls.push(Call::Join(args.clone()));
+        Ok(())
+    }
+
+    fn leave(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Leave);
         Ok(())
     }
 
@@ -84,6 +91,7 @@ fn every_command_runs_its_own_handler() {
     let cases = [
         (&["invite"][..], Call::Invite),
         (&["join", "abc123"], join("abc123")),
+        (&["leave"], Call::Leave),
         (&["net"], Call::Net),
         (&["ping", "abc123"], ping("abc123")),
     ];

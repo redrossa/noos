@@ -20,6 +20,15 @@ fn join_requests_to_join_with_invite() {
 }
 
 #[test]
+fn leave_reports_leaving() {
+    noos()
+        .arg("leave")
+        .assert()
+        .success()
+        .stdout("Leaving this node's network...\n");
+}
+
+#[test]
 fn net_reports_no_connections() {
     noos().arg("net").assert().success().stdout(
         "Not connected to any nodes.\n\

@@ -25,7 +25,12 @@ pub enum Command {
     Invite,
     /// Join another node's network using an invite from `noos invite`.
     Join(JoinArgs),
-    /// Show the network connections this node has established.
+    /// Leave this node's network.
+    ///
+    /// A node is in at most one network, so this is what frees it to join another
+    /// one.
+    Leave,
+    /// Show this node's network and the members in it.
     Net,
     /// Ping another node in the network and wait for its pong.
     Ping(PingArgs),
@@ -49,6 +54,7 @@ pub struct PingArgs {
 pub trait Handler {
     fn invite(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn join(&mut self, args: &JoinArgs, out: &mut dyn Write) -> io::Result<()>;
+    fn leave(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn net(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()>;
 }
@@ -58,6 +64,7 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
     match cli.command {
         Command::Invite => handler.invite(out),
         Command::Join(args) => handler.join(&args, out),
+        Command::Leave => handler.leave(out),
         Command::Net => handler.net(out),
         Command::Ping(args) => handler.ping(&args, out),
     }
@@ -82,6 +89,11 @@ impl Handler for App {
             "Requesting to join the network with invite {}...",
             args.invite_id
         )
+    }
+
+    fn leave(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        // TODO: ask the local node to leave its network once noos-node is wired in.
+        writeln!(out, "Leaving this node's network...")
     }
 
     fn net(&mut self, out: &mut dyn Write) -> io::Result<()> {

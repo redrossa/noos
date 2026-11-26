@@ -39,8 +39,14 @@ pub const SPECS: &[Spec] = &[
         sample_args: &["abc123"],
     },
     Spec {
+        name: "leave",
+        about: "Leave this node's network",
+        positionals: &[],
+        sample_args: &[],
+    },
+    Spec {
         name: "net",
-        about: "Show the network connections this node has established",
+        about: "Show this node's network and the members in it",
         positionals: &[],
         sample_args: &[],
     },
