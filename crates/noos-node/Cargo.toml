@@ -1,0 +1,18 @@
+[package]
+name = "noos-node"
+description = "Peer-to-peer node for Noös"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+iroh.workspace = true
+iroh-tickets.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
