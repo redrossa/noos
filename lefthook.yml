@@ -1,0 +1,23 @@
+# Git hooks managed by lefthook. Install with: mise x -- lefthook install
+# Tools are invoked through `mise x` so the versions pinned in mise.toml are used
+# even when git runs outside an activated shell (IDEs, GUIs).
+
+pre-commit:
+  jobs:
+    - name: rumdl-fmt
+      glob: "*.{md,markdown}"
+      run: mise x -- rumdl fmt {staged_files}
+      stage_fixed: true
+    - name: rumdl-check
+      glob: "*.{md,markdown}"
+      run: mise x -- rumdl check {staged_files}
+    - name: cargo-fmt
+      glob: "*.rs"
+      # Checks the whole workspace (cargo fmt can't scope to files and still
+      # pick up the crate's edition). Fix with: cargo fmt
+      run: mise x -- cargo fmt --check
+
+commit-msg:
+  scripts:
+    "conventional-commit.sh":
+      runner: bash

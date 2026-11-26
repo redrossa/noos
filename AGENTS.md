@@ -1,0 +1,29 @@
+# Agent Rules
+
+## Tooling
+
+- ALWAYS pin dev tools in mise.toml with `mise use <tool>@<version>`
+- NEVER install dev tools globally
+- ALWAYS run project commands through mise (`mise x -- cargo ...`)
+
+## Developing
+
+- ALWAYS match crate folders with package names, prefixed with `noos-`
+- ALWAYS define shared settings once in the workspace and taken with
+  `.workspace = true`
+- ALWAYS pin shared dependencies in `[workspace.dependencies]`, each crate
+  refers to them with `dep.workspace = true`
+- ALWAYS write failing tests and interfaces first before passing
+  implementations in small iterative steps
+
+## Conversing
+
+- ALWAYS use concise, clear, simple language. Define unavoidable jargon before
+  using it.
+- ALWAYS explain non-trivial designs and problems as: problem, concrete example
+  or short trace, then solution. State why the solution is necessary and
+  distinguish it from optional complexity.
+- PREFER concrete behavior and small illustrations over abstract summaries,
+  dense terminology, or unexplained lists of changes
+- ALWAYS answer the user questions first before making edits or running
+  implementation changes
