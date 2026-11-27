@@ -1,10 +1,39 @@
 //! Shared helpers for node tests.
 
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
 use iroh::{EndpointAddr, TransportAddr};
 use noos_node::{Client, Config, Invite, NetworkMode, Node, NodeId};
 use tempfile::TempDir;
+
+/// How long a test may run before it is hung rather than slow.
+///
+/// Every test that runs a node wraps its body in [`bounded`], so a node that never answers
+/// shows up as a failed test saying so rather than as a test run that never ends.
+pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Await `test`, failing the test if it is still going after [`TEST_TIMEOUT`].
+///
+/// A test body goes through this whole, not one call at a time: the point is to bound the
+/// test, and a call that hangs is not always the one that was waiting for a node.
+///
+/// Nothing in here is a substitute for the timeouts the node and the client have: those
+/// decide what a *request* waits for. This is the backstop for a test waiting on something
+/// that will never answer at all.
+///
+/// [`TEST_TIMEOUT`]: crate::common::TEST_TIMEOUT
+pub async fn bounded<T>(test: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(TEST_TIMEOUT, test).await {
+        Ok(done) => done,
+        Err(_) => panic!(
+            "hung: nothing happened in {} seconds, so something is waiting on a node that \
+             will never answer",
+            TEST_TIMEOUT.as_secs(),
+        ),
+    }
+}
 
 /// A valid node ID that no test ever runs, for "unknown node" cases.
 pub const STRANGER_HEX: &str = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
@@ -50,6 +79,19 @@ pub fn temp_config() -> (Config, TempDir) {
     (config, dir)
 }
 
+/// A node running in a fresh data directory, with its own settings changed first.
+///
+/// This is how a test shortens something that belongs to a node rather than to a request:
+/// a code's lifetime ([`Config::invite_ttl`](noos_node::Config::invite_ttl)) or how long a
+/// member is waited for ([`Config::announce_timeout`](noos_node::Config::announce_timeout)).
+/// Both are the node's, so they are set before it starts, and neither is read from the
+/// environment.
+pub async fn spawn_changing_config(change: impl FnOnce(&mut Config)) -> TestNode {
+    let (mut config, dir) = temp_config();
+    change(&mut config);
+    TestNode::spawn_in(config, dir).await
+}
+
 /// A node running in this test process, in its own data directory.
 pub struct TestNode {
     /// The config this node was spawned with, also used to connect a [`Client`].
@@ -84,6 +126,11 @@ impl TestNode {
     /// This node's ID.
     pub fn id(&self) -> NodeId {
         self.node.id()
+    }
+
+    /// Where to dial this node over iroh.
+    pub fn addr(&self) -> EndpointAddr {
+        self.node.addr()
     }
 
     /// A client connected to this node's local socket.
@@ -127,6 +174,16 @@ impl StoppedNode {
     }
 }
 
+/// Ask `node` for a new invite, the way `noos invite` does.
+///
+/// The node holds the code behind the ticket on its own: it stays valid until the node
+/// issues a newer one, is joined with it, or lets it expire, and the connection this was
+/// asked over has nothing to do with that.
+pub async fn issue(node: &TestNode) -> Invite {
+    let mut client = node.client().await;
+    client.invite().await.expect("issue an invite")
+}
+
 /// Three nodes in one network: A invited B, then A invited C.
 ///
 /// Returns the nodes and a connected client for each, in the same order.
@@ -135,14 +192,17 @@ pub async fn joined_trio() -> (TestNode, TestNode, TestNode, Client, Client, Cli
     let b = TestNode::spawn().await;
     let c = TestNode::spawn().await;
 
-    let mut client_a = a.client().await;
-    let invite = client_a.invite().await.expect("A invites B");
+    // A invites both: each join redeems the code in the slot before the next invite
+    // replaces it.
+    let invite_b = issue(&a).await;
     let mut client_b = b.client().await;
-    client_b.join(&invite).await.expect("B joins");
+    client_b.join(&invite_b).await.expect("B joins");
 
-    let invite = client_a.invite().await.expect("A invites C");
+    let invite_c = issue(&a).await;
     let mut client_c = c.client().await;
-    client_c.join(&invite).await.expect("C joins");
+    client_c.join(&invite_c).await.expect("C joins");
+
+    let client_a = a.client().await;
 
     (a, b, c, client_a, client_b, client_c)
 }

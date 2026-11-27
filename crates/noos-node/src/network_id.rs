@@ -5,6 +5,8 @@ use std::{
     str::FromStr,
 };
 
+use rand::Rng;
+
 use crate::Error;
 
 /// A network's ID.
@@ -44,14 +46,17 @@ impl NetworkId {
     /// A new network ID, for the network a node forms with its first accepted
     /// invite.
     ///
-    /// Must be unguessable and never reused: whoever implements this pins a
-    /// cryptographically secure random source in the workspace, rather than
-    /// borrowing whatever is already on the dependency tree.
+    /// [`NetworkId::LEN`] bytes from `rand`, pinned in the workspace and the same source
+    /// invite secrets come from: a cryptographically secure generator seeded from the OS.
+    ///
+    /// It must never be reused. The ID is the only thing that says two member records
+    /// belong to the same network, so a network that reused an older ID would inherit
+    /// that network's members and everything they trust.
     pub fn generate() -> Self {
-        todo!(
-            "fill {} random bytes from a pinned CSPRNG for the ID of a new network",
-            NetworkId::LEN,
-        )
+        let mut bytes = [0u8; Self::LEN];
+        rand::rng().fill_bytes(&mut bytes);
+
+        Self(bytes)
     }
 
     /// Short friendly form: the first eight hex characters.

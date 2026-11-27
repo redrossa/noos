@@ -70,24 +70,59 @@
 //! - `noos invite` on any member makes an [`Invite`]: the inviter's address plus a
 //!   one-time secret. It deliberately carries no network ID, so a node that is in no
 //!   network can be invited and start one.
-//! - `noos join <invite>` dials the inviter and presents the secret. The inviter
-//!   checks it, returns its network ID and full member list, and announces the new
-//!   member to every member it can reach.
+//! - A node holds **one invite at a time**, in memory, for 10 minutes
+//!   ([`Config::invite_ttl`]). Inviting again replaces it, so the code an earlier
+//!   `noos invite` printed stops working at that moment; a code enrolls one node and is
+//!   then gone; and past 10 minutes it is refused. A new invite, that timeout, or a node
+//!   restart is all there is to retire a code, and a restart invalidates whatever the
+//!   previous run issued because a code was never on disk.
+//! - `noos join <invite>` dials the inviter and presents the secret, along with its own
+//!   address. The inviter redeems the secret, records the joiner, saves its record, and
+//!   answers with the network ID and every member of it except the joiner — itself
+//!   included, since it is the one member this joiner can certainly dial. Presenting the
+//!   secret correctly is what uses the invite up, even if the join then fails; a wrong
+//!   secret does not. A node in no network makes one out of a join, and a node already in
+//!   one refuses before dialling anyone.
+//! - A join is announced *before* the joiner is answered: the inviter tells every member it
+//!   has about the joiner, in parallel, and answers once each of them has acknowledged or
+//!   run out of time. Each one is waited for [`Config::announce_timeout`], 5 seconds by
+//!   default, and those waits overlap, so a network of unreachable members costs one
+//!   timeout rather than one per member. A member named in the answer therefore already
+//!   holds the joiner's address.
+//! - A member that could not be reached is not a failed join, and is not dropped: it is
+//!   still a member and the joiner is still told about it, because membership is stored
+//!   rather than observed.
+//! - A join is bounded by the node doing it: [`Config::join_limit`], 30 seconds by default,
+//!   covers getting an address the inviter can dial, dialling the inviter, and waiting for
+//!   its answer. That is what tells a person which thing failed — a node that never answered
+//!   a dial is an unreachable node, an inviter that answered nothing is a timeout — rather
+//!   than leaving `noos join` to give up first while its own node was still dialling. The
+//!   client allows a join longer than the node does, [`JOIN_REQUEST_TIMEOUT`].
 //! - A member accepts an announcement without seeing a secret of its own: iroh
 //!   authenticates the sender by key, and what makes the announcement valid is that
 //!   the sender is already a member.
 //!
+//! [`Client::invite`] returns the [`Invite`] to print, and the node keeps the code behind
+//! it on its own: the command that printed it exits, and the invite stays valid until it
+//! is replaced, used, or expired.
+//!
 //! # Keeping the member lists the same everywhere
 //!
-//! Whenever two members connect, they exchange their member lists for their shared
-//! network ID and merge them. Lists for different network IDs are never merged, so
-//! a node can never be pulled into a stranger's network. A member that was offline
-//! during a join learns about it from the next member it reaches:
+//! Two things keep a network's member lists in step, and only the first of them exists
+//! today:
+//!
+//! - A node that admits a join announces it to the members it has, which is how the members
+//!   that were reachable at the time learn about the new one.
+//! - Members that connect exchange their member lists for their shared network ID and merge
+//!   them, which is how a member that was *not* reachable catches up. **This is not
+//!   implemented yet**, so a member that was offline during a join still does not know about
+//!   it after it comes back. Lists for different network IDs are never merged, so a node can
+//!   never be pulled into a stranger's network:
 //!
 //! ```text
 //! A, B members          B offline while A invites C, and C joins
 //!
-//! A: {B, C}   B: {A}    <- B missed it
+//! A: {B, C}   B: {A}    <- B missed the announcement
 //! B restarts and dials A
 //! they merge  ->  A: {B, C}   B: {A, C}
 //! ```
@@ -99,15 +134,39 @@
 //! # Connections are dialled when needed
 //!
 //! Membership says who this node will talk to; it does not keep a link open to all
-//! of them. A ping, a join, or a sync dials the member it needs. [`Network::members`]
+//! of them. A join dials the inviter, an announcement dials each member the joiner was
+//! admitted by, and a ping dials the member it is asking. [`Network::members`]
 //! lists every member, and a [`Member`] whose `connection` is `None` is trusted but
 //! not connected right now.
 //!
+//! # Two protocols on the iroh side
+//!
+//! A node answers `noos/join/1` and `noos/member/1`, and the split is what keeps a
+//! stranger from changing who is a member:
+//!
+//! - A joiner cannot be checked for membership, because it has none yet. So `noos/join/1`
+//!   answers anyone, and everything it does depends on the one-time secret the joiner had
+//!   to present. It does check one thing beyond the secret, because an offer names the
+//!   address to record: that address has to belong to the node that is dialling, so holding
+//!   a code does not let a node enroll some other node as a member.
+//! - Everything else must come from a member. `noos/member/1` compares the caller's node
+//!   ID — which iroh established during the handshake, from the certificate the dial was
+//!   verified against — with the network record **before reading any message**, and closes
+//!   the connection with a reason when it is not a member. An "X joined" from a stranger
+//!   would otherwise be how a stranger joins itself.
+//!
+//! An announcement is what a member sends on the member protocol: the announced node's ID
+//! and the addresses it can be dialled on. The receiving node writes its record before it
+//! answers, so an acknowledgement means the announcement is stored rather than merely sent.
+//! Which members acknowledged one is not reported to anyone yet: a member that was told
+//! nothing has to be caught by the member lists being exchanged either way.
+//!
 //! # Leaving
 //!
-//! `noos leave` announces the departure to every member this node can reach, then
-//! forgets the network. The node keeps its secret key, so its [`NodeId`] is
-//! unchanged and it can be invited again later.
+//! Not implemented yet: [`Client::leave`] is the interface for it, and what it will do is
+//! announce the departure to every member this node can reach, then forget the network. The
+//! node keeps its secret key, so its [`NodeId`] is unchanged and it can be invited again
+//! later.
 //!
 //! A removal is recorded as a marker rather than deleted, otherwise an offline
 //! member's older copy of the list would re-add the node at the next sync:
@@ -134,23 +193,45 @@
 //! redacted.
 //!
 //! A node writes [`Config::network_path`] only once it has a network, so the file's
-//! absence means the node is in no network rather than a network with no members.
+//! absence means the node is in no network rather than a network with no members. That
+//! record is the same network ID every member holds, plus one entry per other member:
+//! its node ID and the addresses it was last reachable on, which is what makes a member
+//! dialable again after a restart with no lookup service to ask. JSON with a `version`,
+//! mode `0600`.
+//!
+//! [`Node::spawn`] reads it once and the node keeps the record in memory behind a lock,
+//! so a request never opens the file; every change is written back by syncing a temp file
+//! and renaming it over the record, so a reader sees either the whole old record or the
+//! whole new one, never half of either. A record whose `version` this build does not
+//! understand stops the node from starting, because starting over would quietly mean
+//! trusting none of the members it had.
+//!
+//! The one invite a node may still accept is the other thing it keeps nowhere on disk: it
+//! lives in memory until it is replaced, used, or past [`Config::invite_ttl`], so a
+//! restarted node accepts none of the codes its predecessor issued.
 //!
 //! [iroh]: https://docs.rs/iroh
 
 mod client;
 mod config;
 mod error;
+mod frame;
+mod fs;
 mod invite;
 mod lock;
 mod network;
 mod network_id;
+mod network_store;
 mod node;
 mod node_id;
 mod protocol;
+mod remote;
 
-pub use client::Client;
-pub use config::{Config, ENV_HOME, ENV_NETWORK, NETWORK_LOCAL, NetworkMode};
+pub use client::{Client, JOIN_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT};
+pub use config::{
+    Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT, ENV_HOME,
+    ENV_NETWORK, NETWORK_LOCAL, NetworkMode,
+};
 pub use error::{Error, Result};
 pub use invite::Invite;
 pub use network::{Member, Network, Pong, Route};

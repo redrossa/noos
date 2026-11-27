@@ -19,7 +19,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// - the input was not a valid ID, network ID, or invite;
 /// - the local node refused because of its own state ([`Error::AlreadyInNetwork`],
 ///   [`Error::NotInNetwork`], [`Error::NotMember`]), before anything was sent;
-/// - a node that *is* reachable refused us ([`Error::Rejected`]).
+/// - a node that answered refused us ([`Error::Rejected`]), or never answered at all
+///   ([`Error::Unreachable`]);
+/// - a request or a connect that ran out of the time it was allowed ([`Error::Timeout`]).
 #[derive(Debug, Error)]
 pub enum Error {
     /// No node answers on the local socket: the socket file is missing, or nothing
@@ -64,11 +66,31 @@ pub enum Error {
     /// A node we dialed refused the request: the invite secret we presented was
     /// unknown, wrong, or already spent, or the node refused the request for a
     /// reason of its own.
-    #[error("node {} rejected this request", .node.fmt_short())]
+    ///
+    /// The words say only that it was refused, never which of those it was: a node answers
+    /// a wrong code, a spent one and an expired one the same way, so that trying a code
+    /// cannot find out how close a guess came.
+    #[error("node {} rejected this request: {}", .node.fmt_short(), .reason)]
     Rejected {
         /// The node that refused.
         node: NodeId,
-        /// Short reason the remote node reported, if it gave one.
+        /// Short reason the remote node reported.
+        reason: String,
+    },
+    /// A node could not be reached at all: it is not running, or it is no longer on the
+    /// address this node has for it.
+    ///
+    /// Different from [`Error::Rejected`], which is a node that answered and said no. Only
+    /// the address matters here: a node ID is not something to look up, so a member that
+    /// moved is unreachable until a member that knows it now says where it is. Giving up on
+    /// a dial that answered nothing is the same failure, because nothing answered it either.
+    ///
+    /// [`Error::Rejected`]: Error::Rejected
+    #[error("node {} could not be reached: {}", .node.fmt_short(), .reason)]
+    Unreachable {
+        /// The node nothing answered on.
+        node: NodeId,
+        /// What the dial failed on.
         reason: String,
     },
     /// This node will not act on a node ID that is not a member of its network.
@@ -119,12 +141,24 @@ pub enum Error {
         source: iroh::endpoint::BindError,
     },
     /// A connect or a request did not finish in time.
+    ///
+    /// For `join` this is the node's own limit running out *after* it reached the inviter:
+    /// a connection was opened and nothing was answered on it. A join that never got a
+    /// connection is [`Error::Unreachable`] instead, and the difference is worth stating
+    /// because one says the node is not there and the other says it is not answering.
+    ///
+    /// [`Error::Unreachable`]: Error::Unreachable
     #[error("timed out after {after:?}")]
     Timeout {
         /// How long we waited before giving up.
         after: std::time::Duration,
     },
     /// Reading or writing files and sockets failed.
+    ///
+    /// This is also what a [`Config::network_path`](crate::Config::network_path) this
+    /// build cannot read gives: a record of an unknown version, or one that is not a
+    /// record at all. It is an error rather than an empty network, because a node that
+    /// quietly started over would stop trusting members it had.
     #[error(transparent)]
     Io(#[from] io::Error),
 }

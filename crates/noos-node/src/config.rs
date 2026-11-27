@@ -1,6 +1,9 @@
 //! Where a node keeps its state and how it reaches other nodes.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use crate::{Error, Result};
 
@@ -17,6 +20,44 @@ pub const ENV_NETWORK: &str = "NOOS_NETWORK";
 
 /// The value of [`ENV_NETWORK`] that means [`NetworkMode::LocalOnly`].
 pub const NETWORK_LOCAL: &str = "local";
+
+/// How long an invite code a node issued stays redeemable.
+///
+/// What [`Config::invite_ttl`] starts at. Nothing reads it from the environment: it is
+/// the node's own setting rather than something each command decides, and only a test has
+/// a reason to want a shorter one.
+pub const DEFAULT_INVITE_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// How long a node waits for one member to take an announcement about a join.
+///
+/// What [`Config::announce_timeout`] starts at. Nothing reads it from the environment, for
+/// the same reason a code's lifetime is not read from it: it belongs to the node doing the
+/// announcing, not to whichever command caused the join.
+///
+/// It is what bounds a join on a member that is offline or stuck. Without it the join waits
+/// for iroh to give up on a dial, which is far longer than any member should cost, and a
+/// network with one unreachable member would make every join slow.
+///
+/// [`Config::announce_timeout`]: crate::Config::announce_timeout
+pub const DEFAULT_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a node allows one join to take.
+///
+/// What [`Config::join_limit`] starts at. Nothing reads it from the environment: like a
+/// code's lifetime and an announcement limit, it belongs to the node doing the work.
+///
+/// It covers the *whole* join — getting an address the inviter can dial, dialling the
+/// inviter, and waiting for its answer — rather than giving each step the limit to itself,
+/// which would bound every wait but not the join. A join that runs out of it is answered
+/// with an error, on the same socket the join was asked over, which is what keeps
+/// `noos join` from reporting a failure while its own node is still dialling.
+///
+/// It has to stay below [`JOIN_REQUEST_TIMEOUT`](crate::JOIN_REQUEST_TIMEOUT), the time the
+/// client allows a join: the node gives up first, so the failure a person reads names the
+/// thing that actually gave up.
+///
+/// [`Config::join_limit`]: crate::Config::join_limit
+pub const DEFAULT_JOIN_LIMIT: Duration = Duration::from_secs(30);
 
 /// How a node reaches other nodes.
 ///
@@ -53,19 +94,53 @@ pub struct Config {
     pub socket_path: PathBuf,
     /// How this node reaches other nodes.
     pub network: NetworkMode,
+    /// How long a code `noos invite` issued stays valid, and stays in the node's memory.
+    ///
+    /// [`DEFAULT_INVITE_TTL`], 10 minutes, unless a caller sets it. A test that wants an
+    /// expired invite sets a short one here instead of waiting ten minutes for one.
+    ///
+    /// [`DEFAULT_INVITE_TTL`]: crate::DEFAULT_INVITE_TTL
+    pub invite_ttl: Duration,
+    /// How long this node waits for one member to take an announcement about a join.
+    ///
+    /// [`DEFAULT_ANNOUNCE_TIMEOUT`], 5 seconds, unless a caller sets it. It bounds one
+    /// member, not the whole announcement: a node tells the members it has in parallel, so
+    /// a network of ten unreachable members costs the same 5 seconds as one.
+    ///
+    /// [`DEFAULT_ANNOUNCE_TIMEOUT`]: crate::DEFAULT_ANNOUNCE_TIMEOUT
+    pub announce_timeout: Duration,
+    /// How long this node allows one join to take.
+    ///
+    /// [`DEFAULT_JOIN_LIMIT`], 30 seconds, unless a caller sets it. A test that wants a join
+    /// to give up sets a short one rather than waiting half a minute for one to do it.
+    ///
+    /// Keep it above [`announce_timeout`](Self::announce_timeout) by enough to answer the
+    /// join as well as tell the members about it: a limit that runs out during the
+    /// announcements turns a join that was accepted into one reported as failed.
+    ///
+    /// [`DEFAULT_JOIN_LIMIT`]: crate::DEFAULT_JOIN_LIMIT
+    pub join_limit: Duration,
 }
 
 impl Config {
     /// A config with `data_dir` as its only setting.
     ///
-    /// The socket is `<data_dir>/noos.sock` and the network mode is
-    /// [`NetworkMode::N0`].
+    /// The socket is `<data_dir>/noos.sock`, the network mode is [`NetworkMode::N0`], an
+    /// invite code lasts [`DEFAULT_INVITE_TTL`], a member is waited for
+    /// [`DEFAULT_ANNOUNCE_TIMEOUT`] and a join gets [`DEFAULT_JOIN_LIMIT`].
+    ///
+    /// [`DEFAULT_INVITE_TTL`]: crate::DEFAULT_INVITE_TTL
+    /// [`DEFAULT_ANNOUNCE_TIMEOUT`]: crate::DEFAULT_ANNOUNCE_TIMEOUT
+    /// [`DEFAULT_JOIN_LIMIT`]: crate::DEFAULT_JOIN_LIMIT
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
         Self {
             socket_path: data_dir.join("noos.sock"),
             data_dir,
             network: NetworkMode::default(),
+            invite_ttl: DEFAULT_INVITE_TTL,
+            announce_timeout: DEFAULT_ANNOUNCE_TIMEOUT,
+            join_limit: DEFAULT_JOIN_LIMIT,
         }
     }
 
@@ -121,11 +196,23 @@ impl Config {
 
     /// Path of this node's network record, `<data_dir>/network.json`.
     ///
-    /// It holds the [`NetworkId`](crate::NetworkId) this node belongs to, each other
-    /// member with the generation its current membership was created at and the
-    /// addresses that member was last reachable on, and markers for members that
-    /// left. Its absence means the node is in no network, and a node does not
-    /// create it until it actually has a network.
+    /// It holds the [`NetworkId`](crate::NetworkId) this node belongs to and one entry
+    /// per other member: its node ID and the addresses it was last reachable on. Those
+    /// addresses are the point of the file: a member has to be dialable from what this
+    /// node stored, because there is often no lookup service to ask, which is exactly
+    /// [`NetworkMode::LocalOnly`].
+    ///
+    /// JSON, with a `version` naming the shape of the file so that a later shape — the
+    /// generations and removal markers member-list merging needs — is refused by name
+    /// instead of misread as an empty member list. Mode `0600`, like the secret key: it
+    /// says who this node trusts.
+    ///
+    /// Its absence means the node is in no network, and a node does not create it until
+    /// it actually has a network. [`Node::spawn`](crate::Node::spawn) reads it once, and a
+    /// change to the record is written back here.
+    ///
+    /// [`NetworkMode::LocalOnly`]: crate::NetworkMode::LocalOnly
+    /// [`Node::spawn`]: crate::Node::spawn
     pub fn network_path(&self) -> PathBuf {
         self.data_dir.join("network.json")
     }

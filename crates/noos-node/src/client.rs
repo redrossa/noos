@@ -5,22 +5,43 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::{
+    Config, Error, Invite, Member, Network, NetworkId, NodeId, Pong, Result, frame,
+    protocol::{Failure, Reply, Request},
+};
 use iroh::EndpointId;
 use tokio::{
     net::UnixStream,
     time::{Duration, timeout},
 };
 
-use crate::{
-    Config, Error, Invite, Network, NodeId, Pong, Result,
-    protocol::{self, Reply, Request},
-};
-
-/// How long a request may take before it is given up on.
+/// How long a request to the local node may take before it is given up on.
 ///
-/// The socket is on this machine, so this only fires for a node that is wedged: it is
-/// there so a command cannot hang forever.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// The socket is on this machine and every request this covers is answered from the node's
+/// own state, so this only fires for a node that is wedged: it is there so a command cannot
+/// hang forever.
+///
+/// A [`Client::join`] request is the one request that does not get this: see
+/// [`JOIN_REQUEST_TIMEOUT`].
+///
+/// [`Client::join`]: Client::join
+/// [`JOIN_REQUEST_TIMEOUT`]: crate::JOIN_REQUEST_TIMEOUT
+pub const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a [`Client::join`] request is allowed for.
+///
+/// A join is the one request that makes the node dial another node, which may be on the far
+/// side of a relay, so it is given far longer than a request answered from memory. Not
+/// forever: a join against a node that will never answer has to end, and the code it was
+/// spent on is gone either way.
+///
+/// It is 5 seconds more than the node's own allowance for a join
+/// ([`DEFAULT_JOIN_LIMIT`]), which is what makes the *node* the one that gives up first: a
+/// join that fails is reported as the failure the node saw — no connection, or no answer —
+/// rather than as this client stopping listening while its own node was still dialling.
+///
+/// [`DEFAULT_JOIN_LIMIT`]: crate::DEFAULT_JOIN_LIMIT
+pub const JOIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// A client for the local node.
 ///
@@ -113,44 +134,114 @@ impl Client {
 
     /// Ask the local node for a new invite to its network (`noos invite`).
     ///
-    /// Any member may invite, not only the node that formed the network. A node in
-    /// no network may invite too: if the invite is accepted, that is how the
-    /// network forms.
+    /// Any member may invite, not only the node that formed the network. A node in no
+    /// network may invite too: if the invite is accepted, that is how the network forms.
     ///
-    /// The invite is single-use: the node remembers the secret it issued and only
-    /// accepts it once.
-    #[allow(clippy::unused_async)]
+    /// The node holds one invite at a time, so asking again replaces the code it issued
+    /// before, which stops working immediately. A code lasts [`Config::invite_ttl`],
+    /// enrolls exactly one node, and lives only in the node's memory, so restarting the
+    /// node invalidates it. Nothing about it outlives the node until `join` redeems it.
+    ///
+    /// [`Config::invite_ttl`]: crate::Config::invite_ttl
     pub async fn invite(&mut self) -> Result<Invite> {
-        todo!(
-            "send an invite request to node {} on {} and return the ticket it issues",
-            self.node.fmt_short(),
-            self.socket_path.display(),
-        )
+        let ticket = match request(&mut self.stream, &self.socket_path, Request::Invite).await? {
+            Reply::Invite { ticket } => ticket,
+            reply => {
+                return Err(invalid_answer_str(format!(
+                    "the node answered Invite with {reply:?}"
+                )));
+            }
+        };
+
+        ticket.parse()
     }
 
     /// Ask the local node to join the network of the invite's node (`noos join`).
     ///
-    /// The local node dials the inviter with the invite's address and presents the
-    /// secret. The inviter checks it, then sends the joiner the network ID and its
-    /// full member list, and announces the new member to every member it can reach.
-    /// If the inviter is in no network yet, this forms one containing both nodes.
+    /// The local node dials the inviter on the invite's address, presents the secret and its
+    /// own address, and on acceptance has the network and the members the inviter listed in
+    /// its record before this returns — the inviter among them, which is the member this
+    /// node can certainly dial today. A node that reports a network has the file that says
+    /// so.
     ///
-    /// Fails with [`crate::Error::AlreadyInNetwork`] if this node is already in a
-    /// network, which it reports before contacting the inviter, and with
-    /// [`crate::Error::Rejected`] if the inviter does not accept the secret,
-    /// including when the invite was already used.
+    /// The inviter answers only after it has told its own members about this node, or given
+    /// up on each of them, so a member named in the answer already holds this node's address
+    /// and can be dialled without going through the inviter. That is also what makes a join
+    /// take a little while on a network with a member that is offline: up to the inviter's
+    /// [`Config::announce_timeout`], once, because it tells them in parallel.
     ///
+    /// [`Config::announce_timeout`]: crate::Config::announce_timeout
+    ///
+    /// Fails with [`crate::Error::AlreadyInNetwork`] if this node is already in a network,
+    /// which it reports before contacting the inviter, with [`crate::Error::Rejected`] if
+    /// the inviter does not accept the secret — a code that was wrong, already used,
+    /// replaced by a newer invite, or too old, in the same words either way — and with
+    /// [`crate::Error::Unreachable`] if whoever answers that address is not the node the
+    /// invite names.
+    ///
+    /// Two refusals are local, so nobody is dialled and the code is untouched: joining while
+    /// already in a network, and joining an invite this node itself issued.
+    ///
+    /// A join that reaches nobody ends as [`crate::Error::Unreachable`]: the node gives up on
+    /// the dial when its own [`Config::join_limit`] runs out, because iroh otherwise keeps
+    /// dialling an address far longer than anyone should wait. Reaching the inviter and
+    /// getting no answer ends as [`crate::Error::Timeout`], reporting the limit the node
+    /// waited out. Both are the node giving up on the join rather than a command that stopped
+    /// listening, so this node records nothing in either case.
+    ///
+    /// The inviter is a different matter: a join that ran out *after* its offer was presented
+    /// may have been accepted and recorded there, because its answer is what went missing.
+    /// That is recoverable — a new code joins the same network, and a member a record already
+    /// holds is not listed twice.
+    ///
+    /// This client allows a join [`JOIN_REQUEST_TIMEOUT`], 5 seconds more than the node's own
+    /// allowance, so the failure a person reads names the thing that gave up. The one case
+    /// where this client answers first is a node that is wedged; then the join it was asked
+    /// for may still have happened, and `noos net` reports what the node stored.
+    ///
+    /// [`Config::join_limit`]: crate::Config::join_limit
+    /// [`JOIN_REQUEST_TIMEOUT`]: crate::JOIN_REQUEST_TIMEOUT
     /// [`crate::Error::AlreadyInNetwork`]: crate::Error::AlreadyInNetwork
     /// [`crate::Error::Rejected`]: crate::Error::Rejected
-    #[allow(clippy::unused_async)]
+    /// [`crate::Error::Unreachable`]: crate::Error::Unreachable
+    /// [`crate::Error::Timeout`]: crate::Error::Timeout
     pub async fn join(&mut self, invite: &Invite) -> Result<()> {
-        todo!(
-            "refuse locally if this node is already in a network, otherwise dial node {} \
-             with the invite's address, present its secret, store the network ID and \
-             member list the inviter sends back, and report Error::Rejected if the \
-             secret is refused",
-            invite.node_id().fmt_short(),
+        let request = Request::Join {
+            secret: *invite.secret(),
+            inviter: invite.endpoint_addr().clone(),
+        };
+
+        match request_within(
+            &mut self.stream,
+            &self.socket_path,
+            request,
+            JOIN_REQUEST_TIMEOUT,
         )
+        .await?
+        {
+            Reply::Joined => Ok(()),
+            Reply::Failed(failure) => Err(match failure {
+                Failure::AlreadyInNetwork { network } => Error::AlreadyInNetwork {
+                    network: NetworkId::from_bytes(network),
+                },
+                Failure::Rejected { node, reason } => Error::Rejected {
+                    node: node_id(&node, "Rejected")?,
+                    reason,
+                },
+                Failure::Unreachable { node, reason } => Error::Unreachable {
+                    node: node_id(&node, "Unreachable")?,
+                    reason,
+                },
+                // The node's own limit, which is shorter than this client's allowance for a
+                // join, so this is what a join that ran out reports: the node reached the
+                // inviter and got no answer.
+                Failure::Timeout { after } => Error::Timeout { after },
+                Failure::Io { message } => Error::Io(io::Error::other(message)),
+            }),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered Join with {reply:?}"
+            ))),
+        }
     }
 
     /// Stop this node's membership in its network (`noos leave`).
@@ -182,13 +273,38 @@ impl Client {
     /// no network. [`Network::members`](crate::Network::members) lists every other
     /// member of it, each with its current link state: a member listed with
     /// `connection: None` is trusted but not connected right now.
-    #[allow(clippy::unused_async)]
+    ///
+    /// This is answered from what the local node has stored, without asking anyone else:
+    /// a member that is offline is still listed, because membership is stored rather than
+    /// observed. Every member is reported with `connection: None` until `ping` exists to
+    /// open a link and see how it travels.
     pub async fn network(&mut self) -> Result<Network> {
-        todo!(
-            "send a network request to node {} and return its network ID, its members, and \
-             the route of any link open to each right now",
-            self.node.fmt_short(),
-        )
+        let (network, members) =
+            match request(&mut self.stream, &self.socket_path, Request::Network).await? {
+                Reply::Network { network, members } => (network, members),
+                reply => {
+                    return Err(invalid_answer_str(format!(
+                        "the node answered Network with {reply:?}"
+                    )));
+                }
+            };
+
+        let members = members
+            .iter()
+            .map(|bytes| {
+                let id = EndpointId::from_bytes(bytes).map_err(invalid_answer)?;
+
+                Ok(Member {
+                    node: NodeId::from(id),
+                    connection: None,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(Network {
+            network: network.map(NetworkId::from_bytes),
+            members,
+        })
     }
 
     /// Ask the local node to ping another node (`noos ping`).
@@ -211,18 +327,41 @@ impl Client {
 
 /// One request and its answer, on a connection to a local node.
 async fn request(stream: &mut UnixStream, socket: &Path, request: Request) -> Result<Reply> {
-    let answered = timeout(REQUEST_TIMEOUT, async {
-        protocol::send(stream, &request).await?;
-        protocol::recv(stream).await
+    request_within(stream, socket, request, LOCAL_REQUEST_TIMEOUT).await
+}
+
+/// One request and its answer, allowing `after` for it.
+///
+/// The socket is on this machine, so a request a node answers from its own state should
+/// never need the full [`LOCAL_REQUEST_TIMEOUT`]: it is there so a command cannot hang
+/// forever on a node that is wedged.
+async fn request_within(
+    stream: &mut UnixStream,
+    socket: &Path,
+    request: Request,
+    after: Duration,
+) -> Result<Reply> {
+    let answered = timeout(after, async {
+        frame::send(stream, &request).await?;
+        frame::recv(stream).await
     })
     .await
-    .map_err(|_elapsed| Error::Timeout {
-        after: REQUEST_TIMEOUT,
-    })??;
+    .map_err(|_elapsed| Error::Timeout { after })??;
 
     answered.ok_or_else(|| Error::NodeNotRunning {
         socket: socket.to_owned(),
     })
+}
+
+/// A node ID off the wire, named for the failure it came with.
+fn node_id(bytes: &[u8; 32], what: &str) -> Result<NodeId> {
+    EndpointId::from_bytes(bytes)
+        .map(NodeId::from)
+        .map_err(|err| {
+            invalid_answer_str(format!(
+                "the node reported {what} with a bad node id: {err}"
+            ))
+        })
 }
 
 /// A node answered with something this client cannot use.

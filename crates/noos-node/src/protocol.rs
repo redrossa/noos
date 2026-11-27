@@ -1,35 +1,49 @@
 //! The local socket protocol: the frames a [`Client`](crate::Client) and a
 //! [`Node`](crate::Node) exchange.
 //!
-//! One message per frame: a 4-byte big-endian length, then that many bytes of
-//! [`postcard`]. The length comes first so a reader knows how much to take without the
-//! encoding having to be self-delimiting, and postcard keeps the messages small and
-//! exactly the shapes the Rust types have.
+//! The frames themselves are [`frame`]'s: a 4-byte big-endian length, then that many
+//! bytes of [`postcard`]. What this module adds is the two message types for the socket
+//! between a node and the `noos` commands on its own machine, where whoever connects is
+//! the node's own user. The [iroh protocols](crate::remote) frame messages the same way
+//! and share nothing else with these.
 //!
 //! A connection is asked for one message and answered, and stays open for the next one,
-//! so a command needs one connection rather than a handshake per request. Only
-//! [`Request::Hello`] and [`Request::Shutdown`] exist today; the commands that do real
-//! work add their requests when they are implemented.
+//! so a command needs one connection rather than a handshake per request. A request that
+//! cannot be answered is answered with [`Reply::Failed`], because the socket has no other
+//! way to say which thing went wrong.
+//!
+//! [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`],
+//! [`Request::Network`] and [`Request::Join`] exist today; `leave` and `ping` add
+//! their requests when they are implemented.
+//!
+//! [`frame`]: crate::frame
 
-use std::io;
+use std::time::Duration;
 
+use iroh::EndpointAddr;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{Error, Result};
+use crate::{Invite, NetworkId};
 
 /// The protocol version a node reports in its [`Reply::Hello`].
 ///
 /// Nothing acts on a mismatch yet; it travels with the reply so that a newer client can
 /// report "this node speaks an older protocol" instead of failing on a frame it cannot
-/// parse.
-pub(crate) const PROTOCOL_VERSION: u32 = 1;
-
-/// The largest frame either side will accept.
+/// parse. Which is what a version is for: a node that has never heard of
+/// [`Request::Join`] answers it with nothing at all, and "no node is running" is the wrong
+/// thing to say about a node that is running and merely older.
 ///
-/// An oversized length is a corrupt or hostile frame, not a message this crate can
-/// answer, so it is refused before anything is allocated.
-const MAX_FRAME_LEN: u32 = 64 * 1024;
+/// # Versions
+///
+/// - **3**, today: [`Failure::Timeout`] was added, as the last variant, so every older
+///   failure keeps the number it had. A node that has never heard of it cannot read that
+///   reply, which is the difference a version is for.
+/// - **2**: [`Request::Join`], [`Reply::Joined`] and [`Reply::Failed`] were added. Nothing
+///   before them moved, so a client that only asks the older requests still gets the same
+///   answers from this node.
+/// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
+///   [`Request::Network`].
+pub(crate) const PROTOCOL_VERSION: u32 = 3;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -41,6 +55,28 @@ pub(crate) enum Request {
     Hello,
     /// Stop this node.
     Shutdown,
+    /// Issue a one-time invite to this node's network.
+    ///
+    /// The reply carries the ticket. The node holds the code behind it for a while on its
+    /// own, so this connection is not what keeps the invite alive: see [`Reply::Invite`].
+    Invite,
+    /// Which network is this node in, and who is in it with it?
+    ///
+    /// Read-only: it reports what the node has stored, and asks no one else.
+    Network,
+    /// Join the network an invite offered, answering for the node this socket belongs to.
+    ///
+    /// The ticket is not what travels: the CLI has already read it, and the node needs
+    /// exactly two things from it — the secret to present, and the address to dial. The
+    /// ticket's own encoding is the CLI's business, and a node re-reading one would only
+    /// be able to report a failure to read it in words of its own.
+    Join {
+        /// The secret the invite carried, presented to the node it was issued by.
+        secret: [u8; Invite::SECRET_LEN],
+        /// The inviter, as the invite knows it: its node ID and the addresses to dial it
+        /// on.
+        inviter: EndpointAddr,
+    },
 }
 
 /// A reply from [`Node`](crate::Node) to [`Client`](crate::Client).
@@ -55,77 +91,83 @@ pub(crate) enum Reply {
     },
     /// A [`Request::Shutdown`] was accepted and the node is stopping.
     Shutdown,
+    /// An invite was issued, as its `noos1...` ticket string.
+    ///
+    /// It travels as a string rather than as iroh types so that the socket format is
+    /// whatever `noos invite` prints, which is also what a joiner pastes in.
+    Invite {
+        /// The ticket, exactly as [`Invite`]'s `Display` writes it.
+        ///
+        /// [`Invite`]: crate::Invite
+        ticket: String,
+    },
+    /// What this node's [`Network`] is, as it has it stored.
+    ///
+    /// No link state travels yet: a member's `connection` is `None` until something dials
+    /// it, which is what `ping` will do. When it reports a route, this reply grows the
+    /// field and [`PROTOCOL_VERSION`] goes up with it.
+    ///
+    /// [`Network`]: crate::Network
+    Network {
+        /// The network ID as its exact bytes, or `None` when this node is in no network.
+        network: Option<[u8; NetworkId::LEN]>,
+        /// Every other member, as the 32 bytes of its node ID, sorted by those bytes.
+        members: Vec<[u8; 32]>,
+    },
+    /// A [`Request::Join`] was answered by the node it was sent to, and this node's record
+    /// now holds the network and the members it was given.
+    Joined,
+    /// A request was refused, by this node or by the node it was dialled for.
+    ///
+    /// [`Client`]`::join` turns this back into the matching [`Error`] variant, which is
+    /// how `noos join` can say "already in a network" and "that node refused the code"
+    /// differently.
+    ///
+    /// [`Error`]: crate::Error
+    Failed(Failure),
 }
 
-/// Write one frame: the length of the encoded message, then the message.
-pub(crate) async fn send<W, M>(writer: &mut W, message: &M) -> Result<()>
-where
-    W: AsyncWrite + Unpin,
-    M: Serialize,
-{
-    let body = postcard::to_allocvec(message).map_err(frame_error)?;
-
-    let len = u32::try_from(body.len()).map_err(|_| {
-        frame_error_str(format!(
-            "message of {} bytes does not fit a frame",
-            body.len()
-        ))
-    })?;
-    if len > MAX_FRAME_LEN {
-        return Err(frame_error_str(format!(
-            "message of {len} bytes is over the {} byte frame limit",
-            MAX_FRAME_LEN,
-        )));
-    }
-
-    writer
-        .write_all(&len.to_be_bytes())
-        .await
-        .map_err(Error::Io)?;
-    writer.write_all(&body).await.map_err(Error::Io)?;
-    writer.flush().await.map_err(Error::Io)
-}
-
-/// Read one frame.
+/// Why a request failed, as the node reports it.
 ///
-/// `Ok(None)` means the other end hung up: there is no message there, and nothing to
-/// answer.
-pub(crate) async fn recv<R, M>(reader: &mut R) -> Result<Option<M>>
-where
-    R: AsyncRead + Unpin,
-    M: serde::de::DeserializeOwned,
-{
-    let mut len = [0u8; 4];
-    match reader.read_exact(&mut len).await {
-        Ok(_) => (),
-        // End of stream where a length was expected: the other end closed.
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(Error::Io(err)),
-    }
-
-    let len = u32::from_be_bytes(len);
-    if len > MAX_FRAME_LEN {
-        return Err(frame_error_str(format!(
-            "frame of {len} bytes is over the {} byte frame limit",
-            MAX_FRAME_LEN,
-        )));
-    }
-
-    let mut body = vec![0u8; len as usize];
-    reader.read_exact(&mut body).await.map_err(Error::Io)?;
-
-    postcard::from_bytes(&body)
-        .map(Some)
-        .map_err(frame_error)
-        .map_err(Error::Io)
-}
-
-/// A frame that could not be encoded or decoded.
-fn frame_error(err: postcard::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, err)
-}
-
-/// A frame whose size this crate refuses.
-fn frame_error_str(message: String) -> Error {
-    Error::Io(io::Error::new(io::ErrorKind::InvalidData, message))
+/// Every one of these names the node the CLI should blame, or none, because a person
+/// reading `noos join` has to be able to tell "we are already in a network", "that node
+/// refused the code" and "that node never answered" apart. A failure with no shape of its
+/// own travels as the message the node would have printed.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum Failure {
+    /// This node is in a network already, which is what answers a [`Request::Join`] when
+    /// this node is in one: nobody is dialled to find out.
+    AlreadyInNetwork {
+        /// The network this node is in, as its exact bytes.
+        network: [u8; NetworkId::LEN],
+    },
+    /// A node refused something this node asked for.
+    Rejected {
+        /// The node that refused.
+        node: [u8; 32],
+        /// What it said about why, which is never empty.
+        reason: String,
+    },
+    /// A node could not be reached at all: not running, or no longer on the address we
+    /// have for it.
+    Unreachable {
+        /// The node that did not answer.
+        node: [u8; 32],
+        /// What the dial failed on.
+        reason: String,
+    },
+    /// A node gave up on a join because it ran out of the time it allows itself for one.
+    ///
+    /// Different from [`Failure::Unreachable`], which is a join that never got a connection
+    /// at all: this one had a connection and no answer on it. The duration is the node's own
+    /// [`Config::join_limit`](crate::Config::join_limit), so the CLI reports how long the
+    /// node waited rather than how long it stopped listening.
+    ///
+    /// [`Failure::Unreachable`]: Failure::Unreachable
+    Timeout {
+        /// How long this node waited before it gave up on the join.
+        after: Duration,
+    },
+    /// A failure with no shape of its own, as the node said it.
+    Io { message: String },
 }

@@ -4,9 +4,12 @@
 
 use std::time::Duration;
 
-use noos_node::{Client, Error, Node};
+use noos_node::{
+    Client, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_JOIN_LIMIT, Error, JOIN_REQUEST_TIMEOUT,
+    LOCAL_REQUEST_TIMEOUT, Node,
+};
 
-use crate::common::{TestNode, temp_config};
+use crate::common::{TestNode, bounded, temp_config};
 
 /// Make the data directory exist without running a node in it, so a test can put
 /// something odd in it first.
@@ -15,133 +18,191 @@ fn make_data_dir(config: &noos_node::Config) {
         .unwrap_or_else(|err| panic!("create {}: {err}", config.data_dir.display()));
 }
 
-#[tokio::test]
-async fn connect_without_a_node_reports_node_not_running() {
-    let (config, _dir) = temp_config();
-
-    let err = Client::connect(&config)
-        .await
-        .expect_err("nothing is listening in this data dir");
-
-    match err {
-        Error::NodeNotRunning { socket } => assert_eq!(socket, config.socket_path),
-        other => panic!("expected NodeNotRunning, got {other:?}"),
-    }
+/// The time a request gets belongs to the kind of request, and the node always answers
+/// before the client gives up on it.
+///
+/// Checked through the constants rather than by waiting for a clock: a 5 second limit can
+/// only be observed by wasting 5 seconds, and what has to stay true is the relationship —
+/// a request a node answers from its own state gets seconds, a join that dials another node
+/// gets far more, and the node's own join limit stays below the client's allowance for a
+/// join, so the answer that says *why* a join failed is the node's rather than the client's.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_requests_get_five_seconds_and_a_join_far_more() {
+    assert_eq!(
+        LOCAL_REQUEST_TIMEOUT,
+        Duration::from_secs(5),
+        "a request to a node on this machine is answered from memory",
+    );
+    assert_eq!(
+        JOIN_REQUEST_TIMEOUT,
+        Duration::from_secs(35),
+        "a join dials another node, possibly through a relay",
+    );
+    assert_eq!(
+        DEFAULT_JOIN_LIMIT,
+        Duration::from_secs(30),
+        "the node bounds a join itself, below the client's allowance",
+    );
+    assert!(
+        JOIN_REQUEST_TIMEOUT > DEFAULT_JOIN_LIMIT,
+        "so a join that gives up is reported by the node that gave up on it, not by a client \
+         that stopped listening: {JOIN_REQUEST_TIMEOUT:?} vs {DEFAULT_JOIN_LIMIT:?}",
+    );
+    assert!(
+        DEFAULT_JOIN_LIMIT > DEFAULT_ANNOUNCE_TIMEOUT,
+        "and one join has room to tell its members and still answer: {DEFAULT_JOIN_LIMIT:?} \
+         vs {DEFAULT_ANNOUNCE_TIMEOUT:?}",
+    );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_without_a_node_reports_node_not_running() {
+    bounded(async {
+        let (config, _dir) = temp_config();
+
+        let err = Client::connect(&config)
+            .await
+            .expect_err("nothing is listening in this data dir");
+
+        match err {
+            Error::NodeNotRunning { socket } => assert_eq!(socket, config.socket_path),
+            other => panic!("expected NodeNotRunning, got {other:?}"),
+        }
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn connect_to_a_stale_socket_reports_node_not_running() {
-    let (config, _dir) = temp_config();
-    make_data_dir(&config);
-    // A socket file left behind by a node that is no longer running.
-    std::fs::write(&config.socket_path, b"stale").expect("write a stale socket file");
+    bounded(async {
+        let (config, _dir) = temp_config();
+        make_data_dir(&config);
+        // A socket file left behind by a node that is no longer running.
+        std::fs::write(&config.socket_path, b"stale").expect("write a stale socket file");
 
-    let err = Client::connect(&config)
-        .await
-        .expect_err("the stale socket has no node behind it");
+        let err = Client::connect(&config)
+            .await
+            .expect_err("the stale socket has no node behind it");
 
-    assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
+        assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_replaces_a_socket_left_by_an_unclean_exit() {
-    let (config, _dir) = temp_config();
-    make_data_dir(&config);
+    bounded(async {
+        let (config, _dir) = temp_config();
+        make_data_dir(&config);
 
-    // A real socket file, left by a node that was killed and so never removed it. Its
-    // std::os::unix::net::UnixListener does not unlink on drop, which is the point.
-    let leftover = std::os::unix::net::UnixListener::bind(&config.socket_path)
-        .expect("bind a socket to leave behind");
-    drop(leftover);
-    assert!(config.socket_path.exists(), "the socket is left behind");
+        // A real socket file, left by a node that was killed and so never removed it. Its
+        // std::os::unix::net::UnixListener does not unlink on drop, which is the point.
+        let leftover = std::os::unix::net::UnixListener::bind(&config.socket_path)
+            .expect("bind a socket to leave behind");
+        drop(leftover);
+        assert!(config.socket_path.exists(), "the socket is left behind");
 
-    // The lock is free, so this node may take the directory, and it clears the
-    // leftover before anything can connect to it.
-    let node = Node::spawn(config.clone())
-        .await
-        .expect("a free lock means this node may start");
+        // The lock is free, so this node may take the directory, and it clears the
+        // leftover before anything can connect to it.
+        let node = Node::spawn(config.clone())
+            .await
+            .expect("a free lock means this node may start");
 
-    let client = Client::connect(&config)
-        .await
-        .expect("the new node answers on a socket it bound itself");
-    assert_eq!(client.node_id(), node.id());
+        let client = Client::connect(&config)
+            .await
+            .expect("the new node answers on a socket it bound itself");
+        assert_eq!(client.node_id(), node.id());
 
-    node.shutdown().await.expect("shut node down");
+        node.shutdown().await.expect("shut node down");
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_reports_which_node_it_reached() {
-    let node = TestNode::spawn().await;
+    bounded(async {
+        let node = TestNode::spawn().await;
 
-    let client = node.client().await;
+        let client = node.client().await;
 
-    assert_eq!(
-        client.node_id(),
-        node.id(),
-        "Hello answered with the node's ID"
-    );
+        assert_eq!(
+            client.node_id(),
+            node.id(),
+            "Hello answered with the node's ID"
+        );
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_hanging_up_does_not_stop_the_node() {
-    let node = TestNode::spawn().await;
+    bounded(async {
+        let node = TestNode::spawn().await;
 
-    let client = node.client().await;
-    drop(client);
+        let client = node.client().await;
+        drop(client);
 
-    // EOF is a client going away, not a request to stop.
-    let again = node.client().await;
-    assert_eq!(again.node_id(), node.id(), "the node still answers");
+        // EOF is a client going away, not a request to stop.
+        let again = node.client().await;
+        assert_eq!(again.node_id(), node.id(), "the node still answers");
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn client_shutdown_stops_the_node() {
-    let node = TestNode::spawn().await;
-    let mut client = node.client().await;
+    bounded(async {
+        let node = TestNode::spawn().await;
+        let mut client = node.client().await;
 
-    client
-        .shutdown()
-        .await
-        .expect("the node answers the shutdown request");
+        client
+            .shutdown()
+            .await
+            .expect("the node answers the shutdown request");
 
-    // The node itself woke up, which is what a foreground `noos daemon` waits for.
-    tokio::time::timeout(Duration::from_secs(5), node.node.shutdown_requested())
-        .await
-        .expect("the request reached the node");
+        // The node itself woke up, which is what a foreground `noos daemon` waits for.
+        tokio::time::timeout(Duration::from_secs(5), node.node.shutdown_requested())
+            .await
+            .expect("the request reached the node");
 
-    let stopped = node.stop().await;
+        let stopped = node.stop().await;
 
-    // It stopped serving: the socket is gone, so the next command would have to start
-    // a node rather than talk to this one.
-    assert!(
-        !stopped.config.socket_path.exists(),
-        "a shut down node leaves no socket behind",
-    );
-    let err = Client::connect(&stopped.config)
-        .await
-        .expect_err("nothing answers any more");
-    assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
+        // It stopped serving: the socket is gone, so the next command would have to start
+        // a node rather than talk to this one.
+        assert!(
+            !stopped.config.socket_path.exists(),
+            "a shut down node leaves no socket behind",
+        );
+        let err = Client::connect(&stopped.config)
+            .await
+            .expect_err("nothing answers any more");
+        assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_removes_the_socket_and_leaves_the_state() {
-    let node = TestNode::spawn().await;
-    let id = node.id();
+    bounded(async {
+        let node = TestNode::spawn().await;
+        let id = node.id();
 
-    let stopped = node.stop().await;
+        let stopped = node.stop().await;
 
-    assert!(
-        !stopped.config.socket_path.exists(),
-        "a clean shutdown removes {}",
-        stopped.config.socket_path.display(),
-    );
+        assert!(
+            !stopped.config.socket_path.exists(),
+            "a clean shutdown removes {}",
+            stopped.config.socket_path.display(),
+        );
 
-    let err = Client::connect(&stopped.config)
-        .await
-        .expect_err("there is no socket to connect to");
-    assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
+        let err = Client::connect(&stopped.config)
+            .await
+            .expect_err("there is no socket to connect to");
+        assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
 
-    // The state is intact, so the next node in this directory is the same node.
-    let again = stopped.start().await;
-    assert_eq!(again.id(), id, "the key survived the shutdown");
+        // The state is intact, so the next node in this directory is the same node.
+        let again = stopped.start().await;
+        assert_eq!(again.id(), id, "the key survived the shutdown");
+    })
+    .await
 }

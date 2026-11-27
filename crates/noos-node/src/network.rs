@@ -54,6 +54,9 @@ pub struct Member {
     ///
     /// `None` means *trusted, not connected*, which is the normal state: this node
     /// dials a member when it needs it and closes the link afterwards.
+    ///
+    /// Nothing reports a route yet. Only a dial can tell how a link travels, and until
+    /// `ping` exists `noos net` answers from the stored record, which holds no links.
     pub connection: Option<Route>,
 }
 

@@ -3,14 +3,24 @@
 //! Built as one test binary (with modules) so it compiles once and shares the node
 //! helpers in [`common`].
 //!
+//! [`bounded`]: common::bounded
+//! [`TEST_TIMEOUT`]: common::TEST_TIMEOUT
+//!
 //! Every test gets its own data directory and its own local socket, and nodes use
 //! [`noos_node::NetworkMode::LocalOnly`], which has no relays and no address lookup:
 //! tests need neither the internet nor n0's servers, and can run in parallel.
+//!
+//! A test that runs a node wraps its body in [`bounded`], which gives it [`TEST_TIMEOUT`]
+//! to finish in. Without that, a node that never answers leaves its test waiting forever:
+//! the run stops producing output, and nothing says which test is stuck or why.
 
 mod common;
 mod config;
 mod connect;
 mod ids;
+mod invite;
+mod join;
 mod lifecycle;
 mod network;
 mod ping;
+mod protocols;

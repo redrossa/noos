@@ -11,7 +11,9 @@ repository.workspace = true
 iroh.workspace = true
 iroh-tickets.workspace = true
 postcard.workspace = true
+rand.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

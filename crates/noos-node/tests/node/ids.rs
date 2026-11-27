@@ -199,6 +199,31 @@ fn network_id_short_form_is_for_reading_only() {
     );
 }
 
+/// A new network gets a new ID every time its first invite is accepted.
+#[test]
+fn a_generated_network_id_is_new_each_time() {
+    let mut ids: Vec<NetworkId> = (0..20).map(|_| NetworkId::generate()).collect();
+
+    for id in &ids {
+        assert_eq!(
+            id.to_string().len(),
+            NetworkId::LEN * 2,
+            "a generated ID prints as a full network ID: {id}",
+        );
+        assert_eq!(
+            id.to_string().parse::<NetworkId>().expect("re-parse"),
+            *id,
+            "and what it prints parses back to it",
+        );
+    }
+
+    // Distinct: reusing one network's ID would merge two networks' member lists.
+    ids.sort();
+    let count = ids.len();
+    ids.dedup();
+    assert_eq!(ids.len(), count, "no two generated IDs were the same");
+}
+
 #[test]
 fn network_ids_are_distinct_and_sortable() {
     let a = NetworkId::from_bytes([1; NetworkId::LEN]);

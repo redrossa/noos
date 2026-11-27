@@ -1,0 +1,66 @@
+//! The few file operations the state in a node's data directory shares: opening a file
+//! privately, clearing a leftover, and making a write survive a crash.
+
+use std::{fs::File, path::Path};
+
+use crate::{Error, Result};
+
+/// Open a new file at `path` with mode `0600`, failing if it already exists.
+///
+/// Private before a single byte is written, because these files hold a node's secret key
+/// and the list of nodes it trusts. `create_new` is what keeps a call that expects to be
+/// first from overwriting something that is already there.
+#[cfg(unix)]
+pub(crate) fn create_private_file(path: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(Error::Io)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_private_file(path: &Path) -> Result<File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(Error::Io)
+}
+
+/// Remove `path` if it is there.
+///
+/// For the files a node leaves behind when it was killed rather than shut down — a
+/// socket with nothing listening on it, a half-written record waiting to be renamed —
+/// where the leftover must not be mistaken for live state. An absent path is not a
+/// failure: there is simply nothing to clear.
+pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(Error::Io(err)),
+    }
+}
+
+/// Sync the directory at `path`.
+///
+/// Syncing a file makes its contents survive a crash; the rename that moves a temp file
+/// into place is a change to the *directory*, and without this the rename can be lost
+/// even though the file's contents were synced.
+#[cfg(unix)]
+pub(crate) fn sync_dir(path: &Path) -> Result<()> {
+    File::open(path)
+        .map_err(Error::Io)?
+        .sync_all()
+        .map_err(Error::Io)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_path: &Path) -> Result<()> {
+    // Opening a directory to sync it is not a thing here; renaming over a file is what
+    // carries the change.
+    Ok(())
+}

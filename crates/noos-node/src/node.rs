@@ -4,26 +4,41 @@ use std::{
     future::Future,
     io::{self, Write},
     path::Path,
+    sync::Arc,
+    time::Duration,
 };
 
 use iroh::{
-    Endpoint, EndpointId, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, SecretKey,
     endpoint::{PortmapperConfig, presets},
+    protocol::Router,
 };
 use tokio::{
     net::{UnixListener, UnixStream},
     sync::watch,
     task::JoinHandle,
+    time::{timeout, timeout_at},
 };
 
 use crate::{
-    Config, Error, NetworkMode, NodeId, Result,
+    Config, Error, Invite, NetworkMode, NodeId, Result, frame, fs,
+    invite::InviteSlot,
     lock::NodeLock,
-    protocol::{self, PROTOCOL_VERSION, Reply, Request},
+    network_store::NetworkStore,
+    protocol::{Failure, PROTOCOL_VERSION, Reply, Request},
+    remote::{self, JoinBudget, JoinHandler, MemberHandler},
 };
 
-/// The iroh ALPN every noos node offers, so a node only answers nodes of its own kind.
-const ALPN: &[u8] = b"noos";
+/// How long an invite waits for this node to learn its home relay before it is issued
+/// with whatever addresses it already has.
+///
+/// In [`NetworkMode::N0`] the relay is what makes a node dialable from elsewhere, so an
+/// invite issued before one is picked may only carry direct addresses. Waiting is worth
+/// it, but not for long: the client gives a request answered from the node's own state 5
+/// seconds, and an `noos invite` that failed for being thorough is worse than one with a
+/// weaker address. A join, which waits for this too, has its own longer budget
+/// ([`Config::join_limit`](crate::Config::join_limit)) and this cannot eat all of it.
+const RELAY_WAIT: Duration = Duration::from_secs(3);
 
 /// A running node: its iroh endpoint plus the local socket the CLI talks to.
 ///
@@ -33,7 +48,8 @@ const ALPN: &[u8] = b"noos";
 /// 1. takes an exclusive lock on [`Config::data_dir`], so only one node can own a
 ///    data directory;
 /// 2. loads or creates the node's secret key there, which is its [`NodeId`];
-/// 3. binds an iroh [`Endpoint`] so other nodes can dial this node by that ID;
+/// 3. binds an iroh [`Endpoint`] and registers `noos/join/1` and `noos/member/1` on it,
+///    so other nodes can dial this node by that ID;
 /// 4. serves [`Config::socket_path`], answering [`Client`](crate::Client) requests.
 ///
 /// The socket comes last on purpose: a socket that answers means the node is ready,
@@ -44,9 +60,11 @@ const ALPN: &[u8] = b"noos";
 ///
 /// # Membership, not connections
 ///
-/// Incoming connections are accepted only from members of this node's network, and
-/// outgoing ones are dialled to a member when a request needs one: a ping, a join, an
-/// announcement, or a member-list sync. The node holds no link to a member it is not
+/// A node answers two iroh protocols: `noos/join/1`, which anyone may open because a
+/// joiner is not a member yet, and `noos/member/1`, whose handler checks the caller
+/// against the network record before reading anything it would believe.
+/// Outgoing connections are dialled to a member when a request needs one: a ping, a join,
+/// an announcement, or a member-list sync. The node holds no link to a member it is not
 /// currently talking to.
 ///
 /// Two members meeting exchange their member lists for the network ID they share and
@@ -71,6 +89,11 @@ pub struct Node {
     /// [`shutdown_requested`](Self::shutdown_requested) wakes a foreground node.
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
+    /// The one invite this node may still accept, in memory only.
+    invites: Arc<InviteSlot>,
+    /// The accept loop for this node's iroh protocols, which is also where the handlers
+    /// that read and change the network record live.
+    router: Router,
     /// The task accepting local requests, stopped by [`shutdown`](Self::shutdown).
     accept: JoinHandle<()>,
 }
@@ -84,7 +107,9 @@ impl Node {
     /// logged, and [`iroh::SecretKey`]'s `Debug` is already redacted.
     ///
     /// It does not create [`Config::network_path`]: its absence means this node is in no
-    /// network, and only a join or an accepted invite creates one.
+    /// network, and only a join or an accepted invite creates one. A record that is there
+    /// but cannot be read fails the spawn rather than being dropped, because starting
+    /// over would quietly mean trusting none of the members this node had.
     ///
     /// Fails with [`Error::AlreadyRunning`] if another node owns this data directory,
     /// with [`Error::Io`] if the state cannot be read or written, and with
@@ -102,18 +127,55 @@ impl Node {
         let lock = NodeLock::acquire(&config)?;
 
         let secret_key = load_or_create_secret_key(&config.secret_key_path())?;
+
+        // The network record is read before the socket exists, so a node that cannot
+        // make sense of its own membership fails here rather than answering requests
+        // with an empty network.
+        let network = Arc::new(NetworkStore::open(config.network_path())?);
+
         let endpoint = bind_endpoint(&config, secret_key).await?;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let invites = Arc::new(InviteSlot::new(config.invite_ttl));
+
+        // Registering the protocols is what offers their ALPNs: iroh gives this endpoint
+        // the list when the router is built from it. Both handlers share one network record
+        // and one invite slot, because a join over iroh and an announcement over iroh and a
+        // command over the socket are all changes to the same membership.
+        let router = Router::builder(endpoint.clone())
+            .accept(
+                remote::JOIN_ALPN,
+                JoinHandler::new(
+                    Arc::clone(&network),
+                    Arc::clone(&invites),
+                    endpoint.clone(),
+                    config.announce_timeout,
+                    config.join_limit,
+                ),
+            )
+            .accept(
+                remote::MEMBER_ALPN,
+                MemberHandler::new(Arc::clone(&network), NodeId::from(endpoint.id())),
+            )
+            .spawn();
 
         // A socket file left by a node that was killed is not a node: this one owns
         // the directory now, so the leftover goes before a new one appears.
-        clear_stale_socket(&config.socket_path)?;
+        fs::remove_if_present(&config.socket_path)?;
 
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        // The socket comes last, after the lock, the key and the endpoint, so that a
-        // socket which answers means a node is ready.
+        // The socket comes last, after the lock, the key, the endpoint and its
+        // protocols, so that a socket which answers means a node is ready to answer
+        // both its own commands and other nodes.
         let listener = UnixListener::bind(&config.socket_path).map_err(Error::Io)?;
-        let accept = serve_local_requests(listener, endpoint.id(), shutdown_tx.clone());
+        let accept = serve_local_requests(
+            listener,
+            endpoint.clone(),
+            Arc::clone(&invites),
+            Arc::clone(&network),
+            config.network,
+            config.join_limit,
+            shutdown_tx.clone(),
+        );
 
         Ok(Node {
             config,
@@ -121,6 +183,8 @@ impl Node {
             lock,
             shutdown_tx,
             shutdown_rx,
+            invites,
+            router,
             accept,
         })
     }
@@ -128,6 +192,37 @@ impl Node {
     /// This node's ID, which other nodes dial.
     pub fn id(&self) -> NodeId {
         NodeId::from(self.endpoint.id())
+    }
+
+    /// Where this node is dialable right now, as an [`Invite`] carries it.
+    ///
+    /// What the node advertises rather than what a member has stored: in
+    /// [`NetworkMode::LocalOnly`] that is only reachable from the machine it runs on, and
+    /// in [`NetworkMode::N0`] it gains a relay once one is picked, which is why
+    /// [`Config::invite_ttl`]-aware invite issuing waits for a relay rather than using
+    /// this.
+    ///
+    /// [`Invite`]: crate::Invite
+    /// [`NetworkMode::LocalOnly`]: crate::NetworkMode::LocalOnly
+    /// [`NetworkMode::N0`]: crate::NetworkMode::N0
+    /// [`Config::invite_ttl`]: crate::Config::invite_ttl
+    pub fn addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    /// Whether this node would still accept `secret` as an invite to its network.
+    ///
+    /// The code a node holds is in its memory and in nothing else: no request reports it,
+    /// no file holds it, and it is never logged. This is therefore the only way to see the
+    /// slot from outside, which is what lets a test check what an invite did to it without
+    /// spending it. `join` is what accepts a code for real.
+    ///
+    /// A code answers `true` until something retires it: a newer invite, its
+    /// [`Config::invite_ttl`] running out, a join that used it, or this node stopping.
+    ///
+    /// [`Config::invite_ttl`]: crate::Config::invite_ttl
+    pub fn holds_invite(&self, secret: &[u8]) -> bool {
+        self.invites.holds(secret)
     }
 
     /// A future that completes when a [`Client`](crate::Client) asks this node to shut
@@ -151,20 +246,27 @@ impl Node {
     /// Stop the node: stop accepting local requests, close its iroh connections,
     /// then close the endpoint.
     ///
-    /// The socket file is removed and the lock on the data directory is released, so
-    /// the next node may take this one's place. The state on disk is left in place, so
-    /// a later [`spawn`](Self::spawn) with the same [`Config`] keeps the same ID and
-    /// the same network.
+    /// The socket file is removed and the lock on the data directory is released, so the
+    /// next node may take this one's place. The state on disk is left in place, so a later
+    /// [`spawn`](Self::spawn) with the same [`Config`] keeps the same ID and the same
+    /// network. The invite this node might still have accepted goes with it: a code lives
+    /// only in this run's memory.
     pub async fn shutdown(self) -> Result<()> {
         // Wake anything waiting on shutdown_requested, and stop the local socket
         // server from accepting another request.
         let _ = self.shutdown_tx.send(true);
         self.accept.abort();
 
+        // Stop answering dials and let the protocol handlers finish: the router closes
+        // the endpoint as part of its shutdown. A failed shutdown here means a handler
+        // panicked in the accept loop, which is not something this node can recover
+        // from, and everything below cleans up regardless.
+        let _ = self.router.shutdown().await;
+
         // Closing the endpoint closes its connections and stops it answering dials.
         self.endpoint.close().await;
 
-        clear_stale_socket(&self.config.socket_path)?;
+        fs::remove_if_present(&self.config.socket_path)?;
         self.lock.release()?;
 
         Ok(())
@@ -175,9 +277,18 @@ impl Node {
 ///
 /// Each connection is answered by its own task, so a command that has to wait for a
 /// remote node cannot hold up the next command.
+///
+/// This is where the network record lives: `store` was read from
+/// [`Config::network_path`](crate::Config::network_path) at [`spawn`](Self::spawn), and
+/// every request that reports or changes membership goes through it. The record therefore
+/// outlives any one connection, and no request opens the file itself.
 fn serve_local_requests(
     listener: UnixListener,
-    node: EndpointId,
+    endpoint: Endpoint,
+    invites: Arc<InviteSlot>,
+    store: Arc<NetworkStore>,
+    network: NetworkMode,
+    join_limit: Duration,
     shutdown: watch::Sender<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -186,10 +297,18 @@ fn serve_local_requests(
         let mut stopping = shutdown.subscribe();
         loop {
             tokio::select! {
-                _ = stopping.changed() => break,
+                _ = stopped(&mut stopping) => break,
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _addr)) => {
-                        tokio::spawn(answer_local_requests(stream, node, shutdown.clone()));
+                        tokio::spawn(answer_local_requests(
+                            stream,
+                            endpoint.clone(),
+                            Arc::clone(&invites),
+                            Arc::clone(&store),
+                            network,
+                            join_limit,
+                            shutdown.clone(),
+                        ));
                     }
                     // Nothing can be accepted any more: stop serving.
                     Err(_) => break,
@@ -202,45 +321,132 @@ fn serve_local_requests(
 /// Answer one client's requests, until it hangs up or asks this node to stop.
 async fn answer_local_requests(
     mut stream: UnixStream,
-    node: EndpointId,
+    endpoint: Endpoint,
+    invites: Arc<InviteSlot>,
+    store: Arc<NetworkStore>,
+    network: NetworkMode,
+    join_limit: Duration,
     shutdown: watch::Sender<bool>,
 ) {
     loop {
-        let request = match protocol::recv(&mut stream).await {
+        let request = match frame::recv(&mut stream).await {
             Ok(Some(request)) => request,
             // The client hung up, or sent a frame that cannot be read. There is no
             // logging to report the latter with yet.
             Ok(None) | Err(_) => return,
         };
 
-        let reply = match request {
-            Request::Hello => Reply::Hello {
-                node: *node.as_bytes(),
-                protocol: PROTOCOL_VERSION,
-            },
+        match request {
+            Request::Hello => {
+                let reply = Reply::Hello {
+                    node: *endpoint.id().as_bytes(),
+                    protocol: PROTOCOL_VERSION,
+                };
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
             Request::Shutdown => {
                 // Answer first: the client is waiting for its command to finish.
-                let _ = protocol::send(&mut stream, &Reply::Shutdown).await;
+                let _ = frame::send(&mut stream, &Reply::Shutdown).await;
                 let _ = shutdown.send(true);
                 return;
             }
-        };
+            Request::Invite => {
+                // The new code is in the slot from here, and the one before it is gone.
+                let secret = invites.issue();
+                let invite = Invite::new(reachable_addr(&endpoint, network).await, secret);
 
-        if protocol::send(&mut stream, &reply).await.is_err() {
-            return;
+                if frame::send(
+                    &mut stream,
+                    &Reply::Invite {
+                        ticket: invite.to_string(),
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+            }
+            Request::Network => {
+                // Straight from the record this node read at startup: no other node is
+                // asked, and nothing is dialled to answer.
+                let report = store.network();
+                let reply = Reply::Network {
+                    network: report.network.map(|id| *id.as_bytes()),
+                    members: report
+                        .members
+                        .iter()
+                        .map(|member| *EndpointId::from(member.node).as_bytes())
+                        .collect(),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
+            Request::Join { secret, inviter } => {
+                // This is the one request that dials another node, and it is the node that
+                // waits for it: a command on the socket is not the connection to the
+                // inviter, and there is nothing to cancel if the command gives up. So the
+                // node sets its own limit on the join here, and answers with what ran out of
+                // it, which is how a person running `noos join` is told the join ended
+                // rather than left to wonder what their node is still doing.
+                let budget = JoinBudget::start(join_limit);
+
+                // Getting an address the inviter can dial is part of the join, not a step
+                // before it: in NetworkMode::N0 it waits for a relay, and a join that cannot
+                // make itself dialable has run out just as much as one nobody answered.
+                let joined = async {
+                    let joiner = timeout_at(budget.deadline(), reachable_addr(&endpoint, network))
+                        .await
+                        .map_err(|_expired| Failure::Timeout {
+                            after: budget.limit(),
+                        })?;
+
+                    remote::offer_join(&endpoint, &store, joiner, &inviter, &secret, &budget).await
+                };
+
+                let reply = match joined.await {
+                    Ok(()) => Reply::Joined,
+                    Err(failure) => Reply::Failed(failure),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
         }
     }
 }
 
-/// Remove `<data_dir>/noos.sock` if it is there, which is how a socket left behind by a
-/// node that was killed stops looking like a node.
-fn clear_stale_socket(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        // Nothing to clean up, which is the usual case.
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(Error::Io(err)),
+/// How another node dials this one, as the address an invite carries.
+async fn reachable_addr(endpoint: &Endpoint, network: NetworkMode) -> EndpointAddr {
+    match network {
+        // This mode has no relays at all, so the direct addresses the endpoint has from
+        // the moment it is bound are the only thing an invite can carry, and there is
+        // nothing to wait for.
+        NetworkMode::LocalOnly => endpoint.addr(),
+        NetworkMode::N0 => {
+            // A relay is what makes this node dialable from outside its own network, but
+            // picking one takes a round trip to n0's servers, so it is waited for only up
+            // to [`RELAY_WAIT`]. Past that the invite carries the direct addresses it has
+            // now, which is often enough, and never late.
+            let _ = timeout(RELAY_WAIT, endpoint.online()).await;
+            endpoint.addr()
+        }
     }
+}
+
+/// Resolve once this node is stopping, or has stopped without saying so.
+async fn stopped(stopping: &mut watch::Receiver<bool>) {
+    // It may already be stopping: a `changed()` from here would then wait forever.
+    if *stopping.borrow_and_update() {
+        return;
+    }
+    // An error means the sender is gone, which is a node that is going away.
+    let _ = stopping.changed().await;
 }
 
 /// Bind this node's iroh endpoint with its stored key.
@@ -257,7 +463,8 @@ async fn bind_endpoint(config: &Config, secret_key: SecretKey) -> Result<Endpoin
 
     builder
         .secret_key(secret_key)
-        .alpns(vec![ALPN.to_vec()])
+        // No ALPNs here: [`Router::spawn`] sets the endpoint's list from the protocols it
+        // registers, and naming them in both places is how the two would drift.
         .bind()
         .await
         .map_err(|source| Error::Endpoint { source })
@@ -289,30 +496,8 @@ fn load_or_create_secret_key(path: &Path) -> Result<SecretKey> {
 fn create_secret_key(path: &Path) -> Result<SecretKey> {
     let secret_key = SecretKey::generate();
 
-    let mut file = create_private_file(path)?;
+    let mut file = fs::create_private_file(path)?;
     file.write_all(&secret_key.to_bytes())?;
 
     Ok(secret_key)
-}
-
-/// Open a new file at `path` with mode `0600`, failing if it already exists.
-#[cfg(unix)]
-fn create_private_file(path: &Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(Error::Io)
-}
-
-#[cfg(not(unix))]
-fn create_private_file(path: &Path) -> Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(Error::Io)
 }
