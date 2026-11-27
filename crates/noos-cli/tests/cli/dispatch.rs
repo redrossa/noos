@@ -1,7 +1,7 @@
 //! Parsed commands reach their own handler with the right arguments.
 //!
-//! Runs [`noos_cli::run`] in-process with a recording handler, so this checks
-//! routing and argument parsing without depending on what handlers print.
+//! Runs [`noos_cli::run`] in-process with a recording handler, so this checks routing
+//! and argument parsing without depending on what handlers print.
 
 use std::io::{self, Write};
 
@@ -13,6 +13,7 @@ use crate::common::SPECS;
 /// A handler call, with the arguments it received.
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
+    Daemon,
     Invite,
     Join(JoinArgs),
     Leave,
@@ -23,6 +24,7 @@ enum Call {
 impl Call {
     fn command_name(&self) -> &'static str {
         match self {
+            Call::Daemon => "daemon",
             Call::Invite => "invite",
             Call::Join(_) => "join",
             Call::Leave => "leave",
@@ -39,6 +41,11 @@ struct Recorder {
 }
 
 impl Handler for Recorder {
+    fn daemon(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Daemon);
+        Ok(())
+    }
+
     fn invite(&mut self, _out: &mut dyn Write) -> io::Result<()> {
         self.calls.push(Call::Invite);
         Ok(())
@@ -89,6 +96,7 @@ fn ping(node_id: &str) -> Call {
 #[test]
 fn every_command_runs_its_own_handler() {
     let cases = [
+        (&["daemon"][..], Call::Daemon),
         (&["invite"][..], Call::Invite),
         (&["join", "abc123"], join("abc123")),
         (&["leave"], Call::Leave),
@@ -105,8 +113,8 @@ fn every_command_runs_its_own_handler() {
     }
 }
 
-/// Values that are easy to mangle: whitespace, non-ASCII, and values that look
-/// like flags (only passable after `--`).
+/// Values that are easy to mangle: whitespace, non-ASCII, and values that look like
+/// flags (only passable after `--`).
 const TRICKY_VALUES: &[&[&str]] = &[
     &["abc123"],
     &["with space"],

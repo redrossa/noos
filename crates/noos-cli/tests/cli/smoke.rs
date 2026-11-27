@@ -5,6 +5,12 @@ use crate::common::{SPECS, noos};
 #[test]
 fn every_command_exits_zero() {
     for spec in SPECS {
+        // A foreground command does not exit by itself: `daemon.rs` runs it and stops
+        // it with a signal instead.
+        if spec.foreground {
+            continue;
+        }
+
         noos()
             .arg(spec.name)
             .args(spec.sample_args)

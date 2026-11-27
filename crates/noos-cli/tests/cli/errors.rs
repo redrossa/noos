@@ -8,8 +8,8 @@ use crate::common::{SPECS, noos};
 /// clap's exit code for usage errors.
 const USAGE_ERROR: i32 = 2;
 
-/// Asserts `noos <args>` fails with `message`, the usage line `usage`, and a
-/// pointer to `--help`, all on stderr.
+/// Asserts `noos <args>` fails with `message`, the usage line `usage`, and a pointer to
+/// `--help`, all on stderr.
 fn assert_usage_error(args: &[&str], message: &str, usage: &str) {
     noos()
         .args(args)
