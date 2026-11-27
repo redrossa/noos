@@ -1,19 +1,23 @@
 //! Every command (and the built-in flags) runs and exits 0.
 
-use crate::common::{SPECS, noos};
+use crate::common::{Inviter, SPECS, live_args, noos};
 
 #[test]
 fn every_command_exits_zero() {
+    // Only `noos join` needs it: its sample argument is a code that parses and belongs to
+    // nobody, and exiting 0 needs a code some node will honour.
+    let inviter = Inviter::spawn();
+
     for spec in SPECS {
-        // A foreground command does not exit by itself: `daemon.rs` runs it and stops
-        // it with a signal instead.
+        // A command that runs the node in the foreground does not exit by itself, so
+        // `daemon.rs` starts it, waits for its socket, and stops it.
         if spec.foreground {
             continue;
         }
 
         noos()
             .arg(spec.name)
-            .args(spec.sample_args)
+            .args(live_args(spec, &inviter))
             .assert()
             .success()
             .stderr("");

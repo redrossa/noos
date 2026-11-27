@@ -6,9 +6,10 @@
 use std::io::{self, Write};
 
 use clap::Parser;
+use clap::error::ErrorKind;
 use noos_cli::{Cli, Handler, JoinArgs, PingArgs, run};
 
-use crate::common::SPECS;
+use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, sample_code_with_addr};
 
 /// A handler call, with the arguments it received.
 #[derive(Debug, PartialEq, Eq)]
@@ -81,9 +82,10 @@ fn calls_for(args: &[&str]) -> Vec<Call> {
     recorder.calls
 }
 
-fn join(invite_id: &str) -> Call {
+/// The call `noos join <code>` should make, with the code parsed the way clap parses it.
+fn join(code: &str) -> Call {
     Call::Join(JoinArgs {
-        invite_id: invite_id.into(),
+        invite: code.parse().expect("a sample invite code"),
     })
 }
 
@@ -98,7 +100,7 @@ fn every_command_runs_its_own_handler() {
     let cases = [
         (&["daemon"][..], Call::Daemon),
         (&["invite"][..], Call::Invite),
-        (&["join", "abc123"], join("abc123")),
+        (&["join", SAMPLE_INVITE], join(SAMPLE_INVITE)),
         (&["leave"], Call::Leave),
         (&["net"], Call::Net),
         (&["ping", "abc123"], ping("abc123")),
@@ -128,15 +130,58 @@ fn value_of(tokens: &[&str]) -> String {
     tokens.last().unwrap().to_string()
 }
 
+/// Codes clap has to accept: one with no addresses behind it, one with a direct address,
+/// the two shapes a real `noos invite` output can have.
+fn sample_codes() -> Vec<String> {
+    vec![
+        SAMPLE_INVITE.to_owned(),
+        sample_code_with_addr(OTHER_HEX, 12345),
+    ]
+}
+
 #[test]
-fn join_receives_invite_id() {
+fn join_receives_the_invite_it_was_given() {
+    for code in sample_codes() {
+        let calls = calls_for(&["join", &code]);
+        assert_eq!(calls, [join(&code)], "`noos join {code}`");
+
+        // What the handler holds prints back as what was typed, so a code can be copied out
+        // of `noos invite` and pasted into `noos join` untouched.
+        let Call::Join(args) = &calls[0] else {
+            panic!("join should reach the join handler: {calls:?}");
+        };
+        assert_eq!(args.invite.to_string(), code, "the code, round-tripped");
+    }
+}
+
+/// An argument that is not an invite never reaches a handler: clap refuses it while checking
+/// the value against the parser `FromStr` gives it, which is where `join.rs`'s exit code 2
+/// comes from.
+#[test]
+fn join_refuses_a_value_that_is_not_an_invite() {
     for tokens in TRICKY_VALUES {
         let args: Vec<_> = std::iter::once("join")
             .chain(tokens.iter().copied())
             .collect();
-        assert_eq!(calls_for(&args), [join(&value_of(tokens))]);
+        let err = Cli::try_parse_from(std::iter::once("noos").chain(args.iter().copied()))
+            .expect_err("a value that is not an invite code must not parse");
+
+        assert_eq!(
+            err.kind(),
+            ErrorKind::ValueValidation,
+            "`noos {}` should be refused as a bad argument: {err}",
+            args.join(" "),
+        );
+        assert!(
+            err.to_string().contains(&value_of(tokens)),
+            "the complaint should name the value it refused: {err}",
+        );
+        assert_eq!(err.exit_code(), USAGE_ERROR, "`noos {}`", args.join(" "));
     }
 }
+
+/// clap's exit code for usage errors.
+const USAGE_ERROR: i32 = 2;
 
 #[test]
 fn ping_receives_node_id() {

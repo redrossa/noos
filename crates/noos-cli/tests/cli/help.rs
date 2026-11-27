@@ -42,6 +42,15 @@ fn command_help_shows_description_usage_and_arguments() {
             spec.usage()
         );
 
+        if !spec.long_about.is_empty() {
+            assert!(
+                help.contains(spec.long_about),
+                "`noos {} --help` should say `{}`, got:\n{help}",
+                spec.name,
+                spec.long_about,
+            );
+        }
+
         let expected: Vec<_> = spec
             .positionals
             .iter()

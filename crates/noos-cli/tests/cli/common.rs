@@ -11,17 +11,23 @@
 use std::{
     ffi::OsStr,
     future::Future,
-    io,
+    io::{self, BufRead, BufReader, Read},
     path::Path,
-    process::{Child, Command as StdCommand, Output},
+    process::{Child, Command as StdCommand, ExitStatus, Output, Stdio},
+    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 
 use assert_cmd::{Command, assert::Assert};
 use clap::CommandFactory;
 use noos_cli::Cli;
+// Only to build invite tickets a failure test has to name exactly: the node ID and the
+// addresses a code says to dial.
+use iroh::EndpointAddr;
 use noos_node::{
-    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, NetworkMode, Node, NodeId,
+    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Network, NetworkMode, Node,
+    NodeId,
 };
 use tempfile::TempDir;
 
@@ -34,19 +40,50 @@ const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often to ask while waiting.
 const POLL: Duration = Duration::from_millis(50);
 
+/// How long a test waits for a running command to print a line before it blames the
+/// command rather than its own patience.
+const LINE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// What a command is expected to look like from the outside.
 pub struct Spec {
     pub name: &'static str,
     /// One-line description shown in `noos --help`.
     pub about: &'static str,
+    /// The paragraph `noos <command> --help` shows after the description, or `""` for a
+    /// command with only its one-line description.
+    pub long_about: &'static str,
     /// Positional arguments as `(placeholder, description)`, in order.
     pub positionals: &'static [(&'static str, &'static str)],
     /// Arguments for an invocation that should succeed.
+    ///
+    /// They only have to be arguments clap accepts. `needs_invite` says when that is not
+    /// enough to *run* the command, and [`live_args`] is what a test runs it with then.
     pub sample_args: &'static [&'static str],
-    /// This command runs until it is interrupted, so a test cannot simply run it to
-    /// completion: it is covered by `daemon.rs` instead.
+    /// Whether running this command well needs another node: `noos join` needs a code some
+    /// node will honour, and a sample code deliberately belongs to nobody.
+    pub needs_invite: bool,
+    /// This command runs the node itself, in the foreground, so stopping it stops the node
+    /// and removes its socket: `daemon.rs` covers those, and no test may run one to
+    /// completion.
     pub foreground: bool,
 }
+
+/// A well-formed invite code, for the tests that need clap to *accept* one.
+///
+/// It belongs to no node anyone runs: its inviter is [`STRANGER_HEX`], and its secret is
+/// fixed, so nobody holds it and nothing can redeem it. It is here because `noos join`
+/// parses its argument as an invite, so `noos join <INVITE> extra` only tests the extra
+/// argument if the code itself parses. `sample_invites_parse` keeps it well-formed.
+pub const SAMPLE_INVITE: &str = "noos1aaaqeayeaudaocajbifqydiob4ibceqtcqkrmfyydenbwha5dypqblsy76edgja2zaww753bcbdo2z5va4wrilcyruagh2kc3gtvkavwaa";
+
+/// A valid node ID no test ever runs a node for.
+///
+/// Codes for it are well-formed and redeemable by nobody, which is what a test wants from
+/// an invite it knows will be refused.
+pub const STRANGER_HEX: &str = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+
+/// A second node ID nobody runs, so two sample codes can differ by more than their port.
+pub const OTHER_HEX: &str = "1992d53c02cdc04566e5c0edb1ce83305cd550297953a047a445ea3264b54b18";
 
 /// Every user-facing command. `registry_matches_specs` keeps this in sync with the real
 /// CLI, so a new command can't be added without tests noticing.
@@ -54,46 +91,64 @@ pub const SPECS: &[Spec] = &[
     Spec {
         name: "daemon",
         about: "Run this node in the foreground",
+        long_about: "It runs until Ctrl+C, SIGTERM, or a shutdown request from another \
+                     `noos` command stops it. Commands that need a node start it in the \
+                     background by themselves, so this is only needed to watch the node or \
+                     to keep it tied to a terminal.",
         positionals: &[],
         sample_args: &[],
+        needs_invite: false,
         foreground: true,
     },
     Spec {
         name: "invite",
-        about: "Create an invite for another node to join this node's network",
+        about: "Print a one-time code another node can use to join this node's network",
+        long_about: "The code is valid for 10 minutes and works once. Running `noos invite` \
+                     again replaces it, and restarting the node invalidates it.",
         positionals: &[],
         sample_args: &[],
+        needs_invite: false,
         foreground: false,
     },
     Spec {
         name: "join",
         about: "Join another node's network using an invite from `noos invite`",
+        long_about: "A code works once and stops working after 10 minutes. Nothing is printed \
+                     when the join succeeds: `noos net` shows what the node joined.",
         positionals: &[(
-            "<INVITE_ID>",
-            "Invite ID printed by `noos invite` on the inviting node",
+            "<INVITE>",
+            "Invite code printed by `noos invite` on the inviting node",
         )],
-        sample_args: &["abc123"],
+        sample_args: &[SAMPLE_INVITE],
+        needs_invite: true,
         foreground: false,
     },
     Spec {
         name: "leave",
         about: "Leave this node's network",
+        long_about: "A node is in at most one network, so this is what frees it to join \
+                     another one.",
         positionals: &[],
         sample_args: &[],
+        needs_invite: false,
         foreground: false,
     },
     Spec {
         name: "net",
         about: "Show this node's network and the members in it",
+        long_about: "",
         positionals: &[],
         sample_args: &[],
+        needs_invite: false,
         foreground: false,
     },
     Spec {
         name: "ping",
         about: "Ping another node in the network and wait for its pong",
+        long_about: "",
         positionals: &[("<NODE_ID>", "ID of the node to ping")],
         sample_args: &["abc123"],
+        needs_invite: false,
         foreground: false,
     },
 ];
@@ -109,7 +164,7 @@ impl Spec {
         usage
     }
 
-    /// Commands no test may run to completion, because they do not exit by themselves.
+    /// The commands that run the node itself, so a test stops the node by stopping them.
     pub fn foreground() -> impl Iterator<Item = &'static Spec> {
         SPECS.iter().filter(|spec| spec.foreground)
     }
@@ -192,11 +247,14 @@ impl Noos {
         self.command.output()
     }
 
-    /// Run it without waiting, for `noos daemon`, which does not exit by itself.
+    /// Run it without waiting, and read what it prints as it prints it.
     ///
-    /// `assert_cmd::Command` has no `spawn`, so this rebuilds the same program, the
-    /// same arguments and the same environment as a plain std command.
-    pub fn spawn(&mut self) -> Child {
+    /// For the command that does not exit by itself (`noos daemon`), and for starting two
+    /// commands together to see which node they end up sharing. `assert_cmd::Command` has
+    /// no `spawn`, so this rebuilds the same program, the same arguments and the same
+    /// environment as a plain std command, with its output in pipes on a background thread
+    /// each.
+    pub fn spawn(&mut self) -> Running {
         let mut command = StdCommand::new(self.command.get_program());
         command.args(self.command.get_args());
         for (key, value) in self.command.get_envs() {
@@ -204,8 +262,20 @@ impl Noos {
                 command.env(key, value);
             }
         }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-        command.spawn().expect("spawn the noos binary")
+        let mut child = command.spawn().expect("spawn the noos binary");
+        let stdout = read_lines(child.stdout.take().expect("piped stdout"));
+        let stderr = read_lines(child.stderr.take().expect("piped stderr"));
+
+        Running {
+            child,
+            stdout,
+            stderr,
+        }
     }
 
     /// The config this run's node uses.
@@ -245,6 +315,124 @@ impl Drop for Noos {
         }
         // `self.dir` is removed by its own Drop, after this one runs.
     }
+}
+
+/// A `noos` subprocess that is running, or has just finished, with its output already
+/// being read.
+///
+/// [`Noos::spawn`] returns one. Dropping it kills the process, so a test that fails
+/// partway leaves no command running.
+#[derive(Debug)]
+pub struct Running {
+    child: Child,
+    stdout: Lines,
+    stderr: Lines,
+}
+
+impl Running {
+    /// Send this process a signal, by name: `"INT"`, `"TERM"`, `"KILL"`.
+    pub fn signal(&self, name: &str) {
+        signal(self.child.id(), name);
+    }
+
+    /// Whether it has exited, without waiting.
+    pub fn try_wait(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().expect("poll the noos binary")
+    }
+
+    /// Wait for it to exit.
+    pub fn wait(&mut self) -> ExitStatus {
+        self.child.wait().expect("wait for the noos binary")
+    }
+
+    /// The next line on stdout, without its newline.
+    pub fn stdout_line(&mut self) -> String {
+        self.stdout.next_line()
+    }
+
+    /// Whatever is left on stdout, up to EOF.
+    pub fn stdout_text(&mut self) -> String {
+        self.stdout.rest()
+    }
+
+    /// Whatever is left on stderr, up to EOF.
+    pub fn stderr_text(&mut self) -> String {
+        self.stderr.rest()
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Stop the process first, so nothing outlives the test. A command that already
+        // exited makes this an error, which is nothing to report.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // The reader threads end when the pipes close with the process.
+    }
+}
+
+/// One output stream of a subprocess, read line by line on a thread of its own.
+///
+/// Reading on another thread is what lets a test take a line from a command that is still
+/// waiting, and still fail rather than hang if that line never comes.
+#[derive(Debug)]
+struct Lines {
+    /// `None` means the stream ended.
+    lines: mpsc::Receiver<Option<String>>,
+}
+
+impl Lines {
+    /// The next line, without its newline.
+    fn next_line(&mut self) -> String {
+        let line = match self.lines.recv_timeout(LINE_TIMEOUT) {
+            Ok(Some(line)) => line,
+            Ok(None) => panic!("the command closed its output without printing a line"),
+            Err(_) => panic!("the command printed nothing within {LINE_TIMEOUT:?}"),
+        };
+
+        // The reader keeps the newline; a test comparing a line wants the line.
+        line.trim_end_matches(['\r', '\n']).to_owned()
+    }
+
+    /// The rest of the stream, newlines included.
+    fn rest(&mut self) -> String {
+        let mut text = String::new();
+        loop {
+            match self.lines.recv_timeout(LINE_TIMEOUT) {
+                Ok(Some(line)) => text.push_str(&line),
+                // EOF, the reader thread gone, or too long: either way this is the end.
+                Ok(None) | Err(_) => return text,
+            }
+        }
+    }
+}
+
+/// Read `stream` on a thread, sending each line and then `None` when it ends.
+fn read_lines<S: Read + Send + 'static>(stream: S) -> Lines {
+    let (tx, rx) = mpsc::channel();
+
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                // EOF: nothing more will come.
+                Ok(0) => break,
+                Ok(_) => (),
+                // The stream broke, which is as good an end as any.
+                Err(_) => break,
+            }
+
+            // The test stopped reading, so there is no point carrying on.
+            if tx.send(Some(line.clone())).is_err() {
+                break;
+            }
+        }
+        let _ = tx.send(None);
+    });
+
+    Lines { lines: rx }
 }
 
 /// The config for a node whose state lives under `root`, in local-only mode.
@@ -340,16 +528,219 @@ pub fn signal(pid: u32, name: &str) {
 }
 
 /// Parses a help section such as `Commands:` into `(name, description)` rows.
+///
+/// A command with only a one-line description gets its arguments inline
+/// (`<NODE_ID>  ID of the node to ping`); a command with a longer description gets clap's
+/// roomier layout, where the name stands alone and its description follows on the next
+/// line. Both are one row here, so a test does not have to know which layout clap chose.
 pub fn help_section(help: &str, header: &str) -> Vec<(String, String)> {
-    help.lines()
+    let mut rows: Vec<(String, String)> = Vec::new();
+
+    for line in help
+        .lines()
         .skip_while(|line| *line != header)
         .skip(1)
         .take_while(|line| !line.trim().is_empty())
-        .map(|line| {
+    {
+        // A row starts at the section's indentation; a deeper line continues the row before
+        // it rather than naming anything of its own.
+        let starts_a_row = line.starts_with("  ") && !line.starts_with("    ");
+
+        if starts_a_row {
             let (name, description) = line.trim().split_once("  ").unwrap_or((line.trim(), ""));
-            (name.to_owned(), description.trim().to_owned())
+            rows.push((name.to_owned(), description.trim().to_owned()));
+        } else if let Some((_, description)) = rows.last_mut() {
+            let more = line.trim();
+            if description.is_empty() {
+                description.push_str(more);
+            } else {
+                description.push(' ');
+                description.push_str(more);
+            }
+        }
+    }
+
+    rows
+}
+
+/// The arguments a run of `spec` should use: its own sample arguments, except that a command
+/// needing an invite gets a fresh, real one from `inviter`.
+///
+/// A sample code is only required to parse, so running a command that redeems one needs the
+/// code of a node that is actually there.
+pub fn live_args(spec: &Spec, inviter: &Inviter) -> Vec<String> {
+    if spec.needs_invite {
+        return vec![inviter.invite().to_string()];
+    }
+
+    spec.sample_args.iter().map(|arg| arg.to_string()).collect()
+}
+
+/// A node running inside the test process, in a data directory of its own, that hands out
+/// invite codes for a `noos join` subprocess to redeem.
+///
+/// A second `noos` subprocess as the inviter would make every join test depend on
+/// `noos invite` being right first. Codes come from `noos_node::Client::invite`, the same
+/// request `noos invite` sends.
+///
+/// Dropping it stops the node, so a test that fails partway leaves no node running.
+#[derive(Debug)]
+pub struct Inviter {
+    dir: TempDir,
+    config: Config,
+    /// Kept for as long as the node is: a node's endpoint only makes progress while the
+    /// runtime it was spawned on is still running it, so a node that has to stay reachable
+    /// between calls cannot live on the throwaway runtime [`block_on`] uses.
+    runtime: tokio::runtime::Runtime,
+    /// `None` once this has been dropped and its node stopped.
+    node: Option<Node>,
+}
+
+impl Inviter {
+    pub fn spawn() -> Self {
+        let dir = tempfile::tempdir().expect("temp NOOS_HOME for the inviting node");
+        let config = test_config(dir.path());
+        // Worker threads, so this node keeps answering dials while the test is doing
+        // something else on the test thread.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("start a runtime for the inviting node");
+        let node = runtime
+            .block_on(Node::spawn(config.clone()))
+            .expect("start the inviting node");
+
+        Self {
+            dir,
+            config,
+            runtime,
+            node: Some(node),
+        }
+    }
+
+    /// The inviting node's ID.
+    pub fn id(&self) -> NodeId {
+        self.running().id()
+    }
+
+    /// Where the inviting node can be dialed, for a test that writes a code of its own.
+    pub fn addr(&self) -> EndpointAddr {
+        self.running().addr()
+    }
+
+    /// The config of the node in this test's `NOOS_HOME`, for [`network`] and [`node_id`].
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// A fresh code from this node, as `noos invite` would print it.
+    ///
+    /// On this node's own runtime, which is the one its socket lives on.
+    pub fn invite(&self) -> Invite {
+        self.runtime.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the inviting node");
+            client.invite().await.expect("issue an invite")
         })
-        .collect()
+    }
+
+    fn running(&self) -> &Node {
+        self.node.as_ref().expect("the inviting node is running")
+    }
+}
+
+impl Drop for Inviter {
+    fn drop(&mut self) {
+        // The node goes first: it is still using the directory this value owns, and it can
+        // only be shut down from the runtime it runs on.
+        if let Some(node) = self.node.take() {
+            self.runtime
+                .block_on(node.shutdown())
+                .expect("stop the inviting node");
+        }
+
+        assert!(
+            self.config.data_dir.starts_with(self.dir.path()),
+            "{} is not inside the directory {} this inviter owns",
+            self.config.data_dir.display(),
+            self.dir.path().display(),
+        );
+        // `self.runtime` and `self.dir` are gone with this value, in declaration order.
+    }
+}
+
+/// A sample invite code naming `hex` at a direct address, the way a real code names the
+/// addresses its node is reachable on.
+///
+/// As unredeemable as [`SAMPLE_INVITE`]: the node it names is not running anywhere, and its
+/// secret is [`test_secret`].
+pub fn sample_code_with_addr(hex: &str, port: u16) -> String {
+    let id: NodeId = hex.parse().expect("a valid node id");
+    let addr = EndpointAddr::from_parts(
+        id.into(),
+        [iroh::TransportAddr::Ip(([127, 0, 0, 1], port).into())],
+    );
+
+    Invite::new(addr, test_secret()).to_string()
+}
+
+/// The secret an invite a test builds itself carries.
+///
+/// Fixed, and the secret of no node any test runs, which is what makes an invite built here
+/// obviously not the code in anyone's slot. [`SAMPLE_INVITE`] is one of these.
+pub fn test_secret() -> [u8; Invite::SECRET_LEN] {
+    std::array::from_fn(|i| i as u8)
+}
+
+/// The network the node in `config` reports, waiting for the node if it is still starting.
+///
+/// This is how a test checks what a command actually did to its node.
+pub fn network(config: &Config) -> Network {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    loop {
+        let answer = block_on(async {
+            let mut client = Client::connect(config).await?;
+            client.network().await
+        });
+
+        match answer {
+            Ok(network) => return network,
+            Err(err) if Instant::now() >= deadline => {
+                panic!("no network from {}: {err}", config.socket_path.display());
+            }
+            Err(_) => std::thread::sleep(POLL),
+        }
+    }
+}
+
+/// The IDs a network lists, in some order.
+pub fn listed(network: &Network) -> Vec<NodeId> {
+    network
+        .members
+        .iter()
+        .map(|member| member.node)
+        .collect::<Vec<_>>()
+}
+
+#[test]
+fn sample_invites_parse() {
+    // A `Spec::sample_args` value has to survive clap's parser, or a usage test ends up
+    // testing the wrong complaint.
+    let sample: Invite = SAMPLE_INVITE
+        .parse()
+        .expect("`noos join` sample arguments must be a real invite code");
+
+    assert_eq!(
+        sample.node_id(),
+        STRANGER_HEX.parse().expect("a valid stranger"),
+        "the sample code should invite a node no test runs",
+    );
+    assert_eq!(
+        sample.secret(),
+        &test_secret(),
+        "the sample code should be the one `test_secret` describes",
+    );
 }
 
 #[test]

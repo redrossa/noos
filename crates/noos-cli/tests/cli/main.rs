@@ -13,4 +13,10 @@ mod dispatch;
 mod e2e;
 mod errors;
 mod help;
+#[cfg(unix)]
+mod invite;
+// `noos join` needs a node to invite from, which is Unix-only for now like the other
+// node-running commands.
+#[cfg(unix)]
+mod join;
 mod smoke;

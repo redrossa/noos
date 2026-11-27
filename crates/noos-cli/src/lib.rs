@@ -9,6 +9,17 @@
 //! `net` and `ping` only ever talk to a node that is already there, and `noos daemon`
 //! is the same node running in the foreground instead of the background.
 //!
+//! Every command answers and exits. `noos invite` prints one invite code on stdout, and
+//! nothing anywhere else, because the code is the thing to copy, pipe, or paste into
+//! another node: the node it came from keeps that code valid for 10 minutes on its own, so
+//! nothing has to stay running to honour it.
+//!
+//! `noos join` prints nothing at all when it works, because what changed is the node's
+//! network, which `noos net` reports. A join that did not work says why on stderr and exits
+//! non-zero, so a script can tell the two apart: an argument that is not a code is clap's
+//! usage error (exit 2, before anything runs), and every other failure is this node's own
+//! answer.
+//!
 //! Naming follows one rule: a subcommand is short (`noos net`), while what it reports
 //! is a *network*, spelled out in prose and in `noos_node`'s API
 //! ([`noos_node::Network`]).
@@ -20,7 +31,7 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-use noos_node::{Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Node};
+use noos_node::{Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Node};
 use tokio::runtime::{Builder, Runtime};
 
 #[cfg(unix)]
@@ -55,12 +66,15 @@ pub enum Command {
     /// themselves, so this is only needed to watch the node or to keep it tied to a
     /// terminal.
     Daemon,
-    /// Create an invite for another node to join this node's network.
+    /// Print a one-time code another node can use to join this node's network.
     ///
-    /// If this node is not in a network yet, a new one is formed between the
-    /// two nodes when the invite is accepted.
+    /// The code is valid for 10 minutes and works once. Running `noos invite` again
+    /// replaces it, and restarting the node invalidates it.
     Invite,
     /// Join another node's network using an invite from `noos invite`.
+    ///
+    /// A code works once and stops working after 10 minutes. Nothing is printed when the
+    /// join succeeds: `noos net` shows what the node joined.
     Join(JoinArgs),
     /// Leave this node's network.
     ///
@@ -75,9 +89,8 @@ pub enum Command {
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct JoinArgs {
-    /// Invite ID printed by `noos invite` on the inviting node.
-    // TODO: parse into a dedicated invite ID type once the format is decided.
-    pub invite_id: String,
+    /// Invite code printed by `noos invite` on the inviting node
+    pub invite: Invite,
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -88,6 +101,8 @@ pub struct PingArgs {
 }
 
 /// Behavior behind each command. [`App`] is the real implementation.
+///
+/// `out` is stdout: what a command prints that the user is meant to read or copy.
 pub trait Handler {
     fn daemon(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn invite(&mut self, out: &mut dyn Write) -> io::Result<()>;
@@ -140,15 +155,16 @@ impl App {
 
     /// Make sure a local node is running, starting one in the background if not.
     ///
-    /// Silently: a command that had to start its node says nothing about it.
-    fn ensure_node(&mut self) -> io::Result<()> {
+    /// Silently: a command that had to start its node says nothing about it. Returns the
+    /// [`Config`] that node runs under, which is what the command then talks to.
+    fn ensure_node(&mut self) -> io::Result<Config> {
         let config = Self::config()?;
 
-        if self.node_answers(&config) {
-            return Ok(());
+        if !self.node_answers(&config) {
+            self.start_daemon(&config)?;
         }
 
-        self.start_daemon(&config)
+        Ok(config)
     }
 
     /// Whether a node answers on this config's socket right now.
@@ -254,24 +270,41 @@ impl Handler for App {
         Err(io::Error::other("`noos daemon` is only supported on Unix"))
     }
 
+    /// Print one invite code from this node.
+    ///
+    /// The code is the whole answer, so it goes to stdout alone and nothing else is said:
+    /// the node holds that code, not this command, for [`Config::invite_ttl`] and until a
+    /// newer invite replaces it or a join uses it up.
+    ///
+    /// [`Config::invite_ttl`]: noos_node::Config::invite_ttl
     fn invite(&mut self, out: &mut dyn Write) -> io::Result<()> {
-        self.ensure_node()?;
+        let config = self.ensure_node()?;
 
-        // TODO: print the real invite ID the node issues.
-        let invite_id = "<invite-id>";
-        writeln!(out, "Run this on the node you want to invite:")?;
-        writeln!(out)?;
-        writeln!(out, "    noos join {invite_id}")
+        let invite = self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+            client.invite().await.map_err(node_error)
+        })?;
+
+        writeln!(out, "{invite}")
     }
 
-    fn join(&mut self, args: &JoinArgs, out: &mut dyn Write) -> io::Result<()> {
-        self.ensure_node()?;
+    /// Join the network the invite names, and print nothing.
+    ///
+    /// A join either happened or it did not, and the difference lives in the node rather
+    /// than in what this command says: `noos net` is where a network is read, so a sentence
+    /// about a network the user can ask for is noise. What a failed join has to say goes to
+    /// stderr with a non-zero exit, which is what `noos join` in a script can test.
+    ///
+    /// This starts a node when none is running, like `noos invite`, so a code pasted into a
+    /// fresh `NOOS_HOME` joins from a node that had none.
+    fn join(&mut self, args: &JoinArgs, _out: &mut dyn Write) -> io::Result<()> {
+        let config = self.ensure_node()?;
 
-        writeln!(
-            out,
-            "Requesting to join the network with invite {}...",
-            args.invite_id
-        )
+        self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            client.join(&args.invite).await.map_err(join_error)
+        })
     }
 
     fn leave(&mut self, out: &mut dyn Write) -> io::Result<()> {
@@ -292,6 +325,27 @@ impl Handler for App {
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()> {
         // TODO: ping through the node. Like `net`, this never starts one.
         writeln!(out, "Pinging node {}...", args.node_id)
+    }
+}
+
+/// The `noos join` failures a person can act on, said in their words.
+///
+/// What `noos-node` reports says what happened to a join; these say what to do next. The
+/// code itself is never repeated back, and a refusal is never explained further than that
+/// the code did not work: a mistyped code, a replaced one, a spent one and an expired one
+/// are the same failure to whoever holds the ticket, and a node answers all four the same
+/// way so that trying codes cannot find out how close a guess came.
+///
+/// Anything else keeps the node's own words, because it is about the node rather than about
+/// the invite: a join that reached an inviter which then answered nothing, say.
+fn join_error(err: NodeError) -> io::Error {
+    match err {
+        NodeError::AlreadyInNetwork { .. } => {
+            io::Error::other("this node is already in a network; run noos leave first")
+        }
+        NodeError::Rejected { .. } => io::Error::other("the invite code is invalid or expired"),
+        NodeError::Unreachable { .. } => io::Error::other("could not reach the inviting node"),
+        err => node_error(err),
     }
 }
 

@@ -4,17 +4,30 @@
 //! Every test here checks the node from outside the command that started it, which is
 //! the point: the daemon is not its parent's child any more.
 
-use crate::common::{Noos, data_dir_is_taken, node_id, node_running};
+use crate::common::{Inviter, Noos, data_dir_is_taken, node_id, node_running};
 
-/// The commands that need a node, with the arguments each is run with.
-const NODE_COMMANDS: &[(&str, &[&str])] = &[("invite", &[]), ("join", &["abc123"]), ("leave", &[])];
+/// The commands that need a node: name, the arguments they are run with, and whether they
+/// are expected to print anything.
+///
+/// A code is single-use, so each run needs one of its own from `inviter`. `noos join`
+/// prints nothing when it works, which is the other reason this is built per run rather
+/// than a table: its expectation is the opposite of the other two.
+fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, bool)> {
+    vec![
+        ("invite", vec![], true),
+        ("join", vec![inviter.invite().to_string()], false),
+        ("leave", vec![], true),
+    ]
+}
 
 /// The commands that never start a node: there is nothing to show or ping without one.
 const NO_NODE_COMMANDS: &[(&str, &[&str])] = &[("net", &[]), ("ping", &["abc123"])];
 
 #[test]
 fn every_command_that_needs_a_node_starts_one_silently() {
-    for (name, args) in NODE_COMMANDS {
+    let inviter = Inviter::spawn();
+
+    for (name, args, prints) in node_commands(&inviter) {
         let dir = tempfile::tempdir().expect("temp NOOS_HOME");
         let mut noos = Noos::in_dir(&dir);
 
@@ -25,7 +38,7 @@ fn every_command_that_needs_a_node_starts_one_silently() {
 
         let output = noos
             .arg(name)
-            .args(*args)
+            .args(&args)
             .output()
             .expect("run the noos binary");
 
@@ -34,7 +47,15 @@ fn every_command_that_needs_a_node_starts_one_silently() {
             "`noos {name}` failed: {}",
             String::from_utf8_lossy(&output.stderr),
         );
-        assert!(!output.stdout.is_empty(), "`noos {name}` printed nothing",);
+        if prints {
+            assert!(!output.stdout.is_empty(), "`noos {name}` printed nothing",);
+        } else {
+            assert!(
+                output.stdout.is_empty(),
+                "`noos {name}` printed something it should not have: {}",
+                String::from_utf8_lossy(&output.stdout),
+            );
+        }
         assert!(
             output.stderr.is_empty(),
             "`noos {name}` said something about starting a node: {}",
@@ -58,14 +79,18 @@ fn every_command_that_needs_a_node_starts_one_silently() {
 
 #[test]
 fn a_second_command_reuses_the_node_that_is_already_running() {
+    let inviter = Inviter::spawn();
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
 
     let mut first = Noos::in_dir(&dir);
-    first.arg("invite").assert().success();
+    first.arg("leave").assert().success();
     let id = node_id(first.config());
 
     let mut second = Noos::in_dir(&dir);
-    second.arg("invite").assert().success();
+    second
+        .args(["join", &inviter.invite().to_string()])
+        .assert()
+        .success();
 
     // Same node, not a second one: the directory is still held by one node, which is
     // all a running node can be, since a node that cannot take the lock exits.
@@ -101,19 +126,20 @@ fn net_and_ping_never_start_a_node() {
 /// succeeds against the node that won.
 #[test]
 fn two_commands_started_together_leave_exactly_one_daemon() {
+    let inviter = Inviter::spawn();
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
 
     let mut one = Noos::in_dir(&dir);
     let mut two = Noos::in_dir(&dir);
 
-    let mut first = one.arg("invite").spawn();
-    let mut second = two.arg("invite").spawn();
+    let mut first = one.arg("leave").spawn();
+    let mut second = two.args(["join", &inviter.invite().to_string()]).spawn();
 
-    let first = first.wait().expect("wait for the first noos");
-    let second = second.wait().expect("wait for the second noos");
+    let first = first.wait();
+    let second = second.wait();
 
-    assert!(first.success(), "first `noos invite` failed");
-    assert!(second.success(), "second `noos invite` failed");
+    assert!(first.success(), "first `noos leave` failed");
+    assert!(second.success(), "second `noos join` failed");
 
     let config = one.config();
     let id = node_id(config);

@@ -1,22 +1,35 @@
 //! End-to-end: the real `noos` binary, real handlers, real stdout.
 
-use crate::common::noos;
+use predicates::prelude::*;
+
+use crate::common::{Inviter, noos};
 
 #[test]
-fn invite_prints_join_command() {
-    noos().arg("invite").assert().success().stdout(
-        "Run this on the node you want to invite:\n\
-         \n    noos join <invite-id>\n",
-    );
-}
-
-#[test]
-fn join_requests_to_join_with_invite() {
+fn invite_prints_a_code() {
     noos()
-        .args(["join", "abc123"])
+        .arg("invite")
         .assert()
         .success()
-        .stdout("Requesting to join the network with invite abc123...\n");
+        .stdout(
+            predicate::str::starts_with("noos1")
+                .and(predicate::str::ends_with("\n"))
+                .and(predicate::str::contains("\n\n").not()),
+        )
+        .stderr("");
+}
+
+/// What a successful join prints: nothing at all. `join.rs` is where the join itself, and
+/// every way a join can be refused, is checked.
+#[test]
+fn join_prints_nothing() {
+    let inviter = Inviter::spawn();
+
+    noos()
+        .args(["join", &inviter.invite().to_string()])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
 }
 
 #[test]
