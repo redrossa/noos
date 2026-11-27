@@ -14,19 +14,24 @@ assert_cmd = "2.2.2"
 clap = { version = "4.6.10", features = ["derive"] }
 iroh = "1.5.0"
 iroh-tickets = "1.0.0"
+noos-node = { path = "crates/noos-node" }
+postcard = { version = "1.2.0", features = ["alloc"] }
 predicates = "3.1.4"
+serde = { version = "1.0.229", features = ["derive"] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-tokio = {
-    version = "1.54.1",
-    features = [
-        "fs",
-        "io-util",
-        "macros",
-        "net",
-        "rt",
-        "rt-multi-thread",
-        "sync",
-        "time",
-    ],
-}
+
+# A section rather than a multi-line inline table: the latter is newer TOML syntax
+# that other tools may not parse.
+[workspace.dependencies.tokio]
+version = "1.54.1"
+features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+]

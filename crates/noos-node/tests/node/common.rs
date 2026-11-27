@@ -38,12 +38,14 @@ pub fn sample_addr() -> SocketAddr {
 
 /// A config in a fresh data directory, with no node running in it.
 ///
-/// The returned [`TempDir`] must be kept alive for as long as the config is used.
+/// The data directory is a subdirectory of the returned [`TempDir`] and is *not*
+/// created here: creating it is the node's job, and tests check the mode it uses. The
+/// returned [`TempDir`] must be kept alive for as long as the config is used.
 pub fn temp_config() -> (Config, TempDir) {
-    let dir = tempfile::tempdir().expect("create a temp data dir");
+    let dir = tempfile::tempdir().expect("create a temp parent dir");
     let config = Config {
         network: NetworkMode::LocalOnly,
-        ..Config::new(dir.path())
+        ..Config::new(dir.path().join("noos"))
     };
     (config, dir)
 }

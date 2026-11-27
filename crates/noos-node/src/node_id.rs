@@ -11,8 +11,8 @@ use crate::Error;
 
 /// A node's ID, which is its iroh [`EndpointId`]: an ed25519 public key.
 ///
-/// Node IDs are how nodes address each other; iroh encrypts every connection to
-/// one, so an ID is both the address and the key that proves identity.
+/// Node IDs are how nodes address each other; iroh encrypts every connection to one, so
+/// an ID is both the address and the key that proves identity.
 ///
 /// [`Display`] writes 64 lowercase hex characters. [`FromStr`] reads that form,
 /// and also the equivalent base32 form iroh accepts, and rejects anything else

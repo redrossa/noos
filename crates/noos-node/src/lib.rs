@@ -4,8 +4,9 @@
 //! to each other directly with [iroh]: QUIC connections dialled by node ID, so
 //! every hop is encrypted end to end and addressed by key, not by host.
 //!
-//! This crate is a library only. The `noos` binary (built by `noos-cli`) will
-//! start a node with a future `noos daemon` subcommand by calling [`Node::spawn`].
+//! This crate is a library only. The `noos` binary (built by `noos-cli`) runs a node
+//! in the foreground with `noos daemon` by calling [`Node::spawn`], and starts the
+//! same command in the background when a command needs a node that is not running.
 //!
 //! # Who talks to whom
 //!
@@ -26,6 +27,21 @@
 //! ```
 //!
 //! [`Client`] is the CLI half of that line, [`Node`] the daemon half.
+//!
+//! # One node per data directory
+//!
+//! Two commands started at the same moment would otherwise both decide no node is
+//! running and start two daemons sharing one secret key and one socket. So a node
+//! first takes an exclusive lock on `<data_dir>/node.lock`, and a second node in the
+//! same directory fails with [`Error::AlreadyRunning`] instead.
+//!
+//! The lock is held by an open file, so a node that is killed leaves no lock behind.
+//! A [`Config::socket_path`] that exists while the lock is free is therefore a
+//! leftover file: the node that takes the lock deletes it and binds its own.
+//!
+//! [`Node::spawn`] binds the socket last, after the lock, the key and the endpoint,
+//! so "the socket answers" is a reliable readiness signal for anything starting a
+//! node in the background. [`Client::connect`] is how it asks.
 //!
 //! # Trust: one network, not a web of pairs
 //!
@@ -110,11 +126,15 @@
 //!
 //! # State
 //!
-//! A node creates its state in [`Config::data_dir`] on first use: its ed25519 secret
-//! key (file mode `0600`) and its network record at [`Config::net_path`] — the
-//! network ID, each member with the generation its current membership was created
-//! at, and markers for members that left. The secret key is never printed or
-//! logged; [`iroh::SecretKey`]'s `Debug` is already redacted.
+//! A node keeps its state in [`Config::data_dir`], which [`Node::spawn`] creates with
+//! mode `0700`: its ed25519 secret key at [`Config::secret_key_path`] (mode `0600`, so
+//! only its owner can read it), the lock that says which node owns the directory, and
+//! [`Config::log_path`], where a node started in the background writes its output. The
+//! secret key is never printed or logged; [`iroh::SecretKey`]'s `Debug` is already
+//! redacted.
+//!
+//! A node writes [`Config::network_path`] only once it has a network, so the file's
+//! absence means the node is in no network rather than a network with no members.
 //!
 //! [iroh]: https://docs.rs/iroh
 
@@ -122,16 +142,18 @@ mod client;
 mod config;
 mod error;
 mod invite;
-mod net;
+mod lock;
+mod network;
 mod network_id;
 mod node;
 mod node_id;
+mod protocol;
 
 pub use client::Client;
-pub use config::{Config, NetworkMode};
+pub use config::{Config, ENV_HOME, ENV_NETWORK, NETWORK_LOCAL, NetworkMode};
 pub use error::{Error, Result};
 pub use invite::Invite;
-pub use net::{Member, Network, Pong, Route};
+pub use network::{Member, Network, Pong, Route};
 pub use network_id::NetworkId;
 pub use node::Node;
 pub use node_id::NodeId;

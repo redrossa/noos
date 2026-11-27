@@ -1,5 +1,5 @@
-//! Ping: a member answers with a [`noos_node::Pong`]; anyone this node does not
-//! trust is refused before anything is sent over the network.
+//! Ping: a member answers with a [`noos_node::Pong`]; anyone this node does not trust
+//! is refused before anything is sent over the network.
 
 use std::time::Duration;
 

@@ -9,10 +9,10 @@ use crate::Error;
 
 /// A network's ID.
 ///
-/// Every member of a network stores the same ID, and it is what membership belongs
-/// to. Two members merge their member lists only when their network IDs match, so a
-/// node can never be pulled into someone else's network by a stray announcement, and
-/// the same node ID can be a member of a different network in a different store.
+/// Every member of a network stores the same ID, and it is what membership belongs to.
+/// Two members merge their member lists only when their network IDs match, so a node
+/// can never be pulled into someone else's network by a stray announcement, and the
+/// same node ID can be a member of a different network in a different store.
 ///
 /// Unlike a [`NodeId`], this is not a key: nothing is signed with it. iroh
 /// authenticates each node by its own key, and a network ID only names which member

@@ -1,5 +1,5 @@
-//! What a node reports about itself: which network it is in, who is in it with it,
-//! and which of them it has a link open to right now.
+//! What a node reports about itself: which network it is in, who is in it with it, and
+//! which of them it has a link open to right now.
 
 use std::time::Duration;
 

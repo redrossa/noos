@@ -1,5 +1,5 @@
-//! Node IDs, network IDs and invites: what `Display` prints must parse back to the
-//! same value, and garbage must be rejected with the matching [`noos_node::Error`].
+//! Node IDs, network IDs and invites: what `Display` prints must parse back to the same
+//! value, and garbage must be rejected with the matching [`noos_node::Error`].
 
 use noos_node::{Error, Invite, NetworkId, NodeId};
 
@@ -143,7 +143,7 @@ fn sample_network_id() -> NetworkId {
 }
 
 /// Garbage that must never parse as a network ID.
-const BAD_NETWORK_IDS: &[&str] = &[
+const BAD_NET_IDS: &[&str] = &[
     "",
     "abc123",
     "not-a-network-id",
@@ -174,7 +174,7 @@ fn network_id_round_trips_through_display() {
 
 #[test]
 fn network_id_rejects_garbage() {
-    for input in BAD_NETWORK_IDS {
+    for input in BAD_NET_IDS {
         let err = input
             .parse::<NetworkId>()
             .expect_err("`{input}` should not parse as a network id");

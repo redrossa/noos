@@ -10,6 +10,8 @@ repository.workspace = true
 [dependencies]
 iroh.workspace = true
 iroh-tickets.workspace = true
+postcard.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

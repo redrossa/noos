@@ -1918,7 +1918,10 @@ version = "0.1.0"
 dependencies = [
  "assert_cmd",
  "clap",
+ "noos-node",
  "predicates",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1927,6 +1930,8 @@ version = "0.1.0"
 dependencies = [
  "iroh",
  "iroh-tickets",
+ "postcard",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

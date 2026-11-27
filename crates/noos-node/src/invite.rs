@@ -84,8 +84,8 @@ impl Invite {
 
 /// Shows the inviter's address and redacts the secret.
 ///
-/// A derived `Debug` would print the secret bytes, and anyone logging an invite
-/// would enroll whoever read the log.
+/// A derived `Debug` would print the secret bytes, and anyone logging an invite would
+/// enroll whoever read the log.
 impl Debug for Invite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Invite")

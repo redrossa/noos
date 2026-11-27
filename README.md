@@ -1,10 +1,11 @@
 # Noös - Private distributed harness for personal assistant agents
 
 Noös (pronounced noo-os) runs on your existing devices, as nodes, and meshes
-them into one private network. Each node collects your activities to build a
-digital twin of you. The goal is to make personal assistant agents more
-effective by being highly tailored to your identity and habits. Absolutely no
-data is shared with external entities; you own your own compute and data! We
+them into one private network. A *network* is the set of nodes that trust each
+other, and a node is in at most one of them. Each node collects your activities
+to build a digital twin of you. The goal is to make personal assistant agents
+more effective by being highly tailored to your identity and habits. Absolutely
+no data is shared with external entities; you own your own compute and data! We
 highly encourage you to use Noös with locally run models.
 
 ## Development
