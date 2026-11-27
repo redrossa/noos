@@ -9,7 +9,7 @@ use clap::Parser;
 use clap::error::ErrorKind;
 use noos_cli::{Cli, Handler, JoinArgs, PingArgs, run};
 
-use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, sample_code_with_addr};
+use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_with_addr};
 
 /// A handler call, with the arguments it received.
 #[derive(Debug, PartialEq, Eq)]
@@ -91,7 +91,7 @@ fn join(code: &str) -> Call {
 
 fn ping(node_id: &str) -> Call {
     Call::Ping(PingArgs {
-        node_id: node_id.into(),
+        node_id: node_id.parse().expect("a node id"),
     })
 }
 
@@ -103,7 +103,7 @@ fn every_command_runs_its_own_handler() {
         (&["join", SAMPLE_INVITE], join(SAMPLE_INVITE)),
         (&["leave"], Call::Leave),
         (&["net"], Call::Net),
-        (&["ping", "abc123"], ping("abc123")),
+        (&["ping", STRANGER_HEX], ping(STRANGER_HEX)),
     ];
 
     let covered: Vec<_> = cases.iter().map(|(_, call)| call.command_name()).collect();
@@ -154,41 +154,70 @@ fn join_receives_the_invite_it_was_given() {
     }
 }
 
-/// An argument that is not an invite never reaches a handler: clap refuses it while checking
-/// the value against the parser `FromStr` gives it, which is where `join.rs`'s exit code 2
-/// comes from.
-#[test]
-fn join_refuses_a_value_that_is_not_an_invite() {
-    for tokens in TRICKY_VALUES {
-        let args: Vec<_> = std::iter::once("join")
-            .chain(tokens.iter().copied())
-            .collect();
-        let err = Cli::try_parse_from(std::iter::once("noos").chain(args.iter().copied()))
-            .expect_err("a value that is not an invite code must not parse");
+/// clap's refusal of a positional whose value the command's own parser rejects: exit 2, clap's own
+/// words, and the refused value named in them.
+///
+/// `noos join` and `noos ping` each parse their argument into a type of its own, so both refuse a
+/// value that way, before a handler or a node is involved anywhere.
+fn assert_value_refused(command: &str, tokens: &[&str]) {
+    let args: Vec<_> = std::iter::once(command)
+        .chain(tokens.iter().copied())
+        .collect();
+    let err = Cli::try_parse_from(std::iter::once("noos").chain(args.iter().copied()))
+        .expect_err("a value the command's parser rejects must not parse");
 
-        assert_eq!(
-            err.kind(),
-            ErrorKind::ValueValidation,
-            "`noos {}` should be refused as a bad argument: {err}",
-            args.join(" "),
-        );
-        assert!(
-            err.to_string().contains(&value_of(tokens)),
-            "the complaint should name the value it refused: {err}",
-        );
-        assert_eq!(err.exit_code(), USAGE_ERROR, "`noos {}`", args.join(" "));
-    }
+    assert_eq!(
+        err.kind(),
+        ErrorKind::ValueValidation,
+        "`noos {}` should be refused as a bad argument: {err}",
+        args.join(" "),
+    );
+    assert!(
+        err.to_string().contains(&value_of(tokens)),
+        "the complaint should name the value it refused: {err}",
+    );
+    assert_eq!(err.exit_code(), USAGE_ERROR, "`noos {}`", args.join(" "));
 }
 
 /// clap's exit code for usage errors.
 const USAGE_ERROR: i32 = 2;
 
+/// An argument that is not an invite never reaches a handler, which is where `join.rs`'s exit code
+/// 2 comes from.
 #[test]
-fn ping_receives_node_id() {
+fn join_refuses_a_value_that_is_not_an_invite() {
     for tokens in TRICKY_VALUES {
-        let args: Vec<_> = std::iter::once("ping")
-            .chain(tokens.iter().copied())
-            .collect();
-        assert_eq!(calls_for(&args), [ping(&value_of(tokens))]);
+        assert_value_refused("join", tokens);
+    }
+}
+
+/// Node IDs clap has to accept, both printed the way `noos net` prints them and both belonging to
+/// no node these tests run.
+fn sample_ids() -> Vec<String> {
+    vec![STRANGER_HEX.to_owned(), OTHER_HEX.to_owned()]
+}
+
+#[test]
+fn ping_receives_the_node_id_it_was_given() {
+    for id in sample_ids() {
+        let calls = calls_for(&["ping", &id]);
+        assert_eq!(calls, [ping(&id)], "`noos ping {id}`");
+
+        // What the handler holds prints back as what was typed, which is what lets the ID a person
+        // read off `noos net` be pasted into `noos ping`.
+        let Call::Ping(args) = &calls[0] else {
+            panic!("ping should reach the ping handler: {calls:?}");
+        };
+        assert_eq!(args.node_id.to_string(), id, "the node ID, round-tripped");
+    }
+}
+
+/// A node ID that is not one — nonsense, and a prefix of a real ID — is refused the same way an
+/// invite that is not one is, because `noos ping` takes its argument as a node ID rather than as a
+/// string to pass on.
+#[test]
+fn ping_refuses_a_value_that_is_not_a_node_id() {
+    for tokens in TRICKY_VALUES {
+        assert_value_refused("ping", tokens);
     }
 }

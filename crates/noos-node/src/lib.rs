@@ -21,9 +21,9 @@
 //!   v
 //! Node A  -------------------- iroh: ping --------------------> Node B
 //! Node A  <-------------------- iroh: pong -------------------- Node B
-//!   |  Pong
+//!   |  Pong { rtt, route }
 //!   v
-//! prints the round-trip time
+//! prints the round-trip time and the link it travelled on
 //! ```
 //!
 //! [`Client`] is the CLI half of that line, [`Node`] the daemon half.
@@ -131,13 +131,47 @@
 //! last reachable on, because two members must be able to dial each other without a
 //! lookup service, which is exactly the situation in [`NetworkMode::LocalOnly`].
 //!
-//! # Connections are dialled when needed
+//! # Connections are dialled when needed, and held while they are useful
 //!
-//! Membership says who this node will talk to; it does not keep a link open to all
-//! of them. A join dials the inviter, an announcement dials each member the joiner was
-//! admitted by, and a ping dials the member it is asking. [`Network::members`]
-//! lists every member, and a [`Member`] whose `connection` is `None` is trusted but
-//! not connected right now.
+//! Membership says who this node will talk to; it does not keep a connection open to all of them.
+//! A join dials the inviter, an announcement dials each member the joiner was admitted by, and a
+//! ping dials the member it is asking. [`Network::members`] lists every member, and a [`Member`]
+//! whose `connection` is `None` is one this node holds no connection to: nobody has dialled it
+//! since this node started, or the connection that last reached it has ended.
+//!
+//! A `Some(route)` there is an observation, not a guess from the record: a node only learns whether
+//! a member is reached directly or through a relay from a live connection to it. So the connection
+//! a dial made is kept — reused by the next ping or announcement to that member, and hung up once
+//! nobody has used it for [`Config::idle_limit`]. That is what lets `noos net` report the link a
+//! `noos ping` just used, and what stops a node accumulating connections to members it has stopped
+//! talking to. Both directions count: a node is as connected to a member that dialled it as to one
+//! it dialled. None of it is in the network record, so a restart reports no links.
+//!
+//! A join is the one thing that does not leave a connection behind. The connection a joiner dialled
+//! its inviter on carries an offer and an answer and then ends, so the members a join enrols are
+//! members with no link until somebody dials them.
+//!
+//! # Asking whether a member is there
+//!
+//! [`Client::ping`] is the one request whose answer cannot be read out of this node's own state.
+//! It dials a member on `noos/member/1`, sends a random nonce, and waits for a pong that carries
+//! that nonce back: the nonce is what makes the answer an answer to *this* question, so a pong
+//! for some other one is refused rather than counted as a live link.
+//!
+//! The node measures the round trip on that connection, from sending the ping to receiving the
+//! answer, so what `noos ping` prints says nothing about the socket hop between the node and the
+//! command. And the ping is dialled from the record, so a member this node was merely told about
+//! is reachable on the address whoever told it had — the point of a member list carrying
+//! addresses rather than names.
+//!
+//! A node refuses to ping a node ID it does not list before dialling anyone, because dialling it
+//! would tell this node something about a stranger on the strength of nothing, and the answer it
+//! wanted is already known: that is not my member. The other refusals say who said no: a member
+//! that closed the connection because it does not list this node answers as rejected, a member
+//! nothing connected to as unreachable, and a member that took the connection and said nothing on
+//! it as a timeout after [`Config::ping_limit`]. As with a join, the client allows a ping longer
+//! than the node allows itself ([`PING_REQUEST_TIMEOUT`]), so it is the node that gives up and
+//! says which half of the exchange gave up on it.
 //!
 //! # Two protocols on the iroh side
 //!
@@ -214,6 +248,7 @@
 
 mod client;
 mod config;
+mod connections;
 mod error;
 mod frame;
 mod fs;
@@ -227,10 +262,10 @@ mod node_id;
 mod protocol;
 mod remote;
 
-pub use client::{Client, JOIN_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT};
+pub use client::{Client, JOIN_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT, PING_REQUEST_TIMEOUT};
 pub use config::{
-    Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT, ENV_HOME,
-    ENV_NETWORK, NETWORK_LOCAL, NetworkMode,
+    Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_IDLE_LIMIT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT,
+    DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, NETWORK_LOCAL, NetworkMode,
 };
 pub use error::{Error, Result};
 pub use invite::Invite;

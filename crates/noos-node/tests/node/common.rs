@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use iroh::{EndpointAddr, TransportAddr};
-use noos_node::{Client, Config, Invite, NetworkMode, Node, NodeId};
+use noos_node::{Client, Config, Invite, NetworkId, NetworkMode, Node, NodeId};
 use tempfile::TempDir;
 
 /// How long a test may run before it is hung rather than slow.
@@ -172,6 +172,35 @@ impl StoppedNode {
         let StoppedNode { config, _dir } = self;
         TestNode::spawn_in(config, _dir).await
     }
+}
+
+/// A data directory whose record already names `members`, so the node started in it is
+/// already a member of a network with them.
+///
+/// The record on disk is what a node reads when it starts, so this is how a test makes a
+/// node trust a peer without `join`, which is what would normally create a record.
+///
+/// It is also how a test makes membership *one-way*: a node that lists a peer which holds
+/// no record of it is a state a real network gets into — an announcement that reached one
+/// side, a member that left and was not told back — and it is the only way to see what a
+/// node does when the member it dials does not list it in return.
+pub fn seeded_config(members: &[EndpointAddr]) -> (Config, NetworkId, TempDir) {
+    let (config, dir) = temp_config();
+    std::fs::create_dir_all(&config.data_dir).expect("create the data directory");
+
+    let network_id = NetworkId::generate();
+    let addrs: Vec<String> = members
+        .iter()
+        .map(|addr| serde_json::to_string(addr).expect("encode a member address"))
+        .collect();
+    let record = format!(
+        r#"{{"version": 1, "network": "{network_id}", "members": [{}]}}"#,
+        addrs.join(", "),
+    );
+
+    std::fs::write(config.network_path(), record).expect("write the record");
+
+    (config, network_id, dir)
 }
 
 /// Ask `node` for a new invite, the way `noos invite` does.

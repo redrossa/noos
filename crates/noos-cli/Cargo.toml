@@ -26,4 +26,5 @@ assert_cmd.workspace = true
 # test needs one whose inviter it can name exactly.
 iroh.workspace = true
 predicates.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true

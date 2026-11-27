@@ -21,11 +21,13 @@ use tokio::{
 /// own state, so this only fires for a node that is wedged: it is there so a command cannot
 /// hang forever.
 ///
-/// A [`Client::join`] request is the one request that does not get this: see
-/// [`JOIN_REQUEST_TIMEOUT`].
+/// Two requests do not get this, because they make the node dial another node: [`Client::join`]
+/// and [`Client::ping`], which get [`JOIN_REQUEST_TIMEOUT`] and [`PING_REQUEST_TIMEOUT`].
 ///
 /// [`Client::join`]: Client::join
+/// [`Client::ping`]: Client::ping
 /// [`JOIN_REQUEST_TIMEOUT`]: crate::JOIN_REQUEST_TIMEOUT
+/// [`PING_REQUEST_TIMEOUT`]: crate::PING_REQUEST_TIMEOUT
 pub const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a [`Client::join`] request is allowed for.
@@ -42,6 +44,19 @@ pub const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// [`DEFAULT_JOIN_LIMIT`]: crate::DEFAULT_JOIN_LIMIT
 pub const JOIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// How long a [`Client::ping`] request is allowed for.
+///
+/// A ping is the other request that makes the node dial another node, and it gets far less than
+/// a join does: one question, to one member this node already trusts, with no code to redeem and
+/// no network to tell about. Still more than iroh is willing to keep dialling, and still more
+/// than the node's own allowance ([`DEFAULT_PING_LIMIT`]), so the node gives up first and the
+/// failure a person reads is the node's — a member that was not there, or a member that answered
+/// nothing — rather than this client stopping listening while the ping it asked for was still
+/// going.
+///
+/// [`DEFAULT_PING_LIMIT`]: crate::DEFAULT_PING_LIMIT
+pub const PING_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A client for the local node.
 ///
@@ -232,6 +247,9 @@ impl Client {
                     node: node_id(&node, "Unreachable")?,
                     reason,
                 },
+                Failure::NotMember { node } => Error::NotMember {
+                    node: node_id(&node, "NotMember")?,
+                },
                 // The node's own limit, which is shorter than this client's allowance for a
                 // join, so this is what a join that ran out reports: the node reached the
                 // inviter and got no answer.
@@ -269,15 +287,20 @@ impl Client {
 
     /// Ask the local node for its network (`noos net`).
     ///
-    /// [`Network::network`](crate::Network::network) is `None` when this node is in
-    /// no network. [`Network::members`](crate::Network::members) lists every other
-    /// member of it, each with its current link state: a member listed with
-    /// `connection: None` is trusted but not connected right now.
+    /// [`Network::network`](crate::Network::network) is `None` when this node is in no network.
+    /// [`Network::members`](crate::Network::members) lists every other member of it, each with what
+    /// this node currently holds to it.
     ///
-    /// This is answered from what the local node has stored, without asking anyone else:
-    /// a member that is offline is still listed, because membership is stored rather than
-    /// observed. Every member is reported with `connection: None` until `ping` exists to
-    /// open a link and see how it travels.
+    /// This is answered from what the local node has, without asking anyone else and without
+    /// dialling anybody: a member that is offline is still listed, because membership is stored
+    /// rather than observed. A member's `connection` is the other half, and a route is only
+    /// something a live connection can say: `Some(route)` for a member this node holds a connection
+    /// to, and `None` for one it does not — nobody has dialled it since this node started, or the
+    /// connection that last reached it has ended, because it went unused for
+    /// [`Config::idle_limit`] or failed to answer something.
+    ///
+    /// [`Client::ping`]: Client::ping
+    /// [`Config::idle_limit`]: crate::Config::idle_limit
     pub async fn network(&mut self) -> Result<Network> {
         let (network, members) =
             match request(&mut self.stream, &self.socket_path, Request::Network).await? {
@@ -291,12 +314,12 @@ impl Client {
 
         let members = members
             .iter()
-            .map(|bytes| {
-                let id = EndpointId::from_bytes(bytes).map_err(invalid_answer)?;
+            .map(|member| {
+                let id = EndpointId::from_bytes(&member.node).map_err(invalid_answer)?;
 
                 Ok(Member {
                     node: NodeId::from(id),
-                    connection: None,
+                    connection: member.route,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -309,19 +332,83 @@ impl Client {
 
     /// Ask the local node to ping another node (`noos ping`).
     ///
-    /// This node refuses to ping a node that is not a member of its network with
-    /// [`crate::Error::NotMember`]. A member is dialled on demand: one that cannot
-    /// be reached, or that does not answer in time, gives [`crate::Error::Timeout`].
+    /// The local node dials that member on the member protocol and asks it whether it is there.
+    /// What comes back is what that dial saw, which is nothing this node's own state could have
+    /// said: the round-trip time, measured by the node on its connection to the member — sending
+    /// the ping to receiving the answer, including the other node's handling time, and nothing of
+    /// the socket hop between this node and this client — and the [`Route`] the answer travelled
+    /// on.
     ///
+    /// A member is dialled from this node's record, which is what makes a network a network: a
+    /// member this node was merely *told* about can be pinged, on the address whoever told it
+    /// about that member had.
+    ///
+    /// The refusals name who said no:
+    ///
+    /// - [`crate::Error::NotMember`] for a node this node does not list, which it refuses before
+    ///   dialling anything — its own ID among them, since a node is not a member of its own
+    ///   network.
+    /// - [`crate::Error::Rejected`] for a member that was reached and closed the connection
+    ///   because it does not list *this* node, which is a member list disagreeing at one end.
+    /// - [`crate::Error::Unreachable`] for a member that is not there, or is no longer on the
+    ///   address this node has for it.
+    /// - [`crate::Error::Timeout`] for a member that took the connection and answered nothing on
+    ///   it, carrying this node's own [`Config::ping_limit`].
+    ///
+    /// A ping is also what makes a member reportable as connected. The connection it travelled on is
+    /// held afterwards — reused by the next ping or announcement to that member, and reported by
+    /// [`Client::network`] — and a ping that got no answer takes it back out, so what `noos net`
+    /// reports is a connection this node has, not one it once had.
+    ///
+    /// This client allows a ping [`PING_REQUEST_TIMEOUT`], 5 seconds more than the node allows
+    /// itself, so a ping that fails is reported as the node giving up on it.
+    ///
+    /// [`Config::ping_limit`]: crate::Config::ping_limit
+    /// [`PING_REQUEST_TIMEOUT`]: crate::PING_REQUEST_TIMEOUT
+    /// [`Route`]: crate::Route
     /// [`crate::Error::NotMember`]: crate::Error::NotMember
+    /// [`crate::Error::Rejected`]: crate::Error::Rejected
     /// [`crate::Error::Timeout`]: crate::Error::Timeout
-    #[allow(clippy::unused_async)]
+    /// [`crate::Error::Unreachable`]: crate::Error::Unreachable
     pub async fn ping(&mut self, node: NodeId) -> Result<Pong> {
-        todo!(
-            "send a ping request for node {} to node {} and time the pong",
-            node.fmt_short(),
-            self.node.fmt_short(),
+        let request = Request::Ping {
+            node: *EndpointId::from(node).as_bytes(),
+        };
+
+        match request_within(
+            &mut self.stream,
+            &self.socket_path,
+            request,
+            PING_REQUEST_TIMEOUT,
         )
+        .await?
+        {
+            Reply::Pong { rtt, route } => Ok(Pong { rtt, route }),
+            Reply::Failed(failure) => Err(match failure {
+                Failure::AlreadyInNetwork { network } => Error::AlreadyInNetwork {
+                    network: NetworkId::from_bytes(network),
+                },
+                Failure::Rejected { node, reason } => Error::Rejected {
+                    node: node_id(&node, "Rejected")?,
+                    reason,
+                },
+                Failure::Unreachable { node, reason } => Error::Unreachable {
+                    node: node_id(&node, "Unreachable")?,
+                    reason,
+                },
+                Failure::NotMember { node } => Error::NotMember {
+                    node: node_id(&node, "NotMember")?,
+                },
+                // The node's own allowance for a ping, which is shorter than this client's, so
+                // this is what a ping that ran out reports: a member that was reached, and
+                // answered nothing.
+                Failure::Timeout { after } => Error::Timeout { after },
+                Failure::Io { message } => Error::Io(io::Error::other(message)),
+            }),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered Ping with {reply:?}"
+            ))),
+        }
     }
 }
 

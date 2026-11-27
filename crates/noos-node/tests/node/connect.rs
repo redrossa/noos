@@ -5,8 +5,8 @@
 use std::time::Duration;
 
 use noos_node::{
-    Client, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_JOIN_LIMIT, Error, JOIN_REQUEST_TIMEOUT,
-    LOCAL_REQUEST_TIMEOUT, Node,
+    Client, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_JOIN_LIMIT, DEFAULT_PING_LIMIT, Error,
+    JOIN_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT, Node, PING_REQUEST_TIMEOUT,
 };
 
 use crate::common::{TestNode, bounded, temp_config};
@@ -52,6 +52,35 @@ async fn local_requests_get_five_seconds_and_a_join_far_more() {
         DEFAULT_JOIN_LIMIT > DEFAULT_ANNOUNCE_TIMEOUT,
         "and one join has room to tell its members and still answer: {DEFAULT_JOIN_LIMIT:?} \
          vs {DEFAULT_ANNOUNCE_TIMEOUT:?}",
+    );
+}
+
+/// A ping is bounded by the node doing it, and the client allows it longer, as with a join.
+///
+/// A ping is a short exchange with a member that is either there or not, so it gets far less
+/// room than a join does — and still more from the client than from the node, so that a ping
+/// that fails is reported as the failure the node saw.
+#[test]
+fn a_ping_gets_its_own_limit_below_what_the_client_allows() {
+    assert_eq!(
+        DEFAULT_PING_LIMIT,
+        Duration::from_secs(10),
+        "a member may be on the far side of a relay, but a ping asks one node one question",
+    );
+    assert_eq!(
+        PING_REQUEST_TIMEOUT,
+        Duration::from_secs(15),
+        "the client allows a ping more than the node allows itself",
+    );
+    assert!(
+        PING_REQUEST_TIMEOUT > DEFAULT_PING_LIMIT,
+        "so the node is the one that gives up, and reports which half of the exchange gave up \
+         on it: {PING_REQUEST_TIMEOUT:?} vs {DEFAULT_PING_LIMIT:?}",
+    );
+    assert!(
+        DEFAULT_PING_LIMIT < DEFAULT_JOIN_LIMIT,
+        "and a ping is a smaller thing than a join: {DEFAULT_PING_LIMIT:?} vs \
+         {DEFAULT_JOIN_LIMIT:?}",
     );
 }
 

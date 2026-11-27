@@ -59,6 +59,35 @@ pub const DEFAULT_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`Config::join_limit`]: crate::Config::join_limit
 pub const DEFAULT_JOIN_LIMIT: Duration = Duration::from_secs(30);
 
+/// How long a node allows one ping to take.
+///
+/// What [`Config::ping_limit`] starts at. Nothing reads it from the environment: like a code's
+/// lifetime, an announcement limit and a join limit, it belongs to the node doing the work.
+///
+/// It bounds the dial and the answer together, which is what makes "that member is not there"
+/// and "that member is not answering" both end on the node's own terms rather than whenever
+/// iroh gives up on a connection. It is shorter than [`DEFAULT_JOIN_LIMIT`] because a ping is
+/// one question to one member that is already trusted, with no code to redeem and no network to
+/// tell about.
+///
+/// It has to stay below [`PING_REQUEST_TIMEOUT`](crate::PING_REQUEST_TIMEOUT), the time the
+/// client allows a ping, so that a ping which fails is reported as the node giving up on it
+/// rather than as a command that stopped listening.
+///
+/// [`Config::ping_limit`]: crate::Config::ping_limit
+/// [`DEFAULT_JOIN_LIMIT`]: crate::DEFAULT_JOIN_LIMIT
+pub const DEFAULT_PING_LIMIT: Duration = Duration::from_secs(10);
+
+/// What [`Config::idle_limit`] starts at: how long a member connection this node is not using is
+/// still held.
+///
+/// Long enough that two commands a second apart, or a `noos net` after a `noos ping`, see the
+/// connection that produced what they report, and short enough that a node is not carrying
+/// connections to members it stopped talking to.
+///
+/// [`Config::idle_limit`]: crate::Config::idle_limit
+pub const DEFAULT_IDLE_LIMIT: Duration = Duration::from_secs(30);
+
 /// How a node reaches other nodes.
 ///
 /// Chooses the [iroh preset] used by [`Node::spawn`](crate::Node::spawn).
@@ -120,6 +149,29 @@ pub struct Config {
     ///
     /// [`DEFAULT_JOIN_LIMIT`]: crate::DEFAULT_JOIN_LIMIT
     pub join_limit: Duration,
+    /// How long this node allows one ping to take.
+    ///
+    /// [`DEFAULT_PING_LIMIT`], 10 seconds, unless a caller sets it. It covers the dial and the
+    /// answer together, so a member that is gone and a member that is stuck both end within it,
+    /// and the node answers the command that asked which of them it waited out.
+    ///
+    /// A test that wants a ping to give up sets a short one here rather than waiting ten seconds
+    /// for it to do it.
+    ///
+    /// [`DEFAULT_PING_LIMIT`]: crate::DEFAULT_PING_LIMIT
+    pub ping_limit: Duration,
+    /// How long this node holds a member connection nobody is using.
+    ///
+    /// [`DEFAULT_IDLE_LIMIT`], 30 seconds, unless a caller sets it. A connection is what makes a
+    /// link reportable at all — a route is only something a live connection can say — so a node
+    /// holds the one an answer arrived over, reuses it for the next ping or announcement to that
+    /// member, and hangs up on it once nobody has used it for this long. Both sides hang up, so
+    /// neither keeps a link the other has stopped reporting.
+    ///
+    /// A test that wants to watch a connection go away sets a short one here.
+    ///
+    /// [`DEFAULT_IDLE_LIMIT`]: crate::DEFAULT_IDLE_LIMIT
+    pub idle_limit: Duration,
 }
 
 impl Config {
@@ -127,11 +179,14 @@ impl Config {
     ///
     /// The socket is `<data_dir>/noos.sock`, the network mode is [`NetworkMode::N0`], an
     /// invite code lasts [`DEFAULT_INVITE_TTL`], a member is waited for
-    /// [`DEFAULT_ANNOUNCE_TIMEOUT`] and a join gets [`DEFAULT_JOIN_LIMIT`].
+    /// [`DEFAULT_ANNOUNCE_TIMEOUT`], a join gets [`DEFAULT_JOIN_LIMIT`], a ping gets
+    /// [`DEFAULT_PING_LIMIT`] and an unused member connection is held for [`DEFAULT_IDLE_LIMIT`].
     ///
     /// [`DEFAULT_INVITE_TTL`]: crate::DEFAULT_INVITE_TTL
     /// [`DEFAULT_ANNOUNCE_TIMEOUT`]: crate::DEFAULT_ANNOUNCE_TIMEOUT
     /// [`DEFAULT_JOIN_LIMIT`]: crate::DEFAULT_JOIN_LIMIT
+    /// [`DEFAULT_PING_LIMIT`]: crate::DEFAULT_PING_LIMIT
+    /// [`DEFAULT_IDLE_LIMIT`]: crate::DEFAULT_IDLE_LIMIT
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
         Self {
@@ -141,6 +196,8 @@ impl Config {
             invite_ttl: DEFAULT_INVITE_TTL,
             announce_timeout: DEFAULT_ANNOUNCE_TIMEOUT,
             join_limit: DEFAULT_JOIN_LIMIT,
+            ping_limit: DEFAULT_PING_LIMIT,
+            idle_limit: DEFAULT_IDLE_LIMIT,
         }
     }
 

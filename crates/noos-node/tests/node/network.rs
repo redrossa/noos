@@ -9,9 +9,10 @@
 //! [`TEST_TIMEOUT`] to finish in: a node that never answers then fails the test with a
 //! reason instead of holding the whole run open.
 //!
-//! What a member does *not* do here is dial another member, which is what [`Client::ping`]
-//! is for and is not implemented yet: the pings these scenarios need live in [`ping`],
-//! where they fail on that.
+//! What a member does *not* do here is dial another member to exchange their member lists,
+//! which is why the one scenario where a member catches up that way says so with `todo!()`:
+//! what these tests dial a member for is a ping, and a ping reports a link rather than trading
+//! lists.
 //!
 //! [`bounded`]: crate::common::bounded
 //! [`TEST_TIMEOUT`]: crate::common::TEST_TIMEOUT
@@ -20,7 +21,7 @@
 
 use std::time::{Duration, Instant};
 
-use noos_node::{Error, Member, Network, NetworkId, Route};
+use noos_node::{Client, Error, Member, Network, NetworkId, NodeId, Route};
 
 use crate::common::{TestNode, bounded, issue, joined_trio, spawn_changing_config, stranger};
 
@@ -33,6 +34,13 @@ const STORED_NET_HEX: &str = "0f1e2d3c4b5a69780f1e2d3c4b5a6978";
 /// through a relay and useless for a test that wants to know what one unreachable member
 /// costs a join.
 const ANNOUNCE_LIMIT: Duration = Duration::from_millis(200);
+
+/// How long a node running in these tests may take over one ping.
+///
+/// Only the tests that dial a member they know is not there need it: the default is 10
+/// seconds, and a test that waits that long is testing the wait rather than what the node
+/// says about it.
+const PING_LIMIT: Duration = Duration::from_millis(200);
 
 /// A node in no network reports nothing, and reading it that way creates no record: the
 /// file's absence is what "in no network" means.
@@ -479,6 +487,59 @@ async fn a_ping_shows_the_link_as_direct() {
     .await
 }
 
+/// A link is reported while a dial says it is there, not afterwards.
+///
+/// A route is what a dial saw, so a member whose last dial got no answer has no link to
+/// report even though it is still a member: the record says who is trusted, and nothing in it
+/// says who is reachable.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_stops_answering_is_not_reported() {
+    bounded(async {
+        let a = spawn_changing_config(|config| config.ping_limit = PING_LIMIT).await;
+        let b = TestNode::spawn().await;
+
+        let invite = issue(&a).await;
+        let mut client_b = b.client().await;
+        client_b.join(&invite).await.expect("B joins A");
+
+        let mut client_a = a.client().await;
+        let b_id = b.id();
+
+        client_a.ping(b_id).await.expect("A dials B to ping it");
+        let network_a = client_a.network().await.expect("network on A");
+        assert_eq!(
+            network_a.member(b_id).expect("B is a member").connection,
+            Some(Route::Direct),
+            "a link that just answered: {network_a:?}",
+        );
+
+        let _b_offline = b.stop().await;
+
+        let err = client_a
+            .ping(b_id)
+            .await
+            .expect_err("B is not running any more");
+        assert!(
+            matches!(err, Error::Unreachable { .. }),
+            "expected Unreachable for B, got {err:?}",
+        );
+
+        let network_a = client_a.network().await.expect("network on A");
+        let member = network_a.member(b_id).expect("B is still a member");
+        assert_eq!(
+            member.connection, None,
+            "a dial that got no answer leaves no link to report: {member:?}",
+        );
+    })
+    .await
+}
+
+/// The member-list exchange a member that was offline needs.
+///
+/// A missed an announcement because B was not running when C joined, and B's own copy of the
+/// member list cannot fix that from inside: only a member that *has* C can tell B about it. So
+/// this is what has to happen when two members meet — exchange the lists for the network ID they
+/// share and merge them — and it is written down here as a test rather than as a plan.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_offline_member_learns_a_join_it_missed() {
     bounded(async {
@@ -501,13 +562,26 @@ async fn an_offline_member_learns_a_join_it_missed() {
         let mut client_c = c.client().await;
         client_c.join(&c_invite).await.expect("C joins");
 
-        // B comes back and dials A, which is where the two exchange what they know.
+        // B comes back, and holds exactly what it was told: C never reached it, and nothing
+        // has told B anything since. A is the one member here that knows C at all.
         let b = b_offline.start().await;
         let mut client_b = b.client().await;
-        client_b
-            .ping(a.id())
-            .await
-            .expect("B dials A, and they sync their member lists");
+
+        let network_a = client_a.network().await.expect("network on A");
+        assert!(
+            network_a.is_member(c.id()),
+            "A admitted C, so A is the member holding what B needs: {network_a:?}",
+        );
+
+        let network_b = client_b.network().await.expect("network on B");
+        assert!(
+            !network_b.is_member(c.id()),
+            "B missed the announcement and nothing has told it since: {network_b:?}",
+        );
+
+        // Everything after this is what a member meeting another member has to do for B to
+        // catch up, and no member does it yet.
+        catch_up(&mut client_b, a.id()).await;
 
         let network_a = client_a.network().await.expect("network on A");
         let network_b = client_b.network().await.expect("network on B");
@@ -688,4 +762,17 @@ async fn a_member_that_left_can_join_again() {
             .expect("C can reach B again after rejoining");
     })
     .await
+}
+
+/// What two members meeting have to do for one of them to catch up: dial each other, and
+/// exchange the member lists they hold for the network ID they share, merging them.
+///
+/// No member does this yet, which is the gap [`an_offline_member_learns_a_join_it_missed`] is
+/// written for: an announcement reaches the members that were reachable at the time of a join,
+/// and nothing else reaches a member that was not. When the exchange exists, this is the call
+/// that makes the rest of that test pass.
+///
+/// [`an_offline_member_learns_a_join_it_missed`]: crate::network::an_offline_member_learns_a_join_it_missed
+async fn catch_up(_client: &mut Client, _member: NodeId) {
+    todo!("members that dial each other do not exchange their member lists")
 }

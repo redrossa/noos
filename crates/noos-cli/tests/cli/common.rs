@@ -7,6 +7,11 @@
 //! A [`Noos`] owns that directory and stops whatever node its command started before
 //! the directory goes away, including when the test fails on the way out: a test that
 //! starts a daemon leaves no daemon and no directory behind.
+//!
+//! The node a command talks to is either one a command started itself ([`joined_node`]) or one this
+//! process started in the same directory ([`LocalNode`], [`Inviter`]). [`seed_network`] writes the
+//! record a node starts from, which is how a test gets a member list that disagrees with the
+//! network — the one state a join cannot produce, because a join enrolls both ends.
 
 use std::{
     ffi::OsStr,
@@ -24,10 +29,14 @@ use clap::CommandFactory;
 use noos_cli::Cli;
 // Only to build invite tickets a failure test has to name exactly: the node ID and the
 // addresses a code says to dial.
-use iroh::EndpointAddr;
+use iroh::{
+    Endpoint, EndpointAddr,
+    endpoint::{Connection, PortmapperConfig, presets},
+    protocol::{AcceptError, ProtocolHandler, Router},
+};
 use noos_node::{
-    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Network, NetworkMode, Node,
-    NodeId,
+    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Network, NetworkId,
+    NetworkMode, Node, NodeId,
 };
 use tempfile::TempDir;
 
@@ -62,6 +71,18 @@ pub struct Spec {
     /// Whether running this command well needs another node: `noos join` needs a code some
     /// node will honour, and a sample code deliberately belongs to nobody.
     pub needs_invite: bool,
+    /// Whether running this command well needs a node already running.
+    ///
+    /// `noos net` and `noos ping` never start one, so a test that wants them to work has to put
+    /// a node there first, which is what [`joined_node`] does. Every other command starts one
+    /// when it needs one, so its sample arguments are enough to run it.
+    pub needs_node: bool,
+    /// Whether the arguments have to name a member of that node's network.
+    ///
+    /// A node only pings members it lists, so `noos ping`'s sample ID — which only has to parse
+    /// — names a node no test runs, and [`live_args`] swaps in the inviter, which a node prepared
+    /// by [`joined_node`] does list.
+    pub needs_member: bool,
     /// This command runs the node itself, in the foreground, so stopping it stops the node
     /// and removes its socket: `daemon.rs` covers those, and no test may run one to
     /// completion.
@@ -98,6 +119,8 @@ pub const SPECS: &[Spec] = &[
         positionals: &[],
         sample_args: &[],
         needs_invite: false,
+        needs_node: false,
+        needs_member: false,
         foreground: true,
     },
     Spec {
@@ -108,6 +131,8 @@ pub const SPECS: &[Spec] = &[
         positionals: &[],
         sample_args: &[],
         needs_invite: false,
+        needs_node: false,
+        needs_member: false,
         foreground: false,
     },
     Spec {
@@ -121,6 +146,8 @@ pub const SPECS: &[Spec] = &[
         )],
         sample_args: &[SAMPLE_INVITE],
         needs_invite: true,
+        needs_node: false,
+        needs_member: false,
         foreground: false,
     },
     Spec {
@@ -131,6 +158,8 @@ pub const SPECS: &[Spec] = &[
         positionals: &[],
         sample_args: &[],
         needs_invite: false,
+        needs_node: false,
+        needs_member: false,
         foreground: false,
     },
     Spec {
@@ -140,15 +169,25 @@ pub const SPECS: &[Spec] = &[
         positionals: &[],
         sample_args: &[],
         needs_invite: false,
+        needs_node: true,
+        needs_member: false,
         foreground: false,
     },
     Spec {
         name: "ping",
         about: "Ping another node in the network and wait for its pong",
         long_about: "",
-        positionals: &[("<NODE_ID>", "ID of the node to ping")],
-        sample_args: &["abc123"],
+        positionals: &[(
+            "<NODE_ID>",
+            "Full ID of the node to ping, as `noos net` prints it",
+        )],
+        // A node ID parses and belongs to no node any test runs: `noos ping` refuses a value
+        // that is not a node ID at all, and running it well needs a member, which is what
+        // `needs_member` and `live_args` are for.
+        sample_args: &[STRANGER_HEX],
         needs_invite: false,
+        needs_node: true,
+        needs_member: true,
         foreground: false,
     },
 ];
@@ -209,15 +248,8 @@ impl Noos {
     }
 
     fn at(config: Config, dir: Option<TempDir>) -> Self {
-        let mut command = assert_cmd::cargo::cargo_bin_cmd!("noos");
-        command
-            // The data directory, so nothing here touches the one under ~/.local.
-            .env(ENV_HOME, &config.data_dir)
-            // Local-only network mode: no relays, no address lookup, no internet.
-            .env(ENV_NETWORK, "local");
-
         Self {
-            command,
+            command: cargo_noos(&config),
             config,
             dir,
         }
@@ -234,6 +266,16 @@ impl Noos {
         S: AsRef<OsStr>,
     {
         self.command.args(args);
+        self
+    }
+
+    /// Forget the arguments built so far, so one run drives several commands against one node.
+    ///
+    /// The program and the `NOOS_HOME` stay, which is the point: this value owns the cleanup of
+    /// the node in that directory, and letting it go between two commands would stop the node the
+    /// second one needs.
+    pub fn reset_args(&mut self) -> &mut Self {
+        self.command = cargo_noos(&self.config);
         self
     }
 
@@ -315,6 +357,19 @@ impl Drop for Noos {
         }
         // `self.dir` is removed by its own Drop, after this one runs.
     }
+}
+
+/// The `noos` binary cargo built, pointed at the node in `config`'s data directory and at no
+/// network but a local one.
+fn cargo_noos(config: &Config) -> Command {
+    let mut command = assert_cmd::cargo::cargo_bin_cmd!("noos");
+    command
+        // The data directory, so nothing here touches the one under ~/.local.
+        .env(ENV_HOME, &config.data_dir)
+        // Local-only network mode: no relays, no address lookup, no internet.
+        .env(ENV_NETWORK, "local");
+
+    command
 }
 
 /// A `noos` subprocess that is running, or has just finished, with its output already
@@ -573,42 +628,82 @@ pub fn live_args(spec: &Spec, inviter: &Inviter) -> Vec<String> {
         return vec![inviter.invite().to_string()];
     }
 
+    if spec.needs_member {
+        return vec![inviter.id().to_string()];
+    }
+
     spec.sample_args.iter().map(|arg| arg.to_string()).collect()
 }
 
-/// A node running inside the test process, in a data directory of its own, that hands out
-/// invite codes for a `noos join` subprocess to redeem.
+/// A `noos` run whose node is already running and already in `inviter`'s network.
 ///
-/// A second `noos` subprocess as the inviter would make every join test depend on
-/// `noos invite` being right first. Codes come from `noos_node::Client::invite`, the same
-/// request `noos invite` sends.
+/// `noos net` and `noos ping` never start a node, so a test that wants one running has to put
+/// one there. This does it the way a person would: `noos join`, which starts the node in the
+/// background and enrolls it, so what the command under test finds is a node a real command
+/// made, with a member list a real join wrote.
+///
+/// Keep the returned value alive for as long as the commands that need that node: dropping it
+/// stops the node.
+pub fn joined_node(dir: &TempDir, inviter: &Inviter) -> Noos {
+    let mut noos = Noos::in_dir(dir);
+    noos.args(["join", &inviter.invite().to_string()])
+        .assert()
+        .success();
+
+    assert!(
+        node_running(noos.config()),
+        "`noos join` left no node running in {:?}",
+        noos.config().data_dir,
+    );
+
+    noos
+}
+
+/// A node running inside the test process, in a data directory of its own or in one the test
+/// owns.
+///
+/// This is the node a `Noos::in_dir` run talks to. A command that needs a node starts one itself;
+/// a test that needs a node in a state it prepared — a network record it wrote — can start that
+/// node here instead of running a command whose only job would be starting it.
 ///
 /// Dropping it stops the node, so a test that fails partway leaves no node running.
 #[derive(Debug)]
-pub struct Inviter {
-    dir: TempDir,
+pub struct LocalNode {
+    /// The directory, when this value created it. [`LocalNode::in_dir`] borrows one the test owns.
+    dir: Option<TempDir>,
     config: Config,
-    /// Kept for as long as the node is: a node's endpoint only makes progress while the
-    /// runtime it was spawned on is still running it, so a node that has to stay reachable
-    /// between calls cannot live on the throwaway runtime [`block_on`] uses.
+    /// Kept for as long as the node is: a node's endpoint only makes progress while the runtime it
+    /// was spawned on is still running it, so a node that has to stay reachable between calls
+    /// cannot live on the throwaway runtime [`block_on`] uses.
     runtime: tokio::runtime::Runtime,
     /// `None` once this has been dropped and its node stopped.
     node: Option<Node>,
 }
 
-impl Inviter {
+impl LocalNode {
+    /// A node in a data directory of its own, removed when this is dropped.
     pub fn spawn() -> Self {
-        let dir = tempfile::tempdir().expect("temp NOOS_HOME for the inviting node");
-        let config = test_config(dir.path());
-        // Worker threads, so this node keeps answering dials while the test is doing
-        // something else on the test thread.
+        let dir = tempfile::tempdir().expect("temp NOOS_HOME for a node");
+
+        Self::start(test_config(dir.path()), Some(dir))
+    }
+
+    /// A node in `dir`, which the caller keeps: how a `noos` run and this test end up agreeing on
+    /// one node.
+    pub fn in_dir(dir: &TempDir) -> Self {
+        Self::start(test_config(dir.path()), None)
+    }
+
+    fn start(config: Config, dir: Option<TempDir>) -> Self {
+        // Worker threads, so this node keeps answering dials while the test is doing something else
+        // on the test thread.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .expect("start a runtime for the inviting node");
+            .expect("start a runtime for a node");
         let node = runtime
             .block_on(Node::spawn(config.clone()))
-            .expect("start the inviting node");
+            .expect("start a node");
 
         Self {
             dir,
@@ -618,55 +713,92 @@ impl Inviter {
         }
     }
 
-    /// The inviting node's ID.
-    pub fn id(&self) -> NodeId {
-        self.running().id()
+    /// Run `future` on this node's own runtime, which is the one its socket lives on.
+    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
     }
 
-    /// Where the inviting node can be dialed, for a test that writes a code of its own.
-    pub fn addr(&self) -> EndpointAddr {
-        self.running().addr()
-    }
-
-    /// The config of the node in this test's `NOOS_HOME`, for [`network`] and [`node_id`].
+    /// This node's config, for [`network`] and [`node_id`].
     pub fn config(&self) -> &Config {
         &self.config
     }
 
+    pub fn id(&self) -> NodeId {
+        self.running().id()
+    }
+
+    /// Where this node can be dialed, for a test that names it in a network record of its own.
+    pub fn addr(&self) -> EndpointAddr {
+        self.running().addr()
+    }
+
+    fn running(&self) -> &Node {
+        self.node.as_ref().expect("the node is running")
+    }
+}
+
+impl Drop for LocalNode {
+    fn drop(&mut self) {
+        // The node goes first: it is still using the directory this value may own, and it can only
+        // be shut down from the runtime it runs on.
+        if let Some(node) = self.node.take() {
+            self.runtime
+                .block_on(node.shutdown())
+                .expect("stop the node");
+        }
+
+        if let Some(dir) = &self.dir {
+            assert!(
+                self.config.data_dir.starts_with(dir.path()),
+                "{} is not inside the directory {} this node owns",
+                self.config.data_dir.display(),
+                dir.path().display(),
+            );
+        }
+        // `self.runtime` and `self.dir` are gone with this value, in declaration order.
+    }
+}
+
+/// A [`LocalNode`] that hands out invite codes for a `noos join` subprocess to redeem.
+///
+/// A second `noos` subprocess as the inviter would make every join test depend on `noos invite`
+/// being right first. Codes come from `noos_node::Client::invite`, the same request `noos invite`
+/// sends.
+#[derive(Debug)]
+pub struct Inviter(LocalNode);
+
+impl Inviter {
+    pub fn spawn() -> Self {
+        Self(LocalNode::spawn())
+    }
+
+    /// The inviting node's ID.
+    pub fn id(&self) -> NodeId {
+        self.0.id()
+    }
+
+    /// Where the inviting node can be dialed, for a test that writes a code of its own.
+    pub fn addr(&self) -> EndpointAddr {
+        self.0.addr()
+    }
+
+    /// The config of the node in this test's `NOOS_HOME`, for [`network`] and [`node_id`].
+    pub fn config(&self) -> &Config {
+        self.0.config()
+    }
+
     /// A fresh code from this node, as `noos invite` would print it.
     ///
-    /// On this node's own runtime, which is the one its socket lives on.
+    /// On that node's own runtime, which is the one its socket lives on.
     pub fn invite(&self) -> Invite {
-        self.runtime.block_on(async {
-            let mut client = Client::connect(&self.config)
+        let config = self.config();
+
+        self.0.block_on(async {
+            let mut client = Client::connect(config)
                 .await
                 .expect("connect to the inviting node");
             client.invite().await.expect("issue an invite")
         })
-    }
-
-    fn running(&self) -> &Node {
-        self.node.as_ref().expect("the inviting node is running")
-    }
-}
-
-impl Drop for Inviter {
-    fn drop(&mut self) {
-        // The node goes first: it is still using the directory this value owns, and it can
-        // only be shut down from the runtime it runs on.
-        if let Some(node) = self.node.take() {
-            self.runtime
-                .block_on(node.shutdown())
-                .expect("stop the inviting node");
-        }
-
-        assert!(
-            self.config.data_dir.starts_with(self.dir.path()),
-            "{} is not inside the directory {} this inviter owns",
-            self.config.data_dir.display(),
-            self.dir.path().display(),
-        );
-        // `self.runtime` and `self.dir` are gone with this value, in declaration order.
     }
 }
 
@@ -691,6 +823,127 @@ pub fn sample_code_with_addr(hex: &str, port: u16) -> String {
 /// obviously not the code in anyone's slot. [`SAMPLE_INVITE`] is one of these.
 pub fn test_secret() -> [u8; Invite::SECRET_LEN] {
     std::array::from_fn(|i| i as u8)
+}
+
+/// Write a network record naming `members` into `dir`, so the node started there lists them
+/// without having met them.
+///
+/// A join puts a member on both sides, which is the ordinary state and not the interesting one.
+/// What a person runs into is a member list that disagrees at one end — a member that does not
+/// list this node back, or one that is no longer there — and a node's own record is where that
+/// state lives. So a test that wants it writes one, in the shape [`Node::spawn`] reads
+/// (`version`, `network`, `members`), the same way `noos-node`'s own tests seed a node.
+pub fn seed_network(dir: &TempDir, members: &[EndpointAddr]) -> NetworkId {
+    let config = test_config(dir.path());
+    config
+        .create_data_dir()
+        .expect("create the data directory to write a record into");
+
+    let network = NetworkId::generate();
+    let addrs: Vec<String> = members
+        .iter()
+        .map(|addr| serde_json::to_string(addr).expect("encode a member address"))
+        .collect();
+    let record = format!(
+        r#"{{"version": 1, "network": "{network}", "members": [{}]}}"#,
+        addrs.join(", "),
+    );
+
+    std::fs::write(config.network_path(), record).expect("write the network record");
+
+    network
+}
+
+/// A member that answers `noos/member/1` by answering nothing.
+///
+/// A real node either answers a ping or refuses it, so the only way to see what a node makes of
+/// a member that took the connection and said nothing is to be one: this is an iroh endpoint with
+/// no network record and no local socket, holding the member protocol and hanging up on it.
+///
+/// Dropping it stops it.
+#[derive(Debug)]
+pub struct SilentMember {
+    /// Kept for as long as this member is: an endpoint only answers dials while the runtime it
+    /// was bound on is running it, which is what [`Inviter`] keeps for the same reason.
+    runtime: tokio::runtime::Runtime,
+    endpoint: Endpoint,
+    router: Option<Router>,
+}
+
+impl SilentMember {
+    pub fn spawn() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("start a runtime for a silent member");
+        let endpoint = runtime.block_on(async {
+            let endpoint = Endpoint::builder(presets::Minimal)
+                // No UPnP and no multicast looking for an address this member never needs.
+                .portmapper_config(PortmapperConfig::Disabled)
+                .bind()
+                .await
+                .expect("bind a silent member");
+            // Spawning the router needs this runtime, which is also the one that keeps the
+            // endpoint answering dials after this returns.
+            let router = Router::builder(endpoint.clone())
+                .accept(MEMBER_ALPN, AnswersNothing)
+                .spawn();
+
+            (endpoint, router)
+        });
+        let (endpoint, router) = endpoint;
+
+        Self {
+            runtime,
+            endpoint,
+            router: Some(router),
+        }
+    }
+
+    /// The ID a node has to list before it will dial this member at all.
+    pub fn id(&self) -> NodeId {
+        self.endpoint.id().into()
+    }
+
+    /// Where to dial it, for [`seed_network`].
+    pub fn addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+}
+
+impl Drop for SilentMember {
+    fn drop(&mut self) {
+        let router = self.router.take();
+
+        self.runtime.block_on(async {
+            if let Some(router) = router {
+                let _ = router.shutdown().await;
+            }
+            self.endpoint.close().await;
+        });
+    }
+}
+
+/// The ALPN a node dials its members on, spelled out here rather than read from the crate: it is
+/// the name another implementation dials, so renaming it has to be a decision.
+const MEMBER_ALPN: &[u8] = b"noos/member/1";
+
+/// A member protocol handler that takes what it is asked and answers nothing.
+#[derive(Debug, Clone)]
+struct AnswersNothing;
+
+impl ProtocolHandler for AnswersNothing {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        // Take the stream, say nothing, and hang up: there was a connection, and it produced no
+        // answer, which is the difference this member exists to make.
+        let _streams = connection
+            .accept_bi()
+            .await
+            .map_err(AcceptError::from_err)?;
+        connection.close(0u32.into(), b"nothing to say");
+
+        Ok(())
+    }
 }
 
 /// The network the node in `config` reports, waiting for the node if it is still starting.

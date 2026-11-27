@@ -17,6 +17,7 @@
 mod common;
 mod config;
 mod connect;
+mod connections;
 mod ids;
 mod invite;
 mod join;

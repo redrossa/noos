@@ -13,8 +13,8 @@
 //! way to say which thing went wrong.
 //!
 //! [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`],
-//! [`Request::Network`] and [`Request::Join`] exist today; `leave` and `ping` add
-//! their requests when they are implemented.
+//! [`Request::Network`], [`Request::Join`] and [`Request::Ping`] exist today; `leave` adds
+//! its request when it is implemented.
 //!
 //! [`frame`]: crate::frame
 
@@ -23,7 +23,7 @@ use std::time::Duration;
 use iroh::EndpointAddr;
 use serde::{Deserialize, Serialize};
 
-use crate::{Invite, NetworkId};
+use crate::{Invite, NetworkId, Route};
 
 /// The protocol version a node reports in its [`Reply::Hello`].
 ///
@@ -35,7 +35,12 @@ use crate::{Invite, NetworkId};
 ///
 /// # Versions
 ///
-/// - **3**, today: [`Failure::Timeout`] was added, as the last variant, so every older
+/// - **4**, today: [`Request::Ping`] and [`Reply::Pong`] were added, [`Failure::NotMember`]
+///   was added as the last failure variant, and a member in [`Reply::Network`] now carries the
+///   link a dial of it last saw. Nothing older moved, and only [`Reply::Network`] changed
+///   shape — which is the frame a client that knows only version 3 cannot read, and therefore
+///   the reason the version moved rather than a number that changed for neatness.
+/// - **3**: [`Failure::Timeout`] was added, as the last variant, so every older
 ///   failure keeps the number it had. A node that has never heard of it cannot read that
 ///   reply, which is the difference a version is for.
 /// - **2**: [`Request::Join`], [`Reply::Joined`] and [`Reply::Failed`] were added. Nothing
@@ -43,7 +48,7 @@ use crate::{Invite, NetworkId};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 3;
+pub(crate) const PROTOCOL_VERSION: u32 = 4;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -77,6 +82,16 @@ pub(crate) enum Request {
         /// on.
         inviter: EndpointAddr,
     },
+    /// Ask this node to ping another node.
+    ///
+    /// The node dials that member on the member protocol, so the answer is something this
+    /// node's own state could not say: whether that member is there, whether it answers, and
+    /// how the answer travelled. This node refuses a node it does not list before dialling
+    /// anyone.
+    Ping {
+        /// The node to ping, as the 32 bytes of its node ID.
+        node: [u8; 32],
+    },
 }
 
 /// A reply from [`Node`](crate::Node) to [`Client`](crate::Client).
@@ -101,22 +116,33 @@ pub(crate) enum Reply {
         /// [`Invite`]: crate::Invite
         ticket: String,
     },
-    /// What this node's [`Network`] is, as it has it stored.
+    /// What this node's [`Network`] is, as it has it stored, with what its last dial of each
+    /// member saw.
     ///
-    /// No link state travels yet: a member's `connection` is `None` until something dials
-    /// it, which is what `ping` will do. When it reports a route, this reply grows the
-    /// field and [`PROTOCOL_VERSION`] goes up with it.
+    /// Nothing is dialled to answer this, and nothing is asked of another node: the members are
+    /// the record, and a `route` is what a dial of that member produced this run — `None` for a
+    /// member nobody has dialled, or one whose last dial got no answer.
     ///
     /// [`Network`]: crate::Network
     Network {
         /// The network ID as its exact bytes, or `None` when this node is in no network.
         network: Option<[u8; NetworkId::LEN]>,
-        /// Every other member, as the 32 bytes of its node ID, sorted by those bytes.
-        members: Vec<[u8; 32]>,
+        /// Every other member, in the order the record holds them.
+        members: Vec<ReportedMember>,
     },
     /// A [`Request::Join`] was answered by the node it was sent to, and this node's record
     /// now holds the network and the members it was given.
     Joined,
+    /// A member answered a ping, and what the answer arrived over.
+    Pong {
+        /// Round-trip time, measured by this node on its connection to that member: sending
+        /// the ping to receiving the answer.
+        ///
+        /// Not the socket hop between this node and the command that asked.
+        rtt: Duration,
+        /// The link the answer travelled on, which only this node's dial could see.
+        route: Route,
+    },
     /// A request was refused, by this node or by the node it was dialled for.
     ///
     /// [`Client`]`::join` turns this back into the matching [`Error`] variant, which is
@@ -125,6 +151,23 @@ pub(crate) enum Reply {
     ///
     /// [`Error`]: crate::Error
     Failed(Failure),
+}
+
+/// One member in a [`Reply::Network`]: who it is, and what a dial of it last saw.
+///
+/// The node ID travels as bytes for the same reason every other ID here does: the socket
+/// carries plain values, and [`Client`](crate::Client) turns them back into the types it
+/// reports.
+///
+/// [`Route`]: crate::Route
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ReportedMember {
+    /// The member, as the 32 bytes of its node ID.
+    pub(crate) node: [u8; 32],
+    /// How a link to this member travelled, or `None` when no dial of it produced an answer.
+    ///
+    /// [`None`]: Option::None
+    pub(crate) route: Option<Route>,
 }
 
 /// Why a request failed, as the node reports it.
@@ -156,18 +199,33 @@ pub(crate) enum Failure {
         /// What the dial failed on.
         reason: String,
     },
-    /// A node gave up on a join because it ran out of the time it allows itself for one.
+    /// A node gave up on a request because it ran out of the time it allows itself for one.
     ///
-    /// Different from [`Failure::Unreachable`], which is a join that never got a connection
+    /// Different from [`Failure::Unreachable`], which is a request that never got a connection
     /// at all: this one had a connection and no answer on it. The duration is the node's own
-    /// [`Config::join_limit`](crate::Config::join_limit), so the CLI reports how long the
-    /// node waited rather than how long it stopped listening.
+    /// limit for that request ([`Config::join_limit`](crate::Config::join_limit) for a join,
+    /// [`Config::ping_limit`](crate::Config::ping_limit) for a ping), so the CLI reports how
+    /// long the node waited rather than how long it stopped listening.
     ///
     /// [`Failure::Unreachable`]: Failure::Unreachable
     Timeout {
-        /// How long this node waited before it gave up on the join.
+        /// How long this node waited before it gave up on the request.
         after: Duration,
     },
     /// A failure with no shape of its own, as the node said it.
     Io { message: String },
+    /// This node does not list `node` in its network, so it refused to act on that ID at all.
+    ///
+    /// The node saying no here is *this* one, and it said no before dialling anyone, which is
+    /// what makes it different from [`Failure::Rejected`]: there, a node this node dialled
+    /// answered and refused.
+    ///
+    /// It is the last variant so that every failure a version 3 node could send keeps the
+    /// number a version 3 client reads it at.
+    ///
+    /// [`Failure::Rejected`]: Failure::Rejected
+    NotMember {
+        /// The node this node does not trust.
+        node: [u8; 32],
+    },
 }

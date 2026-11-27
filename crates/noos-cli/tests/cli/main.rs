@@ -19,4 +19,9 @@ mod invite;
 // node-running commands.
 #[cfg(unix)]
 mod join;
+// `noos net` and `noos ping` report on a node, and a node needs a Unix socket.
+#[cfg(unix)]
+mod net;
+#[cfg(unix)]
+mod ping;
 mod smoke;

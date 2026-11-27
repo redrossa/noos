@@ -21,12 +21,14 @@ use tokio::{
 };
 
 use crate::{
-    Config, Error, Invite, NetworkMode, NodeId, Result, frame, fs,
+    Config, Error, Invite, NetworkMode, NodeId, Result,
+    connections::Connections,
+    frame, fs,
     invite::InviteSlot,
     lock::NodeLock,
     network_store::NetworkStore,
-    protocol::{Failure, PROTOCOL_VERSION, Reply, Request},
-    remote::{self, JoinBudget, JoinHandler, MemberHandler},
+    protocol::{Failure, PROTOCOL_VERSION, Reply, ReportedMember, Request},
+    remote::{self, JoinBudget, JoinHandler},
 };
 
 /// How long an invite waits for this node to learn its home relay before it is issued
@@ -39,6 +41,15 @@ use crate::{
 /// weaker address. A join, which waits for this too, has its own longer budget
 /// ([`Config::join_limit`](crate::Config::join_limit)) and this cannot eat all of it.
 const RELAY_WAIT: Duration = Duration::from_secs(3);
+
+/// How long [`Node::shutdown`] waits for its connections to confirm they closed.
+///
+/// iroh's close waits until every connection has acknowledged its close, and gives up on
+/// one that never will only after about 3 s. A failed dial (a ping to a member that is not
+/// running) leaves exactly such a connection, so without a cap every shutdown after one
+/// would take 3 s. A live member acknowledges within one round trip, which this leaves
+/// ample room for; past it, the only connections still waiting are to nodes that are gone.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// A running node: its iroh endpoint plus the local socket the CLI talks to.
 ///
@@ -142,6 +153,17 @@ impl Node {
         // the list when the router is built from it. Both handlers share one network record
         // and one invite slot, because a join over iroh and an announcement over iroh and a
         // command over the socket are all changes to the same membership.
+        //
+        // One member-protocol handler per node, in both directions: it answers the members that
+        // dial this node, and it is what dials the members this node reaches out to. It holds the
+        // connections the node has to its members, which is what a member's link reports.
+        let connections = Connections::new(config.idle_limit);
+        let member = remote::MemberHandler::new(
+            Arc::clone(&network),
+            NodeId::from(endpoint.id()),
+            connections.clone(),
+        );
+
         let router = Router::builder(endpoint.clone())
             .accept(
                 remote::JOIN_ALPN,
@@ -151,12 +173,10 @@ impl Node {
                     endpoint.clone(),
                     config.announce_timeout,
                     config.join_limit,
+                    member.clone(),
                 ),
             )
-            .accept(
-                remote::MEMBER_ALPN,
-                MemberHandler::new(Arc::clone(&network), NodeId::from(endpoint.id())),
-            )
+            .accept(remote::MEMBER_ALPN, member.clone())
             .spawn();
 
         // A socket file left by a node that was killed is not a node: this one owns
@@ -167,15 +187,22 @@ impl Node {
         // protocols, so that a socket which answers means a node is ready to answer
         // both its own commands and other nodes.
         let listener = UnixListener::bind(&config.socket_path).map_err(Error::Io)?;
-        let accept = serve_local_requests(
-            listener,
-            endpoint.clone(),
-            Arc::clone(&invites),
-            Arc::clone(&network),
-            config.network,
-            config.join_limit,
-            shutdown_tx.clone(),
-        );
+        let requests = LocalRequests {
+            endpoint: endpoint.clone(),
+            invites: Arc::clone(&invites),
+            store: network,
+            // What this node holds to its members, shared by every task that answers a request or
+            // speaks the member protocol: a ping one client asked for is what puts a link in the
+            // next `noos net`.
+            connections,
+            member: member.clone(),
+            network: config.network,
+            join_limit: config.join_limit,
+            ping_limit: config.ping_limit,
+            shutdown: shutdown_tx.clone(),
+        };
+
+        let accept = serve_local_requests(listener, requests);
 
         Ok(Node {
             config,
@@ -261,10 +288,15 @@ impl Node {
         // the endpoint as part of its shutdown. A failed shutdown here means a handler
         // panicked in the accept loop, which is not something this node can recover
         // from, and everything below cleans up regardless.
-        let _ = self.router.shutdown().await;
-
-        // Closing the endpoint closes its connections and stops it answering dials.
-        self.endpoint.close().await;
+        //
+        // Closing the endpoint closes its connections and stops it answering dials. Both
+        // wait for connections to confirm the close, so both share one cap: see
+        // [`CLOSE_WAIT`]. Running out of it only skips waiting on nodes that are gone.
+        let _ = timeout(CLOSE_WAIT, async {
+            let _ = self.router.shutdown().await;
+            self.endpoint.close().await;
+        })
+        .await;
 
         fs::remove_if_present(&self.config.socket_path)?;
         self.lock.release()?;
@@ -273,42 +305,52 @@ impl Node {
     }
 }
 
+/// Everything a local request is answered with, beyond the connection it came in on.
+///
+/// Built once per node and cloned into every request-answering task, because the requests have
+/// to share it. Two commands run at the same moment and must not disagree about anything:
+///
+/// - `store` is the network record, read from [`Config::network_path`](crate::Config::network_path)
+///   at [`spawn`](Self::spawn): every request that reports or changes membership goes through it,
+///   so the record outlives any one connection and no request opens the file itself.
+/// - `invites` is the one code this node may still accept, so that a join over iroh and an
+///   `noos invite` over the socket are decisions about the same code.
+/// - `connections` is the other kind of state the requests share, and the one that is not on disk:
+///   not who this node trusts, but which members it currently holds a connection to. The ping one
+///   client asked for has to be visible in the `noos net` another one asks for.
+/// - `join_limit` and `ping_limit` are this node's own allowances, applied where the dialling
+///   happens rather than left to whoever sent the request.
+#[derive(Clone)]
+struct LocalRequests {
+    /// This node, which is what dials members and what a request reports as the node ID.
+    endpoint: Endpoint,
+    invites: Arc<InviteSlot>,
+    store: Arc<NetworkStore>,
+    connections: Connections,
+    member: remote::MemberHandler,
+    /// How this node reaches other nodes, which decides what its own address can advertise.
+    network: NetworkMode,
+    join_limit: Duration,
+    ping_limit: Duration,
+    /// Set when a request asks this node to stop.
+    shutdown: watch::Sender<bool>,
+}
+
 /// Accept local requests until this node is asked to stop or its socket is gone.
 ///
 /// Each connection is answered by its own task, so a command that has to wait for a
 /// remote node cannot hold up the next command.
-///
-/// This is where the network record lives: `store` was read from
-/// [`Config::network_path`](crate::Config::network_path) at [`spawn`](Self::spawn), and
-/// every request that reports or changes membership goes through it. The record therefore
-/// outlives any one connection, and no request opens the file itself.
-fn serve_local_requests(
-    listener: UnixListener,
-    endpoint: Endpoint,
-    invites: Arc<InviteSlot>,
-    store: Arc<NetworkStore>,
-    network: NetworkMode,
-    join_limit: Duration,
-    shutdown: watch::Sender<bool>,
-) -> JoinHandle<()> {
+fn serve_local_requests(listener: UnixListener, requests: LocalRequests) -> JoinHandle<()> {
     tokio::spawn(async move {
         // A shutdown request flips this flag, and this stops serving with it: the
         // socket goes away with the listener.
-        let mut stopping = shutdown.subscribe();
+        let mut stopping = requests.shutdown.subscribe();
         loop {
             tokio::select! {
                 _ = stopped(&mut stopping) => break,
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _addr)) => {
-                        tokio::spawn(answer_local_requests(
-                            stream,
-                            endpoint.clone(),
-                            Arc::clone(&invites),
-                            Arc::clone(&store),
-                            network,
-                            join_limit,
-                            shutdown.clone(),
-                        ));
+                        tokio::spawn(answer_local_requests(stream, requests.clone()));
                     }
                     // Nothing can be accepted any more: stop serving.
                     Err(_) => break,
@@ -319,15 +361,7 @@ fn serve_local_requests(
 }
 
 /// Answer one client's requests, until it hangs up or asks this node to stop.
-async fn answer_local_requests(
-    mut stream: UnixStream,
-    endpoint: Endpoint,
-    invites: Arc<InviteSlot>,
-    store: Arc<NetworkStore>,
-    network: NetworkMode,
-    join_limit: Duration,
-    shutdown: watch::Sender<bool>,
-) {
+async fn answer_local_requests(mut stream: UnixStream, requests: LocalRequests) {
     loop {
         let request = match frame::recv(&mut stream).await {
             Ok(Some(request)) => request,
@@ -339,7 +373,7 @@ async fn answer_local_requests(
         match request {
             Request::Hello => {
                 let reply = Reply::Hello {
-                    node: *endpoint.id().as_bytes(),
+                    node: *requests.endpoint.id().as_bytes(),
                     protocol: PROTOCOL_VERSION,
                 };
                 if frame::send(&mut stream, &reply).await.is_err() {
@@ -349,13 +383,16 @@ async fn answer_local_requests(
             Request::Shutdown => {
                 // Answer first: the client is waiting for its command to finish.
                 let _ = frame::send(&mut stream, &Reply::Shutdown).await;
-                let _ = shutdown.send(true);
+                let _ = requests.shutdown.send(true);
                 return;
             }
             Request::Invite => {
                 // The new code is in the slot from here, and the one before it is gone.
-                let secret = invites.issue();
-                let invite = Invite::new(reachable_addr(&endpoint, network).await, secret);
+                let secret = requests.invites.issue();
+                let invite = Invite::new(
+                    reachable_addr(&requests.endpoint, requests.network).await,
+                    secret,
+                );
 
                 if frame::send(
                     &mut stream,
@@ -371,14 +408,18 @@ async fn answer_local_requests(
             }
             Request::Network => {
                 // Straight from the record this node read at startup: no other node is
-                // asked, and nothing is dialled to answer.
-                let report = store.network();
+                // asked, and nothing is dialled to answer. What each member is reachable on is
+                // not in that record, so it comes from what this node's own dials saw.
+                let report = requests.store.network();
                 let reply = Reply::Network {
                     network: report.network.map(|id| *id.as_bytes()),
                     members: report
                         .members
                         .iter()
-                        .map(|member| *EndpointId::from(member.node).as_bytes())
+                        .map(|member| ReportedMember {
+                            node: *EndpointId::from(member.node).as_bytes(),
+                            route: requests.connections.route(member.node),
+                        })
                         .collect(),
                 };
 
@@ -393,23 +434,85 @@ async fn answer_local_requests(
                 // node sets its own limit on the join here, and answers with what ran out of
                 // it, which is how a person running `noos join` is told the join ended
                 // rather than left to wonder what their node is still doing.
-                let budget = JoinBudget::start(join_limit);
+                let budget = JoinBudget::start(requests.join_limit);
 
                 // Getting an address the inviter can dial is part of the join, not a step
                 // before it: in NetworkMode::N0 it waits for a relay, and a join that cannot
                 // make itself dialable has run out just as much as one nobody answered.
                 let joined = async {
-                    let joiner = timeout_at(budget.deadline(), reachable_addr(&endpoint, network))
-                        .await
-                        .map_err(|_expired| Failure::Timeout {
-                            after: budget.limit(),
-                        })?;
+                    let joiner = timeout_at(
+                        budget.deadline(),
+                        reachable_addr(&requests.endpoint, requests.network),
+                    )
+                    .await
+                    .map_err(|_expired| Failure::Timeout {
+                        after: budget.limit(),
+                    })?;
 
-                    remote::offer_join(&endpoint, &store, joiner, &inviter, &secret, &budget).await
+                    remote::offer_join(
+                        &requests.endpoint,
+                        &requests.store,
+                        joiner,
+                        &inviter,
+                        &secret,
+                        &budget,
+                    )
+                    .await
                 };
 
                 let reply = match joined.await {
                     Ok(()) => Reply::Joined,
+                    Err(failure) => Reply::Failed(failure),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
+            Request::Ping { node } => {
+                // Who to ping is settled against this node's own network first. A node ID it
+                // does not list is not a member it is failing to reach, it is somebody else's
+                // node, and dialling it to find that out would send traffic to a stranger on the
+                // strength of nothing.
+                let target = match EndpointId::from_bytes(&node) {
+                    Ok(id) => NodeId::from(id),
+                    Err(err) => {
+                        let reply = Reply::Failed(Failure::Io {
+                            message: format!("that is not a node id: {err}"),
+                        });
+
+                        if frame::send(&mut stream, &reply).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+
+                let member = match requests.store.member_addr(target) {
+                    Some(addr) => addr,
+                    None => {
+                        let reply = Reply::Failed(Failure::NotMember { node });
+
+                        if frame::send(&mut stream, &reply).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+
+                // What the member is dialled on comes from the record of connections this node
+                // holds: an answer that arrived is what makes a link reportable, and one that did
+                // not takes it back out. Membership is nothing to do with it.
+                let pong = requests
+                    .member
+                    .ping(&requests.endpoint, &member, requests.ping_limit)
+                    .await;
+
+                let reply = match pong {
+                    Ok(pong) => Reply::Pong {
+                        rtt: pong.rtt,
+                        route: pong.route,
+                    },
                     Err(failure) => Reply::Failed(failure),
                 };
 

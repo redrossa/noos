@@ -6,6 +6,8 @@
 //! talking about. So a node offers two protocols, and most of these tests dial both from
 //! an endpoint that is not a member.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use iroh::{
@@ -13,12 +15,11 @@ use iroh::{
     endpoint::{ConnectError, Connection, ConnectionError, PortmapperConfig, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
-use noos_node::{Config, NetworkId, NodeId};
+use noos_node::{Error, NetworkId, NodeId, Route};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::common::{TestNode, bounded, issue, spawn_changing_config, temp_config};
+use crate::common::{TestNode, bounded, issue, seeded_config, spawn_changing_config};
 
 /// The ALPN a joiner dials, spelled out here rather than read from the crate: it is the
 /// name another implementation dials, so renaming it has to be a decision.
@@ -38,6 +39,21 @@ const ANNOUNCE_LIMIT: Duration = Duration::from_millis(200);
 /// [`Config::join_limit`](noos_node::Config::join_limit) rather than a limit on one message.
 const JOIN_LIMIT: Duration = Duration::from_millis(200);
 
+/// How many bytes a ping nonce is.
+///
+/// Part of the wire format, like the order of the variants below: a node and a member have
+/// to agree on how long the thing they echo back is.
+const NONCE_LEN: usize = 16;
+
+/// How long a node running in these tests may take over a ping, which is its own
+/// [`Config::ping_limit`](noos_node::Config::ping_limit) rather than a limit on one message.
+const PING_LIMIT: Duration = Duration::from_millis(200);
+
+/// How long a node running in these tests holds a member connection nobody is using.
+///
+/// Same reason as the other limits here: the default is a person's scale, not a test's.
+const IDLE: Duration = Duration::from_millis(300);
+
 /// The messages on the member protocol, spelled out here for the same reason: the order
 /// of the variants is part of the encoding, so this is the wire format, not a copy of
 /// the crate's types.
@@ -47,6 +63,10 @@ enum MemberWire {
     Announce { member: EndpointAddr },
     /// "I stored it."
     Ack,
+    /// "Are you there? Answer with this nonce."
+    Ping { nonce: [u8; NONCE_LEN] },
+    /// "I am, and I am answering *that* ping."
+    Pong { nonce: [u8; NONCE_LEN] },
 }
 
 /// The messages on the join protocol, spelled out the same way.
@@ -173,12 +193,24 @@ async fn an_announcement_from_a_member_adds_the_node_it_names() {
             members.contains(&member.id()) && members.contains(&joiner.id()),
             "the announcer and the node it announced: {members:?}"
         );
-        assert!(
+        // What an announcement decides is who is a member. It says nothing about reachability:
+        // the node it announced has no link, because nobody has dialled it — while the announcer
+        // does, because this node is answering it on that very connection.
+        assert_eq!(
             network
-                .members
-                .iter()
-                .all(|member| member.connection.is_none()),
-            "an announcement says who is a member, not who is reachable: {network:?}"
+                .member(joiner.id())
+                .expect("the node that was announced")
+                .connection,
+            None,
+            "an announcement adds a member, not a link to it: {network:?}",
+        );
+        assert_eq!(
+            network
+                .member(member.id())
+                .expect("the announcer")
+                .connection,
+            Some(Route::Direct),
+            "the connection the announcement arrived on is one this node now holds: {network:?}",
         );
 
         // The announcement is kept: a node that restarts still lists the node it was told
@@ -359,6 +391,180 @@ async fn a_join_connection_that_offers_nothing_is_closed() {
     .await
 }
 
+/// A member may ask a node whether it is there, and the answer carries the nonce the
+/// question was asked with.
+///
+/// The nonce is what makes a pong an answer to *this* ping rather than an answer to some
+/// earlier question, so echoing it is the whole contract of a pong. And a ping is a
+/// question rather than a claim, so answering one changes nobody's network.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_is_answered_a_pong_for_the_nonce_it_sent() {
+    bounded(async {
+        let member = Peer::bind().await;
+        let (config, _network_id, dir) = seeded_config(&[member.addr()]);
+        let node = TestNode::spawn_in(config, dir).await;
+
+        let connection = member
+            .dial(node.addr(), MEMBER_ALPN)
+            .await
+            .expect("a member of this node's network is let in");
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .expect("a member may open a stream");
+
+        let nonce = [0x11u8; NONCE_LEN];
+        write_frame(&mut send, &MemberWire::Ping { nonce })
+            .await
+            .expect("send a ping");
+        send.finish().expect("finish the stream");
+
+        let answer = read_frame(&mut recv).await;
+        let MemberWire::Pong { nonce: echoed } = answer else {
+            panic!("a ping was answered with {answer:?}, not a pong");
+        };
+        assert_eq!(echoed, nonce, "a pong answers the ping it was sent for");
+
+        // Nothing was stored, because nothing was claimed.
+        let mut client = node.client().await;
+        let network = client
+            .network()
+            .await
+            .expect("the node reports its network");
+        assert_eq!(
+            network.members.iter().map(|m| m.node).collect::<Vec<_>>(),
+            vec![member.id()],
+            "a ping added no member: {network:?}",
+        );
+
+        member.close().await;
+    })
+    .await
+}
+
+/// A pong for a ping nobody sent is not an answer: a node believes only what carries the
+/// nonce it asked with.
+///
+/// Without that, the first stray `Pong` on a connection would stand in for a live link, and
+/// what `noos net` reports about a member would be a guess dressed up as an observation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pong_for_another_ping_is_not_taken_as_an_answer() {
+    bounded(async {
+        let member = Peer::bind_member(WrongNonceMember).await;
+        let (mut config, _network_id, dir) = seeded_config(&[member.addr()]);
+        config.ping_limit = PING_LIMIT;
+        let node = TestNode::spawn_in(config, dir).await;
+
+        let mut client = node.client().await;
+        let err = client
+            .ping(member.id())
+            .await
+            .expect_err("the only answer on offer is for a ping nobody sent");
+
+        // Not an unreachable node: something answered that dial, and what it said did not
+        // match the question.
+        match err {
+            Error::Io(err) => assert!(
+                err.to_string().contains("pong"),
+                "the node said {err}, which does not name the answer it refused to believe",
+            ),
+            other => panic!("expected a refusal to believe a mismatched pong, got {other:?}"),
+        }
+
+        // So there is no link to report either.
+        let network = client
+            .network()
+            .await
+            .expect("the node reports its network");
+        let listed = network
+            .member(member.id())
+            .expect("a member is still a member");
+        assert_eq!(listed.connection, None, "{listed:?}");
+
+        member.close().await;
+    })
+    .await
+}
+
+/// A member that finishes one stream and opens another on the same connection gets an answer
+/// on the second, because a node keeps reading a member connection for as long as it holds it.
+///
+/// This is what makes holding a connection worth anything: the member on the other end has to be
+/// able to use it again, rather than finding it open and unread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_may_ping_again_on_the_connection_it_already_has() {
+    bounded(async {
+        let member = Peer::bind().await;
+        let (mut config, _network_id, dir) = seeded_config(&[member.addr()]);
+        config.idle_limit = IDLE;
+        let node = TestNode::spawn_in(config, dir).await;
+
+        let connection = member
+            .dial(node.addr(), MEMBER_ALPN)
+            .await
+            .expect("a member may dial this node");
+
+        for round in 0..2 {
+            let (mut send, mut recv) = connection
+                .open_bi()
+                .await
+                .expect("a member may open another stream on the connection it has");
+
+            let nonce = [0x20u8 + round; NONCE_LEN];
+            write_frame(&mut send, &MemberWire::Ping { nonce })
+                .await
+                .expect("send a ping");
+            send.finish().expect("finish the stream");
+
+            let answer = read_frame(&mut recv).await;
+            let MemberWire::Pong { nonce: echoed } = answer else {
+                panic!("the second ping was answered with {answer:?}, not a pong");
+            };
+            assert_eq!(
+                echoed, nonce,
+                "the pong answers the ping it was sent for: {round}"
+            );
+        }
+
+        member.close().await;
+    })
+    .await
+}
+
+/// A node that already holds a connection to a member uses it, rather than dialling a new one
+/// for every ping.
+///
+/// S counts the connections it was dialled on, which is the only way to see the difference from
+/// outside: three pings and three connections look identical to the node sending them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_ping_reuses_the_connection_this_node_already_holds() {
+    bounded(async {
+        let member = CountingMember::default();
+        let s = Peer::bind_member(member.clone()).await;
+
+        let (config, _network_id, dir) = seeded_config(&[s.addr()]);
+        let node = TestNode::spawn_in(config, dir).await;
+
+        let mut client = node.client().await;
+        for round in 0..3 {
+            client
+                .ping(s.id())
+                .await
+                .expect("A pings S, reusing what it dialled the first time");
+            let _ = round;
+        }
+
+        assert_eq!(
+            member.count(),
+            1,
+            "three pings, one connection between them"
+        );
+
+        s.close().await;
+    })
+    .await
+}
+
 /// A peer that dials the join protocol and then does nothing at all is dropped within the
 /// node's own join limit, rather than holding a handler open until the transport gives up on
 /// the connection.
@@ -440,7 +646,7 @@ async fn a_member_that_never_answers_costs_only_the_announcement_limit() {
         client_b.join(&invite_b).await.expect("B joins A");
 
         // S is a member A can reach and cannot get an answer out of.
-        let silent = Peer::bind_silent_member().await;
+        let silent = Peer::bind_member(SilentMemberHandler).await;
         let invite_s = issue(&a).await;
         let joined = offer(&silent, &a, *invite_s.secret(), silent.addr()).await;
         assert!(
@@ -510,12 +716,12 @@ impl Peer {
         }
     }
 
-    /// Bind one that answers `noos/member/1` and then says nothing.
+    /// Bind one that answers `noos/member/1` with `handler`, and nothing else.
     ///
-    /// This is a member that is running, reachable, and stuck: the dial to it succeeds, so
-    /// nothing is refused, and the only thing that ends the wait is the limit on the
-    /// announcement.
-    pub async fn bind_silent_member() -> Peer {
+    /// This is a member as a node sees it: reachable, holding its own protocol, and free to
+    /// answer badly or not at all. It is how a test sees what a node does when a member it
+    /// dialled does not answer, refuses, or answers something it was not asked.
+    pub async fn bind_member(handler: impl ProtocolHandler) -> Peer {
         let endpoint = Endpoint::builder(presets::Minimal)
             .portmapper_config(PortmapperConfig::Disabled)
             .bind()
@@ -523,7 +729,7 @@ impl Peer {
             .expect("bind a test peer");
 
         let router = Router::builder(endpoint.clone())
-            .accept(MEMBER_ALPN, SilentMemberHandler)
+            .accept(MEMBER_ALPN, handler)
             .spawn();
 
         Peer {
@@ -563,8 +769,11 @@ impl Peer {
 }
 
 /// A member protocol handler that accepts and never answers.
+///
+/// The dial to it succeeds, so nothing is refused, and the only thing that ends the wait is
+/// whatever limit the dialling side has.
 #[derive(Debug, Clone)]
-struct SilentMemberHandler;
+pub(crate) struct SilentMemberHandler;
 
 impl ProtocolHandler for SilentMemberHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
@@ -577,28 +786,83 @@ impl ProtocolHandler for SilentMemberHandler {
     }
 }
 
-/// A data directory whose record already names `members`, so the node started in it is
-/// already a member of a network with them.
+/// A member protocol handler that answers a ping with a pong for a different nonce.
 ///
-/// The record on disk is what a node reads when it starts, so this is how a test makes a
-/// node trust a peer without `join`, which is what would normally create a record.
-fn seeded_config(members: &[EndpointAddr]) -> (Config, NetworkId, TempDir) {
-    let (config, dir) = temp_config();
-    std::fs::create_dir_all(&config.data_dir).expect("create the data directory");
+/// It answers the dial, and it answers it promptly, so nothing about it looks like a member
+/// that is not there. What it is not is an answer to the question that was asked.
+#[derive(Debug, Clone)]
+pub(crate) struct WrongNonceMember;
 
-    let network_id = NetworkId::generate();
-    let addrs: Vec<String> = members
-        .iter()
-        .map(|addr| serde_json::to_string(addr).expect("encode a member address"))
-        .collect();
-    let record = format!(
-        r#"{{"version": 1, "network": "{network_id}", "members": [{}]}}"#,
-        addrs.join(", "),
-    );
+impl ProtocolHandler for WrongNonceMember {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let (mut send, mut recv) = connection.accept_bi().await?;
 
-    std::fs::write(config.network_path(), record).expect("write the record");
+        let message: MemberWire = read_frame(&mut recv).await;
+        let MemberWire::Ping { .. } = message else {
+            // It was asked something other than whether it is there, and it has no answer
+            // for that.
+            return Ok(());
+        };
 
-    (config, network_id, dir)
+        write_frame(
+            &mut send,
+            &MemberWire::Pong {
+                nonce: [0u8; NONCE_LEN],
+            },
+        )
+        .await
+        .map_err(AcceptError::from_err)?;
+        send.finish().map_err(AcceptError::from_err)?;
+
+        // Hold the connection until the dialler hangs up, as a node does with its own answers:
+        // closing while an answer is still buffered is how an answer that was sent turns into
+        // one that never arrived, and this test is about what the node makes of the answer.
+        let _ = connection.closed().await;
+
+        Ok(())
+    }
+}
+
+/// A member protocol handler that answers every ping on a connection, and counts the
+/// connections it was dialled on.
+///
+/// The count is the seam a test needs to see connection reuse from outside: a node that dialled
+/// three times and a node that dialled once both answer three pings.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CountingMember {
+    connections: Arc<AtomicUsize>,
+}
+
+impl CountingMember {
+    /// How many connections this member has been dialled on.
+    pub(crate) fn count(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+}
+
+impl ProtocolHandler for CountingMember {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        self.connections.fetch_add(1, Ordering::SeqCst);
+
+        // Keep answering on whatever streams this connection carries, as a node does with a
+        // member it holds a connection to.
+        loop {
+            let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+                break;
+            };
+
+            let MemberWire::Ping { nonce } = read_frame(&mut recv).await else {
+                return Ok(());
+            };
+
+            write_frame(&mut send, &MemberWire::Pong { nonce })
+                .await
+                .map_err(AcceptError::from_err)?;
+            send.finish().map_err(AcceptError::from_err)?;
+        }
+
+        Ok(())
+    }
 }
 
 /// Why a node closed a connection it refused, as the dialler is told it.

@@ -1921,6 +1921,7 @@ dependencies = [
  "iroh",
  "noos-node",
  "predicates",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

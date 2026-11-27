@@ -4,7 +4,7 @@
 //! Every test here checks the node from outside the command that started it, which is
 //! the point: the daemon is not its parent's child any more.
 
-use crate::common::{Inviter, Noos, data_dir_is_taken, node_id, node_running};
+use crate::common::{Inviter, Noos, STRANGER_HEX, data_dir_is_taken, node_id, node_running};
 
 /// The commands that need a node: name, the arguments they are run with, and whether they
 /// are expected to print anything.
@@ -20,8 +20,10 @@ fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, bool)> {
     ]
 }
 
-/// The commands that never start a node: there is nothing to show or ping without one.
-const NO_NODE_COMMANDS: &[(&str, &[&str])] = &[("net", &[]), ("ping", &["abc123"])];
+/// The commands that never start a node: there is nothing to show or ping without one, so the ID
+/// they are run with only has to be an ID. `net.rs` and `ping.rs` check what they print when a
+/// node is there.
+const NO_NODE_COMMANDS: &[(&str, &[&str])] = &[("net", &[]), ("ping", &[STRANGER_HEX])];
 
 #[test]
 fn every_command_that_needs_a_node_starts_one_silently() {
@@ -104,7 +106,13 @@ fn net_and_ping_never_start_a_node() {
         let dir = tempfile::tempdir().expect("temp NOOS_HOME");
         let mut noos = Noos::in_dir(&dir);
 
-        noos.arg(name).args(*args).assert().success().stderr("");
+        // There is no node, and they are not the command that starts one, so that is the answer.
+        noos.arg(name)
+            .args(*args)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr("noos: the node is not running\n");
 
         assert!(
             !node_running(noos.config()),

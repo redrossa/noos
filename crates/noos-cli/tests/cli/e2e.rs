@@ -1,4 +1,8 @@
 //! End-to-end: the real `noos` binary, real handlers, real stdout.
+//!
+//! Only the commands whose whole answer is one line live here. What `noos net` prints row by row,
+//! and what `noos ping` prints when a member answers, are sets of tests of their own in `net.rs`
+//! and `ping.rs`.
 
 use predicates::prelude::*;
 
@@ -39,21 +43,4 @@ fn leave_reports_leaving() {
         .assert()
         .success()
         .stdout("Leaving this node's network...\n");
-}
-
-#[test]
-fn net_reports_no_connections() {
-    noos().arg("net").assert().success().stdout(
-        "Not connected to any nodes.\n\
-         \nRun `noos invite` to invite another node.\n",
-    );
-}
-
-#[test]
-fn ping_pings_node() {
-    noos()
-        .args(["ping", "abc123"])
-        .assert()
-        .success()
-        .stdout("Pinging node abc123...\n");
 }

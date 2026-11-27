@@ -164,6 +164,23 @@ impl NetworkStore {
         state.members.iter().any(|record| record.node == node)
     }
 
+    /// Where this node would dial `node`, if it is a member: its membership and its dialable
+    /// address, in one lookup.
+    ///
+    /// `None` means this node does not list `node` at all, which is what lets it refuse to act
+    /// on a node ID it does not trust before dialling anyone. A member whose record holds no
+    /// addresses is still `Some`: it is a member, and it simply cannot be reached from what this
+    /// node has, which is a thing the dial is what reports.
+    pub(crate) fn member_addr(&self, node: NodeId) -> Option<EndpointAddr> {
+        let state = self.lock();
+
+        state
+            .members
+            .iter()
+            .find(|record| record.node == node)
+            .map(|record| record.addr.clone())
+    }
+
     /// The network this node is in, or `None` for none.
     ///
     /// A join is refused before anyone is dialled on the strength of this, because a node

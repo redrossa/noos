@@ -20,6 +20,18 @@
 //! usage error (exit 2, before anything runs), and every other failure is this node's own
 //! answer.
 //!
+//! `noos net` prints a node's network as rows: which network it is in, this node's own ID, and
+//! every member it lists with the link this node currently holds to it — `direct` or `relayed`, or
+//! `-` for a member it trusts and holds no connection to. `noos ping` prints one line for one
+//! member: its short ID, how long its answer took in whole milliseconds, and which link the answer
+//! travelled on. A route is only something a live connection can say, so a network fresh from a
+//! join reports `-` for every member, and a `noos ping` is what changes that.
+//!
+//! Neither of those two starts a node, so with none running each says `noos: the node is not
+//! running` on stderr and exits 1. What is not a node ID is clap's usage error instead, exit 2,
+//! before anything reaches a node: a ping goes to one node, so it takes its ID in full, the way
+//! `noos net` prints it, rather than a prefix that could name any number of nodes.
+//!
 //! Naming follows one rule: a subcommand is short (`noos net`), while what it reports
 //! is a *network*, spelled out in prose and in `noos_node`'s API
 //! ([`noos_node::Network`]).
@@ -31,7 +43,9 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-use noos_node::{Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Node};
+use noos_node::{
+    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Node, NodeId, Route,
+};
 use tokio::runtime::{Builder, Runtime};
 
 #[cfg(unix)]
@@ -48,6 +62,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often [`App::start_daemon`] asks whether the node it started is answering yet.
 const START_POLL: Duration = Duration::from_millis(50);
+
+/// The column `noos net` starts each row's values in: its longest label, `network`, and then two
+/// spaces.
+const NET_COLUMNS: usize = "network".len() + 2;
 
 /// Private distributed harness for personal assistant agents.
 #[derive(Debug, Parser)]
@@ -95,9 +113,8 @@ pub struct JoinArgs {
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct PingArgs {
-    /// ID of the node to ping.
-    // TODO: parse into a dedicated node ID type once the format is decided.
-    pub node_id: String,
+    /// Full ID of the node to ping, as `noos net` prints it
+    pub node_id: NodeId,
 }
 
 /// Behavior behind each command. [`App`] is the real implementation.
@@ -314,17 +331,73 @@ impl Handler for App {
         writeln!(out, "Leaving this node's network...")
     }
 
+    /// Print the network of a node that is already running, in rows.
+    ///
+    /// A network, this node's own ID, and then one row per member: what that member's link looks
+    /// like from this node right now. Nothing here dials anyone to find out, because a link is a
+    /// fact about a connection this node already has, and `noos ping` is the command that makes one.
     fn net(&mut self, out: &mut dyn Write) -> io::Result<()> {
-        // TODO: ask the node for its network and its members. This command never
-        // starts a node: there is nothing to show that it did not already have.
-        writeln!(out, "Not connected to any nodes.")?;
-        writeln!(out)?;
-        writeln!(out, "Run `noos invite` to invite another node.")
+        // This command reports a node rather than making one: there is nothing to show about a
+        // node that was not already there, so a node that is not running is the failure, not an
+        // empty report.
+        let config = Self::config()?;
+
+        let (this_node, network) = self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+            let this_node = client.node_id();
+            let network = client.network().await.map_err(node_error)?;
+
+            Ok::<_, io::Error>((this_node, network))
+        })?;
+
+        // Not being in a network is a state, not a failure, and it says so on stdout.
+        let Some(network_id) = network.network else {
+            return writeln!(out, "not in a network");
+        };
+
+        writeln!(out, "{:NET_COLUMNS$}{network_id}", "network")?;
+        writeln!(out, "{:NET_COLUMNS$}{this_node}", "self")?;
+
+        // In the node's own order, which is the order of its member list: IDs. A node lists only
+        // the members it trusts, never itself.
+        for member in network.members {
+            writeln!(
+                out,
+                "{:NET_COLUMNS$}{}  {}",
+                "member",
+                member.node,
+                link_word(member.connection),
+            )?;
+        }
+
+        Ok(())
     }
 
+    /// Ask this node to ping a member, and print the one line its pong is worth.
+    ///
+    /// The time and the route are the node's, measured on its own connection to the member: what
+    /// this command could add to that line is the hop between the node and this command, which says
+    /// nothing about the member.
+    ///
+    /// Like `noos net`, this reports through a node that is already running rather than starting
+    /// one, because a ping is asked *of* a node.
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()> {
-        // TODO: ping through the node. Like `net`, this never starts one.
-        writeln!(out, "Pinging node {}...", args.node_id)
+        let config = Self::config()?;
+        let node = args.node_id;
+
+        let pong = self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            client.ping(node).await.map_err(|err| ping_error(err, node))
+        })?;
+
+        writeln!(
+            out,
+            "{}: {}, {}",
+            node.fmt_short(),
+            format_rtt(pong.rtt),
+            route_word(pong.route),
+        )
     }
 }
 
@@ -349,11 +422,67 @@ fn join_error(err: NodeError) -> io::Error {
     }
 }
 
+/// The `noos ping` failures a person can act on, said in their words.
+///
+/// Each one names the node the person asked about, in full, because that is the ID they typed and
+/// the ID `noos net` prints. What differs between them is who said no:
+///
+/// - this node, which will not dial a node it does not list,
+/// - nothing at that node's address,
+/// - a node that is there and does not list this one back, and
+/// - a node that took the connection and produced no answer on it.
+///
+/// The last two are a member list disagreeing at one end, and only dialling tells them apart, which
+/// is why they are two messages rather than one.
+///
+/// Anything else keeps the node's own words, because it is about the node rather than about the
+/// member: a local request this node never answered, say.
+fn ping_error(err: NodeError, node: NodeId) -> io::Error {
+    match err {
+        NodeError::NotMember { .. } => {
+            io::Error::other(format!("{node} is not a member of this network"))
+        }
+        NodeError::Unreachable { .. } => io::Error::other(format!("could not reach {node}")),
+        NodeError::Rejected { .. } => io::Error::other(format!("{node} refused the ping")),
+        NodeError::Timeout { .. } => io::Error::other(format!("{node} did not answer")),
+        err => node_error(err),
+    }
+}
+
+/// What `noos net` says about a member's link: the route the connection this node holds to it
+/// travels on, or `-` for a member it lists and holds no connection to.
+///
+/// `-` is the common case, and it says nothing about the member: a route is only something a live
+/// connection can report, so a member nobody has dialled since this node started has none, and a
+/// `noos ping` is what changes that.
+fn link_word(link: Option<Route>) -> &'static str {
+    link.map_or("-", route_word)
+}
+
+/// A round-trip time as `noos ping` prints it: milliseconds with one decimal place.
+///
+/// One decimal place keeps a link faster than a millisecond (a reused connection on one
+/// machine) from reading as `0 ms`, without implying more accuracy than the measurement has.
+pub fn format_rtt(rtt: Duration) -> String {
+    format!("{:.1} ms", rtt.as_secs_f64() * 1000.0)
+}
+
+/// The words for a route, in the lower case of a column rather than the name of a variant.
+fn route_word(route: Route) -> &'static str {
+    match route {
+        Route::Direct => "direct",
+        Route::Relayed => "relayed",
+    }
+}
+
 /// Turn a `noos-node` error into something the CLI can print.
 fn node_error(err: NodeError) -> io::Error {
     match err {
         // Already an OS error with its own message.
         NodeError::Io(err) => err,
+        // The commands that never start a node — `noos net` and `noos ping` — have this as their
+        // ordinary failure, and it is worth fewer words than the socket path the node names.
+        NodeError::NodeNotRunning { .. } => io::Error::other("the node is not running"),
         err => io::Error::other(err),
     }
 }

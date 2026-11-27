@@ -1,13 +1,9 @@
 //! Every command (and the built-in flags) runs and exits 0.
 
-use crate::common::{Inviter, SPECS, live_args, noos};
+use crate::common::{Inviter, Noos, SPECS, joined_node, live_args, node_running, noos};
 
 #[test]
 fn every_command_exits_zero() {
-    // Only `noos join` needs it: its sample argument is a code that parses and belongs to
-    // nobody, and exiting 0 needs a code some node will honour.
-    let inviter = Inviter::spawn();
-
     for spec in SPECS {
         // A command that runs the node in the foreground does not exit by itself, so
         // `daemon.rs` starts it, waits for its socket, and stops it.
@@ -15,8 +11,28 @@ fn every_command_exits_zero() {
             continue;
         }
 
-        noos()
-            .arg(spec.name)
+        let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+        // A world of its own per command. `noos join` needs a code some node will honour; `noos net`
+        // and `noos ping` need a node that is already running, since neither starts one; and
+        // `noos ping`'s sample ID names no member, so its argument comes from an inviter that
+        // invited this node. Sharing one inviter across commands would also leave it announcing
+        // every later join to members that stopped running, which a join waits for.
+        let inviter = Inviter::spawn();
+
+        // Kept alive for as long as the command that needs the node it started: dropping it stops
+        // that node.
+        let prepared = spec.needs_node.then(|| joined_node(&dir, &inviter));
+        if let Some(prepared) = &prepared {
+            assert!(
+                node_running(prepared.config()),
+                "`noos {}` reports on a node, and none is running in {:?}",
+                spec.name,
+                prepared.config().data_dir,
+            );
+        }
+
+        let mut run = Noos::in_dir(&dir);
+        run.arg(spec.name)
             .args(live_args(spec, &inviter))
             .assert()
             .success()

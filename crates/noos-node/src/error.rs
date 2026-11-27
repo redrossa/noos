@@ -96,7 +96,14 @@ pub enum Error {
     /// This node will not act on a node ID that is not a member of its network.
     ///
     /// The other node may be running and perfectly reachable; it is simply not in
-    /// this node's network, either because it was never invited or because it left.
+    /// this node's network, either because it was never invited or because it left. This node
+    /// refuses on its own record, before dialling anyone, because dialling a stranger to find out
+    /// what it is would be acting on an ID it has no reason to trust.
+    ///
+    /// The opposite of this is [`Error::Rejected`]: a member this node dialled, refusing because
+    /// *its* copy of the network does not list this node.
+    ///
+    /// [`Error::Rejected`]: Error::Rejected
     #[error("node {} is not a member of this node's network", .node.fmt_short())]
     NotMember {
         /// The node this node does not trust.
@@ -142,10 +149,15 @@ pub enum Error {
     },
     /// A connect or a request did not finish in time.
     ///
-    /// For `join` this is the node's own limit running out *after* it reached the inviter:
-    /// a connection was opened and nothing was answered on it. A join that never got a
-    /// connection is [`Error::Unreachable`] instead, and the difference is worth stating
-    /// because one says the node is not there and the other says it is not answering.
+    /// For `join` and `ping` this is the node's own limit running out *after* it reached the
+    /// node it dialled: a connection was opened and nothing was answered on it. A dial that never
+    /// got a connection is [`Error::Unreachable`] instead, and the difference is worth stating
+    /// because one says the node is not there and the other says it is not answering. The
+    /// duration is what *the node* waited — [`Config::join_limit`](crate::Config::join_limit) or
+    /// [`Config::ping_limit`](crate::Config::ping_limit) — not what the command was willing to.
+    ///
+    /// The other timeouts here are a request to the local node that its own node never answered,
+    /// which means the node is wedged rather than that a member is.
     ///
     /// [`Error::Unreachable`]: Error::Unreachable
     #[error("timed out after {after:?}")]
