@@ -1,0 +1,71 @@
+name: Release-plz
+
+# On every push to main, release-plz:
+# - opens or updates the release PR, which bumps the version and CHANGELOG.md.
+# - tags vX.Y.Z when the release PR is what was just merged. The tag starts
+#   release.yml, where dist builds and creates the GitHub release.
+# Config: release-plz.toml.
+on:
+  push:
+    branches: [main]
+
+# Jobs act through the GitHub App's token, not GITHUB_TOKEN. Tags and PRs made
+# with GITHUB_TOKEN start no workflows, so release.yml and CI would not run.
+permissions: {}
+
+jobs:
+  release:
+    name: Tag a merged release PR
+    runs-on: ubuntu-latest
+    steps:
+      - &app-token
+        name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_PRIVATE_KEY }}
+
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          # release-plz reads the whole history and the tags.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Installs the tool versions pinned in mise.toml (release-plz, rust).
+      - &mise
+        uses: jdx/mise-action@v5
+
+      # Commits and tags are authored by the App.
+      - &git-config
+        uses: release-plz/git-config@59144859caf016f8b817a2ac9b051578729173c4 # v0.1.2
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+
+      - name: Tag the release
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: release-plz release --git-token "$GITHUB_TOKEN" --forge github
+
+  release-pr:
+    name: Open or update the release PR
+    runs-on: ubuntu-latest
+    # Runs one at a time, so two pushes can't race on the same release PR.
+    concurrency:
+      group: release-plz-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - *app-token
+      - *checkout
+      - *mise
+      - *git-config
+
+      - name: Open or update the release PR
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: >-
+          release-plz release-pr
+          --git-token "$GITHUB_TOKEN"
+          --forge github
+          --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"

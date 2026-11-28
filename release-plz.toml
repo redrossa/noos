@@ -1,0 +1,30 @@
+# Release PRs, made by release-plz (pinned in mise.toml), which
+# .github/workflows/release-plz.yml runs. See CONTRIBUTING.md, "Releasing".
+#
+# release-plz bumps the version, writes CHANGELOG.md, and pushes the tag. dist
+# (.github/workflows/release.yml) then builds and creates the GitHub release.
+
+[workspace]
+# Versions come from git tags. Nothing is published to crates.io.
+git_only = true
+# dist creates the GitHub release, so release-plz must not.
+git_release_enable = false
+# Release only when the release PR merges, not on every push to main.
+release_always = false
+# One tag per release, as dist and .github/build-setup.yml expect.
+git_tag_name = "v{{ version }}"
+# One changelog for the whole repo. dist uses its section as the release notes.
+changelog_path = "./CHANGELOG.md"
+changelog_update = false
+
+# noos-cli is the shipped binary: it owns the tag and the changelog, which
+# also lists noos-node's commits.
+[[package]]
+name = "noos-cli"
+changelog_update = true
+changelog_include = ["noos-node"]
+
+# noos-node shares the workspace version, so noos-cli's tag covers it.
+[[package]]
+name = "noos-node"
+git_tag_enable = false
