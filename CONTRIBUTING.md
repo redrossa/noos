@@ -136,6 +136,12 @@ when they say otherwise.
   version such as `0.1.0`: `join`, `net` and `ping` between them behave as
   before.
 
+### Anything else
+
+- Anything an issue and these conventions leave open follows the closest
+  existing noos behavior. Where none exists, the implementer chooses, states
+  the choice in the pull request, and tests it.
+
 ## Claiming and scope
 
 An issue is claimed as soon as any PR, or draft, links it. Open a
