@@ -9,9 +9,11 @@ on:
   push:
     branches: [main]
 
-# Jobs act through the GitHub App's token, not GITHUB_TOKEN. Tags and PRs made
-# with GITHUB_TOKEN start no workflows, so release.yml and CI would not run.
-permissions: {}
+# Jobs write through the GitHub App's token, not GITHUB_TOKEN. Tags and PRs
+# made with GITHUB_TOKEN start no workflows, so release.yml and CI would not
+# run. GITHUB_TOKEN only reads, for checkout: the repo is private.
+permissions:
+  contents: read
 
 jobs:
   release:
