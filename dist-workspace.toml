@@ -1,0 +1,36 @@
+# Release builds, made by dist (cargo-dist, pinned in mise.toml).
+#
+# `.github/workflows/release.yml` is generated from this file and from
+# `.github/build-setup.yml`: change those, then run `mise x -- dist generate`. CI fails
+# when the workflow no longer matches them.
+
+[workspace]
+members = ["cargo:."]
+
+[dist]
+# The dist that CI installs to build a release, the same one mise.toml pins.
+cargo-dist-version = "0.34.0"
+ci = "github"
+# None: dist's installers download from public release URLs, which a private repo does
+# not have. This repo's own install.sh fetches the archives instead.
+installers = []
+targets = [
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+]
+unix-archive = ".tar.xz"
+checksum = "sha256"
+# The release workflow runs on tags only. A pull request would otherwise run its `plan`
+# job, which costs minutes and checks nothing CI does not.
+pr-run-mode = "skip"
+# Steps every build job runs first: the tag check and the pinned Rust. A path from
+# `.github/workflows`.
+github-build-setup = "../build-setup.yml"
+
+# GitHub is retiring its Intel macOS runners, so the Intel build is cross-compiled on Apple
+# Silicon. Apple's toolchain builds for both, C code (ring, under iroh) included.
+[dist.github-custom-runners.x86_64-apple-darwin]
+runner = "macos-15"
+host = "aarch64-apple-darwin"

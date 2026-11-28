@@ -1,0 +1,26 @@
+# Steps that every release build job runs before it builds, from `github-build-setup` in
+# dist-workspace.toml. They are copied into release.yml: edit them here, then run
+# `mise x -- dist generate`.
+
+# A release is a `vX.Y.Z` tag. dist refuses a tag whose version is not the workspace's,
+# but it also accepts that version as `X.Y.Z`, `noos-cli-vX.Y.Z` or `noos-cli/X.Y.Z`, and
+# install.sh looks for `vX.Y.Z`. Failing here stops before anything is built or published.
+- name: Check the tag is vX.Y.Z
+  shell: bash
+  run: |
+    if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      echo "::error::a release tag is vX.Y.Z, not $GITHUB_REF_NAME"
+      exit 1
+    fi
+
+# The Rust that mise.toml pins, which CI tests with too: a runner's own Rust can be older
+# than the workspace's rust-version. dist runs plain `cargo` and `rustup`, so the toolchain
+# is named for every later step rather than left to whatever mise-action exports.
+- name: Install the pinned Rust
+  uses: jdx/mise-action@v5
+- name: Build with the pinned Rust
+  shell: bash
+  run: |
+    pinned="$(mise current rust)"
+    echo "RUSTUP_TOOLCHAIN=$pinned" >> "$GITHUB_ENV"
+    RUSTUP_TOOLCHAIN="$pinned" rustc --version | grep -F " $pinned "

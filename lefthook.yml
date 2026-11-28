@@ -11,6 +11,9 @@ pre-commit:
     - name: rumdl-check
       glob: "*.{md,markdown}"
       run: mise x -- rumdl check {staged_files}
+    - name: shellcheck
+      glob: "*.sh"
+      run: mise x -- shellcheck {staged_files}
     - name: cargo-fmt
       glob: "*.rs"
       # Checks the whole workspace (cargo fmt can't scope to files and still

@@ -37,5 +37,24 @@ jobs:
       - name: Lint Markdown
         run: rumdl check .
 
+      - name: Lint shell scripts
+        run: shellcheck install.sh scripts/test-install.sh
+
+      # release.yml is generated from dist-workspace.toml and .github/build-setup.yml, so a
+      # change to either that was not regenerated fails here rather than at a release tag.
+      - name: Check the release workflow is generated
+        run: dist generate --check
+
       - name: Test
         run: cargo test --locked
+
+      # install.sh against stubs, under dash and under bash as sh (macOS's sh).
+      - name: Test install.sh
+        run: sh scripts/test-install.sh
+
+      # And on Alpine, whose busybox runs stubs from PATH where Ubuntu's would run its own
+      # applets. xz is only for the test's own archives: busybox's tar unpacks them itself.
+      - name: Test install.sh on Alpine
+        run: >-
+          docker run --rm -v "$PWD":/repo:ro alpine:3.24
+          sh -c 'apk add --no-cache xz >/dev/null && sh /repo/scripts/test-install.sh'
