@@ -107,20 +107,22 @@ Anyone can re-record it from the tape.
 
 3. Publish the GIF on the `demos` branch, at `pr-<number>/<name>.gif`. That
    branch holds only demo media, shares no history with `main`, and is never
-   merged.
+   merged. The GIF goes to GitHub's API as JSON on stdin, because it is too
+   big for a command-line argument.
 
    ```sh
-   gh api -X PUT repos/redrossa/noos/contents/pr-<number>/<name>.gif \
-     -f branch=demos -f message="chore: add the <name> demo of #<number>" \
-     -f content="$(base64 < demos/<name>.gif | tr -d '\n')"
+   printf '{"branch":"demos","message":"%s","content":"%s"}' \
+     "chore: add the <name> demo of #<number>" \
+     "$(base64 < demos/<name>.gif | tr -d '\n')" |
+     gh api -X PUT repos/redrossa/noos/contents/pr-<number>/<name>.gif --input -
    ```
 
-   To replace a published GIF, pass its current `sha` too, as
-   `-f sha="$sha"`:
+   To replace a published GIF, add its current `sha` to the JSON, as
+   `"sha":"<sha>"`. This prints it:
 
    ```sh
-   sha="$(gh api -q .sha \
-     "repos/redrossa/noos/contents/pr-<number>/<name>.gif?ref=demos")"
+   gh api -q .sha \
+     "repos/redrossa/noos/contents/pr-<number>/<name>.gif?ref=demos"
    ```
 
 4. Embed it in the PR's Demo section:
