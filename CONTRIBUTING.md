@@ -74,8 +74,9 @@ when they say otherwise.
 
 - Results go to stdout. A command with no result prints nothing.
 - Errors go to stderr as one line, `noos: <message>`, or
-  `noos-install: error: <message>` for the installers. Nothing else is printed
-  on stderr, including the output of commands run internally.
+  `noos-install: error: <message>` for the installers. The installers also
+  print their progress on stderr, as `noos-install: <message>`. Nothing else is
+  printed on stderr, including the output of commands run internally.
 - Exit codes are 0 for success, 1 for failure, and 2 for a usage error. Usage
   errors are printed in the CLI's existing usage-error format.
 - A new command's `--help` follows the existing commands' layout, and commands
