@@ -87,6 +87,48 @@ PRs never split an issue into parts. For example, if one PR covers criteria
 1-2 and another covers 3-4, the issue is too big or too vague. Split it into
 smaller issues and link them with relationships.
 
+## Demos
+
+Every PR shows its change working in a terminal recording, made with
+[VHS](https://github.com/charmbracelet/vhs) from a tape committed with the PR.
+Anyone can re-record it from the tape.
+
+1. Write `demos/<name>.tape`, which runs the change's happy path. Start from
+   `demos/net.tape`, which shows how to run nodes on a local-only network and
+   clean up after them.
+
+2. Build noos, then record the tape from the repo root. It writes
+   `demos/<name>.gif`, which git ignores.
+
+   ```sh
+   cargo build -p noos-cli
+   mise x -- vhs demos/<name>.tape
+   ```
+
+3. Publish the GIF on the `demos` branch, at `pr-<number>/<name>.gif`. That
+   branch holds only demo media, shares no history with `main`, and is never
+   merged.
+
+   ```sh
+   gh api -X PUT repos/redrossa/noos/contents/pr-<number>/<name>.gif \
+     -f branch=demos -f message="chore: add the <name> demo of #<number>" \
+     -f content="$(base64 < demos/<name>.gif | tr -d '\n')"
+   ```
+
+   To replace a published GIF, pass its current `sha` too, as
+   `-f sha="$sha"`:
+
+   ```sh
+   sha="$(gh api -q .sha \
+     "repos/redrossa/noos/contents/pr-<number>/<name>.gif?ref=demos")"
+   ```
+
+4. Embed it in the PR's Demo section:
+
+   ```markdown
+   ![<name>](https://raw.githubusercontent.com/redrossa/noos/demos/pr-<number>/<name>.gif)
+   ```
+
 ## Branches
 
 Name branches `<type>/<short-description>`, using a Conventional Commits type.

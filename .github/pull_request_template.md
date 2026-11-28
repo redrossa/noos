@@ -14,9 +14,12 @@ Closes #<!-- issue number -->
 ## Demo
 
 <!--
-Show the new happy path working. Video is preferred: drag and drop a recording
-here. A terminal recording counts. If video isn't possible, add screenshots.
+Show the happy path working: record a committed tape in demos/ with VHS,
+publish the GIF on the demos branch, and embed it here. See "Demos" in
+CONTRIBUTING.md.
 -->
+
+![<name>](https://raw.githubusercontent.com/redrossa/noos/demos/pr-<number>/<name>.gif) <!-- rumdl-disable-line MD013 -->
 
 ## Acceptance criteria
 
@@ -38,6 +41,6 @@ Passing CI run: <!-- link -->
 - [ ] The issue's scope is unchanged, and the criteria above match it exactly.
 - [ ] Every criterion maps to at least one passing test.
 - [ ] Tests were written first and failed before the implementation.
-- [ ] The demo shows the happy path, as a video or else screenshots.
+- [ ] The demo GIF, recorded from a tape in `demos/`, shows the happy path.
 - [ ] All [checks](https://github.com/redrossa/noos/blob/main/CONTRIBUTING.md#checks) pass.
 - [ ] The PR title follows Conventional Commits.

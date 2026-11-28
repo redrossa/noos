@@ -1,8 +1,17 @@
 [tools]
 cargo-dist = "0.34.0"
+"conda:ffmpeg" = "9.1.0"
 lefthook = "2.2.3"
 release-plz = "0.4.3"
 rumdl = "0.3.6"
 # The musl target is the Linux release build, which `dist build` makes locally too.
 rust = { version = "1.100.0", components = "rustfmt,clippy", targets = "x86_64-unknown-linux-musl" }
 shellcheck = "0.11.0"
+ttyd = "1.7.7"
+vhs = "0.12.1"
+
+[env]
+# vhs records PR demos in a headless Chromium. Its sandbox needs unprivileged
+# user namespaces, which Ubuntu's AppArmor denies to downloaded browsers, and it
+# only renders the local terminal it records.
+VHS_NO_SANDBOX = "true"
