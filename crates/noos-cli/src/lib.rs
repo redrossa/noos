@@ -20,6 +20,11 @@
 //! usage error (exit 2, before anything runs), and every other failure is this node's own
 //! answer.
 //!
+//! `noos leave` is the same: nothing printed when it works, which it does whenever the node
+//! was in a network, even if no other member could be told, because telling them is best
+//! effort and they learn it when they next reach this node. A node in no network has nothing
+//! to leave, so it says `noos: this node is not in a network` on stderr and exits 1.
+//!
 //! `noos net` prints a node's network as rows: which network it is in, this node's own ID, and
 //! every member it lists with the link this node currently holds to it — `direct` or `relayed`, or
 //! `-` for a member it trusts and holds no connection to. `noos ping` prints one line for one
@@ -97,7 +102,8 @@ pub enum Command {
     /// Leave this node's network.
     ///
     /// A node is in at most one network, so this is what frees it to join another
-    /// one.
+    /// one. Nothing is printed when it works, even if no other member could be told:
+    /// they learn it the next time they reach this node.
     Leave,
     /// Show this node's network and the members in it.
     Net,
@@ -324,11 +330,21 @@ impl Handler for App {
         })
     }
 
-    fn leave(&mut self, out: &mut dyn Write) -> io::Result<()> {
-        self.ensure_node()?;
+    /// Leave this node's network, and print nothing.
+    ///
+    /// Like `noos join`, what changed lives in the node, and `noos net` is where it is read.
+    /// The node tells the members it can reach and leaves either way, so a member that was
+    /// offline does not make this fail. This starts a node when none is running, like every
+    /// command that changes one, so with none running the answer is that the node it started
+    /// is in no network.
+    fn leave(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+        let config = self.ensure_node()?;
 
-        // TODO: ask the node to leave its network.
-        writeln!(out, "Leaving this node's network...")
+        self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            client.leave().await.map_err(leave_error)
+        })
     }
 
     /// Print the network of a node that is already running, in rows.
@@ -418,6 +434,18 @@ fn join_error(err: NodeError) -> io::Error {
         }
         NodeError::Rejected { .. } => io::Error::other("the invite code is invalid or expired"),
         NodeError::Unreachable { .. } => io::Error::other("could not reach the inviting node"),
+        err => node_error(err),
+    }
+}
+
+/// The `noos leave` failure a person can act on, said in their words: there was no network
+/// to leave.
+///
+/// Spelled out here rather than taken from `noos-node`, so what `noos leave` prints is this
+/// command's decision. Anything else keeps the node's own words.
+fn leave_error(err: NodeError) -> io::Error {
+    match err {
+        NodeError::NotInNetwork => io::Error::other("this node is not in a network"),
         err => node_error(err),
     }
 }

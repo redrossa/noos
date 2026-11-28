@@ -15,13 +15,14 @@ fn every_command_exits_zero() {
         // A world of its own per command. `noos join` needs a code some node will honour; `noos net`
         // and `noos ping` need a node that is already running, since neither starts one; and
         // `noos ping`'s sample ID names no member, so its argument comes from an inviter that
-        // invited this node. Sharing one inviter across commands would also leave it announcing
+        // invited this node. `noos leave` starts its own node, but needs one in a network to have
+        // something to leave. Sharing one inviter across commands would also leave it announcing
         // every later join to members that stopped running, which a join waits for.
         let inviter = Inviter::spawn();
 
         // Kept alive for as long as the command that needs the node it started: dropping it stops
         // that node.
-        let prepared = spec.needs_node.then(|| joined_node(&dir, &inviter));
+        let prepared = (spec.needs_node || spec.needs_network).then(|| joined_node(&dir, &inviter));
         if let Some(prepared) = &prepared {
             assert!(
                 node_running(prepared.config()),

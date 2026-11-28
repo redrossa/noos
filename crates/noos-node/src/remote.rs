@@ -8,15 +8,16 @@
 //!
 //! Two protocols, each naming its own version in its name so they can change apart:
 //!
-//! - `noos/join/1`, which anyone may open. A joiner is not a member yet, so membership
+//! - `noos/join/2`, which anyone may open. A joiner is not a member yet, so membership
 //!   cannot be what lets it in, and it is safe to open that to strangers because nothing
 //!   in a join depends on the caller being trusted already: what a joiner has to present
 //!   is the one-time secret the invite carried. `JoinHandler` believes one thing beyond
 //!   the secret, and that is the identity the handshake gave it — see
 //!   [who the offer is from](#who-the-offer-is-from) below.
-//! - `noos/member/1`, for members only. [`MemberHandler`] settles membership before it
-//!   reads a byte of a message, and closes the connection with a reason a stranger can
-//!   act on when the dialler is not a member.
+//! - `noos/member/2`, for members only. [`MemberHandler`] reads one message from anyone,
+//!   the hello, and settles membership before it reads another, closing the connection
+//!   with a reason a stranger can act on when the dialler is not a member. See [the hello
+//!   and the sync](#the-hello-and-the-sync).
 //!
 //! # Who a connection is from
 //!
@@ -42,10 +43,104 @@
 //! time. A joiner told that a member is in its network therefore finds that member already
 //! holding its address.
 //!
+//! # Stamps on the wire
+//!
+//! Joins and leaves carry stamps (see [`membership`](crate::membership)), and every message
+//! that carries a change carries its stamp, so a receiver merges the change rather than
+//! making it its own:
+//!
+//! - The offer carries the joiner's counter, and the inviter stamps the join above both
+//!   its own counter and the joiner's. A joiner's counter is at least the stamp of any leave
+//!   it made, so its new join beats that leave everywhere, even where the inviter never
+//!   heard of it. Example: J left at 10 and M heard, the inviter's counter is 3. Stamped
+//!   from the inviter's counter alone the join would be 4, and M would keep J out; stamped
+//!   above both it is 11, and M lets J in.
+//! - The answer carries the inviter's counter and whole record, removal markers included,
+//!   plus an entry for the inviter itself. The joiner merges it, and its counter moves past
+//!   all of it.
+//! - An announcement carries the joiner's entry as the inviter stamped it. A member that
+//!   hears it late, after a newer leave for the same node, keeps the leave.
+//!
 //! A member that was not reached does not fail the join. Membership is stored rather than
 //! observed, so that member is still a member and the joiner was still told about it, and
-//! catching up is what exchanging member lists is for. What a member must not do is hold the
-//! join up, which is what [`Config::announce_timeout`] is for.
+//! catching up is what the sync is for. What a member must not do is hold the join up, which
+//! is what [`Config::announce_timeout`] is for.
+//!
+//! # The hello and the sync
+//!
+//! The problem: B was offline when C joined, so B holds `{A}` and A holds `{B, C}`. Nothing
+//! tells B about C unless the two meet and compare. And the opposite: C left while A was not
+//! listening, so A still lists C, and only C can say it left.
+//!
+//! So every new member connection, dialled or accepted, starts with a hello on its first
+//! stream, before anything else travels on it:
+//!
+//! ```text
+//! dialler                                answerer
+//! Hello { network, counter }       ->
+//!                                  <-    Welcome { network, counter }       same network, a member
+//! Sync { counter, entries }        ->    merges, then
+//!                                  <-    Sync { counter, entries }          its merged state
+//! merges; the connection is ready for a ping or an announcement
+//! ```
+//!
+//! The other answers to a hello:
+//!
+//! - Not in that network (left, or in another one): `NotInNetwork { counter }`, which says
+//!   nothing about which network the answerer is in, if any. The dialler records the
+//!   answerer's leave at that stamp, recorded by the answerer: iroh authenticated the
+//!   connection, so it is the answerer itself saying so. The stamp is a fresh one above both
+//!   counters, so it beats every join the dialler holds for it (see
+//!   [`NetworkStore::greet`](crate::network_store::NetworkStore::greet)).
+//! - The same network, from a node the answerer does not list: the connection is closed as
+//!   not a member, and nothing the dialler sent is read.
+//!
+//! - Not in that network, part-way through a join of its own: the connection is closed as
+//!   "joining", with no stamp. A "not in your network" then could be stamped above the join
+//!   the inviter is stamping, and beat it (see
+//!   [`NetworkStore::start_join`](crate::network_store::NetworkStore::start_join)).
+//!
+//! A held connection is reused as before, so a second ping on it does not sync again. Lists
+//! for different network IDs are never merged.
+//!
+//! # Addresses
+//!
+//! A node holds no entry for itself, so nothing in its entries says where it is. Each side
+//! of a sync therefore also sends the address it is on now, stamped with the sync's counter,
+//! and the receiver merges it into the sender's entry like any address: the newer one wins.
+//!
+//! The problem: B joined at stamp 5 on port 1000, so its members hold that address at 5, and
+//! B's counter is 5 too. B restarts on port 2000. Stamped 5, the new address would tie with
+//! the old one, and a tie is settled by the addresses, so half the time the old one would
+//! stay. So a node moves its counter on before it advertises an address it has not
+//! advertised in this run (see
+//! [`NetworkStore::advertise`](crate::network_store::NetworkStore::advertise)): port 2000
+//! goes out at 6, and wins.
+//!
+//! Only the sender's own address is taken, and only into an entry the receiver has: iroh
+//! authenticated the connection, so a member can move itself, never somebody else, and an
+//! address never adds a node.
+//!
+//! # Syncing at start
+//!
+//! A node in a network dials every member as it starts, in parallel and in the background,
+//! each within [`Config::announce_timeout`](crate::Config::announce_timeout), so the hello and
+//! the sync run with nobody asking. That is what brings a node that was offline the joins and
+//! leaves it missed, and tells its members the address it came back on. Starting does not
+//! wait for it, and a member that is not there is one it syncs with later. A node in no
+//! network dials no one.
+//!
+//! # Leaving
+//!
+//! A node that leaves stamps its leave with the next value of its counter, and sends it to
+//! every member it can reach as [`MemberMessage::Leaving`], while it is still in the network:
+//! a member connection starts with a hello for it. The receiver records the sender's leave
+//! at that stamp, recorded by the sender, and acknowledges it. Only the sender's own leave is
+//! taken: iroh authenticated the connection, so a `Leaving` recorded by anyone else, or one
+//! that is a join, is not stored and not acknowledged.
+//!
+//! The leaver then forgets the network and hangs up on every member, so a member that held a
+//! connection to it dials again, says hello, and is answered "not in your network".
 //!
 //! # How long a join may take
 //!
@@ -87,7 +182,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::{
-    Endpoint, EndpointAddr,
+    Endpoint, EndpointAddr, EndpointId,
     endpoint::{Connection, ConnectionError, VarInt},
     protocol::{AcceptError, ProtocolHandler},
 };
@@ -99,18 +194,27 @@ use tokio::{
 };
 
 use crate::{
-    Error, Invite, NetworkId, NodeId, Pong, Result, connections::Connections, frame,
-    invite::InviteSlot, network_store::NetworkStore, protocol::Failure,
+    Error, Invite, NetworkId, NodeId, Pong, Result,
+    connections::Connections,
+    frame,
+    invite::InviteSlot,
+    membership::{Addr, Change, Entry, Stamp, Status},
+    network_store::{Greeting, NetworkStore},
+    protocol::Failure,
 };
 
 /// The ALPN a joiner dials the node it was invited to.
 ///
-/// Its version is in the name: a join protocol that changes shape is `noos/join/2`, and a
-/// node that does not speak it simply does not answer that dial.
-pub(crate) const JOIN_ALPN: &[u8] = b"noos/join/1";
+/// Its version is in the name: a join protocol that changes shape is `noos/join/3`, and a
+/// node that does not speak it simply does not answer that dial. Version 2 is the first
+/// whose messages carry stamps: the offer carries the joiner's counter, and the answer the
+/// inviter's whole stamped record.
+pub(crate) const JOIN_ALPN: &[u8] = b"noos/join/2";
 
 /// The ALPN members dial each other on.
-pub(crate) const MEMBER_ALPN: &[u8] = b"noos/member/1";
+///
+/// Version 2: an announcement carries the stamped entry, not a bare address.
+pub(crate) const MEMBER_ALPN: &[u8] = b"noos/member/2";
 
 /// How many bytes a ping nonce is.
 ///
@@ -118,19 +222,40 @@ pub(crate) const MEMBER_ALPN: &[u8] = b"noos/member/1";
 /// to agree on how long the thing a pong carries back is.
 pub(crate) const PING_NONCE_LEN: usize = 16;
 
-/// Why a node closed a `noos/member/1` connection: the dialler is not a member of its
+/// Why a node closed a `noos/member/2` connection: the dialler is not a member of its
 /// network.
 ///
 /// Application codes, not QUIC transport codes: they mean something about noos, and a
 /// dialler that was refused can tell this apart from a connection that fell over.
 const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
 
-/// Why a node closed a `noos/join/1` connection that never made an offer: there was no
+/// Why a node closed a `noos/join/2` connection that never made an offer: there was no
 /// join in it to answer.
 const CLOSE_NO_OFFER: VarInt = VarInt::from_u32(2);
 
+/// Why a node closed a `noos/member/2` connection that did not start with a hello and a
+/// sync: nothing travels on a member connection before the two sides have synced.
+const CLOSE_NO_HELLO: VarInt = VarInt::from_u32(4);
+
+/// Why a node hung up on a connection it dialled, once there was nothing more to say on it:
+/// the hello failed, or was answered "not in your network".
+const CLOSE_DONE: VarInt = VarInt::from_u32(0);
+
+/// Why a node closed a member connection whose hello it will not answer yet: it is part-way
+/// through a join. See [`NetworkStore::start_join`].
+const CLOSE_JOINING: VarInt = VarInt::from_u32(5);
+
+/// The reason sent with [`CLOSE_JOINING`].
+const JOINING_REASON: &[u8] = b"this node is joining a network: try again once it has";
+
 /// The reason sent with [`CLOSE_NOT_MEMBER`].
 const NOT_MEMBER_REASON: &[u8] = b"not a member of this node's network";
+
+/// The reason sent with [`CLOSE_NO_HELLO`].
+const NO_HELLO_REASON: &[u8] = b"a member connection starts with a hello and a sync";
+
+/// What a ping reports for a member that answered "not in your network".
+const NOT_IN_NETWORK_REASON: &str = "not in this node's network any more";
 
 /// The reason sent with [`CLOSE_NO_OFFER`].
 const NO_OFFER_REASON: &[u8] = b"a join starts with an offer";
@@ -145,17 +270,19 @@ const BAD_CODE_REASON: &str = "invalid or expired code";
 /// What a join is refused for when the offer names a node other than the one dialling.
 const NOT_THE_DIALLER_REASON: &str = "the offer does not name the node that is dialling";
 
-/// A message on `noos/member/1`.
+/// A message on `noos/member/2`.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum MemberMessage {
-    /// "This node is a member of our network now."
+    /// "This node is a member of our network now, as of this stamp."
     ///
     /// What a member sends to the other members after a join, so a member that was
     /// offline learns about the new one. The address travels with the ID because there is
-    /// often no lookup service to ask for it afterwards.
+    /// often no lookup service to ask for it afterwards. The stamp travels so the receiver
+    /// merges the join rather than making it its own: a join announced late loses to a
+    /// newer leave the receiver already holds.
     Announce {
-        /// The announced member: its node ID, and the addresses it can be dialled on.
-        member: EndpointAddr,
+        /// The announced member's entry, as the node that admitted it recorded it.
+        entry: WireEntry,
     },
     /// "I stored it."
     ///
@@ -182,37 +309,173 @@ pub(crate) enum MemberMessage {
         /// The nonce from the ping this answers.
         nonce: [u8; PING_NONCE_LEN],
     },
+    /// "I am in this network, and this is my counter."
+    ///
+    /// What the dialler sends first on every new connection, before anything else travels
+    /// on it. See [the hello](self#the-hello-and-the-sync).
+    Hello {
+        /// The network the dialler claims, as its exact bytes.
+        network: [u8; NetworkId::LEN],
+        /// The dialler's counter.
+        counter: Stamp,
+    },
+    /// "So am I": the answer to a hello from a member of the answerer's own network. The
+    /// dialler's [`Sync`](MemberMessage::Sync) follows.
+    Welcome {
+        /// The answerer's network, the one the hello claimed.
+        network: [u8; NetworkId::LEN],
+        /// The answerer's counter.
+        counter: Stamp,
+    },
+    /// "I am not in your network": the answer to a hello for a network the answerer is not
+    /// in, whether it left or is in another one. Which one, if any, is not said.
+    ///
+    /// The dialler records the answerer's leave at this stamp, recorded by the answerer.
+    NotInNetwork {
+        /// A fresh stamp from the answerer's counter, above the dialler's.
+        counter: Stamp,
+    },
+    /// One side's whole state: what each side of a new connection sends the other, the
+    /// dialler first, and merges.
+    Sync {
+        /// The sender's counter.
+        counter: Stamp,
+        /// Every entry the sender holds, removal markers included.
+        entries: Vec<WireEntry>,
+        /// The address the sender is on now, stamped with `counter`. A node holds no entry
+        /// for itself, so this is how its members learn it moved. See
+        /// [addresses](self#addresses).
+        addr: EndpointAddr,
+    },
+    /// "I am leaving": the sender's own leave, stamped from its counter and recorded by
+    /// itself. Answered with [`Ack`](MemberMessage::Ack) once stored.
+    ///
+    /// Only the sender's own: a change recorded by any other node, or one that is not a
+    /// leave, is not stored and not acknowledged. See [leaving](self#leaving).
+    Leaving {
+        /// The leave.
+        change: WireChange,
+    },
 }
 
-/// A message on `noos/join/1`.
+/// A message on `noos/join/2`.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum JoinMessage {
-    /// What the joiner sends first: the secret its invite carried, and its own address.
+    /// What the joiner sends first: the secret its invite carried, its own address, and
+    /// its counter.
     ///
     /// The address travels because it is what the other members will dial this node on:
-    /// there is often no service to look an address up afterwards.
+    /// there is often no service to look an address up afterwards. The counter travels so
+    /// the inviter stamps the join above it, and so above any leave this joiner made
+    /// earlier, whether the inviter heard of that leave or not.
     Offer {
         /// The secret from the invite, presented as it was issued.
         secret: [u8; Invite::SECRET_LEN],
         /// The joiner as it advertises itself, which has to be the node that is dialling.
         joiner: EndpointAddr,
+        /// The joiner's counter.
+        counter: Stamp,
     },
-    /// The network the joiner is now in, and who is in it with it.
+    /// The network the joiner is now in, and the inviter's whole state, which the joiner
+    /// merges into its own.
     ///
-    /// Every member except the joiner, the inviter included: it is the one member this
-    /// joiner can certainly dial today, and it is not in the inviter's own member list,
-    /// which holds only the other members.
+    /// Every entry the inviter holds, removal markers included: a joiner that did not know
+    /// a node had left could be handed that node again by an older member list. Plus one
+    /// for the inviter itself, which is the one member this joiner can certainly dial
+    /// today, and which is not in the inviter's own record, since that holds only the other
+    /// nodes. The joiner's own entry is there too, and the joiner drops it.
     Accepted {
         /// The network, as its exact bytes.
         network: [u8; NetworkId::LEN],
-        /// The other members, each with the addresses its inviter knew it on.
-        members: Vec<EndpointAddr>,
+        /// The inviter's counter, once the join was stamped.
+        counter: Stamp,
+        /// The inviter's entries, and its own.
+        entries: Vec<WireEntry>,
     },
     /// No network, and why.
     Rejected {
         /// What was refused, which never says which thing was wrong with a code.
         reason: String,
     },
+}
+
+/// One [`Entry`] as it travels.
+///
+/// The node is the address's ID rather than a field of its own, so an entry cannot name one
+/// node and carry another's address.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WireEntry {
+    /// The node, and where it was last known to be dialable.
+    addr: EndpointAddr,
+    /// When that address was learned.
+    addr_stamp: Stamp,
+    /// Its latest join or leave.
+    change: WireChange,
+}
+
+/// A [`Change`] as it travels.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WireChange {
+    stamp: Stamp,
+    /// The node that recorded the change.
+    by: EndpointId,
+    status: WireStatus,
+}
+
+/// A [`Status`] as it travels. The order of the variants is part of the encoding.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+enum WireStatus {
+    Joined,
+    Left,
+}
+
+impl From<&Entry> for WireEntry {
+    fn from(entry: &Entry) -> Self {
+        WireEntry {
+            addr: entry.addr.addr.clone(),
+            addr_stamp: entry.addr.stamp,
+            change: WireChange::from(&entry.change),
+        }
+    }
+}
+
+impl From<&Change> for WireChange {
+    fn from(change: &Change) -> Self {
+        WireChange {
+            stamp: change.stamp,
+            by: change.by.into(),
+            status: match change.status {
+                Status::Joined => WireStatus::Joined,
+                Status::Left => WireStatus::Left,
+            },
+        }
+    }
+}
+
+impl From<WireChange> for Change {
+    fn from(wire: WireChange) -> Self {
+        Change {
+            stamp: wire.stamp,
+            by: NodeId::from(wire.by),
+            status: match wire.status {
+                WireStatus::Joined => Status::Joined,
+                WireStatus::Left => Status::Left,
+            },
+        }
+    }
+}
+
+impl From<WireEntry> for Entry {
+    fn from(wire: WireEntry) -> Self {
+        Entry {
+            node: NodeId::from(wire.addr.id),
+            addr: Addr {
+                stamp: wire.addr_stamp,
+                addr: wire.addr,
+            },
+            change: Change::from(wire.change),
+        }
+    }
 }
 
 /// How long one join may take, and when that runs out.
@@ -259,7 +522,7 @@ impl JoinBudget {
     }
 }
 
-/// `noos/join/1`: open to anyone, because a joiner is not a member yet.
+/// `noos/join/2`: open to anyone, because a joiner is not a member yet.
 #[derive(Debug, Clone)]
 pub(crate) struct JoinHandler {
     /// What this node's network is, shared with the local socket server and the member
@@ -309,6 +572,7 @@ impl JoinHandler {
         dialler: NodeId,
         secret: [u8; Invite::SECRET_LEN],
         joiner: EndpointAddr,
+        joiner_counter: Stamp,
     ) -> JoinMessage {
         if NodeId::from(joiner.id) != dialler {
             return JoinMessage::Rejected {
@@ -322,7 +586,7 @@ impl JoinHandler {
             };
         }
 
-        let (network, others) = match self.store.accept_join(joiner.clone()) {
+        let admitted = match self.store.accept_join(joiner, joiner_counter) {
             Ok(accepted) => accepted,
             // Nothing was saved, so nothing is claimed: a node that cannot write its
             // record refuses the join rather than admitting a member it would forget at
@@ -337,24 +601,38 @@ impl JoinHandler {
         // Before the answer, so that the members named in it already hold the joiner's
         // address: a joiner told its network is whole should not find the first thing it
         // tries is a member that has never heard of it.
-        self.announce(&joiner, &others).await;
+        self.announce(&admitted.joined, &admitted.others).await;
 
-        let mut members = others;
-        members.push(self.endpoint.addr());
+        // This node as of the join: a member, on the address it has now. Stamped with the
+        // join's stamp, which is above everything this node had heard, so it wins over any
+        // older entry another member holds for this node, and its address is the newest.
+        let this_node = Entry::joined(
+            self.endpoint.addr(),
+            admitted.joined.change.stamp,
+            admitted.joined.change.by,
+        );
+
+        let entries = admitted
+            .entries
+            .iter()
+            .chain(std::iter::once(&this_node))
+            .map(WireEntry::from)
+            .collect();
 
         JoinMessage::Accepted {
-            network: *network.as_bytes(),
-            members,
+            network: *admitted.network.as_bytes(),
+            counter: admitted.counter,
+            entries,
         }
     }
 
-    /// Tell every node in `members` that `joiner` is a member now, finishing only once each
-    /// of them has answered or run out of time.
+    /// Tell every node in `members` about `joiner`'s join, finishing only once each of them
+    /// has answered or run out of time.
     ///
     /// In parallel: a member is waited for `announce_timeout` and those waits overlap, so ten
     /// unreachable members cost one timeout rather than ten, and a join does not get slower
     /// as a network gets bigger.
-    async fn announce(&self, joiner: &EndpointAddr, members: &[EndpointAddr]) {
+    async fn announce(&self, joiner: &Entry, members: &[EndpointAddr]) {
         let mut waiting = JoinSet::new();
 
         for target in members {
@@ -392,7 +670,7 @@ impl ProtocolHandler for JoinHandler {
         // A join is an offer, so everything that has to happen before one is known is
         // waited for only inside this node's allowance for a join. Both halves of it are
         // bounded, because both are ways to hold this handler open without making a join:
-        // a connection on `noos/join/1` that opens no stream at all, and a stream that never
+        // a connection on `noos/join/2` that opens no stream at all, and a stream that never
         // carries an offer.
         let budget = JoinBudget::start(self.join_limit);
 
@@ -410,18 +688,22 @@ impl ProtocolHandler for JoinHandler {
 
         let offer = match timeout_at(budget.deadline(), frame::recv(&mut recv)).await {
             Err(_expired) => None,
-            Ok(Ok(Some(JoinMessage::Offer { secret, joiner }))) => Some((secret, joiner)),
+            Ok(Ok(Some(JoinMessage::Offer {
+                secret,
+                joiner,
+                counter,
+            }))) => Some((secret, joiner, counter)),
             // A connection that hung up, or said something other than an offer, has no
             // join in it. A frame this protocol cannot read is the same answer.
             Ok(_) => None,
         };
 
-        let Some((secret, joiner)) = offer else {
+        let Some((secret, joiner, counter)) = offer else {
             connection.close(CLOSE_NO_OFFER, NO_OFFER_REASON);
             return Ok(());
         };
 
-        let answer = self.admit(dialler, secret, joiner).await;
+        let answer = self.admit(dialler, secret, joiner, counter).await;
 
         frame::send(&mut send, &answer)
             .await
@@ -441,8 +723,8 @@ impl ProtocolHandler for JoinHandler {
 /// Join the network `inviter` issued `secret` for, on behalf of this node.
 ///
 /// `joiner` is what this node advertises right now, and it is what the inviter records
-/// for it. On acceptance the network and the members the inviter listed are in this
-/// node's record before this returns, so a node that reports a network has the file that
+/// for it, and this node's counter goes with it. On acceptance the network and the
+/// inviter's record, merged into this node's, are on disk before this returns, so a node that reports a network has the file that
 /// says so.
 ///
 /// Two refusals are local, and nobody is dialled for either: this node is already in a
@@ -489,6 +771,10 @@ pub(crate) async fn offer_join(
         ))
     })?;
 
+    // From here until this returns, a hello is answered with no stamp: see
+    // [`NetworkStore::start_join`]. The offer carries the counter read with it.
+    let join = store.start_join();
+
     // Nothing being there to answer a dial is not a refusal, and iroh is willing to keep
     // dialling far longer than anybody should wait for a join, so the dial is waited for
     // only until this join's budget runs out. That is what makes "that node is not running"
@@ -519,7 +805,7 @@ pub(crate) async fn offer_join(
     // offer and answered nothing on it, which is a timeout rather than an unreachable node.
     let answered = timeout_at(
         budget.deadline(),
-        offer_on(connection, joiner, secret, store, inviter_id),
+        offer_on(connection, joiner, secret, join.counter, store, inviter_id),
     )
     .await;
 
@@ -539,6 +825,7 @@ async fn offer_on(
     connection: Connection,
     joiner: EndpointAddr,
     secret: [u8; Invite::SECRET_LEN],
+    counter: Stamp,
     store: &NetworkStore,
     inviter_id: [u8; 32],
 ) -> Result<(), Failure> {
@@ -547,15 +834,25 @@ async fn offer_on(
         .await
         .map_err(|err| io_failure_str(&format!("opening a join stream: {err}")))?;
 
-    frame::send(&mut send, &JoinMessage::Offer { secret, joiner })
+    let offer = JoinMessage::Offer {
+        secret,
+        joiner,
+        counter,
+    };
+    frame::send(&mut send, &offer)
         .await
         .map_err(io_failure_from)?;
     send.finish()
         .map_err(|err| io_failure_str(&format!("finishing the join stream: {err}")))?;
 
     match frame::recv(&mut recv).await.map_err(io_failure_from)? {
-        Some(JoinMessage::Accepted { network, members }) => {
-            match store.record_join(NetworkId::from_bytes(network), &members) {
+        Some(JoinMessage::Accepted {
+            network,
+            counter,
+            entries,
+        }) => {
+            let entries: Vec<Entry> = entries.into_iter().map(Entry::from).collect();
+            match store.record_join(NetworkId::from_bytes(network), counter, &entries) {
                 Ok(()) => Ok(()),
                 // Two joins landing at once can disagree about which network this node is
                 // in. The record already holding one is reported as the refusal it is,
@@ -594,7 +891,7 @@ pub(crate) enum AnnounceError {
     NotStored,
 }
 
-/// `noos/member/1`: members of this node's network only.
+/// `noos/member/2`: members of this node's network only.
 ///
 /// One handler per node, used in both directions. It answers the members that dial this node, and
 /// it is what dials the members this node reaches out to. That split is not tidiness: a connection
@@ -605,9 +902,9 @@ pub(crate) struct MemberHandler {
     /// What this node's network is, shared with the local socket server, so membership
     /// has one copy per node no matter which protocol changed it.
     store: Arc<NetworkStore>,
-    /// What this node is, so that an announcement naming it does not make it a member of
-    /// its own network.
-    this_node: NodeId,
+    /// This node, for the address it sends in a sync and for the dials it makes as it
+    /// starts.
+    endpoint: Endpoint,
     /// The connections this node holds to its members: a member dialled once is dialled once, and
     /// what a member's link reports is what this record holds.
     connections: Connections,
@@ -616,13 +913,39 @@ pub(crate) struct MemberHandler {
 impl MemberHandler {
     pub(crate) fn new(
         store: Arc<NetworkStore>,
-        this_node: NodeId,
         connections: Connections,
+        endpoint: Endpoint,
     ) -> Self {
         Self {
             store,
-            this_node,
+            endpoint,
             connections,
+        }
+    }
+
+    /// Dial every member, in parallel, each within `within`, so each says hello and syncs:
+    /// what a node does as it starts, with nobody asking. See
+    /// [syncing at start](self#syncing-at-start).
+    ///
+    /// Best effort, like an announcement: a member that is not there is one this node syncs
+    /// with later, when either of them dials the other. A member already connected, because
+    /// it dialled this node first, is not dialled again: that connection synced already.
+    pub(crate) async fn sync_with_members(&self, within: Duration) {
+        let mut waiting = JoinSet::new();
+
+        for target in self.store.members_to_sync() {
+            let me = self.clone();
+            waiting.spawn(async move {
+                let _ = me.connection(&me.endpoint, &target, within).await;
+            });
+        }
+
+        while let Some(done) = waiting.join_next().await {
+            if let Err(err) = done
+                && err.is_panic()
+            {
+                std::panic::resume_unwind(err.into_panic());
+            }
         }
     }
 
@@ -681,7 +1004,8 @@ impl MemberHandler {
         Ok(Pong { rtt, route })
     }
 
-    /// Tell one member about a new one, finishing once it has acknowledged or run out of time.
+    /// Tell one member about a new one's `joiner` entry, finishing once it has acknowledged or
+    /// run out of time.
     ///
     /// The limit covers the connection as well as the answer: a member that is gone makes the dial
     /// itself wait, and that is the wait a join must not inherit. An announcement nobody answered
@@ -691,12 +1015,74 @@ impl MemberHandler {
         &self,
         endpoint: &Endpoint,
         member: &EndpointAddr,
-        joiner: &EndpointAddr,
+        joiner: &Entry,
+        within: Duration,
+    ) -> Result<(), AnnounceError> {
+        let announcement = MemberMessage::Announce {
+            entry: WireEntry::from(joiner),
+        };
+
+        self.deliver(endpoint, member, &announcement, within).await
+    }
+
+    /// Tell one member this node is leaving, with `left`, its own stamped leave, finishing
+    /// once it has acknowledged or run out of time: the same limits as an announcement.
+    pub(crate) async fn leaving(
+        &self,
+        endpoint: &Endpoint,
+        member: &EndpointAddr,
+        left: &Change,
+        within: Duration,
+    ) -> Result<(), AnnounceError> {
+        let leaving = MemberMessage::Leaving {
+            change: WireChange::from(left),
+        };
+
+        self.deliver(endpoint, member, &leaving, within).await
+    }
+
+    /// Tell every member in `members` that this node is leaving, in parallel, each within
+    /// `within`: the first half of [leaving](self#leaving). Best effort: which members heard
+    /// it is not reported, because the ones that did not learn it later either way.
+    pub(crate) async fn leave(
+        &self,
+        endpoint: &Endpoint,
+        members: &[EndpointAddr],
+        left: &Change,
+        within: Duration,
+    ) {
+        let mut waiting = JoinSet::new();
+
+        for target in members {
+            let me = self.clone();
+            let endpoint = endpoint.clone();
+            let target = target.clone();
+            let left = *left;
+
+            waiting.spawn(async move { me.leaving(&endpoint, &target, &left, within).await });
+        }
+
+        while let Some(done) = waiting.join_next().await {
+            if let Err(err) = done
+                && err.is_panic()
+            {
+                std::panic::resume_unwind(err.into_panic());
+            }
+        }
+    }
+
+    /// Send `message` to one member and wait for its acknowledgement, all within `within`.
+    async fn deliver(
+        &self,
+        endpoint: &Endpoint,
+        member: &EndpointAddr,
+        message: &MemberMessage,
         within: Duration,
     ) -> Result<(), AnnounceError> {
         let node = NodeId::from(member.id);
 
-        let timed = tokio::time::timeout(within, self.tell(endpoint, member, joiner, within)).await;
+        let timed =
+            tokio::time::timeout(within, self.tell(endpoint, member, message, within)).await;
         let outcome = match timed {
             Err(_expired) => Err(AnnounceError::Unreachable),
             Ok(outcome) => outcome,
@@ -709,8 +1095,7 @@ impl MemberHandler {
         outcome
     }
 
-    /// Reach `member`, announce `joiner` to it, and wait until it says it stored that
-    /// announcement.
+    /// Reach `member`, send it `message`, and wait until it says it stored it.
     ///
     /// Waiting for the acknowledgement is what makes an announcement observable rather than
     /// fire-and-forget: a member that answered has the new member in its record already.
@@ -718,7 +1103,7 @@ impl MemberHandler {
         &self,
         endpoint: &Endpoint,
         member: &EndpointAddr,
-        joiner: &EndpointAddr,
+        message: &MemberMessage,
         within: Duration,
     ) -> Result<(), AnnounceError> {
         // A fresh dial gets the same allowance as the whole announcement: a connection that is not
@@ -733,10 +1118,7 @@ impl MemberHandler {
             .await
             .map_err(|_| AnnounceError::Unreachable)?;
 
-        let announcement = MemberMessage::Announce {
-            member: joiner.clone(),
-        };
-        frame::send(&mut send, &announcement)
+        frame::send(&mut send, message)
             .await
             .map_err(|_| AnnounceError::Unreachable)?;
         send.finish().map_err(|_| AnnounceError::Unreachable)?;
@@ -749,14 +1131,12 @@ impl MemberHandler {
             Some(MemberMessage::Ack) => Ok(()),
             // Anything else, including a ping of its own, is not an acknowledgement: this node has
             // no reason to believe the announcement was stored.
-            Some(MemberMessage::Announce { .. })
-            | Some(MemberMessage::Ping { .. })
-            | Some(MemberMessage::Pong { .. })
-            | None => Err(AnnounceError::NotStored),
+            Some(_) | None => Err(AnnounceError::NotStored),
         }
     }
 
-    /// A live connection to `member`: the one this node already holds for it, or a fresh dial.
+    /// A live connection to `member`: the one this node already holds for it, or a fresh dial
+    /// that has said hello and synced.
     ///
     /// Reuse is the point. Dialling is the half of reaching a member that can wait far longer than
     /// anybody should, and a member that is pinged and announced to inside the same minute is one
@@ -769,6 +1149,10 @@ impl MemberHandler {
     /// dialled on, and a connection nobody is accepting streams on leaves that member's requests
     /// unanswered. Nothing re-checks membership here, because the dial was made to a node ID this
     /// node's record already names and iroh verified that ID in the handshake.
+    ///
+    /// A fresh connection is used for nothing until the hello and the sync are done (see
+    /// [`MemberHandler::hello`]), and `limit` covers those too: a member that took the dial and
+    /// never answered the hello is a timeout, like one that never answers a ping.
     async fn connection(
         &self,
         endpoint: &Endpoint,
@@ -776,6 +1160,7 @@ impl MemberHandler {
         limit: Duration,
     ) -> Result<Connection, Failure> {
         let node = NodeId::from(member.id);
+        let deadline = Instant::now() + limit;
 
         if let Some(held) = self.connections.reuse(node) {
             return Ok(held);
@@ -805,6 +1190,18 @@ impl MemberHandler {
             Ok(Ok(connection)) => connection,
         };
 
+        let greeted = timeout_at(deadline, self.hello(&connection, member, limit)).await;
+        let greeted = match greeted {
+            Err(_expired) => Err(Failure::Timeout { after: limit }),
+            Ok(outcome) => outcome,
+        };
+        if let Err(failure) = greeted {
+            // Read first, then hung up on: what made the hello fail may be the reason the
+            // member closed the connection with.
+            connection.close(CLOSE_DONE, b"done");
+            return Err(failure);
+        }
+
         self.connections.hold(node, &connection);
 
         // This end dialled the connection, so nothing else is reading it. Give it a reader for as
@@ -816,6 +1213,194 @@ impl MemberHandler {
         });
 
         Ok(connection)
+    }
+
+    /// Say hello on a connection this node just dialled to `member`, and sync if welcomed.
+    ///
+    /// The dialler's half of [the hello and the sync](self#the-hello-and-the-sync): hello with
+    /// this node's network and counter; on a welcome, send this node's state and merge the
+    /// member's. On "not in your network", record the member's leave at the stamp it answered
+    /// with, recorded by the member, and report it as a refusal.
+    async fn hello(
+        &self,
+        connection: &Connection,
+        member: &EndpointAddr,
+        limit: Duration,
+    ) -> Result<(), Failure> {
+        let node = NodeId::from(member.id);
+        let node_id = *member.id.as_bytes();
+        let lost = || no_answer(connection, node_id, limit);
+
+        let no_network =
+            || io_failure_str("this node is in no network, so it has no member to reach");
+        if self.store.network_id().is_none() {
+            return Err(no_network());
+        }
+        let own = self.endpoint.addr();
+        self.store.advertise(&own).map_err(io_failure_from)?;
+        let Some((network, counter, entries)) = self.store.sync_state() else {
+            return Err(no_network());
+        };
+
+        let (mut send, mut recv) = connection.open_bi().await.map_err(|_| lost())?;
+        let hello = MemberMessage::Hello {
+            network: *network.as_bytes(),
+            counter,
+        };
+        frame::send(&mut send, &hello).await.map_err(|_| lost())?;
+
+        match frame::recv(&mut recv).await.map_err(|_| lost())? {
+            Some(MemberMessage::Welcome {
+                network: theirs, ..
+            }) if theirs == *network.as_bytes() => (),
+            Some(MemberMessage::Welcome { .. }) => {
+                return Err(io_failure_str(
+                    "the member answered a hello for another network",
+                ));
+            }
+            Some(MemberMessage::NotInNetwork { counter }) => {
+                // The connection is iroh-authenticated as that member, so this is the member
+                // itself saying it left, which only it can.
+                self.store
+                    .record_left(node, counter)
+                    .map_err(io_failure_from)?;
+                return Err(Failure::Rejected {
+                    node: node_id,
+                    reason: NOT_IN_NETWORK_REASON.to_string(),
+                });
+            }
+            Some(_) => {
+                return Err(io_failure_str(
+                    "the member answered a hello with something else",
+                ));
+            }
+            None => return Err(lost()),
+        }
+
+        let sync = MemberMessage::Sync {
+            counter,
+            entries: entries.iter().map(WireEntry::from).collect(),
+            addr: own,
+        };
+        frame::send(&mut send, &sync).await.map_err(|_| lost())?;
+        send.finish().map_err(|_| lost())?;
+
+        let Some(MemberMessage::Sync {
+            counter,
+            entries,
+            addr,
+        }) = frame::recv(&mut recv).await.map_err(|_| lost())?
+        else {
+            return Err(io_failure_str(
+                "the member answered a sync with something else",
+            ));
+        };
+        let entries: Vec<Entry> = entries.into_iter().map(Entry::from).collect();
+
+        match self
+            .store
+            .sync(network, node, counter, &entries, &addr)
+            .map_err(io_failure_from)?
+        {
+            Some(_) => Ok(()),
+            None => Err(io_failure_str("this node left the network during the sync")),
+        }
+    }
+
+    /// Answer the hello a member connection starts with, and sync if the dialler is a member
+    /// of this node's network. Whether it synced is whether the connection may be used.
+    ///
+    /// The answerer's half of [the hello and the sync](self#the-hello-and-the-sync).
+    async fn answer_hello(&self, connection: &Connection) -> Result<bool, AcceptError> {
+        let remote = NodeId::from(connection.remote_id());
+
+        let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+            return Ok(false);
+        };
+
+        let Some(MemberMessage::Hello { network, counter }) = frame::recv(&mut recv)
+            .await
+            .map_err(AcceptError::from_err)?
+        else {
+            connection.close(CLOSE_NO_HELLO, NO_HELLO_REASON);
+            return Ok(false);
+        };
+        let claimed = NetworkId::from_bytes(network);
+
+        let greeting = self
+            .store
+            .greet(claimed, remote, counter)
+            .map_err(AcceptError::from_err)?;
+        let welcome = match greeting {
+            Greeting::NotMember => {
+                connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+                return Ok(false);
+            }
+            Greeting::Joining => {
+                connection.close(CLOSE_JOINING, JOINING_REASON);
+                return Ok(false);
+            }
+            Greeting::NotInNetwork { counter } => {
+                frame::send(&mut send, &MemberMessage::NotInNetwork { counter })
+                    .await
+                    .map_err(AcceptError::from_err)?;
+                send.finish()?;
+                // Held until the dialler hangs up, which it does once it has the answer:
+                // closing first is how an answer that was sent turns into one that never
+                // arrived.
+                let _ = connection.closed().await;
+                return Ok(false);
+            }
+            Greeting::Welcome { network, counter } => MemberMessage::Welcome {
+                network: *network.as_bytes(),
+                counter,
+            },
+        };
+        frame::send(&mut send, &welcome)
+            .await
+            .map_err(AcceptError::from_err)?;
+
+        let Some(MemberMessage::Sync {
+            counter,
+            entries,
+            addr,
+        }) = frame::recv(&mut recv)
+            .await
+            .map_err(AcceptError::from_err)?
+        else {
+            connection.close(CLOSE_NO_HELLO, NO_HELLO_REASON);
+            return Ok(false);
+        };
+        let entries: Vec<Entry> = entries.into_iter().map(Entry::from).collect();
+
+        // Before the merge, so the counter this node answers with is the one its address
+        // is stamped with.
+        let own = self.endpoint.addr();
+        self.store.advertise(&own).map_err(AcceptError::from_err)?;
+
+        // Merged and written down before the answer, so a dialler that has this node's sync
+        // knows this node has its state.
+        let Some((counter, entries)) = self
+            .store
+            .sync(claimed, remote, counter, &entries, &addr)
+            .map_err(AcceptError::from_err)?
+        else {
+            // This node left the network between the hello and the sync.
+            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+            return Ok(false);
+        };
+
+        let sync = MemberMessage::Sync {
+            counter,
+            entries: entries.iter().map(WireEntry::from).collect(),
+            addr: own,
+        };
+        frame::send(&mut send, &sync)
+            .await
+            .map_err(AcceptError::from_err)?;
+        send.finish()?;
+
+        Ok(true)
     }
 
     /// Read what a member sends on a connection, for as long as that connection lives.
@@ -847,24 +1432,46 @@ impl MemberHandler {
                 self.connections.used(remote, &connection);
 
                 match message {
-                    MemberMessage::Announce { member } => {
-                        // A member list holds the *other* members, so an announcement naming
-                        // this node is answered and dropped rather than stored.
-                        if NodeId::from(member.id) != self.this_node {
-                            // Written to the record before this arm goes any further.
-                            self.store
-                                .add_member(member)
-                                .map_err(AcceptError::from_err)?;
-                        }
+                    MemberMessage::Announce { entry } => {
+                        // Merged with the stamp it came with, and written to the record
+                        // before this arm goes any further. An entry naming this node is
+                        // dropped by the store: a record holds the *other* nodes.
+                        self.store
+                            .merge(&[Entry::from(entry)])
+                            .map_err(AcceptError::from_err)?;
 
                         // Only now: an `Ack` means the record already names the node.
                         frame::send(&mut send, &MemberMessage::Ack)
                             .await
                             .map_err(AcceptError::from_err)?;
                     }
+                    // A member's own leave, stored before it is acknowledged. Anything else in
+                    // a `Leaving` — a change some other node recorded, or a join — is not this
+                    // member's to say, and is answered with nothing.
+                    MemberMessage::Leaving { change } => {
+                        let change = Change::from(change);
+                        if change.by != remote || change.status != Status::Left {
+                            continue;
+                        }
+
+                        self.store
+                            .record_left(remote, change.stamp)
+                            .map_err(AcceptError::from_err)?;
+
+                        frame::send(&mut send, &MemberMessage::Ack)
+                            .await
+                            .map_err(AcceptError::from_err)?;
+                    }
                     // An answer to an announcement this node never sent, or to a ping it never
-                    // asked: there is nothing to do with it, and nothing to believe.
-                    MemberMessage::Ack | MemberMessage::Pong { .. } => (),
+                    // asked: there is nothing to do with it, and nothing to believe. The same
+                    // for a hello or a sync after the first stream: a connection syncs once, when
+                    // it is new.
+                    MemberMessage::Ack
+                    | MemberMessage::Pong { .. }
+                    | MemberMessage::Hello { .. }
+                    | MemberMessage::Welcome { .. }
+                    | MemberMessage::NotInNetwork { .. }
+                    | MemberMessage::Sync { .. } => (),
                     // A member asking whether this node is there. The answer is the nonce and
                     // nothing else: the pinger is the one measuring a round trip, and this node has
                     // no more to say about membership than that it answered.
@@ -885,17 +1492,22 @@ impl MemberHandler {
 
 impl ProtocolHandler for MemberHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        // Membership first, before anything is read: this is the whole reason there are
-        // two protocols rather than one.
         let remote = NodeId::from(connection.remote_id());
 
-        if !self.store.is_member(remote) {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
-            return Ok(());
+        // The hello, and the sync if it is a member, before anything else: a member's other
+        // messages are only read once it is known to be one. Bounded by the idle window, so a
+        // dialler that never says hello does not hold a handler open for longer than an unused
+        // member connection would be.
+        let greeted =
+            tokio::time::timeout(self.connections.idle(), self.answer_hello(&connection)).await;
+        match greeted {
+            Ok(Ok(true)) => (),
+            Ok(Ok(false)) | Err(_) => return Ok(()),
+            Ok(Err(err)) => return Err(err),
         }
 
         // From here this node holds a connection to a member, which is what that member's link
-        // reports, so it is recorded before a single byte of what they say is read.
+        // reports, so it is recorded before a single byte of anything else is read.
         self.connections.hold(remote, &connection);
 
         self.serve(connection).await
@@ -954,6 +1566,17 @@ async fn ping_on(
         Some(MemberMessage::Ping { .. }) => Err(io_failure_str(
             "the node answered a ping with a ping of its own",
         )),
+        Some(
+            MemberMessage::Hello { .. }
+            | MemberMessage::Welcome { .. }
+            | MemberMessage::NotInNetwork { .. }
+            | MemberMessage::Sync { .. },
+        ) => Err(io_failure_str(
+            "the node answered a ping with part of a hello",
+        )),
+        Some(MemberMessage::Leaving { .. }) => {
+            Err(io_failure_str("the node answered a ping with a leave"))
+        }
         // The member finished its side of the stream without answering.
         None => Err(no_answer(connection, node, limit)),
     }
@@ -980,7 +1603,9 @@ fn no_answer(connection: &Connection, node: [u8; 32], limit: Duration) -> Failur
 /// [`CLOSE_NOT_MEMBER`] and a reason the dialler can read, and this is where that reason arrives.
 fn refused(connection: &Connection) -> Option<String> {
     match connection.close_reason() {
-        Some(ConnectionError::ApplicationClosed(close)) if close.error_code == CLOSE_NOT_MEMBER => {
+        Some(ConnectionError::ApplicationClosed(close))
+            if close.error_code == CLOSE_NOT_MEMBER || close.error_code == CLOSE_JOINING =>
+        {
             Some(String::from_utf8_lossy(close.reason.as_ref()).into_owned())
         }
         _ => None,

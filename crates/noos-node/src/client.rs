@@ -21,11 +21,14 @@ use tokio::{
 /// own state, so this only fires for a node that is wedged: it is there so a command cannot
 /// hang forever.
 ///
-/// Two requests do not get this, because they make the node dial another node: [`Client::join`]
-/// and [`Client::ping`], which get [`JOIN_REQUEST_TIMEOUT`] and [`PING_REQUEST_TIMEOUT`].
+/// Three requests do not get this, because they make the node dial other nodes:
+/// [`Client::join`], [`Client::ping`] and [`Client::leave`], which get
+/// [`JOIN_REQUEST_TIMEOUT`], [`PING_REQUEST_TIMEOUT`] and [`LEAVE_REQUEST_TIMEOUT`].
 ///
 /// [`Client::join`]: Client::join
 /// [`Client::ping`]: Client::ping
+/// [`Client::leave`]: Client::leave
+/// [`LEAVE_REQUEST_TIMEOUT`]: crate::LEAVE_REQUEST_TIMEOUT
 /// [`JOIN_REQUEST_TIMEOUT`]: crate::JOIN_REQUEST_TIMEOUT
 /// [`PING_REQUEST_TIMEOUT`]: crate::PING_REQUEST_TIMEOUT
 pub const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -57,6 +60,16 @@ pub const JOIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
 ///
 /// [`DEFAULT_PING_LIMIT`]: crate::DEFAULT_PING_LIMIT
 pub const PING_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a [`Client::leave`] request is allowed for.
+///
+/// Leaving makes the node tell every member it can reach, in parallel, each within
+/// [`Config::announce_timeout`]: this is the default of that ([`DEFAULT_ANNOUNCE_TIMEOUT`])
+/// and 5 seconds more, so the node is done telling before this client stops listening.
+///
+/// [`Config::announce_timeout`]: crate::Config::announce_timeout
+/// [`DEFAULT_ANNOUNCE_TIMEOUT`]: crate::DEFAULT_ANNOUNCE_TIMEOUT
+pub const LEAVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A client for the local node.
 ///
@@ -173,9 +186,9 @@ impl Client {
 
     /// Ask the local node to join the network of the invite's node (`noos join`).
     ///
-    /// The local node dials the inviter on the invite's address, presents the secret and its
-    /// own address, and on acceptance has the network and the members the inviter listed in
-    /// its record before this returns — the inviter among them, which is the member this
+    /// The local node dials the inviter on the invite's address, presents the secret, its
+    /// own address and its counter, and on acceptance has the network and the inviter's
+    /// record merged into its own before this returns — the inviter among them, which is the member this
     /// node can certainly dial today. A node that reports a network has the file that says
     /// so.
     ///
@@ -235,27 +248,10 @@ impl Client {
         .await?
         {
             Reply::Joined => Ok(()),
-            Reply::Failed(failure) => Err(match failure {
-                Failure::AlreadyInNetwork { network } => Error::AlreadyInNetwork {
-                    network: NetworkId::from_bytes(network),
-                },
-                Failure::Rejected { node, reason } => Error::Rejected {
-                    node: node_id(&node, "Rejected")?,
-                    reason,
-                },
-                Failure::Unreachable { node, reason } => Error::Unreachable {
-                    node: node_id(&node, "Unreachable")?,
-                    reason,
-                },
-                Failure::NotMember { node } => Error::NotMember {
-                    node: node_id(&node, "NotMember")?,
-                },
-                // The node's own limit, which is shorter than this client's allowance for a
-                // join, so this is what a join that ran out reports: the node reached the
-                // inviter and got no answer.
-                Failure::Timeout { after } => Error::Timeout { after },
-                Failure::Io { message } => Error::Io(io::Error::other(message)),
-            }),
+            // A timeout here is the node's own limit, which is shorter than this client's
+            // allowance for a join, so it is what a join that ran out reports: the node
+            // reached the inviter and got no answer.
+            Reply::Failed(failure) => Err(failure_error(failure)?),
             reply => Err(invalid_answer_str(format!(
                 "the node answered Join with {reply:?}"
             ))),
@@ -264,25 +260,42 @@ impl Client {
 
     /// Stop this node's membership in its network (`noos leave`).
     ///
-    /// The node announces that it is leaving to every member it can reach, then
-    /// forgets the network: its network ID and member list are gone from its state.
-    /// It keeps its secret key, so its [`NodeId`](crate::NodeId) is unchanged and it
-    /// can be invited again later.
+    /// The node stamps its leave with the next value of its counter, tells every member it
+    /// can reach in parallel (each within [`Config::announce_timeout`]), then forgets the
+    /// network: its network ID and member list are gone from its state. It keeps its
+    /// counter, so a later join is stamped above this leave, and its secret key, so its
+    /// [`NodeId`](crate::NodeId) is unchanged and any member can invite it again. The
+    /// invite it held, if any, is retired: it was for the network this node is leaving.
     ///
-    /// A member that is offline when this node leaves still holds this node in its
-    /// own list; the removal reaches it when they next sync, because removals are
-    /// recorded as markers rather than deleted.
+    /// Telling the members is best effort, so leaving succeeds even when none of them is
+    /// reachable. A member that missed it still lists this node until it learns the leave:
+    /// from a member that heard it, when the two sync, or from this node itself, which
+    /// answers that member's next dial with "not in your network".
     ///
-    /// Fails with [`crate::Error::NotInNetwork`] if this node is in no network.
+    /// Fails with [`crate::Error::NotInNetwork`], changing nothing, if this node is in no
+    /// network.
     ///
+    /// This client allows a leave [`LEAVE_REQUEST_TIMEOUT`], 5 seconds more than the
+    /// default announcement limit.
+    ///
+    /// [`Config::announce_timeout`]: crate::Config::announce_timeout
+    /// [`LEAVE_REQUEST_TIMEOUT`]: crate::LEAVE_REQUEST_TIMEOUT
     /// [`crate::Error::NotInNetwork`]: crate::Error::NotInNetwork
-    #[allow(clippy::unused_async)]
     pub async fn leave(&mut self) -> Result<()> {
-        todo!(
-            "send a leave request to node {}: announce the departure to every reachable \
-             member, then forget the network and its members",
-            self.node.fmt_short(),
+        match request_within(
+            &mut self.stream,
+            &self.socket_path,
+            Request::Leave,
+            LEAVE_REQUEST_TIMEOUT,
         )
+        .await?
+        {
+            Reply::Left => Ok(()),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered Leave with {reply:?}"
+            ))),
+        }
     }
 
     /// Ask the local node for its network (`noos net`).
@@ -384,27 +397,10 @@ impl Client {
         .await?
         {
             Reply::Pong { rtt, route } => Ok(Pong { rtt, route }),
-            Reply::Failed(failure) => Err(match failure {
-                Failure::AlreadyInNetwork { network } => Error::AlreadyInNetwork {
-                    network: NetworkId::from_bytes(network),
-                },
-                Failure::Rejected { node, reason } => Error::Rejected {
-                    node: node_id(&node, "Rejected")?,
-                    reason,
-                },
-                Failure::Unreachable { node, reason } => Error::Unreachable {
-                    node: node_id(&node, "Unreachable")?,
-                    reason,
-                },
-                Failure::NotMember { node } => Error::NotMember {
-                    node: node_id(&node, "NotMember")?,
-                },
-                // The node's own allowance for a ping, which is shorter than this client's, so
-                // this is what a ping that ran out reports: a member that was reached, and
-                // answered nothing.
-                Failure::Timeout { after } => Error::Timeout { after },
-                Failure::Io { message } => Error::Io(io::Error::other(message)),
-            }),
+            // A timeout here is the node's own allowance for a ping, which is shorter than this
+            // client's, so it is what a ping that ran out reports: a member that was reached,
+            // and answered nothing.
+            Reply::Failed(failure) => Err(failure_error(failure)?),
             reply => Err(invalid_answer_str(format!(
                 "the node answered Ping with {reply:?}"
             ))),
@@ -437,6 +433,30 @@ async fn request_within(
 
     answered.ok_or_else(|| Error::NodeNotRunning {
         socket: socket.to_owned(),
+    })
+}
+
+/// The [`Error`] a [`Failure`] the node reported stands for. A failure that names a node
+/// with bytes that are not a node ID is an answer this client cannot use, which is the `Err`.
+fn failure_error(failure: Failure) -> Result<Error> {
+    Ok(match failure {
+        Failure::AlreadyInNetwork { network } => Error::AlreadyInNetwork {
+            network: NetworkId::from_bytes(network),
+        },
+        Failure::Rejected { node, reason } => Error::Rejected {
+            node: node_id(&node, "Rejected")?,
+            reason,
+        },
+        Failure::Unreachable { node, reason } => Error::Unreachable {
+            node: node_id(&node, "Unreachable")?,
+            reason,
+        },
+        Failure::NotMember { node } => Error::NotMember {
+            node: node_id(&node, "NotMember")?,
+        },
+        Failure::NotInNetwork => Error::NotInNetwork,
+        Failure::Timeout { after } => Error::Timeout { after },
+        Failure::Io { message } => Error::Io(io::Error::other(message)),
     })
 }
 

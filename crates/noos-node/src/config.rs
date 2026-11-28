@@ -130,7 +130,8 @@ pub struct Config {
     ///
     /// [`DEFAULT_INVITE_TTL`]: crate::DEFAULT_INVITE_TTL
     pub invite_ttl: Duration,
-    /// How long this node waits for one member to take an announcement about a join.
+    /// How long this node waits for one member to take an announcement about a join, to
+    /// take its leave, or to sync with it as the node starts.
     ///
     /// [`DEFAULT_ANNOUNCE_TIMEOUT`], 5 seconds, unless a caller sets it. It bounds one
     /// member, not the whole announcement: a node tells the members it has in parallel, so

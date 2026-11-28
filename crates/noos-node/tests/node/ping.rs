@@ -11,10 +11,11 @@
 
 use std::time::{Duration, Instant};
 
-use noos_node::{Client, Error, Network, Route};
+use noos_node::{Client, Error, NetworkId, Route};
 
 use crate::common::{
-    TestNode, bounded, issue, joined_trio, seeded_config, spawn_changing_config, stranger,
+    Status, TestNode, bounded, issue, joined_trio, record_entry, seeded_config,
+    spawn_changing_config, stranger, temp_config, write_record,
 };
 use crate::protocols::{Peer, SilentMemberHandler};
 
@@ -188,16 +189,28 @@ async fn a_failed_ping_does_not_slow_down_shutdown() {
 /// and that refusal reaches the person who asked as a refusal.
 ///
 /// Membership going one way is a state a network gets into: an announcement that reached one
-/// side and not the other, or a member that left without the member it left being told back.
-/// A node cannot invent a link to a member that will not talk to it, so what it reports is
-/// what that member said.
+/// side and not the other. A node cannot invent a link to a member that will not talk to it,
+/// so what it reports is what that member said.
+///
+/// B is in A's network here. A B in *no* network answers differently, "not in your network",
+/// and A records it as having left: see the `network` tests.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_does_not_list_the_pinger_refuses_it() {
     bounded(async {
-        // B holds no record of anyone; A's record names B. Both are running, and B is exactly
-        // where A's record says it is.
-        let b = TestNode::spawn().await;
-        let (config, _network, dir) = seeded_config(&[b.addr()]);
+        // B is in the network A is in, and lists nobody; A's record names B. Both are
+        // running, and B is exactly where A's record says it is.
+        let network = NetworkId::generate();
+        let (b_config, b_dir) = temp_config();
+        write_record(&b_config, 1, Some(network), &[]);
+        let b = TestNode::spawn_in(b_config, b_dir).await;
+
+        let (config, dir) = temp_config();
+        write_record(
+            &config,
+            1,
+            Some(network),
+            &[record_entry(&b.addr(), Status::Joined, 1, b.id())],
+        );
         let a = TestNode::spawn_in(config, dir).await;
 
         let mut client_a = a.client().await;
@@ -225,9 +238,9 @@ async fn a_member_that_does_not_list_the_pinger_refuses_it() {
 
         let mut client_b = b.client().await;
         let network_b = client_b.network().await.expect("network on B");
-        assert_eq!(
-            network_b,
-            Network::default(),
+        assert_eq!(network_b.network, Some(network), "{network_b:?}");
+        assert!(
+            network_b.members.is_empty(),
             "being pinged enrolled nobody: {network_b:?}",
         );
     })

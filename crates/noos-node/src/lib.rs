@@ -108,34 +108,42 @@
 //!
 //! # Keeping the member lists the same everywhere
 //!
-//! Two things keep a network's member lists in step, and only the first of them exists
-//! today:
+//! Two things keep a network's member lists in step:
 //!
 //! - A node that admits a join announces it to the members it has, which is how the members
-//!   that were reachable at the time learn about the new one.
-//! - Members that connect exchange their member lists for their shared network ID and merge
-//!   them, which is how a member that was *not* reachable catches up. **This is not
-//!   implemented yet**, so a member that was offline during a join still does not know about
-//!   it after it comes back. Lists for different network IDs are never merged, so a node can
-//!   never be pulled into a stranger's network:
+//!   that were reachable at the time learn about the new one. The announcement carries the
+//!   join's stamp, so a member that already holds a newer leave for that node keeps the
+//!   leave. The joiner itself is handed the inviter's whole record, removal markers
+//!   included, and merges it.
+//! - Every new member connection starts with a hello and a sync: the two sides exchange
+//!   their whole state for their shared network ID and merge it, before anything else
+//!   travels on the connection. That is how a member that was *not* reachable catches up.
+//!   A node dials every member as it starts, in the background, so a node that was offline
+//!   catches up with no command; otherwise it happens on the first ping or announcement
+//!   between the two. Lists for different network IDs are never merged, so a node can never
+//!   be pulled into a stranger's network. A member that is not in the dialler's network any
+//!   more says so, and the dialler records it as having left:
 //!
 //! ```text
 //! A, B members          B offline while A invites C, and C joins
 //!
 //! A: {B, C}   B: {A}    <- B missed the announcement
-//! B restarts and dials A
-//! they merge  ->  A: {B, C}   B: {A, C}
+//! B restarts, and dials A as it starts
+//! they sync   ->  A: {B, C}   B: {A, C}
 //! ```
 //!
 //! A member record holds more than an ID: it holds the addresses that member was
 //! last reachable on, because two members must be able to dial each other without a
-//! lookup service, which is exactly the situation in [`NetworkMode::LocalOnly`].
+//! lookup service, which is exactly the situation in [`NetworkMode::LocalOnly`]. A node
+//! holds no record of itself, so each side of a sync also sends the address it is on now,
+//! stamped with its counter, and the newer address wins: a member that restarted on a new
+//! port, or moved to a new IP, is reachable again after one sync.
 //!
 //! # Connections are dialled when needed, and held while they are useful
 //!
 //! Membership says who this node will talk to; it does not keep a connection open to all of them.
-//! A join dials the inviter, an announcement dials each member the joiner was admitted by, and a
-//! ping dials the member it is asking. [`Network::members`] lists every member, and a [`Member`]
+//! A join dials the inviter, an announcement dials each member the joiner was admitted by, a
+//! ping dials the member it is asking, and a node that starts dials every member once, to sync. [`Network::members`] lists every member, and a [`Member`]
 //! whose `connection` is `None` is one this node holds no connection to: nobody has dialled it
 //! since this node started, or the connection that last reached it has ended.
 //!
@@ -154,7 +162,7 @@
 //! # Asking whether a member is there
 //!
 //! [`Client::ping`] is the one request whose answer cannot be read out of this node's own state.
-//! It dials a member on `noos/member/1`, sends a random nonce, and waits for a pong that carries
+//! It dials a member on `noos/member/2`, sends a random nonce, and waits for a pong that carries
 //! that nonce back: the nonce is what makes the answer an answer to *this* question, so a pong
 //! for some other one is refused rather than counted as a live link.
 //!
@@ -175,32 +183,39 @@
 //!
 //! # Two protocols on the iroh side
 //!
-//! A node answers `noos/join/1` and `noos/member/1`, and the split is what keeps a
+//! A node answers `noos/join/2` and `noos/member/2`, and the split is what keeps a
 //! stranger from changing who is a member:
 //!
-//! - A joiner cannot be checked for membership, because it has none yet. So `noos/join/1`
+//! - A joiner cannot be checked for membership, because it has none yet. So `noos/join/2`
 //!   answers anyone, and everything it does depends on the one-time secret the joiner had
 //!   to present. It does check one thing beyond the secret, because an offer names the
 //!   address to record: that address has to belong to the node that is dialling, so holding
 //!   a code does not let a node enroll some other node as a member.
-//! - Everything else must come from a member. `noos/member/1` compares the caller's node
-//!   ID — which iroh established during the handshake, from the certificate the dial was
-//!   verified against — with the network record **before reading any message**, and closes
-//!   the connection with a reason when it is not a member. An "X joined" from a stranger
-//!   would otherwise be how a stranger joins itself.
+//! - Everything else must come from a member. `noos/member/2` reads one message first, the
+//!   hello naming the network the caller claims. For this node's network, it compares the
+//!   caller's node ID — which iroh established during the handshake, from the certificate
+//!   the dial was verified against — with the network record **before reading anything
+//!   else**, and closes the connection with a reason when it is not a member. An "X joined"
+//!   from a stranger would otherwise be how a stranger joins itself.
 //!
 //! An announcement is what a member sends on the member protocol: the announced node's ID
 //! and the addresses it can be dialled on. The receiving node writes its record before it
 //! answers, so an acknowledgement means the announcement is stored rather than merely sent.
 //! Which members acknowledged one is not reported to anyone yet: a member that was told
-//! nothing has to be caught by the member lists being exchanged either way.
+//! nothing catches up at its next sync either way.
 //!
 //! # Leaving
 //!
-//! Not implemented yet: [`Client::leave`] is the interface for it, and what it will do is
-//! announce the departure to every member this node can reach, then forget the network. The
-//! node keeps its secret key, so its [`NodeId`] is unchanged and it can be invited again
-//! later.
+//! [`Client::leave`] stamps the leave with the next counter value, tells every member this
+//! node can reach (in parallel, each within [`Config::announce_timeout`]), then forgets the
+//! network ID and every entry, and retires the invite it held, so a code issued before the
+//! leave cannot start a new network after it. It always succeeds: telling is best effort. The node keeps
+//! its counter and its secret key, so its [`NodeId`] is unchanged and any member can invite
+//! it again, with a join stamped above the leave.
+//!
+//! A member that missed the leave learns it from a member that heard it, when the two
+//! sync, or from the node that left: that node answers every member dial with "not in your
+//! network", and the dialler records the leave.
 //!
 //! A removal is recorded as a marker rather than deleted, otherwise an offline
 //! member's older copy of the list would re-add the node at the next sync:
@@ -213,9 +228,10 @@
 //! C stays removed on both
 //! ```
 //!
-//! A later join must win over an older removal marker, so membership is tracked per
-//! join rather than per node ID: each join is a new generation of that member, and
-//! the record with the newer generation is the one that counts.
+//! A later join must win over an older removal marker, so every join and leave carries a
+//! stamp from a counter each node keeps, and for each node ID the change with the
+//! highest stamp is the one that counts. A node moves its counter past every stamp it
+//! hears about, so a change made after hearing of another is stamped above it.
 //!
 //! # State
 //!
@@ -227,11 +243,14 @@
 //! redacted.
 //!
 //! A node writes [`Config::network_path`] only once it has a network, so the file's
-//! absence means the node is in no network rather than a network with no members. That
-//! record is the same network ID every member holds, plus one entry per other member:
-//! its node ID and the addresses it was last reachable on, which is what makes a member
-//! dialable again after a restart with no lookup service to ask. JSON with a `version`,
-//! mode `0600`.
+//! absence means the node has never been in one. That record is the node's counter, the
+//! same network ID every member holds, and one entry per other node the network has
+//! had: its node ID, the addresses it was last reachable on (which is what makes a member
+//! dialable again after a restart with no lookup service to ask), and its latest join or
+//! leave with its stamp. A node that left stays there as a removal marker and is never
+//! reported as a member. The counter is kept even with no network, so a node that left
+//! and is invited again stamps above its own leave. JSON with a `version` (2), mode
+//! `0600`.
 //!
 //! [`Node::spawn`] reads it once and the node keeps the record in memory behind a lock,
 //! so a request never opens the file; every change is written back by syncing a temp file
@@ -254,6 +273,7 @@ mod frame;
 mod fs;
 mod invite;
 mod lock;
+mod membership;
 mod network;
 mod network_id;
 mod network_store;
@@ -262,7 +282,10 @@ mod node_id;
 mod protocol;
 mod remote;
 
-pub use client::{Client, JOIN_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT, PING_REQUEST_TIMEOUT};
+pub use client::{
+    Client, JOIN_REQUEST_TIMEOUT, LEAVE_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT,
+    PING_REQUEST_TIMEOUT,
+};
 pub use config::{
     Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_IDLE_LIMIT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT,
     DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, NETWORK_LOCAL, NetworkMode,

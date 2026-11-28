@@ -22,8 +22,8 @@
 //! lists — a member a join has just enrolled is a member with no link until somebody dials it.
 //!
 //! Membership is the other record, the one on disk ([`NetworkStore`](crate::network_store)). This
-//! one is in memory and empty at startup: a restarted node has no connections, and reports none,
-//! whatever its member list says.
+//! one is in memory and empty at startup: a restarted node has no connections until the sync it
+//! starts with dials its members, and reports only the ones that answered.
 //!
 //! [`Config::idle_limit`]: crate::Config::idle_limit
 
@@ -90,6 +90,11 @@ impl Connections {
             idle,
             record: Arc::new(Mutex::new(Record::default())),
         }
+    }
+
+    /// How long a connection nobody is using is still held.
+    pub(crate) fn idle(&self) -> Duration {
+        self.idle
     }
 
     /// Take `connection` into the record as this node's connection to `node`, and start the task
@@ -171,6 +176,18 @@ impl Connections {
     /// be a link that is there, not one that once was.
     pub(crate) fn forget(&self, node: NodeId) {
         self.hang_up(node, None);
+    }
+
+    /// Drop every entry, hanging up on each connection: what a node that left its network
+    /// does, because none of them is a member's any more.
+    pub(crate) fn forget_all(&self) {
+        let held: Vec<Held> = std::mem::take(&mut self.lock().held)
+            .into_values()
+            .collect();
+
+        for held in held {
+            held.connection.close(CLOSE_UNUSED, UNUSED_REASON);
+        }
     }
 
     /// Forget an entry without touching its connection, because the connection is over or is not

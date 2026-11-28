@@ -77,6 +77,12 @@ pub struct Spec {
     /// a node there first, which is what [`joined_node`] does. Every other command starts one
     /// when it needs one, so its sample arguments are enough to run it.
     pub needs_node: bool,
+    /// Whether running this command well needs a node that is in a network.
+    ///
+    /// `noos leave` starts its node like any command that changes one, but a node in no network
+    /// has nothing to leave and fails, so a test that wants it to work puts a node in a network
+    /// first, the same way [`joined_node`] does for `needs_node`.
+    pub needs_network: bool,
     /// Whether the arguments have to name a member of that node's network.
     ///
     /// A node only pings members it lists, so `noos ping`'s sample ID — which only has to parse
@@ -120,6 +126,7 @@ pub const SPECS: &[Spec] = &[
         sample_args: &[],
         needs_invite: false,
         needs_node: false,
+        needs_network: false,
         needs_member: false,
         foreground: true,
     },
@@ -132,6 +139,7 @@ pub const SPECS: &[Spec] = &[
         sample_args: &[],
         needs_invite: false,
         needs_node: false,
+        needs_network: false,
         needs_member: false,
         foreground: false,
     },
@@ -147,6 +155,7 @@ pub const SPECS: &[Spec] = &[
         sample_args: &[SAMPLE_INVITE],
         needs_invite: true,
         needs_node: false,
+        needs_network: false,
         needs_member: false,
         foreground: false,
     },
@@ -154,11 +163,13 @@ pub const SPECS: &[Spec] = &[
         name: "leave",
         about: "Leave this node's network",
         long_about: "A node is in at most one network, so this is what frees it to join \
-                     another one.",
+                     another one. Nothing is printed when it works, even if no other member \
+                     could be told: they learn it the next time they reach this node.",
         positionals: &[],
         sample_args: &[],
         needs_invite: false,
         needs_node: false,
+        needs_network: true,
         needs_member: false,
         foreground: false,
     },
@@ -170,6 +181,7 @@ pub const SPECS: &[Spec] = &[
         sample_args: &[],
         needs_invite: false,
         needs_node: true,
+        needs_network: false,
         needs_member: false,
         foreground: false,
     },
@@ -187,6 +199,7 @@ pub const SPECS: &[Spec] = &[
         sample_args: &[STRANGER_HEX],
         needs_invite: false,
         needs_node: true,
+        needs_network: false,
         needs_member: true,
         foreground: false,
     },
@@ -694,6 +707,27 @@ impl LocalNode {
         Self::start(test_config(dir.path()), None)
     }
 
+    /// A node in `dir`, like [`LocalNode::in_dir`], with `change` made to its config first: a
+    /// limit a `noos` command cannot set, say, because no environment variable does.
+    pub fn in_dir_with(dir: &TempDir, change: impl FnOnce(&mut Config)) -> Self {
+        let mut config = test_config(dir.path());
+        change(&mut config);
+
+        Self::start(config, None)
+    }
+
+    /// Join `inviter`'s network with one of its codes, the way `noos join` would ask.
+    pub fn join(&self, inviter: &Inviter) {
+        let invite = inviter.invite();
+
+        self.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the joining node");
+            client.join(&invite).await.expect("join the inviter");
+        });
+    }
+
     fn start(config: Config, dir: Option<TempDir>) -> Self {
         // Worker threads, so this node keeps answering dials while the test is doing something else
         // on the test thread.
@@ -832,7 +866,7 @@ pub fn test_secret() -> [u8; Invite::SECRET_LEN] {
 /// What a person runs into is a member list that disagrees at one end — a member that does not
 /// list this node back, or one that is no longer there — and a node's own record is where that
 /// state lives. So a test that wants it writes one, in the shape [`Node::spawn`] reads
-/// (`version`, `network`, `members`), the same way `noos-node`'s own tests seed a node.
+/// (`version`, `counter`, `network`, `nodes`), the same way `noos-node`'s own tests seed a node.
 pub fn seed_network(dir: &TempDir, members: &[EndpointAddr]) -> NetworkId {
     let config = test_config(dir.path());
     config
@@ -840,21 +874,31 @@ pub fn seed_network(dir: &TempDir, members: &[EndpointAddr]) -> NetworkId {
         .expect("create the data directory to write a record into");
 
     let network = NetworkId::generate();
-    let addrs: Vec<String> = members
+    // One version 2 entry per member: joined at stamp 1, recorded by the member itself.
+    let nodes: Vec<serde_json::Value> = members
         .iter()
-        .map(|addr| serde_json::to_string(addr).expect("encode a member address"))
+        .map(|addr| {
+            serde_json::json!({
+                "id": addr.id,
+                "addr": { "stamp": 1, "addrs": addr.addrs },
+                "change": { "status": "joined", "stamp": 1, "by": addr.id },
+            })
+        })
         .collect();
-    let record = format!(
-        r#"{{"version": 1, "network": "{network}", "members": [{}]}}"#,
-        addrs.join(", "),
-    );
+    let record = serde_json::json!({
+        "version": 2,
+        "counter": 1,
+        "network": network.to_string(),
+        "nodes": nodes,
+    })
+    .to_string();
 
     std::fs::write(config.network_path(), record).expect("write the network record");
 
     network
 }
 
-/// A member that answers `noos/member/1` by answering nothing.
+/// A member that answers `noos/member/2` by answering nothing.
 ///
 /// A real node either answers a ping or refuses it, so the only way to see what a node makes of
 /// a member that took the connection and said nothing is to be one: this is an iroh endpoint with
@@ -926,7 +970,7 @@ impl Drop for SilentMember {
 
 /// The ALPN a node dials its members on, spelled out here rather than read from the crate: it is
 /// the name another implementation dials, so renaming it has to be a decision.
-const MEMBER_ALPN: &[u8] = b"noos/member/1";
+const MEMBER_ALPN: &[u8] = b"noos/member/2";
 
 /// A member protocol handler that takes what it is asked and answers nothing.
 #[derive(Debug, Clone)]

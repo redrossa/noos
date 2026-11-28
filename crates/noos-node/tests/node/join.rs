@@ -1,7 +1,7 @@
 //! Joining: what a code does when a node presents it, and what each side keeps.
 //!
-//! A join is one exchange on `noos/join/1`: the joiner presents the invite's secret and
-//! its own address, the inviter decides on the secret alone, and then each node writes a
+//! A join is one exchange on `noos/join/2`: the joiner presents the invite's secret and
+//! its own address and counter, the inviter decides on the secret alone, and then each node writes a
 //! record of the network. The tests here are about the decision and the record — the
 //! membership consequences of both are in [`network`].
 //!
@@ -19,15 +19,20 @@
 use std::time::{Duration, Instant};
 
 use iroh::{
-    Endpoint,
+    Endpoint, EndpointAddr, SecretKey,
     endpoint::{Connection, PortmapperConfig, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use noos_node::{Error, Invite, NetworkId, NodeId};
 
 use crate::common::{
-    SECRET, TestNode, bounded, invite_for, issue, spawn_changing_config, stranger,
+    SECRET, Status, TestNode, bounded, invite_for, issue, keyed_config, read_record, record_entry,
+    spawn_changing_config, stranger, until_network, write_record,
 };
+
+/// How long a node in these tests waits for one member to take an announcement, when the
+/// member it would tell is one it has no address for.
+const ANNOUNCE_LIMIT: Duration = Duration::from_millis(200);
 
 /// A secret no node issued, for presenting an invite that was forged.
 const FORGED_SECRET: [u8; 32] = [0x11; 32];
@@ -51,7 +56,7 @@ const JOIN_LIMIT: Duration = Duration::from_millis(300);
 /// the name another implementation dials.
 ///
 /// [`protocols`]: crate::protocols
-const JOIN_ALPN: &[u8] = b"noos/join/1";
+const JOIN_ALPN: &[u8] = b"noos/join/2";
 
 /// A code whose lifetime has passed is refused, and refused in the same words as any
 /// other refusal.
@@ -374,6 +379,166 @@ async fn a_member_whose_join_was_lost_can_join_again() {
     .await
 }
 
+/// A node's newest join beats its own earlier leave, even at an inviter that never heard
+/// of that leave.
+///
+/// The problem: J left at stamp 10, and M heard. The inviter I missed it, so I's counter is
+/// still 3. If I stamped J's new join from its own counter alone, the join would be stamp
+/// 4, and M, holding "J left at 10", would keep J out for good. So J sends its counter with
+/// the offer, and I stamps the join above both: 11, which beats the leave everywhere.
+///
+/// I and M hold no address for each other until the join is done, so neither can tell the
+/// other anything before it, not even in the sync each starts with. M starts afterwards,
+/// with I's address, and its sync brings it the join.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejoin_beats_a_leave_the_inviter_never_heard_of() {
+    bounded(async {
+        let (mut i_config, i_id, i_dir) = keyed_config();
+        let (j_config, j_id, j_dir) = keyed_config();
+        let (m_config, m_id, m_dir) = keyed_config();
+        let network = NetworkId::generate();
+        let j_nowhere = EndpointAddr::new(j_id.into());
+        let m_nowhere = EndpointAddr::new(m_id.into());
+
+        // I missed the leave: it still holds J's old join, and its counter is behind it.
+        i_config.announce_timeout = ANNOUNCE_LIMIT;
+        write_record(
+            &i_config,
+            3,
+            Some(network),
+            &[
+                record_entry(&m_nowhere, Status::Joined, 1, i_id),
+                record_entry(&j_nowhere, Status::Joined, 2, i_id),
+            ],
+        );
+        let i = TestNode::spawn_in(i_config, i_dir).await;
+
+        // J is in no network now, and kept the counter its leave was stamped from.
+        write_record(&j_config, 10, None, &[]);
+        let j = TestNode::spawn_in(j_config, j_dir).await;
+
+        let invite = issue(&i).await;
+        j.client()
+            .await
+            .join(&invite)
+            .await
+            .expect("J joins I again");
+
+        let on_i = read_record(&i.config);
+        assert_eq!(
+            entry_for(&on_i, j.id())["change"]["stamp"].as_u64(),
+            Some(11),
+            "I stamped it above both its counter and J's: {on_i}",
+        );
+
+        // M is in I's network, and holds J's leave at 10. M's own counter has moved on
+        // since, which is nothing a stamp J's join gets may depend on.
+        write_record(
+            &m_config,
+            20,
+            Some(network),
+            &[
+                record_entry(&i.addr(), Status::Joined, 1, i_id),
+                record_entry(&j_nowhere, Status::Left, 10, j_id),
+            ],
+        );
+        let m = TestNode::spawn_in(m_config, m_dir).await;
+
+        until_network(
+            &mut m.client().await,
+            "M takes the new join over the leave it held",
+            |network| network.is_member(j.id()),
+        )
+        .await;
+
+        let on_m = read_record(&m.config);
+        assert_eq!(
+            entry_for(&on_m, j.id())["change"]["stamp"].as_u64(),
+            Some(11),
+            "and kept I's stamp: {on_m}",
+        );
+    })
+    .await
+}
+
+/// The entry for `node` in a node's record.
+fn entry_for(record: &serde_json::Value, node: NodeId) -> &serde_json::Value {
+    record["nodes"]
+        .as_array()
+        .expect("a node list")
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(node.to_string().as_str()))
+        .unwrap_or_else(|| panic!("no entry for {node}: {record}"))
+}
+
+/// A joiner takes the inviter's whole state, removal markers included, and its counter
+/// ends up past every stamp in it.
+///
+/// Otherwise the joiner's next change could be stamped below a change it already holds,
+/// and lose to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joiner_moves_its_counter_past_the_state_it_was_given() {
+    bounded(async {
+        let left = EndpointAddr::new(SecretKey::generate().public());
+        let member = EndpointAddr::new(SecretKey::generate().public());
+
+        let (i_config, i_id, i_dir) = keyed_config();
+        write_record(
+            &i_config,
+            40,
+            Some(NetworkId::generate()),
+            &[
+                record_entry(&member, Status::Joined, 7, i_id),
+                record_entry(&left, Status::Left, 40, NodeId::from(left.id)),
+            ],
+        );
+        let i = TestNode::spawn_in(i_config, i_dir).await;
+        let j = TestNode::spawn().await;
+
+        let invite = issue(&i).await;
+        let mut client_j = j.client().await;
+        client_j.join(&invite).await.expect("J joins I");
+
+        let network_j = client_j.network().await.expect("network on J");
+        assert!(network_j.is_member(i.id()), "{network_j:?}");
+        assert!(
+            network_j.is_member(NodeId::from(member.id)),
+            "{network_j:?}"
+        );
+        assert!(
+            !network_j.is_member(NodeId::from(left.id)),
+            "a removal marker is not a member: {network_j:?}",
+        );
+
+        let on_j = read_record(&j.config);
+        let nodes = on_j["nodes"].as_array().expect("a node list");
+        assert!(
+            nodes.iter().any(|entry| {
+                entry["id"].as_str() == Some(NodeId::from(left.id).to_string().as_str())
+                    && entry["change"]["status"].as_str() == Some("left")
+            }),
+            "J keeps the removal marker it was given, so nothing can re-add that node: {on_j}",
+        );
+
+        let newest = nodes
+            .iter()
+            .flat_map(|entry| [&entry["change"]["stamp"], &entry["addr"]["stamp"]])
+            .filter_map(serde_json::Value::as_u64)
+            .max()
+            .expect("stamps");
+        let counter = on_j["counter"].as_u64().expect("a counter");
+        assert!(
+            newest > 40,
+            "the join was stamped above I's counter: {on_j}"
+        );
+        assert!(
+            counter >= newest,
+            "J's counter {counter} is past every stamp it holds: {on_j}",
+        );
+    })
+    .await
+}
+
 /// A join is refused when the address the invite carries does not belong to the node the
 /// invite names: iroh checks the node ID a dial was made to against whoever answers, so a
 /// code cannot be presented to the wrong node.
@@ -474,7 +639,7 @@ async fn a_join_to_a_node_that_is_not_running_is_unreachable() {
 /// An inviter that takes the connection and then answers nothing is a timeout, not an
 /// unreachable node: the difference is that a connection was actually opened.
 ///
-/// The inviter here is a bare endpoint registered on `noos/join/1` that accepts a
+/// The inviter here is a bare endpoint registered on `noos/join/2` that accepts a
 /// connection and stays quiet, holding it open. Nothing is refused, so only a limit can end
 /// the wait — and it is the joining node's limit, so its own command is answered long before
 /// the client gives up on a join.
@@ -542,7 +707,7 @@ async fn a_join_inside_its_limit_is_not_cut_short() {
     .await
 }
 
-/// An endpoint that answers `noos/join/1` dials and then says nothing, holding the
+/// An endpoint that answers `noos/join/2` dials and then says nothing, holding the
 /// connection open.
 ///
 /// A stopped node cannot stand in for this: a dial that fails and a dial that succeeds and

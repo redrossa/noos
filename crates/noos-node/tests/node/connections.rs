@@ -19,7 +19,9 @@ use noos_node::{
     Client, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_IDLE_LIMIT, DEFAULT_PING_LIMIT, NodeId, Route,
 };
 
-use crate::common::{TestNode, bounded, issue, joined_trio, seeded_config, spawn_changing_config};
+use crate::common::{
+    TestNode, bounded, issue, joined_trio, seeded_config, spawn_changing_config, until_held,
+};
 use crate::protocols::{CountingMember, Peer};
 
 /// How long a node in these tests holds a member connection nobody is using.
@@ -202,6 +204,8 @@ async fn a_connection_someone_keeps_using_outlives_its_idle_window() {
         config.idle_limit = IDLE;
         let a = TestNode::spawn_in(config, dir).await;
         let mut client_a = a.client().await;
+        // A dials S as it starts: that is the one dial, and the pings reuse it.
+        until_held(&mut client_a, s.id()).await;
 
         // Pings every quarter of the window, for six windows' worth of time.
         let until = std::time::Instant::now() + IDLE * 6;
@@ -241,7 +245,8 @@ async fn a_connection_someone_keeps_using_outlives_its_idle_window() {
 ///
 /// `noos net` is a question to this node about its own record. S is a member in that record that
 /// counts the connections dialled to it, so this also says what a reported link is *not*: not a
-/// probe done on the way to answering.
+/// probe done on the way to answering. A dials S once as it starts, so the count is taken after
+/// that.
 #[tokio::test(flavor = "multi_thread")]
 async fn reporting_a_network_dials_nobody() {
     bounded(async {
@@ -251,26 +256,19 @@ async fn reporting_a_network_dials_nobody() {
         let (config, _network, dir) = seeded_config(&[s.addr()]);
         let a = TestNode::spawn_in(config, dir).await;
         let mut client_a = a.client().await;
+        until_held(&mut client_a, s.id()).await;
+        assert_eq!(member.count(), 1, "the dial A starts with");
 
-        let network = client_a.network().await.expect("network on A");
-        assert!(network.is_member(s.id()), "S is in A's record");
-        assert_eq!(
-            network
-                .member(s.id())
-                .expect("A keeps a record for S")
-                .connection,
-            None,
-            "and A has never dialled it: {network:?}",
-        );
+        for _ in 0..3 {
+            let network = client_a.network().await.expect("network on A");
+            assert!(network.is_member(s.id()), "S is in A's record");
+        }
 
         assert_eq!(
             member.count(),
-            0,
+            1,
             "answering `noos net` dialled nobody to find out",
         );
-
-        client_a.ping(s.id()).await.expect("A pings S");
-        assert_eq!(member.count(), 1, "a ping is what dials: one connection");
 
         s.close().await;
     })

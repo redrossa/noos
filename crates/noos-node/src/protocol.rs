@@ -13,8 +13,8 @@
 //! way to say which thing went wrong.
 //!
 //! [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`],
-//! [`Request::Network`], [`Request::Join`] and [`Request::Ping`] exist today; `leave` adds
-//! its request when it is implemented.
+//! [`Request::Network`], [`Request::Join`], [`Request::Ping`] and [`Request::Leave`] exist
+//! today.
 //!
 //! [`frame`]: crate::frame
 
@@ -35,7 +35,9 @@ use crate::{Invite, NetworkId, Route};
 ///
 /// # Versions
 ///
-/// - **4**, today: [`Request::Ping`] and [`Reply::Pong`] were added, [`Failure::NotMember`]
+/// - **5**, today: [`Request::Leave`], [`Reply::Left`] and [`Failure::NotInNetwork`] were
+///   added, each as the last variant, so nothing older moved.
+/// - **4**: [`Request::Ping`] and [`Reply::Pong`] were added, [`Failure::NotMember`]
 ///   was added as the last failure variant, and a member in [`Reply::Network`] now carries the
 ///   link a dial of it last saw. Nothing older moved, and only [`Reply::Network`] changed
 ///   shape — which is the frame a client that knows only version 3 cannot read, and therefore
@@ -48,7 +50,7 @@ use crate::{Invite, NetworkId, Route};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 4;
+pub(crate) const PROTOCOL_VERSION: u32 = 5;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -92,6 +94,10 @@ pub(crate) enum Request {
         /// The node to ping, as the 32 bytes of its node ID.
         node: [u8; 32],
     },
+    /// Leave this node's network: tell the members it can reach, then forget the network.
+    ///
+    /// Refused with [`Failure::NotInNetwork`] when this node is in no network.
+    Leave,
 }
 
 /// A reply from [`Node`](crate::Node) to [`Client`](crate::Client).
@@ -151,6 +157,9 @@ pub(crate) enum Reply {
     ///
     /// [`Error`]: crate::Error
     Failed(Failure),
+    /// A [`Request::Leave`] is done: the members this node could reach were told, and the
+    /// network is forgotten.
+    Left,
 }
 
 /// One member in a [`Reply::Network`]: who it is, and what a dial of it last saw.
@@ -228,4 +237,7 @@ pub(crate) enum Failure {
         /// The node this node does not trust.
         node: [u8; 32],
     },
+    /// This node is in no network, which is what answers a [`Request::Leave`] then: there is
+    /// nothing to leave, and nothing was changed.
+    NotInNetwork,
 }

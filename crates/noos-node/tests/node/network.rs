@@ -9,10 +9,13 @@
 //! [`TEST_TIMEOUT`] to finish in: a node that never answers then fails the test with a
 //! reason instead of holding the whole run open.
 //!
-//! What a member does *not* do here is dial another member to exchange their member lists,
-//! which is why the one scenario where a member catches up that way says so with `todo!()`:
-//! what these tests dial a member for is a ping, and a ping reports a link rather than trading
-//! lists.
+//! Members exchange their state whenever one dials another on a new connection, before
+//! anything else travels on it. A ping is what dials, so a ping is how these tests make two
+//! members meet: once it returns, both have merged the other's state. A node also dials
+//! every member when it starts, in the background, so a test that restarts a node waits for
+//! what that sync brings with [`until_network`] rather than with a command.
+//!
+//! [`until_network`]: crate::common::until_network
 //!
 //! [`bounded`]: crate::common::bounded
 //! [`TEST_TIMEOUT`]: crate::common::TEST_TIMEOUT
@@ -21,9 +24,14 @@
 
 use std::time::{Duration, Instant};
 
-use noos_node::{Client, Error, Member, Network, NetworkId, NodeId, Route};
+use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
+use noos_node::{Error, Member, Network, NetworkId, NodeId, Route};
 
-use crate::common::{TestNode, bounded, issue, joined_trio, spawn_changing_config, stranger};
+use crate::common::{
+    Status, TRIO_ANNOUNCE_LIMIT, TestNode, bounded, issue, joined_trio, keyed_config, read_record,
+    record_entry, seeded_config, spawn_changing_config, stranger, until_network, write_record,
+};
+use crate::protocols::{CountingMember, Peer, SilentMemberHandler};
 
 /// A network ID a test can write into a record by hand.
 const STORED_NET_HEX: &str = "0f1e2d3c4b5a69780f1e2d3c4b5a6978";
@@ -80,14 +88,28 @@ async fn a_record_on_disk_is_what_a_node_reports() {
     bounded(async {
         let known: NetworkId = STORED_NET_HEX.parse().expect("a network ID");
         let member = stranger();
+        // A node that left: kept in the record as a removal marker, and never listed.
+        let left = NodeId::from(iroh::SecretKey::generate().public());
 
         let stopped = TestNode::spawn().await.stop().await;
         let record = stopped.config.network_path();
         let written = format!(
             r#"{{
-  "version": 1,
+  "version": 2,
+  "counter": 4,
   "network": "{known}",
-  "members": [{{ "id": "{member}", "addrs": [{{ "Ip": "127.0.0.1:44300" }}] }}]
+  "nodes": [
+    {{
+      "id": "{member}",
+      "addr": {{ "stamp": 2, "addrs": [{{ "Ip": "127.0.0.1:44300" }}] }},
+      "change": {{ "status": "joined", "stamp": 2, "by": "{member}" }}
+    }},
+    {{
+      "id": "{left}",
+      "addr": {{ "stamp": 1, "addrs": [{{ "Ip": "127.0.0.1:44301" }}] }},
+      "change": {{ "status": "left", "stamp": 4, "by": "{left}" }}
+    }}
+  ]
 }}"#,
         );
         std::fs::write(&record, &written).expect("write a record for the next node to read");
@@ -107,7 +129,8 @@ async fn a_record_on_disk_is_what_a_node_reports() {
                 node: member,
                 connection: None,
             }],
-            "and its member, with no link claimed: nothing has dialled it: {network_a:?}",
+            "and its member, with no link claimed: nothing has dialled it, and not the node \
+             that left: {network_a:?}",
         );
 
         // Reading the record to answer a request did not rewrite it.
@@ -534,14 +557,13 @@ async fn a_link_that_stops_answering_is_not_reported() {
     .await
 }
 
-/// The member-list exchange a member that was offline needs.
+/// The member-list exchange a member that was offline needs, with no command to start it.
 ///
-/// A missed an announcement because B was not running when C joined, and B's own copy of the
+/// B missed an announcement because it was not running when C joined, and B's own copy of the
 /// member list cannot fix that from inside: only a member that *has* C can tell B about it. So
-/// this is what has to happen when two members meet — exchange the lists for the network ID they
-/// share and merge them — and it is written down here as a test rather than as a plan.
+/// a node dials every member when it starts, and the two sync on that connection.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_offline_member_learns_a_join_it_missed() {
+async fn a_restarted_node_learns_a_join_it_missed_without_a_command() {
     bounded(async {
         // A has a member it will not reach, so it gets an announcement limit a test can
         // afford: the point here is what B learns later, not how long A waits for B now.
@@ -562,29 +584,21 @@ async fn an_offline_member_learns_a_join_it_missed() {
         let mut client_c = c.client().await;
         client_c.join(&c_invite).await.expect("C joins");
 
-        // B comes back, and holds exactly what it was told: C never reached it, and nothing
-        // has told B anything since. A is the one member here that knows C at all.
-        let b = b_offline.start().await;
-        let mut client_b = b.client().await;
-
         let network_a = client_a.network().await.expect("network on A");
         assert!(
             network_a.is_member(c.id()),
             "A admitted C, so A is the member holding what B needs: {network_a:?}",
         );
 
-        let network_b = client_b.network().await.expect("network on B");
-        assert!(
-            !network_b.is_member(c.id()),
-            "B missed the announcement and nothing has told it since: {network_b:?}",
-        );
-
-        // Everything after this is what a member meeting another member has to do for B to
-        // catch up, and no member does it yet.
-        catch_up(&mut client_b, a.id()).await;
+        // B comes back, and is asked nothing: what it learns, it learns from its own sync.
+        let b = b_offline.start().await;
+        let mut client_b = b.client().await;
+        let network_b = until_network(&mut client_b, "B learns about C", |network| {
+            network.is_member(c.id())
+        })
+        .await;
 
         let network_a = client_a.network().await.expect("network on A");
-        let network_b = client_b.network().await.expect("network on B");
         assert_eq!(
             network_b.network, network_a.network,
             "B is in the same network as A"
@@ -764,15 +778,498 @@ async fn a_member_that_left_can_join_again() {
     .await
 }
 
-/// What two members meeting have to do for one of them to catch up: dial each other, and
-/// exchange the member lists they hold for the network ID they share, merging them.
+/// A ping returns only once both sides have synced: the dialler merged the answerer's state,
+/// and the answerer merged the dialler's before answering.
 ///
-/// No member does this yet, which is the gap [`an_offline_member_learns_a_join_it_missed`] is
-/// written for: an announcement reaches the members that were reachable at the time of a join,
-/// and nothing else reaches a member that was not. When the exchange exists, this is the call
-/// that makes the rest of that test pass.
+/// A and B each hold a member the other has never heard of, X and Y. One ping later, each
+/// lists both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ping_returns_once_both_sides_have_synced() {
+    bounded(async {
+        let (a_config, a_id, a_dir) = keyed_config();
+        let x = EndpointAddr::new(SecretKey::generate().public());
+        let y = EndpointAddr::new(SecretKey::generate().public());
+        let network = NetworkId::generate();
+
+        // B runs first, so A's record can carry the address B is actually on. B needs only
+        // A's ID: it is dialled, it does not dial.
+        let (b_config, b_dir) = crate::common::temp_config();
+        let a_addr = EndpointAddr::new(EndpointId::from(a_id));
+        write_record(
+            &b_config,
+            2,
+            Some(network),
+            &[
+                record_entry(&a_addr, Status::Joined, 1, a_id),
+                record_entry(&x, Status::Joined, 2, a_id),
+            ],
+        );
+        let b = TestNode::spawn_in(b_config, b_dir).await;
+
+        write_record(
+            &a_config,
+            3,
+            Some(network),
+            &[
+                record_entry(&b.addr(), Status::Joined, 1, b.id()),
+                record_entry(&y, Status::Joined, 3, b.id()),
+            ],
+        );
+        let a = TestNode::spawn_in(a_config, a_dir).await;
+
+        let mut client_a = a.client().await;
+        client_a.ping(b.id()).await.expect("A pings B");
+
+        let network_a = client_a.network().await.expect("network on A");
+        assert!(
+            network_a.is_member(NodeId::from(x.id)),
+            "A merged B's state before its ping returned: {network_a:?}",
+        );
+
+        let network_b = b.client().await.network().await.expect("network on B");
+        assert!(
+            network_b.is_member(NodeId::from(y.id)),
+            "and B merged A's before answering it: {network_b:?}",
+        );
+    })
+    .await
+}
+
+/// A member that answers "not in your network" is recorded as having left, at the stamp it
+/// answered with and by itself, and is not listed any more.
 ///
-/// [`an_offline_member_learns_a_join_it_missed`]: crate::network::an_offline_member_learns_a_join_it_missed
-async fn catch_up(_client: &mut Client, _member: NodeId) {
-    todo!("members that dial each other do not exchange their member lists")
+/// B is in A's record, but B's own record says it is in no network: it left, and A never
+/// heard. Only B can say that about B, and iroh's handshake is what makes the answer B's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_in_no_network_is_recorded_as_left() {
+    bounded(async {
+        let (b_config, b_dir) = crate::common::temp_config();
+        write_record(&b_config, 30, None, &[]);
+        let b = TestNode::spawn_in(b_config, b_dir).await;
+
+        expect_recorded_as_left(b).await;
+    })
+    .await
+}
+
+/// The same answer from a member that is in *another* network now: which one is not said,
+/// and it is not A's, so for A it left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_in_another_network_is_recorded_as_left() {
+    bounded(async {
+        let (a_config, a_id, a_dir) = keyed_config();
+
+        // B even lists A: what decides the answer is the network, before membership.
+        let (b_config, b_dir) = crate::common::temp_config();
+        let a_addr = EndpointAddr::new(EndpointId::from(a_id));
+        write_record(
+            &b_config,
+            30,
+            Some(NetworkId::generate()),
+            &[record_entry(&a_addr, Status::Joined, 1, a_id)],
+        );
+        let b = TestNode::spawn_in(b_config, b_dir).await;
+
+        let network = NetworkId::generate();
+        write_record(
+            &a_config,
+            1,
+            Some(network),
+            &[record_entry(&b.addr(), Status::Joined, 1, b.id())],
+        );
+        let a = TestNode::spawn_in(a_config, a_dir).await;
+
+        expect_a_records_left(&a, &b).await;
+    })
+    .await
+}
+
+/// Start A with `b` as its one member, and check what A makes of B's answer to the sync A
+/// starts with.
+async fn expect_recorded_as_left(b: TestNode) {
+    let (config, _network, dir) = seeded_config(&[b.addr()]);
+    let a = TestNode::spawn_in(config, dir).await;
+
+    expect_a_records_left(&a, &b).await;
+}
+
+/// A dials B when it starts, and B is not in A's network: A records B's leave at the counter
+/// B answered with — the one B now holds — recorded by B, with no command asking for it.
+async fn expect_a_records_left(a: &TestNode, b: &TestNode) {
+    let mut client_a = a.client().await;
+
+    until_network(&mut client_a, "A stops listing B", |network| {
+        !network.is_member(b.id())
+    })
+    .await;
+
+    let b_counter = read_record(&b.config)["counter"]
+        .as_u64()
+        .expect("B kept its counter");
+    assert!(b_counter > 30, "B stamped its answer above its counter");
+
+    let record = read_record(&a.config);
+    let entry = record["nodes"]
+        .as_array()
+        .expect("a node list")
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(b.id().to_string().as_str()))
+        .unwrap_or_else(|| panic!("A keeps a removal marker for B: {record}"));
+    assert_eq!(entry["change"]["status"].as_str(), Some("left"), "{record}");
+    assert_eq!(
+        entry["change"]["stamp"].as_u64(),
+        Some(b_counter),
+        "at B's counter: {record}"
+    );
+    assert_eq!(
+        entry["change"]["by"].as_str(),
+        Some(b.id().to_string().as_str()),
+        "recorded by B, the only node that can say it: {record}",
+    );
+
+    let err = client_a
+        .ping(b.id())
+        .await
+        .expect_err("B left, so A will not dial it again");
+    assert!(matches!(err, Error::NotMember { .. }), "{err:?}");
+}
+
+/// Leaving needs nobody: with every member offline it still succeeds, quickly, and the
+/// members learn it later. Here A comes back and dials C as it starts, and C's "not in your
+/// network" is what A records.
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_with_every_member_offline_succeeds() {
+    bounded(async {
+        let (a, b, c, _client_a, _client_b, mut client_c) = joined_trio().await;
+        let b_id = b.id();
+        let a_offline = a.stop().await;
+        let _b_offline = b.stop().await;
+
+        let started = std::time::Instant::now();
+        client_c
+            .leave()
+            .await
+            .expect("C leaves with nobody to tell");
+        let took = started.elapsed();
+        assert!(
+            took < TRIO_ANNOUNCE_LIMIT + Duration::from_secs(1),
+            "the members are told in parallel, each within the announcement limit: {took:?}",
+        );
+        let network_c = client_c.network().await.expect("network on C");
+        assert_eq!(network_c, Network::default(), "C left: {network_c:?}");
+
+        // A missed the leave, and B, the one member that could tell it, is offline too.
+        let a = a_offline.start().await;
+        let mut client_a = a.client().await;
+        let network_a = until_network(&mut client_a, "A records C's leave", |network| {
+            !network.is_member(c.id())
+        })
+        .await;
+        assert!(network_a.is_member(b_id), "and nothing else: {network_a:?}");
+
+        let record = read_record(&a.config);
+        let entry = node_entry(&record, c.id());
+        assert_eq!(entry["change"]["status"].as_str(), Some("left"), "{record}");
+        assert_eq!(
+            entry["change"]["by"].as_str(),
+            Some(c.id().to_string().as_str()),
+            "recorded by C, from C's own answer: {record}",
+        );
+    })
+    .await
+}
+
+/// The counter is the one thing leaving keeps, and it survives a restart: a node's later
+/// changes must be stamped above its own leave, which members keep as a removal marker.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_counter_survives_a_leave_and_a_restart() {
+    bounded(async {
+        let (a, _b, c, _client_a, _client_b, mut client_c) = joined_trio().await;
+        let before = read_record(&c.config)["counter"]
+            .as_u64()
+            .expect("C has a counter");
+
+        client_c.leave().await.expect("C leaves");
+        drop(client_c);
+
+        let a_record = read_record(&a.config);
+        let left = node_entry(&a_record, c.id())["change"]["stamp"]
+            .as_u64()
+            .expect("A holds C's leave");
+        assert!(left > before, "the leave took a new stamp: {a_record}");
+
+        let record = read_record(&c.config);
+        let after = record["counter"].as_u64().expect("C kept its counter");
+        assert!(after >= left, "C's counter is past its own leave: {record}");
+        assert!(record["network"].is_null(), "{record}");
+        assert_eq!(record["nodes"], serde_json::json!([]), "{record}");
+
+        let c = c.restart().await;
+        let record = read_record(&c.config);
+        assert_eq!(record["counter"].as_u64(), Some(after), "{record}");
+        let network_c = c.client().await.network().await.expect("network on C");
+        assert_eq!(network_c, Network::default(), "{network_c:?}");
+    })
+    .await
+}
+
+/// Any member can invite a node that left, not only the one that first invited it. The new
+/// join is stamped above the leave, so every member that holds the leave takes the join
+/// over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_left_can_be_invited_again_by_any_member() {
+    bounded(async {
+        let (a, b, c, mut client_a, mut client_b, mut client_c) = joined_trio().await;
+
+        client_c.leave().await.expect("C leaves");
+        assert!(
+            !client_b
+                .network()
+                .await
+                .expect("network on B")
+                .is_member(c.id()),
+            "B heard the leave",
+        );
+
+        // B did not invite C the first time.
+        let invite = issue(&b).await;
+        client_c
+            .join(&invite)
+            .await
+            .expect("C joins again through B");
+
+        let network_c = client_c.network().await.expect("network on C");
+        assert!(
+            network_c.is_member(a.id()) && network_c.is_member(b.id()),
+            "{network_c:?}"
+        );
+
+        let network_a = client_a.network().await.expect("network on A");
+        assert!(
+            network_a.is_member(c.id()),
+            "A takes B's announcement of the new join over the leave it heard: {network_a:?}",
+        );
+
+        client_c.ping(a.id()).await.expect("C reaches A again");
+        client_a.ping(c.id()).await.expect("and A reaches C");
+    })
+    .await
+}
+
+/// A node that missed a leave stops listing the node that left soon after it starts, with no
+/// command: the sync it starts with brings the leave, from A, which heard it, or from C
+/// itself, which answers "not in your network".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_node_that_missed_a_leave_stops_listing_the_leaver() {
+    bounded(async {
+        let (a, b, c, _client_a, _client_b, mut client_c) = joined_trio().await;
+
+        let b_offline = b.stop().await;
+        client_c.leave().await.expect("C leaves while B is offline");
+
+        let b = b_offline.start().await;
+        let mut client_b = b.client().await;
+        let network_b = until_network(&mut client_b, "B drops C", |network| {
+            !network.is_member(c.id())
+        })
+        .await;
+        assert!(network_b.is_member(a.id()), "B keeps A: {network_b:?}");
+    })
+    .await
+}
+
+/// A member's address is whatever it last said it is on: each side of a sync sends its own
+/// address, stamped with its counter, and the newer address wins.
+///
+/// A holds B on an address nothing answers, at the stamp B's own counter is at, which is what
+/// a node that restarted on a new port looks like to a member that knew the old one. B's
+/// sync as it starts moves A to B's real address, and A can dial B on it afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_whose_address_changed_is_updated_after_a_sync() {
+    bounded(async {
+        let network = NetworkId::generate();
+        let (mut a_config, a_id, a_dir) = keyed_config();
+        let (b_config, b_id, b_dir) = keyed_config();
+        a_config.announce_timeout = ANNOUNCE_LIMIT;
+
+        let stale = EndpointAddr::from_parts(
+            EndpointId::from(b_id),
+            [TransportAddr::Ip(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                9,
+            )))],
+        );
+        write_record(
+            &a_config,
+            1,
+            Some(network),
+            &[record_entry(&stale, Status::Joined, 1, a_id)],
+        );
+        let a = TestNode::spawn_in(a_config, a_dir).await;
+
+        write_record(
+            &b_config,
+            1,
+            Some(network),
+            &[record_entry(&a.addr(), Status::Joined, 1, a_id)],
+        );
+        let b = TestNode::spawn_in(b_config, b_dir).await;
+        let b_addrs = serde_json::to_value(&b.addr().addrs).expect("addresses as JSON");
+
+        let deadline = Instant::now() + crate::common::SETTLE_TIMEOUT;
+        let entry = loop {
+            let record = read_record(&a.config);
+            let entry = node_entry(&record, b.id()).clone();
+            if entry["addr"]["addrs"] == b_addrs {
+                break entry;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "A still has B's old address: {record}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            entry["addr"]["stamp"].as_u64() > Some(1),
+            "stamped above the address it replaced: {entry}",
+        );
+
+        // A restarted dials B from its record, which is the address B gave it: the
+        // connection B made to the old A is gone with it.
+        let a = a.restart().await;
+        a.client()
+            .await
+            .ping(b.id())
+            .await
+            .expect("A reaches B on the address B's sync carried");
+    })
+    .await
+}
+
+/// Leaving retires the invite the node held: a code issued before `leave` would otherwise
+/// start a new network around the node that left, with whoever used it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invite_issued_before_leaving_is_refused_after_it() {
+    bounded(async {
+        let a = TestNode::spawn().await;
+        let b = TestNode::spawn().await;
+        let invite_b = issue(&a).await;
+        b.client().await.join(&invite_b).await.expect("B joins A");
+
+        let invite = issue(&a).await;
+        let mut client_a = a.client().await;
+        client_a.leave().await.expect("A leaves");
+        assert!(
+            !a.node.holds_invite(invite.secret()),
+            "the code went with the network"
+        );
+
+        let c = TestNode::spawn().await;
+        let mut client_c = c.client().await;
+        let err = client_c
+            .join(&invite)
+            .await
+            .expect_err("the code was retired by the leave");
+        match err {
+            Error::Rejected { node, .. } => assert_eq!(node, a.id()),
+            other => panic!("expected A to refuse the code, got {other:?}"),
+        }
+
+        let network_a = client_a.network().await.expect("network on A");
+        assert_eq!(
+            network_a,
+            Network::default(),
+            "no new network on A: {network_a:?}"
+        );
+        let network_c = client_c.network().await.expect("network on C");
+        assert_eq!(
+            network_c,
+            Network::default(),
+            "and none on C: {network_c:?}"
+        );
+    })
+    .await
+}
+
+/// A node in no network dials nobody when it starts, even with nodes in its record: there is
+/// no network to say hello for.
+///
+/// Two nodes start side by side, each with one counting member in its record. The one in a
+/// network dials its member, which shows the start-up sync has had its chance; the one in no
+/// network has not dialled its own by then, nor a little after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_in_no_network_dials_nobody_when_it_starts() {
+    bounded(async {
+        let in_network = CountingMember::default();
+        let s = Peer::bind_member(in_network.clone()).await;
+        let in_none = CountingMember::default();
+        let t = Peer::bind_member(in_none.clone()).await;
+
+        let (config, _network, dir) = seeded_config(&[s.addr()]);
+        let _a = TestNode::spawn_in(config, dir).await;
+
+        let (config, dir) = crate::common::temp_config();
+        write_record(
+            &config,
+            1,
+            None,
+            &[record_entry(&t.addr(), Status::Joined, 1, t.id())],
+        );
+        let _b = TestNode::spawn_in(config, dir).await;
+
+        let deadline = Instant::now() + crate::common::SETTLE_TIMEOUT;
+        while in_network.hellos() == 0 {
+            assert!(Instant::now() < deadline, "A never synced with its member");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            in_none.count(),
+            0,
+            "B, in no network, dialled its record's node"
+        );
+
+        s.close().await;
+        t.close().await;
+    })
+    .await
+}
+
+/// Starting does not wait for the sync it starts: a member that takes the dial and never
+/// answers costs the start nothing, and the node answers commands at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn starting_does_not_wait_for_the_sync_it_starts() {
+    bounded(async {
+        let silent = Peer::bind_member(SilentMemberHandler).await;
+        // The default limit: a start that waited for this member would take 5 seconds.
+        let (config, _network, dir) = seeded_config(&[silent.addr()]);
+
+        let started = Instant::now();
+        let a = TestNode::spawn_in(config, dir).await;
+        let network = a.client().await.network().await.expect("network on A");
+        let took = started.elapsed();
+
+        assert!(network.is_member(silent.id()), "{network:?}");
+        assert!(
+            took < Duration::from_secs(2),
+            "starting waited {took:?} for a member that never answers",
+        );
+
+        // The node first: stopping it ends the dial it is still waiting on, which the
+        // member's own close would otherwise wait for.
+        a.stop().await;
+        silent.close().await;
+    })
+    .await
+}
+
+/// The entry for `node` in a node's record.
+fn node_entry(record: &serde_json::Value, node: NodeId) -> &serde_json::Value {
+    record["nodes"]
+        .as_array()
+        .expect("a node list")
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(node.to_string().as_str()))
+        .unwrap_or_else(|| panic!("no entry for {node}: {record}"))
 }

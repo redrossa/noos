@@ -246,6 +246,11 @@ impl InviteSlot {
         secret
     }
 
+    /// Empty the slot, so no code issued before now is accepted: what leaving does.
+    pub(crate) fn retire(&self) {
+        *self.lock() = None;
+    }
+
     /// Whether this slot still accepts `secret`, without spending it.
     pub(crate) fn holds(&self, secret: &[u8]) -> bool {
         self.holds_at(secret, Now::read())
@@ -357,6 +362,21 @@ mod tests {
             !slot.redeem(&secret),
             "a code that was used enrolls nobody a second time",
         );
+    }
+
+    /// Retiring empties the slot: the code it held is refused, and a code issued after it
+    /// works as usual.
+    #[test]
+    fn a_retired_code_is_refused() {
+        let slot = slot();
+        let secret = slot.issue();
+
+        slot.retire();
+
+        assert!(!slot.holds(&secret), "retired");
+        assert!(!slot.redeem(&secret), "and enrolls nobody");
+        let next = slot.issue();
+        assert!(slot.redeem(&next), "a new code still works");
     }
 
     #[test]

@@ -20,6 +20,9 @@ mod invite;
 #[cfg(unix)]
 mod join;
 // `noos net` and `noos ping` report on a node, and a node needs a Unix socket.
+// `noos leave` asks a node, and a node needs a Unix socket.
+#[cfg(unix)]
+mod leave;
 #[cfg(unix)]
 mod net;
 #[cfg(unix)]

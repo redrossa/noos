@@ -59,27 +59,31 @@ const CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// 1. takes an exclusive lock on [`Config::data_dir`], so only one node can own a
 ///    data directory;
 /// 2. loads or creates the node's secret key there, which is its [`NodeId`];
-/// 3. binds an iroh [`Endpoint`] and registers `noos/join/1` and `noos/member/1` on it,
+/// 3. binds an iroh [`Endpoint`] and registers `noos/join/2` and `noos/member/2` on it,
 ///    so other nodes can dial this node by that ID;
 /// 4. serves [`Config::socket_path`], answering [`Client`](crate::Client) requests.
 ///
 /// The socket comes last on purpose: a socket that answers means the node is ready,
-/// which is all a launcher has to go on.
+/// which is all a launcher has to go on. Then, in the background, the node dials every
+/// member to sync with it; `spawn` does not wait for that.
 ///
 /// After that the node keeps running on its own; the `Node` value is only a handle
 /// on it.
 ///
 /// # Membership, not connections
 ///
-/// A node answers two iroh protocols: `noos/join/1`, which anyone may open because a
-/// joiner is not a member yet, and `noos/member/1`, whose handler checks the caller
-/// against the network record before reading anything it would believe.
+/// A node answers two iroh protocols: `noos/join/2`, which anyone may open because a
+/// joiner is not a member yet, and `noos/member/2`, whose handler reads the caller's hello
+/// and checks the caller against the network record before reading anything it would
+/// believe.
 /// Outgoing connections are dialled to a member when a request needs one: a ping, a join,
-/// an announcement, or a member-list sync. The node holds no link to a member it is not
-/// currently talking to.
+/// an announcement, or a leave. A node in a network also dials every member once as it
+/// starts, in the background, to sync. The node holds no link to a member it has not
+/// talked to within [`Config::idle_limit`].
 ///
-/// Two members meeting exchange their member lists for the network ID they share and
-/// merge them, which is how a member that was offline during a join learns about it.
+/// Two members meeting on a new connection exchange their state for the network ID they
+/// share and merge it before anything else, which is how a member that was offline during
+/// a join learns about it.
 ///
 /// # Lifetime
 ///
@@ -107,6 +111,9 @@ pub struct Node {
     router: Router,
     /// The task accepting local requests, stopped by [`shutdown`](Self::shutdown).
     accept: JoinHandle<()>,
+    /// The sync with every member this node starts with, stopped by
+    /// [`shutdown`](Self::shutdown) if it is still dialling.
+    start_up: JoinHandle<()>,
 }
 
 impl Node {
@@ -142,7 +149,10 @@ impl Node {
         // The network record is read before the socket exists, so a node that cannot
         // make sense of its own membership fails here rather than answering requests
         // with an empty network.
-        let network = Arc::new(NetworkStore::open(config.network_path())?);
+        let network = Arc::new(NetworkStore::open(
+            config.network_path(),
+            NodeId::from(secret_key.public()),
+        )?);
 
         let endpoint = bind_endpoint(&config, secret_key).await?;
 
@@ -158,11 +168,8 @@ impl Node {
         // dial this node, and it is what dials the members this node reaches out to. It holds the
         // connections the node has to its members, which is what a member's link reports.
         let connections = Connections::new(config.idle_limit);
-        let member = remote::MemberHandler::new(
-            Arc::clone(&network),
-            NodeId::from(endpoint.id()),
-            connections.clone(),
-        );
+        let member =
+            remote::MemberHandler::new(Arc::clone(&network), connections.clone(), endpoint.clone());
 
         let router = Router::builder(endpoint.clone())
             .accept(
@@ -199,10 +206,19 @@ impl Node {
             network: config.network,
             join_limit: config.join_limit,
             ping_limit: config.ping_limit,
+            announce_timeout: config.announce_timeout,
             shutdown: shutdown_tx.clone(),
         };
 
         let accept = serve_local_requests(listener, requests);
+
+        // Last, and in the background: the node is ready before any member answers, and a
+        // member that never does costs the start nothing. In no network this dials no one.
+        let start_up = {
+            let member = member.clone();
+            let within = config.announce_timeout;
+            tokio::spawn(async move { member.sync_with_members(within).await })
+        };
 
         Ok(Node {
             config,
@@ -213,6 +229,7 @@ impl Node {
             invites,
             router,
             accept,
+            start_up,
         })
     }
 
@@ -283,6 +300,7 @@ impl Node {
         // server from accepting another request.
         let _ = self.shutdown_tx.send(true);
         self.accept.abort();
+        self.start_up.abort();
 
         // Stop answering dials and let the protocol handlers finish: the router closes
         // the endpoint as part of its shutdown. A failed shutdown here means a handler
@@ -332,6 +350,9 @@ struct LocalRequests {
     network: NetworkMode,
     join_limit: Duration,
     ping_limit: Duration,
+    /// How long one member is waited for when it is told something: a join, or this node
+    /// leaving.
+    announce_timeout: Duration,
     /// Set when a request asks this node to stop.
     shutdown: watch::Sender<bool>,
 }
@@ -520,7 +541,60 @@ async fn answer_local_requests(mut stream: UnixStream, requests: LocalRequests) 
                     return;
                 }
             }
+            Request::Leave => {
+                let reply = match leave(&requests).await {
+                    Ok(()) => Reply::Left,
+                    Err(failure) => Reply::Failed(failure),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
         }
+    }
+}
+
+/// Leave this node's network: stamp the leave, tell every member it can reach, then forget
+/// the network and hang up on every member.
+///
+/// The order is the point. The leave is stamped and kept first, so the stamp stays used
+/// whatever happens next. The members are told while this node is still in the network,
+/// because a member connection starts with a hello for it. Telling is best effort, in
+/// parallel, each member within the announcement limit: leaving needs nobody, and a member
+/// that missed it learns it from a member that heard it, or from this node's "not in your
+/// network" when it dials this node. Forgetting comes last, and keeps the counter. Hanging
+/// up is what makes a member that still holds a connection to this node dial it again.
+async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
+    let stamped = requests.store.stamp_leave().map_err(io_failure)?;
+    let Some((left, members)) = stamped else {
+        return Err(Failure::NotInNetwork);
+    };
+
+    // The code is for this network, and from here this node is leaving it: one used after
+    // the leave would start a new network around this node with whoever holds it.
+    requests.invites.retire();
+
+    requests
+        .member
+        .leave(
+            &requests.endpoint,
+            &members,
+            &left,
+            requests.announce_timeout,
+        )
+        .await;
+
+    requests.store.forget_network().map_err(io_failure)?;
+    requests.connections.forget_all();
+
+    Ok(())
+}
+
+/// A failure with no shape of its own, as the message it would print.
+fn io_failure(err: Error) -> Failure {
+    Failure::Io {
+        message: err.to_string(),
     }
 }
 

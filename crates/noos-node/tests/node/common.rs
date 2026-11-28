@@ -4,8 +4,8 @@ use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use iroh::{EndpointAddr, TransportAddr};
-use noos_node::{Client, Config, Invite, NetworkId, NetworkMode, Node, NodeId};
+use iroh::{EndpointAddr, SecretKey, TransportAddr};
+use noos_node::{Client, Config, Invite, Network, NetworkId, NetworkMode, Node, NodeId};
 use tempfile::TempDir;
 
 /// How long a test may run before it is hung rather than slow.
@@ -33,6 +33,67 @@ pub async fn bounded<T>(test: impl Future<Output = T>) -> T {
             TEST_TIMEOUT.as_secs(),
         ),
     }
+}
+
+/// How long [`until_network`] waits for a node's network to come round.
+///
+/// Well inside [`TEST_TIMEOUT`], so a node that never gets there fails with what it lists
+/// rather than as a hung test.
+pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a node in [`joined_trio`] waits for one member to take an announcement or a
+/// leave.
+///
+/// The default is 5 seconds, which a test pays in full whenever a member it stopped is told
+/// something. A member that is running answers within milliseconds on this machine, so a
+/// second is ample for it and cheap for one that is not there.
+pub const TRIO_ANNOUNCE_LIMIT: Duration = Duration::from_secs(1);
+
+/// Ask `client`'s node for its network until `settled` says it is what the test waits for,
+/// and return it.
+///
+/// For what a node does on its own, with no command to wait on: the sync it starts with
+/// runs in the background, so the only way to see it is to look until it shows. Fails after
+/// [`SETTLE_TIMEOUT`], saying `what` and the last network seen.
+pub async fn until_network(
+    client: &mut Client,
+    what: &str,
+    settled: impl Fn(&Network) -> bool,
+) -> Network {
+    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+
+    loop {
+        let network = client
+            .network()
+            .await
+            .expect("the node reports its network");
+        if settled(&network) {
+            return network;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: still not so after {SETTLE_TIMEOUT:?}: {network:?}",
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait until `client`'s node holds a connection to `node`: the one it dials as it starts.
+///
+/// A member counts a dial as soon as its hello is answered, a moment before the node holds
+/// the connection, so a request sent in between dials again. Waiting for the link the node
+/// reports is waiting for the connection to be the one requests reuse.
+pub async fn until_held(client: &mut Client, node: NodeId) {
+    until_network(
+        client,
+        "the node holds its start-up connection",
+        |network| {
+            network
+                .member(node)
+                .is_some_and(|member| member.connection.is_some())
+        },
+    )
+    .await;
 }
 
 /// A valid node ID that no test ever runs, for "unknown node" cases.
@@ -186,21 +247,83 @@ impl StoppedNode {
 /// node does when the member it dials does not list it in return.
 pub fn seeded_config(members: &[EndpointAddr]) -> (Config, NetworkId, TempDir) {
     let (config, dir) = temp_config();
-    std::fs::create_dir_all(&config.data_dir).expect("create the data directory");
 
     let network_id = NetworkId::generate();
-    let addrs: Vec<String> = members
+    // Each member joined at stamp 1, recorded by the member itself.
+    let nodes: Vec<serde_json::Value> = members
         .iter()
-        .map(|addr| serde_json::to_string(addr).expect("encode a member address"))
+        .map(|addr| {
+            let id = NodeId::from(addr.id);
+            record_entry(addr, Status::Joined, 1, id)
+        })
         .collect();
-    let record = format!(
-        r#"{{"version": 1, "network": "{network_id}", "members": [{}]}}"#,
-        addrs.join(", "),
-    );
-
-    std::fs::write(config.network_path(), record).expect("write the record");
+    write_record(&config, 1, Some(network_id), &nodes);
 
     (config, network_id, dir)
+}
+
+/// A config in a fresh data directory whose secret key is already there, so the node's ID
+/// is known before it starts. That is what lets a test seed *other* nodes' records with
+/// this one before any of them run.
+pub fn keyed_config() -> (Config, NodeId, TempDir) {
+    let (config, dir) = temp_config();
+    std::fs::create_dir_all(&config.data_dir).expect("create the data directory");
+
+    let secret = SecretKey::generate();
+    std::fs::write(config.secret_key_path(), secret.to_bytes()).expect("write the secret key");
+
+    (config, NodeId::from(secret.public()), dir)
+}
+
+/// The two kinds of change a record entry holds.
+#[derive(Debug, Clone, Copy)]
+pub enum Status {
+    Joined,
+    Left,
+}
+
+/// One entry of a version 2 record: `addr` learned at `stamp`, and `status` at `stamp`
+/// recorded by `by`.
+pub fn record_entry(
+    addr: &EndpointAddr,
+    status: Status,
+    stamp: u64,
+    by: NodeId,
+) -> serde_json::Value {
+    let status = match status {
+        Status::Joined => "joined",
+        Status::Left => "left",
+    };
+    serde_json::json!({
+        "id": addr.id,
+        "addr": { "stamp": stamp, "addrs": addr.addrs },
+        "change": { "status": status, "stamp": stamp, "by": by.to_string() },
+    })
+}
+
+/// Write a version 2 record into `config`'s data directory, in the shape `noos-node`
+/// writes it, for the node started there next to read.
+pub fn write_record(
+    config: &Config,
+    counter: u64,
+    network: Option<NetworkId>,
+    nodes: &[serde_json::Value],
+) {
+    std::fs::create_dir_all(&config.data_dir).expect("create the data directory");
+    let record = serde_json::json!({
+        "version": 2,
+        "counter": counter,
+        "network": network.map(|id| id.to_string()),
+        "nodes": nodes,
+    })
+    .to_string();
+    std::fs::write(config.network_path(), record).expect("write the record");
+}
+
+/// The record a node wrote, as JSON.
+pub fn read_record(config: &Config) -> serde_json::Value {
+    let text = std::fs::read_to_string(config.network_path()).expect("read the record");
+    serde_json::from_str(&text).expect("a JSON record")
 }
 
 /// Ask `node` for a new invite, the way `noos invite` does.
@@ -215,11 +338,15 @@ pub async fn issue(node: &TestNode) -> Invite {
 
 /// Three nodes in one network: A invited B, then A invited C.
 ///
+/// Each waits [`TRIO_ANNOUNCE_LIMIT`] for a member it tells something, so a test that stops
+/// one and then leaves or joins does not pay the default 5 seconds for it.
+///
 /// Returns the nodes and a connected client for each, in the same order.
 pub async fn joined_trio() -> (TestNode, TestNode, TestNode, Client, Client, Client) {
-    let a = TestNode::spawn().await;
-    let b = TestNode::spawn().await;
-    let c = TestNode::spawn().await;
+    let short = |config: &mut Config| config.announce_timeout = TRIO_ANNOUNCE_LIMIT;
+    let a = spawn_changing_config(short).await;
+    let b = spawn_changing_config(short).await;
+    let c = spawn_changing_config(short).await;
 
     // A invites both: each join redeems the code in the slot before the next invite
     // replaces it.

@@ -6,17 +6,32 @@
 
 use crate::common::{Inviter, Noos, STRANGER_HEX, data_dir_is_taken, node_id, node_running};
 
-/// The commands that need a node: name, the arguments they are run with, and whether they
-/// are expected to print anything.
+/// What a command that starts its node is expected to answer, once it has.
+enum Answer {
+    /// Exit 0, and something on stdout.
+    Prints,
+    /// Exit 0, and nothing on stdout.
+    Silent,
+    /// Exit 1, nothing on stdout, and exactly this on stderr: the answer of the node it
+    /// started, which says nothing about starting it.
+    Fails(&'static str),
+}
+
+/// The commands that need a node: name, the arguments they are run with, and what they
+/// answer from a node that was just started.
 ///
-/// A code is single-use, so each run needs one of its own from `inviter`. `noos join`
-/// prints nothing when it works, which is the other reason this is built per run rather
-/// than a table: its expectation is the opposite of the other two.
-fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, bool)> {
+/// A code is single-use, so each run needs one of its own from `inviter`, which is why this
+/// is built per run rather than a table. A node that was just started is in no network, so
+/// `noos leave` has nothing to leave, and says so.
+fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, Answer)> {
     vec![
-        ("invite", vec![], true),
-        ("join", vec![inviter.invite().to_string()], false),
-        ("leave", vec![], true),
+        ("invite", vec![], Answer::Prints),
+        ("join", vec![inviter.invite().to_string()], Answer::Silent),
+        (
+            "leave",
+            vec![],
+            Answer::Fails("noos: this node is not in a network\n"),
+        ),
     ]
 }
 
@@ -29,7 +44,7 @@ const NO_NODE_COMMANDS: &[(&str, &[&str])] = &[("net", &[]), ("ping", &[STRANGER
 fn every_command_that_needs_a_node_starts_one_silently() {
     let inviter = Inviter::spawn();
 
-    for (name, args, prints) in node_commands(&inviter) {
+    for (name, args, answer) in node_commands(&inviter) {
         let dir = tempfile::tempdir().expect("temp NOOS_HOME");
         let mut noos = Noos::in_dir(&dir);
 
@@ -44,25 +59,32 @@ fn every_command_that_needs_a_node_starts_one_silently() {
             .output()
             .expect("run the noos binary");
 
-        assert!(
-            output.status.success(),
-            "`noos {name}` failed: {}",
-            String::from_utf8_lossy(&output.stderr),
-        );
-        if prints {
-            assert!(!output.stdout.is_empty(), "`noos {name}` printed nothing",);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match answer {
+            Answer::Prints | Answer::Silent => {
+                assert!(output.status.success(), "`noos {name}` failed: {stderr}");
+                assert!(
+                    stderr.is_empty(),
+                    "`noos {name}` said something about starting a node: {stderr}",
+                );
+            }
+            Answer::Fails(expected) => {
+                assert_eq!(output.status.code(), Some(1), "`noos {name}`: {stderr}");
+                assert_eq!(
+                    stderr, expected,
+                    "`noos {name}` said only its node's answer, nothing about starting it",
+                );
+            }
+        }
+        if matches!(answer, Answer::Prints) {
+            assert!(!stdout.is_empty(), "`noos {name}` printed nothing");
         } else {
             assert!(
-                output.stdout.is_empty(),
-                "`noos {name}` printed something it should not have: {}",
-                String::from_utf8_lossy(&output.stdout),
+                stdout.is_empty(),
+                "`noos {name}` printed something it should not have: {stdout}",
             );
         }
-        assert!(
-            output.stderr.is_empty(),
-            "`noos {name}` said something about starting a node: {}",
-            String::from_utf8_lossy(&output.stderr),
-        );
 
         // The command has exited, and its node did not: the socket answers with a node
         // ID, which is what the next command would find.
@@ -85,7 +107,7 @@ fn a_second_command_reuses_the_node_that_is_already_running() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
 
     let mut first = Noos::in_dir(&dir);
-    first.arg("leave").assert().success();
+    first.arg("invite").assert().success();
     let id = node_id(first.config());
 
     let mut second = Noos::in_dir(&dir);
@@ -140,13 +162,15 @@ fn two_commands_started_together_leave_exactly_one_daemon() {
     let mut one = Noos::in_dir(&dir);
     let mut two = Noos::in_dir(&dir);
 
-    let mut first = one.arg("leave").spawn();
+    // `noos invite` rather than `noos leave`: whichever of the two the node answers first, an
+    // invite works, where a leave would depend on whether the join had happened yet.
+    let mut first = one.arg("invite").spawn();
     let mut second = two.args(["join", &inviter.invite().to_string()]).spawn();
 
     let first = first.wait();
     let second = second.wait();
 
-    assert!(first.success(), "first `noos leave` failed");
+    assert!(first.success(), "first `noos invite` failed");
     assert!(second.success(), "second `noos join` failed");
 
     let config = one.config();

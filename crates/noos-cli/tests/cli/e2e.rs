@@ -6,7 +6,7 @@
 
 use predicates::prelude::*;
 
-use crate::common::{Inviter, noos};
+use crate::common::{Inviter, joined_node, noos};
 
 #[test]
 fn invite_prints_a_code() {
@@ -36,11 +36,18 @@ fn join_prints_nothing() {
         .stderr("");
 }
 
+/// What a successful leave prints: nothing at all. `leave.rs` checks the leave itself, and
+/// what a node in no network is told.
 #[test]
-fn leave_reports_leaving() {
-    noos()
+fn leave_prints_nothing() {
+    let inviter = Inviter::spawn();
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = joined_node(&dir, &inviter);
+
+    run.reset_args()
         .arg("leave")
         .assert()
         .success()
-        .stdout("Leaving this node's network...\n");
+        .stdout("")
+        .stderr("");
 }
