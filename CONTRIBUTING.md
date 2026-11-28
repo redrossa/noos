@@ -109,7 +109,8 @@ when they say otherwise.
   value is at least 1, with one decimal, halves rounded up. Bytes have no
   decimal.
 - Lists are ordered by their shown text, comparing bytes, unless a criterion
-  gives an order. Ties are broken by the next shown value.
+  gives an order. Ties are broken by the next shown value. Lengths of text are
+  counted in bytes.
 - Paths are shown absolute, without `.` or `..` parts, and without a trailing
   separator except on a root such as `/` or `C:\`.
 
@@ -131,8 +132,9 @@ when they say otherwise.
 - Anything one node causes on another happens within 10 seconds of the
   command that causes it exiting, while both nodes run and can reach each
   other.
-- A node keeps working with nodes on the previous minor version: `join`, `net`
-  and `ping` between them behave as before.
+- A node keeps working with nodes on the previous release, named by its exact
+  version such as `0.1.0`: `join`, `net` and `ping` between them behave as
+  before.
 
 ## Claiming and scope
 
