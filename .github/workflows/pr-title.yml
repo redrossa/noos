@@ -1,0 +1,29 @@
+name: PR title
+
+# PRs are squash merged, so the PR title becomes the commit subject on main.
+# Check it with the same script the commit-msg hook uses.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Conventional Commits title
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check PR title
+        # Pass the title through env, never inline, so it can't inject shell.
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          printf '%s\n' "$TITLE" > "$RUNNER_TEMP/title"
+          bash .lefthook/commit-msg/conventional-commit.sh "$RUNNER_TEMP/title"
