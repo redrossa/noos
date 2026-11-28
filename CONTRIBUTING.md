@@ -63,6 +63,71 @@ Link related features under **Relationships** in the issue sidebar:
 - **Blocked by:** predecessors, features that must be done first.
 - **Blocking:** successors, features that build on this one.
 
+## Spec conventions
+
+Acceptance criteria are exact specs: two implementers must build the same
+observable behavior. These conventions apply to every feature, so an issue
+only states what they don't settle. An issue's criteria override a convention
+when they say otherwise.
+
+### Output and exit codes
+
+- Results go to stdout. A command with no result prints nothing.
+- Errors go to stderr as one line, `noos: <message>`, or
+  `noos-install: error: <message>` for the installers. Nothing else is printed
+  on stderr, including the output of commands run internally.
+- Exit codes are 0 for success, 1 for failure, and 2 for a usage error. Usage
+  errors are printed in the CLI's existing usage-error format.
+- A new command's `--help` follows the existing commands' layout, and commands
+  are listed in alphabetical order.
+
+### Failures
+
+- A command stops at its first failure and prints that failure's error.
+- Steps that undo or restore after a failure still run. If one of them also
+  fails, its error line follows the first error.
+- A failure that "changes nothing" leaves nothing it created behind and
+  nothing that existed modified.
+- When a step fails after earlier steps changed something, its error says
+  what was left and what to run to recover.
+
+### Values from the system
+
+- A value the system can't report is shown as `unknown`. That covers a source
+  that is missing, fails, prints nothing, or prints something unparseable.
+- A list the system can't report is empty. An item in a list whose shown
+  values can't all be read is left out.
+- Text from the system, such as names and paths, is shown decoded (escapes
+  like `\040` become the characters they stand for), with leading and trailing
+  whitespace removed.
+- Where a criterion names a system file or tool, such as `df -B1`, it defines
+  the value, not how noos must read it.
+
+### Formatting
+
+- Sizes use binary units: the largest of B, KiB, MiB, GiB and TiB in which the
+  value is at least 1, with one decimal, halves rounded up. Bytes have no
+  decimal.
+- Lists are ordered by their shown text, comparing bytes, unless a criterion
+  gives an order. Ties are broken by the next shown value.
+- Paths are shown absolute, without `.` or `..` parts, and without a trailing
+  separator except on a root such as `/` or `C:\`.
+
+### Environment variables
+
+- An empty environment variable behaves as if it were unset.
+- An invalid value fails with `<NAME> is '<value>'; <what it takes>`.
+- Variables starting with `NOOS_TEST_` exist only for tests. They are
+  documented as such, and an issue may add them so its criteria can be tested.
+
+### Nodes and timing
+
+- Anything one node causes on another happens within 10 seconds of the
+  command that causes it exiting, while both nodes run and can reach each
+  other.
+- A node keeps working with nodes on the previous minor version: `join`, `net`
+  and `ping` between them behave as before.
+
 ## Claiming and scope
 
 An issue is claimed as soon as any PR, or draft, links it. Open a
