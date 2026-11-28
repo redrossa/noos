@@ -241,3 +241,42 @@ pub(crate) enum Failure {
     /// nothing to leave, and nothing was changed.
     NotInNetwork,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frames `noos stop` depends on, byte for byte.
+    ///
+    /// `noos stop` connects (`Hello`) and asks the node to stop (`Shutdown`), and it has to
+    /// work on a node an older `noos` started, which reads these at the bytes it always has.
+    /// Moving a variant, or giving one of these a field, would turn `noos stop` into a request
+    /// that node cannot read.
+    #[test]
+    fn the_requests_noos_stop_sends_keep_their_bytes() {
+        let bytes = |message: &Request| postcard::to_allocvec(message).expect("encodes");
+
+        assert_eq!(bytes(&Request::Hello), [0]);
+        assert_eq!(bytes(&Request::Shutdown), [1]);
+    }
+
+    /// The answers `noos stop` reads, byte for byte, for the same reason.
+    #[test]
+    fn the_replies_noos_stop_reads_keep_their_bytes() {
+        let bytes = |message: &Reply| postcard::to_allocvec(message).expect("encodes");
+
+        let hello = bytes(&Reply::Hello {
+            node: [7; 32],
+            protocol: 1,
+        });
+        let mut expected = vec![0];
+        expected.extend([7; 32]);
+        expected.push(1);
+        assert_eq!(
+            hello, expected,
+            "variant 0, the 32 key bytes, then a varint"
+        );
+
+        assert_eq!(bytes(&Reply::Shutdown), [1]);
+    }
+}

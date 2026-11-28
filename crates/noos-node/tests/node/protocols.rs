@@ -1063,6 +1063,12 @@ async fn a_pong_for_another_ping_is_not_taken_as_an_answer() {
         let node = TestNode::spawn_in(config, dir).await;
 
         let mut client = node.client().await;
+        // The node dials this member as it starts and holds that connection once its hello is
+        // answered. Pinging first would race that dial: the ping's own connection is dropped when
+        // its answer is refused, and a start-up connection held a moment later would be a link to
+        // report. Waiting for it makes the ping reuse it, so the refusal is what drops it.
+        until_held(&mut client, member.id()).await;
+
         let err = client
             .ping(member.id())
             .await
@@ -1427,29 +1433,29 @@ impl ProtocolHandler for WrongNonceMember {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         answer_hello(&connection, &[]).await?;
 
-        let (mut send, mut recv) = connection.accept_bi().await?;
+        // Every stream it took, kept open until the dialler hangs up, as a node does with its
+        // own: closing while an answer is still buffered is how an answer that was sent turns
+        // into one that never arrived, and a stream it dropped unanswered would be an answer of
+        // its own. The dialler hanging up is what ends the loop.
+        let mut streams = Vec::new();
+        while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+            let message: MemberWire = read_frame(&mut recv).await;
+            // Asked something other than whether it is there, such as the sync a node starts
+            // with: it has no answer for that.
+            if let MemberWire::Ping { .. } = message {
+                write_frame(
+                    &mut send,
+                    &MemberWire::Pong {
+                        nonce: [0u8; NONCE_LEN],
+                    },
+                )
+                .await
+                .map_err(AcceptError::from_err)?;
+                send.finish().map_err(AcceptError::from_err)?;
+            }
 
-        let message: MemberWire = read_frame(&mut recv).await;
-        let MemberWire::Ping { .. } = message else {
-            // It was asked something other than whether it is there, and it has no answer
-            // for that.
-            return Ok(());
-        };
-
-        write_frame(
-            &mut send,
-            &MemberWire::Pong {
-                nonce: [0u8; NONCE_LEN],
-            },
-        )
-        .await
-        .map_err(AcceptError::from_err)?;
-        send.finish().map_err(AcceptError::from_err)?;
-
-        // Hold the connection until the dialler hangs up, as a node does with its own answers:
-        // closing while an answer is still buffered is how an answer that was sent turns into
-        // one that never arrived, and this test is about what the node makes of the answer.
-        let _ = connection.closed().await;
+            streams.push((send, recv));
+        }
 
         Ok(())
     }

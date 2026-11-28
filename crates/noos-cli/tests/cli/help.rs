@@ -8,6 +8,37 @@ fn stdout_of(args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("help should be UTF-8")
 }
 
+/// The `Options:` section of a help page as `(flag, description)` rows.
+///
+/// Flags are indented to line up with short ones (`-h, --help`), deeper than the rows
+/// [`help_section`] reads, and with a long description a page puts each description on the
+/// line under its flag and a blank line between flags. Both layouts are one row per flag here.
+fn option_rows(help: &str) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+
+    for line in help
+        .lines()
+        .skip_while(|line| *line != "Options:")
+        .skip(1)
+        .take_while(|line| line.is_empty() || line.starts_with(' '))
+    {
+        let line = line.trim();
+        if line.starts_with('-') {
+            let (flag, description) = line.split_once("  ").unwrap_or((line, ""));
+            rows.push((flag.to_owned(), description.trim().to_owned()));
+        } else if let Some((_, description)) = rows.last_mut()
+            && !line.is_empty()
+        {
+            if !description.is_empty() {
+                description.push(' ');
+            }
+            description.push_str(line);
+        }
+    }
+
+    rows
+}
+
 #[test]
 fn top_level_help_lists_every_command() {
     let help = stdout_of(&["--help"]);
@@ -50,6 +81,23 @@ fn command_help_shows_description_usage_and_arguments() {
                 spec.long_about,
             );
         }
+
+        // Each flag is listed, in the words the table has for it, next to the `--help` every
+        // command has.
+        let options = option_rows(&help);
+        for (flag, description) in spec.options {
+            assert!(
+                options.contains(&(flag.to_string(), description.to_string())),
+                "`noos {} --help` should list `{flag}  {description}`, got:\n{help}",
+                spec.name,
+            );
+        }
+        assert_eq!(
+            options.len(),
+            spec.options.len() + 1,
+            "`noos {}` takes the flags the table lists and `--help`, got:\n{help}",
+            spec.name,
+        );
 
         let expected: Vec<_> = spec
             .positionals

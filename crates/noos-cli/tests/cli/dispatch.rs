@@ -7,30 +7,34 @@ use std::io::{self, Write};
 
 use clap::Parser;
 use clap::error::ErrorKind;
-use noos_cli::{Cli, Handler, JoinArgs, PingArgs, run};
+use noos_cli::{Cli, Handler, JoinArgs, PingArgs, StartArgs, run};
 
 use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_with_addr};
 
 /// A handler call, with the arguments it received.
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
-    Daemon,
     Invite,
     Join(JoinArgs),
     Leave,
     Net,
     Ping(PingArgs),
+    Start(StartArgs),
+    Status,
+    Stop,
 }
 
 impl Call {
     fn command_name(&self) -> &'static str {
         match self {
-            Call::Daemon => "daemon",
             Call::Invite => "invite",
             Call::Join(_) => "join",
             Call::Leave => "leave",
             Call::Net => "net",
             Call::Ping(_) => "ping",
+            Call::Start(_) => "start",
+            Call::Status => "status",
+            Call::Stop => "stop",
         }
     }
 }
@@ -42,11 +46,6 @@ struct Recorder {
 }
 
 impl Handler for Recorder {
-    fn daemon(&mut self, _out: &mut dyn Write) -> io::Result<()> {
-        self.calls.push(Call::Daemon);
-        Ok(())
-    }
-
     fn invite(&mut self, _out: &mut dyn Write) -> io::Result<()> {
         self.calls.push(Call::Invite);
         Ok(())
@@ -69,6 +68,21 @@ impl Handler for Recorder {
 
     fn ping(&mut self, args: &PingArgs, _out: &mut dyn Write) -> io::Result<()> {
         self.calls.push(Call::Ping(args.clone()));
+        Ok(())
+    }
+
+    fn start(&mut self, args: &StartArgs, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Start(args.clone()));
+        Ok(())
+    }
+
+    fn status(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Status);
+        Ok(())
+    }
+
+    fn stop(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Stop);
         Ok(())
     }
 }
@@ -98,12 +112,14 @@ fn ping(node_id: &str) -> Call {
 #[test]
 fn every_command_runs_its_own_handler() {
     let cases = [
-        (&["daemon"][..], Call::Daemon),
         (&["invite"][..], Call::Invite),
         (&["join", SAMPLE_INVITE], join(SAMPLE_INVITE)),
         (&["leave"], Call::Leave),
         (&["net"], Call::Net),
         (&["ping", STRANGER_HEX], ping(STRANGER_HEX)),
+        (&["start"], Call::Start(StartArgs { foreground: false })),
+        (&["status"], Call::Status),
+        (&["stop"], Call::Stop),
     ];
 
     let covered: Vec<_> = cases.iter().map(|(_, call)| call.command_name()).collect();
@@ -113,6 +129,15 @@ fn every_command_runs_its_own_handler() {
     for (args, expected) in cases {
         assert_eq!(calls_for(args), [expected], "`noos {}`", args.join(" "));
     }
+}
+
+/// `--foreground` reaches the same handler as `noos start`, with the flag set.
+#[test]
+fn start_receives_the_foreground_flag() {
+    assert_eq!(
+        calls_for(&["start", "--foreground"]),
+        [Call::Start(StartArgs { foreground: true })],
+    );
 }
 
 /// Values that are easy to mangle: whitespace, non-ASCII, and values that look like

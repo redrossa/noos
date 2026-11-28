@@ -5,8 +5,9 @@
 //! every hop is encrypted end to end and addressed by key, not by host.
 //!
 //! This crate is a library only. The `noos` binary (built by `noos-cli`) runs a node
-//! in the foreground with `noos daemon` by calling [`Node::spawn`], and starts the
-//! same command in the background when a command needs a node that is not running.
+//! in the foreground with `noos start --foreground` by calling [`Node::spawn`], and
+//! starts the same command in the background for `noos start`, or when a command needs a
+//! node that is not running.
 //!
 //! # Who talks to whom
 //!

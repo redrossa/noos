@@ -7,11 +7,11 @@ mod common;
 // Local sockets and signals: Unix only for now.
 #[cfg(unix)]
 mod autostart;
-#[cfg(unix)]
-mod daemon;
 mod dispatch;
 mod e2e;
 mod errors;
+#[cfg(unix)]
+mod foreground;
 mod help;
 #[cfg(unix)]
 mod invite;
@@ -28,3 +28,11 @@ mod net;
 #[cfg(unix)]
 mod ping;
 mod smoke;
+// `noos start` and `noos stop` run and stop a node, which needs a Unix socket.
+#[cfg(unix)]
+mod start;
+// `noos status` reports a node's lock, which a node takes when it runs.
+#[cfg(unix)]
+mod status;
+#[cfg(unix)]
+mod stop;

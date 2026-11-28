@@ -5,9 +5,22 @@
 //!
 //! Commands that need a local node go through [`noos_node::Client`], and [`App`] runs
 //! them on a small tokio runtime while [`Handler`] stays synchronous. `invite`, `join`
-//! and `leave` start the node in the background first if none is running, silently;
-//! `net` and `ping` only ever talk to a node that is already there, and `noos daemon`
-//! is the same node running in the foreground instead of the background.
+//! and `leave` start the node in the background first if none is running, silently, the
+//! same way `noos start` does; `net` and `ping` only ever talk to a node that is already
+//! there. A node in the background is `noos start --foreground` with no terminal, so the
+//! two are one node run two ways.
+//!
+//! `noos start` and `noos stop` say nothing and exit 0 when the node ends up the way they
+//! were asked for, including when it already was: a running node for `start`, and none for
+//! `stop`. `noos stop` returns once the node has exited, so a `noos start` straight after it
+//! starts a node rather than finding the old one on its way out; a node that answers the
+//! request and is still there after about 5 seconds is reported as `noos: the node did not
+//! stop`, exit 1.
+//!
+//! `noos status` prints `running` or `not running` and exits 0 either way, without starting
+//! a node. It reads the data directory's lock rather than the socket, because the lock goes
+//! with the node's process while a killed node's socket file stays behind. That makes it the
+//! check a script, such as `install.sh` deciding whether to restart a node, can rely on.
 //!
 //! Every command answers and exits. `noos invite` prints one invite code on stdout, and
 //! nothing anywhere else, because the code is the thing to copy, pipe, or paste into
@@ -68,6 +81,15 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often [`App::start_daemon`] asks whether the node it started is answering yet.
 const START_POLL: Duration = Duration::from_millis(50);
 
+/// How long `noos stop` waits for the node it asked to stop to exit.
+///
+/// A node waits at most a second for its connections to close, so this is the rest of the
+/// node's shutdown with plenty to spare.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often `noos stop` checks whether the node has exited.
+const STOP_POLL: Duration = Duration::from_millis(20);
+
 /// The column `noos net` starts each row's values in: its longest label, `network`, and then two
 /// spaces.
 const NET_COLUMNS: usize = "network".len() + 2;
@@ -82,13 +104,6 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run this node in the foreground.
-    ///
-    /// It runs until Ctrl+C, SIGTERM, or a shutdown request from another `noos`
-    /// command stops it. Commands that need a node start it in the background by
-    /// themselves, so this is only needed to watch the node or to keep it tied to a
-    /// terminal.
-    Daemon,
     /// Print a one-time code another node can use to join this node's network.
     ///
     /// The code is valid for 10 minutes and works once. Running `noos invite` again
@@ -109,6 +124,20 @@ pub enum Command {
     Net,
     /// Ping another node in the network and wait for its pong.
     Ping(PingArgs),
+    /// Start this node in the background.
+    ///
+    /// Nothing happens if it is already running. With `--foreground` it runs in this
+    /// terminal instead, until Ctrl+C, SIGTERM, or `noos stop` stops it.
+    Start(StartArgs),
+    /// Show whether this node is running.
+    ///
+    /// Prints `running` or `not running` and exits 0 either way. It never starts a node, so
+    /// a script can ask before it decides to.
+    Status,
+    /// Stop this node.
+    ///
+    /// Waits until the node has exited. Nothing happens if it is not running.
+    Stop,
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -123,27 +152,38 @@ pub struct PingArgs {
     pub node_id: NodeId,
 }
 
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct StartArgs {
+    /// Run the node in this terminal instead of the background
+    #[arg(long)]
+    pub foreground: bool,
+}
+
 /// Behavior behind each command. [`App`] is the real implementation.
 ///
 /// `out` is stdout: what a command prints that the user is meant to read or copy.
 pub trait Handler {
-    fn daemon(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn invite(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn join(&mut self, args: &JoinArgs, out: &mut dyn Write) -> io::Result<()>;
     fn leave(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn net(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()>;
+    fn start(&mut self, args: &StartArgs, out: &mut dyn Write) -> io::Result<()>;
+    fn status(&mut self, out: &mut dyn Write) -> io::Result<()>;
+    fn stop(&mut self, out: &mut dyn Write) -> io::Result<()>;
 }
 
 /// Sends a parsed command to its handler.
 pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Result<()> {
     match cli.command {
-        Command::Daemon => handler.daemon(out),
         Command::Invite => handler.invite(out),
         Command::Join(args) => handler.join(&args, out),
         Command::Leave => handler.leave(out),
         Command::Net => handler.net(out),
         Command::Ping(args) => handler.ping(&args, out),
+        Command::Start(args) => handler.start(&args, out),
+        Command::Status => handler.status(out),
+        Command::Stop => handler.stop(out),
     }
 }
 
@@ -195,7 +235,7 @@ impl App {
         self.runtime.block_on(Client::connect(config)).is_ok()
     }
 
-    /// Start `noos daemon` in the background and wait until its socket answers.
+    /// Start `noos start --foreground` in the background and wait until its socket answers.
     ///
     /// The child gets a process group of its own and no terminal, so it survives this
     /// command: Ctrl+C in the shell that ran the command, or the terminal closing,
@@ -213,7 +253,7 @@ impl App {
 
         let mut command = ProcessCommand::new(std::env::current_exe()?);
         command
-            .arg("daemon")
+            .args(["start", "--foreground"])
             // No terminal to keep it tied to: its output goes to the log that a failed
             // start points at.
             .stdin(Stdio::null())
@@ -263,10 +303,10 @@ impl Default for App {
     }
 }
 
-impl Handler for App {
+impl App {
     /// Run this node until a signal or a shutdown request stops it.
     #[cfg(unix)]
-    fn daemon(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+    fn run_in_foreground(&mut self) -> io::Result<()> {
         let config = Self::config()?;
 
         self.runtime.block_on(async move {
@@ -289,10 +329,58 @@ impl Handler for App {
 
     /// The node has no local socket protocol and no signal handling outside Unix.
     #[cfg(not(unix))]
-    fn daemon(&mut self, _out: &mut dyn Write) -> io::Result<()> {
-        Err(io::Error::other("`noos daemon` is only supported on Unix"))
+    fn run_in_foreground(&mut self) -> io::Result<()> {
+        Err(io::Error::other(
+            "`noos start --foreground` is only supported on Unix",
+        ))
     }
+}
 
+impl App {
+    /// Stop the node `config` names and wait up to `limit` for it to exit.
+    ///
+    /// A node is asked with the same `Shutdown` request every build has sent, so this also
+    /// stops a node an older `noos` started. The node answers before it stops, so the answer
+    /// is not the end: this waits for the two things the next node needs, the socket file gone
+    /// and the data directory's lock let go. A node still there after `limit` is an error,
+    /// `the node did not stop`.
+    ///
+    /// With no node answering there is nothing to ask, and nothing to wait for unless a node
+    /// still holds the lock: one that another `noos stop` is already stopping, say.
+    ///
+    /// `noos stop` waits [`STOP_TIMEOUT`]; the limit is a parameter so that the wait can be
+    /// tested without sitting through it.
+    pub fn stop_node(&mut self, config: &Config, limit: Duration) -> io::Result<()> {
+        let asked = self.runtime.block_on(async {
+            let mut client = match Client::connect(config).await {
+                Ok(client) => client,
+                Err(NodeError::NodeNotRunning { .. }) => return Ok(false),
+                Err(err) => return Err(node_error(err)),
+            };
+
+            client.shutdown().await.map_err(node_error)?;
+            Ok(true)
+        })?;
+
+        let deadline = Instant::now() + limit;
+        loop {
+            // A socket file left behind by a node that was killed is no node: only one this
+            // command asked to stop has a socket to remove on its way out.
+            let gone = !lock_is_held(config)? && !(asked && config.socket_path.exists());
+            if gone {
+                return Ok(());
+            }
+
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("the node did not stop"));
+            }
+
+            std::thread::sleep(STOP_POLL);
+        }
+    }
+}
+
+impl Handler for App {
     /// Print one invite code from this node.
     ///
     /// The code is the whole answer, so it goes to stdout alone and nothing else is said:
@@ -415,6 +503,35 @@ impl Handler for App {
             route_word(pong.route),
         )
     }
+
+    /// Start this node in the background unless it is running, and print nothing.
+    ///
+    /// The same start every command that needs a node makes, so a node started here is the
+    /// node they would have started. With `--foreground`, run it here instead.
+    fn start(&mut self, args: &StartArgs, _out: &mut dyn Write) -> io::Result<()> {
+        if args.foreground {
+            return self.run_in_foreground();
+        }
+
+        self.ensure_node().map(drop)
+    }
+
+    /// Print whether a node holds this node's data directory: `running` or `not running`.
+    ///
+    /// The lock, not the socket, because a node holds the lock for exactly as long as its
+    /// process lives, and a killed node leaves a socket file that nothing answers on. Nothing
+    /// is created or started, so asking changes nothing.
+    fn status(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        let running = lock_is_held(&Self::config()?)?;
+
+        writeln!(out, "{}", if running { "running" } else { "not running" })
+    }
+
+    /// Stop this node and wait until it has exited, printing nothing: [`App::stop_node`]
+    /// with [`STOP_TIMEOUT`].
+    fn stop(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+        self.stop_node(&Self::config()?, STOP_TIMEOUT)
+    }
 }
 
 /// The `noos join` failures a person can act on, said in their words.
@@ -512,6 +629,30 @@ fn node_error(err: NodeError) -> io::Error {
         // ordinary failure, and it is worth fewer words than the socket path the node names.
         NodeError::NodeNotRunning { .. } => io::Error::other("the node is not running"),
         err => io::Error::other(err),
+    }
+}
+
+/// Whether a node holds `config`'s data directory: the lock on [`Config::lock_path`], which a
+/// node holds for as long as it runs and which goes with its process if it is killed.
+///
+/// The only way to ask is to try to take it, so a lock that is free is taken and given straight
+/// back. A node starting in that instant would find it taken and exit, which is the same as two
+/// nodes starting at once: the command that started it reports it failed to start.
+fn lock_is_held(config: &Config) -> io::Result<bool> {
+    let file = match std::fs::File::open(config.lock_path()) {
+        Ok(file) => file,
+        // No lock file means no node ever ran here, or none does now.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+
+    match file.try_lock() {
+        Ok(()) => {
+            file.unlock()?;
+            Ok(false)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
     }
 }
 

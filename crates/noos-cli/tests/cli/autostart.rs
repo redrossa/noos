@@ -2,7 +2,7 @@
 //! about it, and reuse the node that is already running.
 //!
 //! Every test here checks the node from outside the command that started it, which is
-//! the point: the daemon is not its parent's child any more.
+//! the point: the node is not its parent's child any more.
 
 use crate::common::{Inviter, Noos, STRANGER_HEX, data_dir_is_taken, node_id, node_running};
 
@@ -22,9 +22,11 @@ enum Answer {
 ///
 /// A code is single-use, so each run needs one of its own from `inviter`, which is why this
 /// is built per run rather than a table. A node that was just started is in no network, so
-/// `noos leave` has nothing to leave, and says so.
+/// `noos leave` has nothing to leave, and says so. `noos start` is here because starting the
+/// node is all it does, the same way.
 fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, Answer)> {
     vec![
+        ("start", vec![], Answer::Silent),
         ("invite", vec![], Answer::Prints),
         ("join", vec![inviter.invite().to_string()], Answer::Silent),
         (
@@ -101,6 +103,27 @@ fn every_command_that_needs_a_node_starts_one_silently() {
     }
 }
 
+/// The node a command starts is `noos start --foreground`, run in the background: the same
+/// program, so the node is whatever `noos` this is, and the same way of running a node a
+/// person can run in a terminal.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_started_node_is_noos_start_in_the_foreground() {
+    let mut run = crate::common::noos();
+    run.arg("invite").assert().success();
+
+    let nodes = crate::common::node_processes(run.config());
+    let [node] = nodes.as_slice() else {
+        panic!("one node runs after `noos invite`: {nodes:?}");
+    };
+    assert_eq!(node.args[1..], ["start", "--foreground"], "{node:?}");
+    assert_eq!(
+        std::fs::canonicalize(&node.args[0]).expect("the node's program exists"),
+        std::fs::canonicalize(assert_cmd::cargo::cargo_bin!("noos")).expect("noos exists"),
+        "the node runs the same binary",
+    );
+}
+
 #[test]
 fn a_second_command_reuses_the_node_that_is_already_running() {
     let inviter = Inviter::spawn();
@@ -141,8 +164,8 @@ fn net_and_ping_never_start_a_node() {
             "`noos {name}` started a node in {:?}",
             noos.config().data_dir,
         );
-        // Starting a daemon means creating the data directory to write its log into,
-        // so an absent directory means no daemon was started at all.
+        // Starting a node means creating the data directory to write its log into,
+        // so an absent directory means no node was started at all.
         assert!(
             !noos.config().data_dir.exists(),
             "`noos {name}` created {:?}",
@@ -151,11 +174,11 @@ fn net_and_ping_never_start_a_node() {
     }
 }
 
-/// Two commands that both find no node may both start one, but only one daemon is left
+/// Two commands that both find no node may both start one, but only one node is left
 /// running: the other loses the data directory and exits, and its command still
 /// succeeds against the node that won.
 #[test]
-fn two_commands_started_together_leave_exactly_one_daemon() {
+fn two_commands_started_together_leave_exactly_one_node() {
     let inviter = Inviter::spawn();
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
 

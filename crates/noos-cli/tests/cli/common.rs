@@ -6,7 +6,7 @@
 //!
 //! A [`Noos`] owns that directory and stops whatever node its command started before
 //! the directory goes away, including when the test fails on the way out: a test that
-//! starts a daemon leaves no daemon and no directory behind.
+//! starts a node leaves no node and no directory behind.
 //!
 //! The node a command talks to is either one a command started itself ([`joined_node`]) or one this
 //! process started in the same directory ([`LocalNode`], [`Inviter`]). [`seed_network`] writes the
@@ -63,6 +63,9 @@ pub struct Spec {
     pub long_about: &'static str,
     /// Positional arguments as `(placeholder, description)`, in order.
     pub positionals: &'static [(&'static str, &'static str)],
+    /// Flags as `(flag, description)`, as `noos <command> --help` lists them under
+    /// `Options:`, leaving out the `--help` every command has.
+    pub options: &'static [(&'static str, &'static str)],
     /// Arguments for an invocation that should succeed.
     ///
     /// They only have to be arguments clap accepts. `needs_invite` says when that is not
@@ -89,10 +92,6 @@ pub struct Spec {
     /// — names a node no test runs, and [`live_args`] swaps in the inviter, which a node prepared
     /// by [`joined_node`] does list.
     pub needs_member: bool,
-    /// This command runs the node itself, in the foreground, so stopping it stops the node
-    /// and removes its socket: `daemon.rs` covers those, and no test may run one to
-    /// completion.
-    pub foreground: bool,
 }
 
 /// A well-formed invite code, for the tests that need clap to *accept* one.
@@ -116,32 +115,17 @@ pub const OTHER_HEX: &str = "1992d53c02cdc04566e5c0edb1ce83305cd550297953a047a44
 /// CLI, so a new command can't be added without tests noticing.
 pub const SPECS: &[Spec] = &[
     Spec {
-        name: "daemon",
-        about: "Run this node in the foreground",
-        long_about: "It runs until Ctrl+C, SIGTERM, or a shutdown request from another \
-                     `noos` command stops it. Commands that need a node start it in the \
-                     background by themselves, so this is only needed to watch the node or \
-                     to keep it tied to a terminal.",
-        positionals: &[],
-        sample_args: &[],
-        needs_invite: false,
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        foreground: true,
-    },
-    Spec {
         name: "invite",
         about: "Print a one-time code another node can use to join this node's network",
         long_about: "The code is valid for 10 minutes and works once. Running `noos invite` \
                      again replaces it, and restarting the node invalidates it.",
         positionals: &[],
+        options: &[],
         sample_args: &[],
         needs_invite: false,
         needs_node: false,
         needs_network: false,
         needs_member: false,
-        foreground: false,
     },
     Spec {
         name: "join",
@@ -152,12 +136,12 @@ pub const SPECS: &[Spec] = &[
             "<INVITE>",
             "Invite code printed by `noos invite` on the inviting node",
         )],
+        options: &[],
         sample_args: &[SAMPLE_INVITE],
         needs_invite: true,
         needs_node: false,
         needs_network: false,
         needs_member: false,
-        foreground: false,
     },
     Spec {
         name: "leave",
@@ -166,24 +150,24 @@ pub const SPECS: &[Spec] = &[
                      another one. Nothing is printed when it works, even if no other member \
                      could be told: they learn it the next time they reach this node.",
         positionals: &[],
+        options: &[],
         sample_args: &[],
         needs_invite: false,
         needs_node: false,
         needs_network: true,
         needs_member: false,
-        foreground: false,
     },
     Spec {
         name: "net",
         about: "Show this node's network and the members in it",
         long_about: "",
         positionals: &[],
+        options: &[],
         sample_args: &[],
         needs_invite: false,
         needs_node: true,
         needs_network: false,
         needs_member: false,
-        foreground: false,
     },
     Spec {
         name: "ping",
@@ -193,6 +177,7 @@ pub const SPECS: &[Spec] = &[
             "<NODE_ID>",
             "Full ID of the node to ping, as `noos net` prints it",
         )],
+        options: &[],
         // A node ID parses and belongs to no node any test runs: `noos ping` refuses a value
         // that is not a node ID at all, and running it well needs a member, which is what
         // `needs_member` and `live_args` are for.
@@ -201,7 +186,50 @@ pub const SPECS: &[Spec] = &[
         needs_node: true,
         needs_network: false,
         needs_member: true,
-        foreground: false,
+    },
+    Spec {
+        name: "start",
+        about: "Start this node in the background",
+        long_about: "Nothing happens if it is already running. With `--foreground` it runs in \
+                     this terminal instead, until Ctrl+C, SIGTERM, or `noos stop` stops it.",
+        positionals: &[],
+        options: &[(
+            "--foreground",
+            "Run the node in this terminal instead of the background",
+        )],
+        sample_args: &[],
+        needs_invite: false,
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+    },
+    Spec {
+        name: "status",
+        about: "Show whether this node is running",
+        long_about: "Prints `running` or `not running` and exits 0 either way. It never \
+                     starts a node, so a script can ask before it decides to.",
+        positionals: &[],
+        options: &[],
+        sample_args: &[],
+        needs_invite: false,
+        // Either answer is a success, so this runs without a node too.
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+    },
+    Spec {
+        name: "stop",
+        about: "Stop this node",
+        long_about: "Waits until the node has exited. Nothing happens if it is not running.",
+        positionals: &[],
+        options: &[],
+        sample_args: &[],
+        needs_invite: false,
+        // A node with nothing running is already stopped, so this works without one too; a
+        // run that stops something is the one worth making.
+        needs_node: true,
+        needs_network: false,
+        needs_member: false,
     },
 ];
 
@@ -209,16 +237,14 @@ impl Spec {
     /// The usage line clap prints for this command.
     pub fn usage(&self) -> String {
         let mut usage = format!("Usage: noos {}", self.name);
+        if !self.options.is_empty() {
+            usage.push_str(" [OPTIONS]");
+        }
         for (placeholder, _) in self.positionals {
             usage.push(' ');
             usage.push_str(placeholder);
         }
         usage
-    }
-
-    /// The commands that run the node itself, so a test stops the node by stopping them.
-    pub fn foreground() -> impl Iterator<Item = &'static Spec> {
-        SPECS.iter().filter(|spec| spec.foreground)
     }
 }
 
@@ -304,11 +330,11 @@ impl Noos {
 
     /// Run it without waiting, and read what it prints as it prints it.
     ///
-    /// For the command that does not exit by itself (`noos daemon`), and for starting two
-    /// commands together to see which node they end up sharing. `assert_cmd::Command` has
-    /// no `spawn`, so this rebuilds the same program, the same arguments and the same
-    /// environment as a plain std command, with its output in pipes on a background thread
-    /// each.
+    /// For the command that does not exit by itself (`noos start --foreground`), and for
+    /// starting two commands together to see which node they end up sharing.
+    /// `assert_cmd::Command` has no `spawn`, so this rebuilds the same program, the same
+    /// arguments and the same environment as a plain std command, with its output in pipes
+    /// on a background thread each.
     pub fn spawn(&mut self) -> Running {
         let mut command = StdCommand::new(self.command.get_program());
         command.args(self.command.get_args());
@@ -347,7 +373,7 @@ impl Noos {
 
     /// Ask this run's node to stop, if one is running.
     ///
-    /// The point of the [`Drop`]: a test that started a daemon, or that auto-started
+    /// The point of the [`Drop`]: a test that started a node, or that auto-started
     /// one, must not leave it running in a directory that is about to be deleted.
     pub fn stop_node(&self) {
         // Nothing to report if there is no node, or if it already went away.
@@ -578,6 +604,69 @@ pub fn shutdown_node(config: &Config) -> Result<(), NodeError> {
         let mut client = Client::connect(config).await?;
         client.shutdown().await
     })
+}
+
+/// Wait up to [`READY_TIMEOUT`] for `done`, and panic naming `what` if it never is.
+pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(POLL);
+    }
+}
+
+/// A process running with `config`'s data directory as its `NOOS_HOME`: its ID and its
+/// arguments, program first.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct NodeProcess {
+    pub pid: u32,
+    pub args: Vec<String>,
+}
+
+/// Every live process whose `NOOS_HOME` is `config`'s data directory.
+///
+/// Once the commands a test ran have exited, that is the nodes running there, which is how a
+/// test counts them and sees that one went away. A node started in the background is nobody's
+/// child the test could wait on, so this reads `/proc`: an exited process that has not been reaped
+/// yet has no environment left there, so it is not counted.
+#[cfg(target_os = "linux")]
+pub fn node_processes(config: &Config) -> Vec<NodeProcess> {
+    let home = format!("{ENV_HOME}={}", config.data_dir.display());
+    let mut found = Vec::new();
+
+    for entry in std::fs::read_dir("/proc").expect("read /proc") {
+        let Ok(entry) = entry else { continue };
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        // Another user's process, or one that exited while this looked: not a node of this test.
+        let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
+            continue;
+        };
+        if !environ
+            .split(|byte| *byte == 0)
+            .any(|var| var == home.as_bytes())
+        {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let args = cmdline
+            .split(|byte| *byte == 0)
+            .filter(|arg| !arg.is_empty())
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect();
+
+        found.push(NodeProcess { pid, args });
+    }
+
+    found
 }
 
 /// Whether some node answers on `config`'s socket right now.

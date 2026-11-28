@@ -189,7 +189,7 @@ async fn client_shutdown_stops_the_node() {
             .await
             .expect("the node answers the shutdown request");
 
-        // The node itself woke up, which is what a foreground `noos daemon` waits for.
+        // The node itself woke up, which is what `noos start --foreground` waits for.
         tokio::time::timeout(Duration::from_secs(5), node.node.shutdown_requested())
             .await
             .expect("the request reached the node");

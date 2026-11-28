@@ -4,19 +4,15 @@ use crate::common::{Inviter, Noos, SPECS, joined_node, live_args, node_running, 
 
 #[test]
 fn every_command_exits_zero() {
+    // Every command exits by itself. `noos start --foreground` is the one way to run one that
+    // does not, and `foreground.rs` starts it, waits for its socket, and stops it.
     for spec in SPECS {
-        // A command that runs the node in the foreground does not exit by itself, so
-        // `daemon.rs` starts it, waits for its socket, and stops it.
-        if spec.foreground {
-            continue;
-        }
-
         let dir = tempfile::tempdir().expect("temp NOOS_HOME");
         // A world of its own per command. `noos join` needs a code some node will honour; `noos net`
         // and `noos ping` need a node that is already running, since neither starts one; and
         // `noos ping`'s sample ID names no member, so its argument comes from an inviter that
         // invited this node. `noos leave` starts its own node, but needs one in a network to have
-        // something to leave. Sharing one inviter across commands would also leave it announcing
+        // something to leave, and `noos stop` is worth running against a node it can stop. Sharing one inviter across commands would also leave it announcing
         // every later join to members that stopped running, which a join waits for.
         let inviter = Inviter::spawn();
 

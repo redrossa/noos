@@ -272,7 +272,7 @@ impl Node {
     /// A future that completes when a [`Client`](crate::Client) asks this node to shut
     /// down.
     ///
-    /// This is how a foreground `noos daemon` wakes on a shutdown request and can then
+    /// This is how `noos start --foreground` wakes on a shutdown request and can then
     /// call [`shutdown`](Self::shutdown) itself, alongside the signals it waits for.
     /// It does not stop anything by itself, and it may be polled from several places.
     pub fn shutdown_requested(&self) -> impl Future<Output = ()> + '_ {

@@ -27,7 +27,7 @@ pub enum Error {
     /// No node answers on the local socket: the socket file is missing, or nothing
     /// is listening on it (a stale socket left by a dead node).
     ///
-    /// Start the node with `noos daemon`.
+    /// Start the node with `noos start`.
     #[error("no node is running on {}", .socket.display())]
     NodeNotRunning {
         /// Local socket the CLI tried to connect to.
@@ -125,7 +125,7 @@ pub enum Error {
     /// Another node already owns this data directory: it holds `<data_dir>/node.lock`,
     /// so a second node there would share one secret key and one socket.
     ///
-    /// Run the command against the node that is already running, or `noos daemon` in a
+    /// Run the command against the node that is already running, or start one in a
     /// different `NOOS_HOME`.
     #[error("a node is already running in {}", .data_dir.display())]
     AlreadyRunning {

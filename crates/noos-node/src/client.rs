@@ -150,7 +150,7 @@ impl Client {
         self.node
     }
 
-    /// Ask this node to stop itself (`noos daemon` then exits).
+    /// Ask this node to stop itself (`noos stop`).
     ///
     /// The node answers before it stops, so this returning `Ok` means the request
     /// reached it, not that it has finished stopping: the state on disk is left in
