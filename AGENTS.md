@@ -8,6 +8,8 @@
 
 ## Developing
 
+- ALWAYS follow the issue, pull request, branch, and commit workflow in
+  [CONTRIBUTING.md](CONTRIBUTING.md)
 - ALWAYS match crate folders with package names, prefixed with `noos-`
 - ALWAYS define shared settings once in the workspace and taken with
   `.workspace = true`

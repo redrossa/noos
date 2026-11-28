@@ -1,0 +1,64 @@
+name: Feature request
+description: Propose a new feature as a user story with testable acceptance criteria.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read [CONTRIBUTING.md](https://github.com/redrossa/noos/blob/main/CONTRIBUTING.md) first.
+
+        A feature is done when **every** acceptance criterion maps to a passing
+        test. Describe what users can do, not how it is built.
+
+        **The scope is frozen once a pull request claims this issue.** To
+        change it after that, open a new issue.
+
+        After you create the issue, link related features under
+        **Relationships** in the sidebar:
+        - **Blocked by**: predecessors, features that must be done first.
+        - **Blocking**: successors, features that build on this one.
+
+  - type: input
+    id: user-story
+    attributes:
+      label: User story
+      description: |
+        One short sentence with the persona, the goal, and the reason.
+        Template: `As a [user persona], I want [goal], so that [reason].`
+      placeholder: As a node owner, I want to join a network with an invite code, so that my devices trust each other without manual setup.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Acceptance criteria
+      description: |
+        A bullet list. Each item is one short, testable behavior that a user can
+        observe. Cover every use case you can think of: the happy path, edge
+        cases, invalid input, and failures. If you think the list becomes too long,
+        that means the feature scope is too big; split it up into separate issues.
+
+        Leave out implementation details like crates, types, functions, or
+        protocols.
+      placeholder: |
+        - Joining with a valid invite code adds the node to the network
+        - Joining with an expired invite code fails with a clear error
+        - Joining while already in a network fails and keeps the current network
+        - Joining while offline fails and leaves the node unchanged
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: The user story is one sentence and follows the template.
+          required: true
+        - label: Each criterion is short, testable, and has no implementation details.
+          required: true
+        - label: The criteria cover every use case, including edge cases and failures.
+          required: true
+        - label: I understand the scope is frozen once a pull request claims this issue.
+          required: true
