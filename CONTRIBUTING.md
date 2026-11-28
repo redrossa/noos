@@ -120,6 +120,12 @@ when they say otherwise.
 - Variables starting with `NOOS_TEST_` exist only for tests. They are
   documented as such, and an issue may add them so its criteria can be tested.
 
+### Platforms
+
+- An issue specifies behavior on the platforms noos supports on `main` when it
+  is written, and doesn't cover other platforms.
+- An issue that adds a platform covers how the existing commands behave there.
+
 ### Nodes and timing
 
 - Anything one node causes on another happens within 10 seconds of the
