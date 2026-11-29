@@ -12,7 +12,8 @@
 //! # Who talks to whom
 //!
 //! The CLI never talks to a remote node. It talks to *its* local node over a
-//! Unix domain socket, and the local node talks to the other nodes:
+//! local socket (a Unix domain socket, or a named pipe on Windows), and the local node
+//! talks to the other nodes:
 //!
 //! ```text
 //! node A                                                        node B
@@ -243,6 +244,12 @@
 //! secret key is never printed or logged; [`iroh::SecretKey`]'s `Debug` is already
 //! redacted.
 //!
+//! Windows has no modes, so there the directory and every file a node creates in it get an
+//! access list of their own instead, which lets in the user the node runs as and nobody
+//! else, set in the call that creates them. A file takes its folder's list otherwise, and a
+//! `NOOS_HOME` may be a folder other users can read. The named pipe is created the same
+//! way, owned by that user, and a command checks the owner before it sends anything.
+//!
 //! A node writes [`Config::network_path`] only once it has a network, so the file's
 //! absence means the node has never been in one. That record is the node's counter, the
 //! same network ID every member holds, and one entry per other node the network has
@@ -273,6 +280,7 @@ mod error;
 mod frame;
 mod fs;
 mod invite;
+mod local;
 mod lock;
 mod membership;
 mod network;
@@ -282,6 +290,8 @@ mod node;
 mod node_id;
 mod protocol;
 mod remote;
+#[cfg(windows)]
+mod win;
 
 pub use client::{
     Client, JOIN_REQUEST_TIMEOUT, LEAVE_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT,

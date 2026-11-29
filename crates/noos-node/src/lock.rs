@@ -7,12 +7,12 @@
 
 use std::{
     fmt::{self, Debug},
-    fs::{File, OpenOptions, TryLockError},
+    fs::{File, TryLockError},
     io,
     path::PathBuf,
 };
 
-use crate::{Config, Error, Result};
+use crate::{Config, Error, Result, fs};
 
 /// The exclusive lock on a data directory, held for as long as its node runs.
 ///
@@ -44,12 +44,7 @@ impl NodeLock {
     /// [`Error::AlreadyRunning`]: crate::Error::AlreadyRunning
     pub(crate) fn acquire(config: &Config) -> Result<NodeLock> {
         let path = config.lock_path();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let file = fs::open_lock_file(&path)?;
 
         match file.try_lock() {
             Ok(()) => Ok(Self { path, file }),

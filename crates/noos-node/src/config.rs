@@ -457,6 +457,16 @@ impl Config {
         self.data_dir.join("node.log")
     }
 
+    /// Open [`log_path`](Self::log_path) to append to, creating it if it is not there.
+    ///
+    /// The data directory has to exist: [`create_data_dir`](Self::create_data_dir) first. On
+    /// Windows a new log is private to this user, like the secret key, because a folder's
+    /// access list there is not the data directory's own when `NOOS_HOME` names a folder
+    /// other users can read.
+    pub fn open_log(&self) -> Result<std::fs::File> {
+        crate::fs::open_log(&self.log_path())
+    }
+
     /// Path of the lock that says which node owns this data directory,
     /// `<data_dir>/node.lock`.
     ///
@@ -513,7 +523,9 @@ fn create_data_dir(path: &Path) -> Result<()> {
         .map_err(Error::Io)
 }
 
-#[cfg(not(unix))]
+/// The same on Windows: the folder gets an access list that lets in this user only, and that
+/// what is created in it inherits. See [`crate::win`].
+#[cfg(windows)]
 fn create_data_dir(path: &Path) -> Result<()> {
-    std::fs::create_dir_all(path).map_err(Error::Io)
+    crate::win::create_dir(path).map_err(Error::Io)
 }
