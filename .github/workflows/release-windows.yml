@@ -1,0 +1,90 @@
+# The Windows zip of every release, added once dist's Release workflow (release.yml) has
+# published it.
+#
+# dist builds the Linux and macOS archives, but can't build this one: a dist zip holds its
+# files at the top, while this zip holds one folder, noos-cli-x86_64-pc-windows-msvc, as the
+# other archives do. dist's own hooks for extra jobs generate a workflow GitHub rejects, so
+# this is a workflow of its own. It builds noos.exe from the released commit and uploads:
+#
+# - noos-cli-x86_64-pc-windows-msvc.zip, made by scripts/package-windows.ps1
+# - noos-cli-x86_64-pc-windows-msvc.zip.sha256, the zip's `<sha256> *<file>` line
+# - sha256.sum, dist's own with that line added
+#
+# The release's other assets and its notes stay as dist made them. If this fails, fix it and
+# re-run the failed run from the Actions tab: it replaces what an earlier run uploaded.
+
+name: Release Windows
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: build (x86_64-pc-windows-msvc)
+    # Release only runs for tags, and only a successful run published a release.
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: windows-2022
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # A tag's run names the tag as its branch.
+      TAG: ${{ github.event.workflow_run.head_branch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      # The same check as .github/build-setup.yml's, on the tag that started Release.
+      - name: Check the tag is vX.Y.Z
+        shell: bash
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::a release tag is vX.Y.Z, not $TAG"
+            exit 1
+          fi
+
+      # The Rust that mise.toml pins, as in dist's build jobs: see .github/build-setup.yml.
+      - name: Install the pinned Rust
+        uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+
+      # dist's profile, as for the other archives. .cargo/config.toml links the C runtime
+      # statically, so noos.exe needs no Visual C++ Redistributable.
+      - name: Build noos.exe
+        shell: bash
+        run: |
+          pinned="$(mise current rust)"
+          RUSTUP_TOOLCHAIN="$pinned" rustc --version | grep -F " $pinned "
+          RUSTUP_TOOLCHAIN="$pinned" cargo build --profile dist --locked -p noos-cli --target x86_64-pc-windows-msvc
+
+      - name: Package the zip
+        shell: powershell
+        run: |
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --pattern sha256.sum --dir target/upload
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          ./scripts/package-windows.ps1 -Binary target/x86_64-pc-windows-msvc/dist/noos.exe -OutDir target/upload -Sums target/upload/sha256.sum
+
+      # The zipped noos.exe runs and is the tag's version.
+      - name: Check noos --version
+        shell: powershell
+        run: |
+          Expand-Archive target/upload/noos-cli-x86_64-pc-windows-msvc.zip -DestinationPath target/unzipped
+          $version = & target/unzipped/noos-cli-x86_64-pc-windows-msvc/noos.exe --version
+          if ($LASTEXITCODE -ne 0 -or $version -ne "noos $($env:TAG.Substring(1))") {
+            Write-Output "::error::noos.exe --version printed '$version' for $env:TAG"
+            exit 1
+          }
+
+      - name: Upload to the release
+        shell: bash
+        run: |
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            target/upload/noos-cli-x86_64-pc-windows-msvc.zip \
+            target/upload/noos-cli-x86_64-pc-windows-msvc.zip.sha256 \
+            target/upload/sha256.sum
