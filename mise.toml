@@ -7,7 +7,8 @@ rumdl = "0.3.6"
 # The musl target is the Linux release build, which `dist build` makes locally too.
 rust = { version = "1.100.0", components = "rustfmt,clippy", targets = "x86_64-unknown-linux-musl" }
 shellcheck = "0.11.0"
-ttyd = "1.7.7"
+# ttyd has no macOS build: on a Mac, install it with Homebrew to record demos.
+ttyd = { version = "1.7.7", os = ["linux", "windows"] }
 vhs = "0.12.1"
 
 [env]
