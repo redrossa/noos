@@ -87,6 +87,8 @@ pub(crate) struct Probe {
     root: Option<PathBuf>,
     /// Each tool found on the search path, by name, as the path that was found.
     tools: BTreeMap<&'static str, PathBuf>,
+    /// How many CPUs this process could run on when the probe was made, on Linux.
+    affinity: Option<u32>,
 }
 
 impl Probe {
@@ -114,7 +116,25 @@ impl Probe {
             })
             .collect();
 
-        Probe { os, root, tools }
+        let affinity = match os {
+            Os::Linux => allowed_cpus(),
+            Os::Macos => None,
+        };
+
+        Probe {
+            os,
+            root,
+            tools,
+            affinity,
+        }
+    }
+
+    /// The same probe, counting `affinity` as the CPUs this process may run on, so a test
+    /// of a Linux machine doesn't depend on the system the test runs on.
+    #[cfg(test)]
+    fn with_affinity(mut self, affinity: Option<u32>) -> Probe {
+        self.affinity = affinity;
+        self
     }
 
     /// Read the machine.
@@ -200,7 +220,7 @@ impl Probe {
             Some(model) => model,
             None => lscpu_model(&self.run("lscpu", &[]).await?)?,
         };
-        let threads = allowed_cpus()?;
+        let threads = self.affinity?;
 
         Some(Cpu {
             model,
@@ -698,14 +718,19 @@ mod tests {
 
         async fn hardware(&self, os: Os) -> Hardware {
             Probe::new(os, Some(self.root()), Some(self.bin().into_os_string()))
+                .with_affinity(Some(THREADS))
                 .hardware()
                 .await
         }
     }
 
+    /// The CPUs a test machine's process may run on.
+    const THREADS: u32 = 12;
+
     /// How many CPUs this test process may run on, which is what a node started from it
     /// counts as its threads.
-    fn allowed_cpus() -> u32 {
+    #[cfg(target_os = "linux")]
+    fn process_affinity() -> u32 {
         let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
         let list = status
             .lines()
@@ -857,7 +882,7 @@ mod tests {
             Some(Cpu {
                 model: "Intel(R) Core(TM) i7-8850H CPU @ 2.60GHz".to_owned(),
                 cores: Some(2),
-                threads: allowed_cpus(),
+                threads: THREADS,
             }),
         );
     }
@@ -918,7 +943,7 @@ mod tests {
         let cpu = machine.hardware(Os::Linux).await.cpu.expect("a cpu");
 
         assert_eq!(cpu.cores, None, "one online CPU lacks its core_id");
-        assert_eq!(cpu.threads, allowed_cpus());
+        assert_eq!(cpu.threads, THREADS);
 
         let no_online = Machine::new();
         no_online.file("/proc/cpuinfo", CPUINFO);
@@ -1357,9 +1382,37 @@ mod tests {
         let hardware = machine.hardware(Os::Linux).await;
 
         assert_eq!(hardware.memory, Some(1024 * 1024));
-        assert!(
-            Path::new("/proc/meminfo").exists(),
-            "the real file is there too"
-        );
+        if cfg!(target_os = "linux") {
+            assert!(
+                Path::new("/proc/meminfo").exists(),
+                "the real file is there too"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_threads_are_the_cpus_this_process_may_run_on_when_the_probe_is_made() {
+        let probe = Probe::new(Os::Linux, None, Some(OsString::new()));
+
+        assert_eq!(probe.affinity, Some(process_affinity()));
+    }
+
+    #[tokio::test]
+    async fn linux_cpu_is_unknown_without_a_thread_count() {
+        let machine = Machine::new();
+        machine.file("/proc/cpuinfo", CPUINFO);
+        two_core_topology(&machine);
+
+        let hardware = Probe::new(
+            Os::Linux,
+            Some(machine.root()),
+            Some(machine.bin().into_os_string()),
+        )
+        .with_affinity(None)
+        .hardware()
+        .await;
+
+        assert_eq!(hardware.cpu, None);
     }
 }
