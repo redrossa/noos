@@ -183,12 +183,12 @@ impl Probe {
     }
 
     async fn linux_arch(&self) -> Option<String> {
-        let printed = trimmed(self.run("uname", &["-m"]).await?)?;
-        Some(if printed == "arm64" {
-            "aarch64".to_owned()
-        } else {
-            printed
-        })
+        // Only the two architectures noos builds for are shown; anything else is unknown.
+        match trimmed(self.run("uname", &["-m"]).await?)?.as_str() {
+            "x86_64" => Some("x86_64".to_owned()),
+            "aarch64" | "arm64" => Some("aarch64".to_owned()),
+            _ => None,
+        }
     }
 
     async fn linux_cpu(&self) -> Option<Cpu> {
