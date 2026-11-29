@@ -14,7 +14,9 @@ use noos_node::{Config, NetworkMode, NodeId};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, GetShortPathNameW};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_SHARE_READ, GetLongPathNameW, GetShortPathNameW,
+};
 
 use super::{ZIP, install_ps1, ps_quote};
 use crate::common::{node_id, node_running, shutdown_node};
@@ -403,7 +405,12 @@ enum Mode {
 /// One case's PC: a temp folder with the node's `NOOS_HOME`, `LOCALAPPDATA` and the install
 /// folder, a fake GitHub, and a fake user and machine PATH.
 struct World {
-    root: TempDir,
+    /// Kept for its removal when the case ends.
+    _root: TempDir,
+    /// The temp folder's path with no short names in it: GitHub's runners keep temp folders
+    /// under C:\Users\RUNNER~1, and PowerShell reports its current folder lengthened, so a
+    /// case that works from the current folder expects the long one.
+    long_root: PathBuf,
     /// The registry key standing in for the user's and the machine's `Environment` keys.
     registry: String,
     /// The user's and the machine's PATH values, as a run starts and as the last one left them.
@@ -431,8 +438,10 @@ impl World {
             std::process::id(),
             short_hash(root.path().as_os_str().as_encoded_bytes())
         );
+        let long_root = long_path(root.path());
         Self {
-            root,
+            _root: root,
+            long_root,
             registry,
             user_path: Some(USER_PATH.to_owned()),
             user_kind: Some("ExpandString".to_owned()),
@@ -446,7 +455,7 @@ impl World {
     }
 
     fn root(&self) -> &Path {
-        self.root.path()
+        &self.long_root
     }
 
     fn home(&self) -> PathBuf {
@@ -1198,6 +1207,21 @@ fn relative_install_dir_is_relative_to_the_current_directory() {
             .run(shell)
             .assert(0, &installed(LOCAL, NEW, &world.exe()));
     }
+}
+
+/// `path` with every 8.3 short name in it lengthened, as `RUNNER~1` to `runneradmin`.
+fn long_path(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut long = vec![0u16; 1024];
+    // SAFETY: a NUL-terminated path and a buffer of the length given.
+    let len = unsafe { GetLongPathNameW(wide.as_ptr(), long.as_mut_ptr(), long.len() as u32) };
+    assert!(
+        len > 0 && (len as usize) < long.len(),
+        "the long name of {}",
+        path.display()
+    );
+    PathBuf::from(OsString::from_wide(&long[..len as usize]))
 }
 
 /// The 8.3 short name Windows gives `path`, such as `LONGFO~1` for `Long folder`, or `path`

@@ -73,7 +73,10 @@ Expand-Archive noos-cli-x86_64-pc-windows-msvc.zip -DestinationPath .
 
 #[test]
 fn readme_install_section_ends_with_the_powershell_command() {
-    let readme = fs::read_to_string(repo().join("README.md")).expect("read README.md");
+    // A Windows checkout may have the README with CRLF line endings.
+    let readme = fs::read_to_string(repo().join("README.md"))
+        .expect("read README.md")
+        .replace("\r\n", "\n");
     let start = readme
         .find("## Install\n")
         .expect("README.md has an Install section");
