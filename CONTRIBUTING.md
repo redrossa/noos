@@ -228,17 +228,33 @@ Commits too. A CI job checks it with the same rules as the hook.
 
 ## Checks
 
-These must pass before a PR merges. CI runs them on every PR.
+These must pass before a PR merges. CI runs them on every PR, through
+`scripts/checks.sh`.
 
 ```sh
 cargo fmt --check				# checks Rust formatting
-cargo clippy --all-targets -- -D warnings	# lints Rust
+cargo clippy --all-targets --locked -- -D warnings	# lints Rust
 rumdl check .					# lints Markdown
-shellcheck install.sh scripts/test-install.sh	# lints shell scripts
+shellcheck install.sh scripts/*.sh		# lints shell scripts
 dist generate --check				# checks release.yml is generated
-cargo test					# runs all tests
+cargo test --workspace --locked			# runs all tests
 sh scripts/test-install.sh			# tests install.sh against stubs
+sh scripts/test-checks.sh			# tests checks.sh against stubs
 ```
+
+Run them all with `sh scripts/checks.sh`, which runs every check even after a
+failure and ends with `checks: <N> passed, <M> failed`. To keep parallel runs
+apart and build output out of the checkout, run them in a container instead:
+
+```sh
+docker compose run --rm gate                  # all checks
+docker compose run --rm gate cargo test --workspace --locked   # one command
+docker compose -p <name> run --rm gate        # a checkout's own build output
+```
+
+The container has the tools pinned in mise.toml, mounts the checkout
+read-only, and keeps build output in a volume per project name, with one
+cargo registry shared by all. It may use 4 CPUs, or `GATE_CPUS`.
 
 ## Releasing
 
