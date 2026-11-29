@@ -5,7 +5,8 @@
 #
 # Each case runs install.sh the way users do, `sh -s -- ARGS` with the script on stdin, in
 # an empty environment whose PATH holds only a few base tools and the stubs the case asks
-# for: uname, gh, curl, sha256sum and shasum. The release archives are made here, and the
+# for: uname, curl, gh, sha256sum and shasum. curl answers from fake GitHub replies, and gh
+# is there only to show that install.sh never runs it. The release archives are made here, and the
 # `noos` inside each one is a stub too. install.sh runs the noos it downloaded by its path,
 # never a noos from PATH.
 #
@@ -45,6 +46,7 @@ LATEST=v1.2.3
 OLDER=v1.0.0
 TOKEN=github_pat_11TESTTOKEN_never_print_me
 REPO_API=https://api.github.com/repos/redrossa/noos
+DOWNLOADS=https://github.com/redrossa/noos/releases/download
 
 # What install.sh may use besides the stubs: tools every Linux and macOS has. GNU tar needs
 # xz for .tar.xz; busybox's tar and macOS's tar unpack it themselves.
@@ -83,56 +85,22 @@ case $1 in
 esac
 EOF
 
-# gh: `auth status` answers STUB_GH_AUTH (0 = logged in); releases come from STUB_ASSETS/TAG.
+# gh: logs every run. `auth status` answers STUB_GH_AUTH (0 = logged in), `auth token`
+# prints the token, and anything else fails: install.sh should never run it.
 cat >"$stubs/gh" <<'EOF'
 #!/bin/sh
 printf 'gh %s\n' "$*" >>"$STUB_LOG"
 case "$1 $2" in
     "auth status") exit "${STUB_GH_AUTH:-0}" ;;
-    "release view")
-        shift 2
-        tag=
-        while [ $# -gt 0 ]; do
-            case $1 in
-                -R | --repo | --json | --jq | -q) shift ;;
-                -*) ;;
-                *) tag=$1 ;;
-            esac
-            shift
-        done
-        tag=${tag:-$STUB_LATEST}
-        [ -d "$STUB_ASSETS/$tag" ] || { echo "release not found" >&2; exit 1; }
-        echo "$tag"
-        ;;
-    "release download")
-        shift 2
-        tag= dir=. patterns=
-        while [ $# -gt 0 ]; do
-            case $1 in
-                -R | --repo) shift ;;
-                -p | --pattern) shift; patterns="$patterns $1" ;;
-                -D | --dir) shift; dir=$1 ;;
-                -*) ;;
-                *) tag=$1 ;;
-            esac
-            shift
-        done
-        tag=${tag:-$STUB_LATEST}
-        for pattern in $patterns; do
-            [ -f "$STUB_ASSETS/$tag/$pattern" ] || {
-                echo "no assets match the file pattern" >&2
-                exit 1
-            }
-            cp "$STUB_ASSETS/$tag/$pattern" "$dir/"
-        done
-        ;;
-    *) echo "gh stub: unexpected $*" >&2; exit 1 ;;
+    "auth token") echo "$STUB_TOKEN" ;;
+    *) echo "gh stub: no network" >&2; exit 1 ;;
 esac
 EOF
 
-# curl: answers GitHub API URLs from STUB_ASSETS/api, like the API does when the request
-# carries `Authorization: Bearer STUB_TOKEN`. Asset downloads need
-# `Accept: application/octet-stream`, without which the API answers with the asset's JSON.
+# curl: logs its arguments and any config it reads, then answers GitHub's API from
+# STUB_ASSETS/api and release downloads from STUB_ASSETS/<tag>/<name>. A `.status` file
+# beside an answer makes it that HTTP status, a missing answer is a 404, and STUB_OFFLINE
+# fails as with no network. `-f` makes an HTTP error exit 22; `-w` prints `%{http_code}`.
 cat >"$stubs/curl" <<'EOF'
 #!/bin/sh
 {
@@ -140,36 +108,53 @@ cat >"$stubs/curl" <<'EOF'
     for arg in "$@"; do printf ' %s' "$arg"; done
     printf '\n'
 } >>"$STUB_LOG"
-config= out= url= accept=
+out= url= fail=no write=
 while [ $# -gt 0 ]; do
     case $1 in
         -K | --config)
             shift
-            if [ "$1" = - ]; then config=$(cat); else config=$(cat "$1"); fi
+            if [ "$1" = - ]; then printf 'curl config: %s\n' "$(cat)" >>"$STUB_LOG"
+            else printf 'curl config: %s\n' "$(cat "$1")" >>"$STUB_LOG"; fi
             ;;
-        -H | --header) shift; case $1 in "Accept: "*) accept=${1#Accept: } ;; esac ;;
         -o | --output) shift; out=$1 ;;
-        --proto | -w | --write-out) shift ;;
-        https://*) url=$1 ;;
+        -w | --write-out) shift; write=$1 ;;
+        -H | --header | --proto | --proto-redir | -u | --user | -A | --user-agent | -e) shift ;;
+        --fail) fail=yes ;;
+        --*) ;;
+        -*f*) fail=yes ;;
+        -*) ;;
+        *) url=$1 ;;
     esac
     shift
 done
-case $config in
-    *"header = \"Authorization: Bearer $STUB_TOKEN\""*) ;;
-    *) echo "curl: (22) The requested URL returned error: 401" >&2; exit 22 ;;
-esac
-path=${url#https://api.github.com/repos/redrossa/noos/}
-if [ "$path" = "$url" ] || [ ! -f "$STUB_ASSETS/api/$path" ]; then
-    echo "curl: (22) The requested URL returned error: 404" >&2
-    exit 22
+if [ -n "${STUB_OFFLINE:-}" ]; then
+    echo "curl: (6) Could not resolve host" >&2
+    exit 6
 fi
-file=$STUB_ASSETS/api/$path
-case $path in
-    releases/assets/*)
-        [ "$accept" = application/octet-stream ] || file=$STUB_ASSETS/api/asset-metadata
+case $url in
+    https://api.github.com/repos/redrossa/noos/*)
+        file=$STUB_ASSETS/api/${url#https://api.github.com/repos/redrossa/noos/}
         ;;
+    https://github.com/redrossa/noos/releases/download/*)
+        file=$STUB_ASSETS/${url#https://github.com/redrossa/noos/releases/download/}
+        ;;
+    *) file=/nonexistent ;;
 esac
+if [ -f "$file.status" ]; then code=$(cat "$file.status")
+elif [ -f "$file" ]; then code=200
+else code=404; fi
+if [ "$code" != 200 ]; then
+    if [ "$fail" = yes ]; then
+        echo "curl: (22) The requested URL returned error: $code" >&2
+        exit 22
+    fi
+    file=$STUB_ASSETS/api/error
+fi
 if [ -n "$out" ]; then cp "$file" "$out"; else cat "$file"; fi
+if [ -n "$write" ]; then
+    # shellcheck disable=SC2059 # the format is curl's -w, with its \n
+    printf "$(printf '%s' "$write" | sed "s/%{http_code}/$code/g")"
+fi
 EOF
 
 for sum in sha256sum shasum; do
@@ -189,8 +174,8 @@ chmod 755 "$stubs"/*
 # --- Releases --------------------------------------------------------------------------
 
 fixtures=$work/fixtures
-mkdir -p "$fixtures/api/releases/tags" "$fixtures/api/releases/assets"
-printf '{"id": 1, "name": "asset metadata, not the asset"}\n' >"$fixtures/api/asset-metadata"
+mkdir -p "$fixtures/api/releases/tags"
+printf '{"message": "Not Found"}\n' >"$fixtures/api/error"
 
 # The noos in each archive: says its version and records every run, and `status` answers
 # STUB_NODE: "running", "fail" to fail, and anything else is "not running". It also
@@ -265,8 +250,6 @@ make_release() { # make_release TAG NUMBER
 
         archive_id=$((number * 100 + k * 10 + 1))
         sum_id=$((number * 100 + k * 10 + 2))
-        cp "$fixtures/$tag/$name" "$fixtures/api/releases/assets/$archive_id"
-        cp "$fixtures/$tag/$name.sha256" "$fixtures/api/releases/assets/$sum_id"
         # Checksums first, as an API listing is free to order them.
         assets="$assets${assets:+,
 }$(asset_json "$sum_id" "$name.sha256" "$tag"),
@@ -315,7 +298,7 @@ link_base() { # link_base PROFILE
 }
 
 case_number=0
-# A fresh case: Linux x86_64, gh logged in, no token, no node running, install dir not on
+# A fresh case: Linux x86_64, curl but no gh, no token, no node running, install dir not on
 # PATH.
 new_case() { # new_case NAME
     case_name=$1
@@ -325,7 +308,7 @@ new_case() { # new_case NAME
     cp -R "$fixtures" "$C/assets"
     : >"$C/log"
     cp -P "$base"/* "$C/bin/"
-    cp "$stubs/uname" "$stubs/gh" "$stubs/curl" "$stubs/sha256sum" "$C/bin/"
+    cp "$stubs/uname" "$stubs/curl" "$stubs/sha256sum" "$C/bin/"
     case_path=$C/bin
     case_env="STUB_UNAME_S=Linux STUB_UNAME_M=x86_64"
     install_dir=$C/home/.local/bin
@@ -418,7 +401,8 @@ t_targets() {
         with_env "STUB_UNAME_S=$1" "STUB_UNAME_M=$2"
         run_install
         expect_rc 0
-        expect_call "-p noos-cli-$3.tar.xz -p noos-cli-$3.tar.xz.sha256"
+        expect_call "$DOWNLOADS/v1.2.3/noos-cli-$3.tar.xz"
+        expect_call "$DOWNLOADS/v1.2.3/noos-cli-$3.tar.xz.sha256"
         expect_installed 1.2.3 "$3"
     done
 }
@@ -433,109 +417,90 @@ t_unsupported() {
         run_install
         expect_rc 1
         expect_err "unsupported platform: $1 $2"
-        expect_no_call "gh release"
+        expect_no_call "curl"
         expect_nothing_installed
     done
 }
 
-t_gh_preferred() {
-    new_case "gh is used even with a token"
-    with_env "GITHUB_TOKEN=$TOKEN"
-    run_install
-    expect_rc 0
-    expect_call "gh release view -R redrossa/noos"
-    expect_call "gh release download v1.2.3 -R redrossa/noos"
-    expect_no_call "curl"
-    expect_installed 1.2.3 x86_64-unknown-linux-musl
+# The same install, whether gh is there, logged in or out, and whether GITHUB_TOKEN is set:
+# gh never runs and the token is never sent.
+t_no_login() {
+    for gh in missing in out; do
+        for token in unset set; do
+            new_case "gh $gh, GITHUB_TOKEN $token installs the same"
+            case $gh in
+                in) with_stub gh ;;
+                out) with_stub gh; with_env STUB_GH_AUTH=1 ;;
+            esac
+            [ "$token" = unset ] || with_env "GITHUB_TOKEN=$TOKEN"
+            run_install
+            expect_rc 0
+            expect_no_call "gh "
+            expect_no_call "Authorization"
+            expect_call "$REPO_API/releases/latest"
+            expect_call "$DOWNLOADS/v1.2.3/noos-cli-x86_64-unknown-linux-musl.tar.xz"
+            expect_installed 1.2.3 x86_64-unknown-linux-musl
+        done
+    done
 }
 
-t_token_without_gh() {
-    new_case "the token is used when gh is missing"
-    without gh
-    with_env "GITHUB_TOKEN=$TOKEN"
-    run_install
-    expect_rc 0
-    expect_call "curl"
-    expect_call "$REPO_API/releases/latest"
-    # x86_64-unknown-linux-musl is the first target: release 2, target 1.
-    expect_call "$REPO_API/releases/assets/211"
-    expect_call "$REPO_API/releases/assets/212"
-    expect_no_call "assets/999"
-    expect_no_call "assets/41898282"
-    expect_installed 1.2.3 x86_64-unknown-linux-musl
-}
-
-t_token_when_gh_logged_out() {
-    new_case "the token is used when gh is logged out"
-    with_env "GITHUB_TOKEN=$TOKEN" STUB_GH_AUTH=1
-    run_install
-    expect_rc 0
-    expect_call "gh auth status"
-    expect_no_call "gh release"
-    expect_call "$REPO_API/releases/assets/211"
-    expect_installed 1.2.3 x86_64-unknown-linux-musl
-}
-
-t_token_compact_json() {
-    new_case "the token path reads JSON on one line"
-    without gh
-    with_env "GITHUB_TOKEN=$TOKEN"
+t_compact_json() {
+    new_case "the lookup reads JSON on one line"
     latest=$C/assets/api/releases/latest
     sed 's/^ *//' "$latest" | tr -d '\n' >"$latest.compact"
     mv "$latest.compact" "$latest"
     run_install
     expect_rc 0
-    expect_call "$REPO_API/releases/assets/211"
-    expect_call "$REPO_API/releases/assets/212"
+    expect_call "$DOWNLOADS/v1.2.3/noos-cli-x86_64-unknown-linux-musl.tar.xz.sha256"
     expect_installed 1.2.3 x86_64-unknown-linux-musl
 }
 
-t_token_rejected() {
-    new_case "a token the API refuses says what it needs"
-    without gh
-    with_env "GITHUB_TOKEN=not-$TOKEN"
+t_lookup_failures() {
+    new_case "no curl is an error"
+    without curl
     run_install
     expect_rc 1
-    expect_err "Contents: read"
-    expect_nothing_installed
-}
-
-t_neither() {
-    new_case "no gh and no token is an error"
-    without gh
-    run_install
-    expect_rc 1
-    expect_err "gh auth login"
-    expect_err "GITHUB_TOKEN"
-    expect_err "Contents: read on redrossa/noos"
+    expect_err "noos-install: error: needs curl to download noos"
     expect_nothing_installed
 
-    new_case "gh logged out and no token is an error"
-    with_env STUB_GH_AUTH=1
+    new_case "no network finds no latest release"
+    with_env STUB_OFFLINE=1
     run_install
     expect_rc 1
-    expect_err "gh is installed but not logged in"
-    expect_err "Contents: read on redrossa/noos"
-    expect_no_call "gh release"
+    expect_err "noos-install: error: could not find the latest release of redrossa/noos"
+    expect_nothing_installed
+
+    new_case "GitHub refusing finds no latest release"
+    echo 403 >"$C/assets/api/releases/latest.status"
+    run_install
+    expect_rc 1
+    expect_err "noos-install: error: could not find the latest release of redrossa/noos"
+    expect_nothing_installed
+
+    new_case "GitHub refusing cannot look up NOOS_VERSION"
+    with_env "NOOS_VERSION=$OLDER"
+    echo 403 >"$C/assets/api/releases/tags/$OLDER.status"
+    run_install
+    expect_rc 1
+    expect_err "noos-install: error: could not look up release v1.0.0 of redrossa/noos"
+    expect_nothing_installed
+
+    new_case "a failed download is an error"
+    echo 500 >"$C/assets/$LATEST/noos-cli-x86_64-unknown-linux-musl.tar.xz.sha256.status"
+    run_install
+    expect_rc 1
+    expect_err "noos-install: error: could not download noos-cli-x86_64-unknown-linux-musl.tar.xz.sha256 from release v1.2.3"
     expect_nothing_installed
 }
 
 t_version() {
-    new_case "NOOS_VERSION picks the release with gh"
+    new_case "NOOS_VERSION picks the release"
     with_env "NOOS_VERSION=$OLDER"
     run_install
     expect_rc 0
-    expect_call "gh release download v1.0.0"
-    expect_no_call "gh release view"
-    expect_installed 1.0.0 x86_64-unknown-linux-musl
-
-    new_case "NOOS_VERSION picks the release with the token"
-    without gh
-    with_env "NOOS_VERSION=$OLDER" "GITHUB_TOKEN=$TOKEN"
-    run_install
-    expect_rc 0
     expect_call "$REPO_API/releases/tags/v1.0.0"
-    expect_call "$REPO_API/releases/assets/111"
+    expect_no_call "$REPO_API/releases/latest"
+    expect_call "$DOWNLOADS/v1.0.0/noos-cli-x86_64-unknown-linux-musl.tar.xz"
     expect_installed 1.0.0 x86_64-unknown-linux-musl
 
     for bad in 1.2.3 v1.2 v1.2.3.4 v1.2.x "v1.2.3;rm"; do
@@ -544,27 +509,24 @@ t_version() {
         run_install
         expect_rc 1
         expect_err "NOOS_VERSION"
-        expect_no_call "gh release"
+        expect_no_call "curl"
         expect_nothing_installed
     done
 
     new_case "a release that does not exist"
-    without gh
-    with_env NOOS_VERSION=v9.9.9 "GITHUB_TOKEN=$TOKEN"
+    with_env NOOS_VERSION=v9.9.9
     run_install
     expect_rc 1
-    expect_err "v9.9.9"
+    expect_err "noos-install: error: release v9.9.9 of redrossa/noos does not exist"
     expect_nothing_installed
 
     new_case "a release without this platform's archive"
-    without gh
-    with_env "GITHUB_TOKEN=$TOKEN"
     sed 's/noos-cli-x86_64-unknown-linux-musl/noos-cli-renamed/' "$C/assets/api/releases/latest" \
         >"$C/assets/latest" && mv "$C/assets/latest" "$C/assets/api/releases/latest"
     run_install
     expect_rc 1
     expect_err "has no noos-cli-x86_64-unknown-linux-musl.tar.xz"
-    expect_no_call "assets/"
+    expect_no_call "$DOWNLOADS"
     expect_nothing_installed
 }
 
@@ -714,34 +676,33 @@ $install_dir/noos start" ] || fail "the installed noos ran: $calls"
 }
 
 t_dry_run() {
-    new_case "--dry-run with gh changes nothing"
+    new_case "--dry-run changes nothing"
     with_env STUB_NODE=running
     run_install --dry-run
     expect_rc 0
     expect_err "target: x86_64-unknown-linux-musl"
     expect_err "version: v1.2.3"
-    expect_err "download: gh"
+    expect_err "download: $DOWNLOADS/v1.2.3/noos-cli-x86_64-unknown-linux-musl.tar.xz"
     expect_err "install: $install_dir/noos"
-    expect_no_call "gh release download"
+    expect_no_call "$DOWNLOADS"
     expect_no_call "/noos --version"
     expect_no_call "noos status"
     expect_nothing_installed
 
-    new_case "--dry-run with the token changes nothing"
-    without gh
-    with_env "GITHUB_TOKEN=$TOKEN" "NOOS_VERSION=$OLDER"
+    new_case "--dry-run of NOOS_VERSION changes nothing"
+    with_env "NOOS_VERSION=$OLDER"
     run_install --dry-run
     expect_rc 0
     expect_err "version: v1.0.0"
-    expect_err "download: GitHub API with GITHUB_TOKEN"
-    expect_no_call "assets/"
+    expect_err "download: $DOWNLOADS/v1.0.0/noos-cli-x86_64-unknown-linux-musl.tar.xz"
+    expect_no_call "$DOWNLOADS"
     expect_nothing_installed
 
-    new_case "--dry-run with neither still fails"
-    without gh
+    new_case "--dry-run without curl still fails"
+    without curl
     run_install --dry-run
     expect_rc 1
-    expect_err "GITHUB_TOKEN"
+    expect_err "needs curl"
 }
 
 t_arguments() {
@@ -749,7 +710,7 @@ t_arguments() {
     run_install --bogus
     expect_rc 1
     expect_err "unknown argument: --bogus"
-    expect_no_call "gh"
+    expect_no_call "curl"
     expect_nothing_installed
 
     new_case "--help explains and changes nothing"
@@ -758,13 +719,14 @@ t_arguments() {
     expect_err "--dry-run"
     expect_err "NOOS_VERSION"
     expect_err "NOOS_INSTALL_DIR"
-    expect_no_call "gh"
+    expect_no_err "GITHUB_TOKEN"
+    expect_no_call "curl"
     expect_nothing_installed
 }
 
 t_test_archive() {
     new_case "NOOS_TEST_ARCHIVE installs a local archive"
-    without gh curl
+    without curl
     with_env "NOOS_TEST_ARCHIVE=$C/assets/$OLDER/noos-cli-x86_64-unknown-linux-musl.tar.xz"
     run_install
     expect_rc 0
@@ -778,9 +740,8 @@ t_test_archive() {
     expect_nothing_installed
 }
 
-TESTS="t_targets t_unsupported t_gh_preferred t_token_without_gh t_token_when_gh_logged_out
-t_token_compact_json t_token_rejected t_neither t_version t_checksum t_install_dir t_path_hint
-t_restart t_dry_run t_arguments t_test_archive"
+TESTS="t_targets t_unsupported t_no_login t_compact_json t_lookup_failures t_version t_checksum
+t_install_dir t_path_hint t_restart t_dry_run t_arguments t_test_archive"
 
 for profile in dash bash busybox; do
     if ! command -v "$profile" >/dev/null 2>&1; then
