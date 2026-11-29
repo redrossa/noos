@@ -59,22 +59,59 @@
     # $Path as an absolute folder with no `.` or `..` parts and no trailing backslash except on
     # a drive root, taken relative to PowerShell's current folder. $null for a path Windows
     # can't have: one with a character no file name may hold, or a colon not after a drive
-    # letter.
+    # letter. The parts are worked out here rather than with .NET's GetFullPath, which in
+    # Windows PowerShell 5.1 also lengthens short names such as RUNNER~1, and in PowerShell 7
+    # doesn't, so the two would show different paths.
     function Resolve-Folder([string] $Path) {
         if ($Path -match '[\x00-\x1f"<>|?*]' -or $Path.LastIndexOf(':') -gt 1 -or
             ($Path.IndexOf(':') -ge 0 -and $Path -notmatch '\A[A-Za-z]:')) {
             return $null
         }
-        try {
-            $here = (Get-Location -PSProvider FileSystem).ProviderPath
-            $full = [IO.Path]::GetFullPath([IO.Path]::Combine($here, $Path))
-        } catch {
+        $full = $Path.Replace('/', '\')
+        if ($full -notmatch '\A([A-Za-z]:\\|\\\\)') {
+            try {
+                $here = (Get-Location -PSProvider FileSystem).ProviderPath.Replace('/', '\')
+                if ($full -match '\A[A-Za-z]:') {
+                    # Relative to that drive's current folder, which only Windows knows.
+                    $full = [IO.Path]::GetFullPath($full)
+                } elseif ($full.StartsWith('\')) {
+                    if ($here -notmatch '\A([A-Za-z]:|\\\\[^\\]+\\[^\\]+)') {
+                        return $null
+                    }
+                    $full = $Matches[1] + $full
+                } else {
+                    $full = "$here\$full"
+                }
+            } catch {
+                return $null
+            }
+        }
+        if ($full -match '\A([A-Za-z]:)(\\.*)?\z') {
+            $root = $Matches[1] + '\'
+            $rest = $Matches[2]
+        } elseif ($full -match '\A(\\\\[^\\]+\\[^\\]+)(\\.*)?\z') {
+            $root = $Matches[1]
+            $rest = $Matches[2]
+        } else {
             return $null
         }
-        if ($full -notmatch '\A[A-Za-z]:\\\z') {
-            $full = $full.TrimEnd('\')
+        $parts = New-Object System.Collections.Generic.List[string]
+        foreach ($part in ([string] $rest).Split('\')) {
+            if ($part -eq '' -or $part -eq '.') {
+                continue
+            }
+            if ($part -eq '..') {
+                if ($parts.Count -gt 0) {
+                    $parts.RemoveAt($parts.Count - 1)
+                }
+                continue
+            }
+            $parts.Add($part)
         }
-        $full
+        if ($parts.Count -eq 0) {
+            return $root
+        }
+        $root.TrimEnd('\') + '\' + ($parts -join '\')
     }
 
     function Join-Exe([string] $Folder) {
