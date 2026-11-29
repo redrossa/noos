@@ -2,6 +2,8 @@
 cargo-dist = "0.34.0"
 "conda:ffmpeg" = "9.1.0"
 lefthook = "2.2.3"
+# PowerShell 7, for the tests of install.ps1 off Windows, where it must refuse to run.
+powershell = "7.7.0"
 release-plz = "0.4.3"
 rumdl = "0.3.6"
 # The musl target is the Linux release build, which `dist build` makes locally too.

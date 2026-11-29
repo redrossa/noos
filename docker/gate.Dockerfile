@@ -34,7 +34,7 @@ ENV MISE_DATA_DIR=/opt/mise \
 
 WORKDIR /opt/tools
 COPY --chown=ubuntu:ubuntu mise.toml ./
-RUN mise install rust cargo-dist rumdl shellcheck
+RUN mise install rust cargo-dist rumdl shellcheck powershell
 
 WORKDIR /work
 ENTRYPOINT ["mise", "x", "--"]
