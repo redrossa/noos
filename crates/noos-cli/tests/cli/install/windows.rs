@@ -7,7 +7,7 @@ use std::{
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::Mutex,
+    sync::{Condvar, Mutex},
 };
 
 use noos_node::{Config, NetworkMode, NodeId};
@@ -96,8 +96,47 @@ fn encoded(script: &str) -> String {
     out
 }
 
+/// One of the few turns the installer runs share.
+///
+/// A run starts PowerShell, which takes a second or two of CPU, and dozens of cases at once
+/// slowed the tests beside them that time how long a command takes, such as `noos start`
+/// returning within five seconds. So only a few run at a time.
+struct Turn;
+
+/// How many installer runs, and the tests' own PowerShell setup, may go at once.
+const TURNS: usize = 2;
+
+static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+impl Turn {
+    fn take() -> Self {
+        let (count, freed) = &RUNNING;
+        let mut running = count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *running >= TURNS {
+            running = freed
+                .wait(running)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *running += 1;
+        Turn
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let (count, freed) = &RUNNING;
+        *count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) -= 1;
+        freed.notify_one();
+    }
+}
+
 /// Runs PowerShell code in Windows PowerShell 5.1, for the tests' own setup.
 fn powershell(script: &str, envs: &[(&str, &str)]) -> Output {
+    let _turn = Turn::take();
     let output = Command::new("powershell.exe")
         .args([
             "-NoLogo",
@@ -719,7 +758,10 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
 
     fn run_as(&mut self, shell: Shell, mode: Mode) -> Run {
         let _ = fs::remove_file(self.root().join("registry.txt"));
-        let output = self.command(shell, mode).output().expect("run PowerShell");
+        let output = {
+            let _turn = Turn::take();
+            self.command(shell, mode).output().expect("run PowerShell")
+        };
         if mode == Mode::Iex {
             let left = fs::read_to_string(self.root().join("registry.txt"))
                 .expect("the session wrote down the user's PATH");
