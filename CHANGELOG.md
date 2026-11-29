@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/redrossa/noos/compare/v0.1.0...v0.1.1) - 2026-11-29
+
+### Fixed
+
+- treat a leftover file at the socket path as a stopped node ([#15](https://github.com/redrossa/noos/pull/15))
+
 ## [0.1.0](https://github.com/redrossa/noos/releases/tag/v0.1.0) - 2026-11-28
 
 ### Added
