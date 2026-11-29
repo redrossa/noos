@@ -6,7 +6,8 @@
 //!
 //! The firewall and account tests change the machine: they add a firewall rule and a local
 //! user, and remove them again when they finish, so they need an administrator, which the Gate
-//! workflow's Windows runner is.
+//! workflow's Windows runner is. Run by a standard user, they say so on stderr and check
+//! nothing, as the `taskkill` test does where Windows refuses this account `taskkill` itself.
 //!
 //! A console can only be driven from a process attached to it, and the test process is
 //! attached to its own. So the tests that press Ctrl+C in a node's console, close a console, or
@@ -29,8 +30,9 @@ use windows_sys::Win32::{
         CloseHandle, ERROR_INVALID_HANDLE, GetLastError, HANDLE, HWND, LPARAM, WAIT_OBJECT_0,
     },
     Security::{
-        ImpersonateLoggedOnUser, LOGON32_LOGON_INTERACTIVE, LOGON32_LOGON_NETWORK,
-        LOGON32_PROVIDER_DEFAULT, LogonUserW, RevertToSelf,
+        GetTokenInformation, ImpersonateLoggedOnUser, LOGON32_LOGON_INTERACTIVE,
+        LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, LogonUserW, RevertToSelf, TOKEN_ELEVATION,
+        TOKEN_QUERY, TokenElevation,
     },
     System::{
         Console::{
@@ -39,8 +41,8 @@ use windows_sys::Win32::{
         },
         Pipes::GetNamedPipeServerProcessId,
         Threading::{
-            CREATE_NEW_CONSOLE, DETACHED_PROCESS, OpenProcess, PROCESS_SYNCHRONIZE,
-            WaitForSingleObject,
+            CREATE_NEW_CONSOLE, DETACHED_PROCESS, GetCurrentProcess, OpenProcess, OpenProcessToken,
+            PROCESS_SYNCHRONIZE, WaitForSingleObject,
         },
     },
     UI::WindowsAndMessaging::{
@@ -49,8 +51,8 @@ use windows_sys::Win32::{
 };
 
 use crate::common::{
-    Inviter, Noos, SAMPLE_INVITE, STRANGER_HEX, listed, network, node_id, node_running, noos,
-    wait_for_client, wait_until,
+    Inviter, Noos, SAMPLE_INVITE, STRANGER_HEX, block_on, listed, network, node_id, node_running,
+    noos, wait_for_client, wait_until,
 };
 
 /// The variable [`console_helper`] reads its job from: `<action> <pid>`.
@@ -239,6 +241,77 @@ fn suffix() -> String {
     hex.chars().rev().take(8).collect()
 }
 
+/// Whether this test runs as an administrator, which adding a firewall rule or a user takes.
+fn elevated() -> bool {
+    // SAFETY: a token handle opened here and closed here, and a fixed-size struct it fills.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut length = 0;
+        let read = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut length,
+        );
+        CloseHandle(token);
+        read != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+/// Say on stderr why a test checks nothing on this machine, and so pass.
+fn skip(why: &str) {
+    eprintln!("skipped: {why}");
+}
+
+/// Whether `taskkill /F` can end a process this test started.
+///
+/// `taskkill` asks WMI for the process, and WMI refuses some accounts, such as a standard user
+/// logged on over SSH, whatever process they ask about.
+fn taskkill_works() -> bool {
+    let mut child = StdCommand::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start a process to end");
+    let ended = StdCommand::new("taskkill")
+        .args(["/F", "/PID", &child.id().to_string()])
+        .output()
+        .expect("run taskkill")
+        .status
+        .success();
+    let _ = child.kill();
+    let _ = child.wait();
+    ended
+}
+
+/// How long binding an iroh endpoint, which every node does as it starts, takes on this machine.
+///
+/// The fastest of three, so a slow first bind is not mistaken for a slow machine.
+fn endpoint_bind_time() -> Duration {
+    (0..3)
+        .map(|_| {
+            let started = Instant::now();
+            block_on(async {
+                iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                    .bind()
+                    .await
+                    .expect("bind an endpoint")
+                    .close()
+                    .await;
+            });
+            started.elapsed()
+        })
+        .min()
+        .expect("three binds")
+}
+
 #[test]
 fn messages_show_the_data_dir_as_a_windows_path() {
     let root = tempfile::tempdir().expect("temp dir");
@@ -372,7 +445,18 @@ fn start_returns_within_five_seconds_and_its_node_owns_no_window() {
     let started = Instant::now();
     run.arg("start").assert().success().stdout("").stderr("");
     let took = started.elapsed();
-    assert!(took < Duration::from_secs(5), "`noos start` took {took:?}");
+
+    // Windows answers iroh's question about the default route over WMI, which refuses some
+    // accounts, such as a standard user logged on over SSH, only after 5 seconds. Where it
+    // does, no node can start within 5 seconds, and the 5 seconds are held to what noos adds.
+    let bind = endpoint_bind_time();
+    let limit = if bind < Duration::from_secs(1) {
+        Duration::from_secs(5)
+    } else {
+        eprintln!("binding an endpoint takes {bind:?} here, which the 5 seconds don't count");
+        Duration::from_secs(5) + bind
+    };
+    assert!(took < limit, "`noos start` took {took:?}");
 
     let pid = node_pid(run.config());
     assert_eq!(visible_windows(pid), 0, "the node {pid} shows a window");
@@ -468,6 +552,11 @@ fn ctrl_c_stops_a_foreground_node_within_two_seconds() {
 
 #[test]
 fn a_node_ended_with_taskkill_is_not_running_and_starts_again_as_the_same_node() {
+    if !taskkill_works() {
+        skip("taskkill /F can't end a process this account started on this machine");
+        return;
+    }
+
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = Noos::in_dir(&dir);
     run.arg("start").assert().success();
@@ -503,22 +592,20 @@ struct BlockInbound {
 
 impl BlockInbound {
     fn program(program: &Path) -> Self {
+        // The rule matches the path Windows runs the program from, so it is the full one: a
+        // temp folder may be named with a short `RUNNER~1` part, which no running program has.
+        let full = std::fs::canonicalize(program).expect("the program's full path");
+        let full = full.display().to_string();
+        let program = full.strip_prefix(r"\\?\").unwrap_or(&full);
         let name = format!("noos-test-block-{}", suffix());
+        let rule = format!(
+            "New-NetFirewallRule -Name '{name}' -DisplayName '{name}' -Direction Inbound \
+             -Action Block -Program '{program}' -Protocol Any -Profile Any -Enabled True \
+             -ErrorAction Stop | Out-Null",
+        );
         run_ok(
-            "netsh",
-            &[
-                "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                &format!("name={name}"),
-                "dir=in",
-                "action=block",
-                &format!("program={}", program.display()),
-                "protocol=any",
-                "profile=any",
-                "enable=yes",
-            ],
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", &rule],
         );
         Self { name }
     }
@@ -526,13 +613,12 @@ impl BlockInbound {
 
 impl Drop for BlockInbound {
     fn drop(&mut self) {
-        let _ = StdCommand::new("netsh")
+        let _ = StdCommand::new("powershell")
             .args([
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                &format!("name={}", self.name),
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("Remove-NetFirewallRule -Name '{}'", self.name),
             ])
             .output();
     }
@@ -540,6 +626,11 @@ impl Drop for BlockInbound {
 
 #[test]
 fn a_node_whose_inbound_traffic_is_blocked_still_joins_and_pings() {
+    if !elevated() {
+        skip("adding a Windows Firewall rule takes an administrator");
+        return;
+    }
+
     let inviter = Inviter::spawn();
 
     // A `noos.exe` of its own, so the rule blocks the node under test and not the inviter.
@@ -657,6 +748,11 @@ impl Drop for OtherUser {
 
 #[test]
 fn another_user_cannot_open_the_node_s_private_files() {
+    if !elevated() {
+        skip("adding a local user takes an administrator");
+        return;
+    }
+
     let other = OtherUser::create();
     let inviter = Inviter::spawn();
 
