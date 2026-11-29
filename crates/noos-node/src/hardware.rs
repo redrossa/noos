@@ -15,7 +15,7 @@ use crate::NodeId;
 /// The hardware of one machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hardware {
-    /// The operating system: `linux` or `macos`.
+    /// The operating system: `linux`, `macos` or `windows`.
     pub os: String,
     /// The machine's processor architecture, `x86_64` or `aarch64`, or `None` when the
     /// machine could not say or names another one.
