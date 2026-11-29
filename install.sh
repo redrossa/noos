@@ -1,17 +1,14 @@
 #!/bin/sh
-# Install noos from a release of redrossa/noos, a private GitHub repo.
+# Install noos from a release of redrossa/noos, a public GitHub repo.
 #
-#   gh api repos/redrossa/noos/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
-#
-#   curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
-#     -H "Accept: application/vnd.github.raw" \
-#     https://api.github.com/repos/redrossa/noos/contents/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/redrossa/noos/main/install.sh | sh
 #
 # Options go after `sh -s --`, as in `... | sh -s -- --dry-run`. Run with `--help` for
 # them and for the environment variables.
 #
-# Downloads use gh when it is installed and logged in, and otherwise GITHUB_TOKEN with
-# the GitHub API. The archive's sha256 is checked before anything is installed. A node
+# The release is looked up on GitHub's API, and its assets downloaded from the release's
+# public download URL, all with curl and no login: it sends no token, whatever the
+# environment holds. The archive's sha256 is checked before anything is installed. A node
 # that was running is restarted on the new noos, and no node is started otherwise.
 #
 # Plain POSIX sh: it runs under dash, bash, busybox (Alpine) and macOS's sh. Everything is
@@ -24,15 +21,12 @@ Install noos from the latest release of redrossa/noos.
 Usage: ... | sh -s -- [OPTIONS]
 
 Options:
-  --dry-run   Print the target, version, download method and install path, and change
-              nothing
+  --dry-run   Print the target, version, download URL and install path, and change nothing
   -h, --help  Print this help
 
 Environment:
   NOOS_VERSION       The release to install, as vX.Y.Z (default: the latest)
   NOOS_INSTALL_DIR   Where to install noos (default: $HOME/.local/bin)
-  GITHUB_TOKEN       Used when gh is missing or logged out: a fine-grained token with
-                     Contents: read on redrossa/noos
   NOOS_TEST_ARCHIVE  For tests only: install this local noos-cli-<target>.tar.xz, with
                      its .sha256 beside it, instead of downloading a release
 EOF
@@ -40,6 +34,7 @@ EOF
 
 REPO=redrossa/noos
 API=https://api.github.com/repos/$REPO
+DOWNLOADS=https://github.com/$REPO/releases/download
 
 say() {
     printf 'noos-install: %s\n' "$*" >&2
@@ -87,18 +82,10 @@ is_version() {
     return 0
 }
 
-# curl against the GitHub API with GITHUB_TOKEN: github_curl ACCEPT URL [CURL_ARGS...].
-#
-# The token goes to curl as a config file on its stdin, so it is on no command line that
-# `ps` shows. curl drops the Authorization header when an asset download redirects to
-# another host, which is what that host wants.
-github_curl() {
-    accept=$1
-    url=$2
-    shift 2
-    printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" |
-        curl -fsSL --proto '=https' --tlsv1.2 -K - \
-            -H "Accept: $accept" -H "X-GitHub-Api-Version: 2022-11-28" "$@" "$url"
+# curl with no login: `-q` first, so no ~/.curlrc adds a header, and https only, redirects
+# included. Its errors are told apart by its exit code and the HTTP status, not printed.
+public_curl() {
+    curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 "$@" </dev/null 2>/dev/null
 }
 
 # JSON on stdin as `PATH<tab>VALUE` lines, one per string, number or literal at most
@@ -159,110 +146,67 @@ release_tag() {
     printf '%s\n' "$release_paths" | awk -F '\t' '$1 == "tag_name" { print $2; exit }'
 }
 
-# The ID of the release asset named $1, or nothing.
-asset_id() {
+# Whether the release has an asset named $1. Only the assets' own names count, not the
+# release's free text that may name one.
+has_asset() {
     printf '%s\n' "$release_paths" | awk -F '\t' -v want="$1" '
-        $1 ~ /^assets\.[0-9]+\.name$/ { split($1, p, "."); name[p[2]] = $2 }
-        $1 ~ /^assets\.[0-9]+\.id$/ { split($1, p, "."); id[p[2]] = $2 }
-        END { for (i in name) if (name[i] == want) { print id[i]; exit } }
+        $1 ~ /^assets\.[0-9]+\.name$/ && $2 == want { found = 1 }
+        END { exit !found }
     '
 }
 
-# How to download, in order: a local archive for tests, gh, then the token.
-choose_method() {
-    if [ -n "${NOOS_TEST_ARCHIVE:-}" ]; then
-        method=local
-        method_text="local archive $NOOS_TEST_ARCHIVE (NOOS_TEST_ARCHIVE, for tests only)"
-        return
+# The release to install, NOOS_VERSION or the latest, from GitHub's API, and that it has
+# the archive and its .sha256. A missing release is a 404; anything else that goes wrong,
+# such as no network, GitHub refusing the request, or an answer that is not a release, is a
+# failed lookup.
+look_up() {
+    if [ -n "$version" ]; then
+        url=$API/releases/tags/$version
+        failed="could not look up release $version of $REPO"
+    else
+        url=$API/releases/latest
+        failed="could not find the latest release of $REPO"
+    fi
+    # The answer, then its HTTP status on a line of its own.
+    answer=$(public_curl -sL -H "Accept: application/vnd.github+json" \
+        -H "X-GitHub-Api-Version: 2022-11-28" -w '\n%{http_code}' "$url") || die "$failed"
+    nl='
+'
+    status=${answer##*"$nl"}
+    if [ "$status" = 404 ] && [ -n "$version" ]; then
+        die "release $version of $REPO does not exist"
+    fi
+    [ "$status" = 200 ] || die "$failed"
+    release_paths=$(printf '%s\n' "${answer%"$nl"*}" | json_paths) || die "$failed"
+    tag=$(release_tag)
+    [ -n "$tag" ] || die "$failed"
+    if [ -n "$version" ]; then
+        [ "$tag" = "$version" ] || die "$failed"
+    else
+        is_version "$tag" || die "the release's tag is '$tag', not vX.Y.Z"
+        version=$tag
     fi
 
-    gh_state=missing
-    if command -v gh >/dev/null 2>&1; then
-        gh_state=logged-out
-        if gh auth status --hostname github.com >/dev/null 2>&1 </dev/null; then
-            method=gh
-            method_text="gh release download (gh is logged in)"
-            return
-        fi
-    fi
-
-    if [ -n "${GITHUB_TOKEN:-}" ]; then
-        method=token
-        method_text="GitHub API with GITHUB_TOKEN"
-        return
-    fi
-
-    case $gh_state in
-        missing) why="gh is not installed and GITHUB_TOKEN is not set" ;;
-        *) why="gh is installed but not logged in, and GITHUB_TOKEN is not set" ;;
-    esac
-    die "cannot download from the private repo $REPO: $why. Either:
-  - install gh (https://cli.github.com) and run: gh auth login
-  - or set GITHUB_TOKEN to a fine-grained token with Contents: read on $REPO"
-}
-
-# The release to install: NOOS_VERSION, or the latest. With the token, this also reads
-# the release's assets, which the download needs next.
-resolve_version() {
-    case $method in
-        local)
-            version=${version:-"(from the local archive)"}
-            ;;
-        gh)
-            if [ -z "$version" ]; then
-                version=$(gh release view -R "$REPO" --json tagName --jq .tagName </dev/null) ||
-                    die "gh could not find the latest release of $REPO"
-            fi
-            ;;
-        token)
-            if [ -n "$version" ]; then
-                release_url=$API/releases/tags/$version
-                which="release $version"
-            else
-                release_url=$API/releases/latest
-                which="the latest release"
-            fi
-            release_json=$(github_curl application/vnd.github+json "$release_url") ||
-                die "could not read $which of $REPO. Check that it exists and that \
-GITHUB_TOKEN is a token with Contents: read on $REPO."
-            release_paths=$(printf '%s\n' "$release_json" | json_paths) ||
-                die "could not read the GitHub API's answer about $which"
-            version=$(release_tag)
-            ;;
-    esac
-
-    if [ "$method" != local ] && ! is_version "$version"; then
-        die "the release's tag is '$version', not vX.Y.Z"
-    fi
+    for name in "$archive" "$archive.sha256"; do
+        has_asset "$name" || die "release $version of $REPO has no $name"
+    done
 }
 
 # The archive and its .sha256, into $tmp.
 download() {
-    case $method in
-        local)
-            [ "${NOOS_TEST_ARCHIVE##*/}" = "$archive" ] ||
-                die "NOOS_TEST_ARCHIVE is $NOOS_TEST_ARCHIVE, and this machine needs $archive"
-            if ! cp "$NOOS_TEST_ARCHIVE" "$tmp/$archive" ||
-                ! cp "$NOOS_TEST_ARCHIVE.sha256" "$tmp/$archive.sha256"; then
-                die "could not copy $NOOS_TEST_ARCHIVE and its .sha256"
-            fi
-            ;;
-        gh)
-            gh release download "$version" -R "$REPO" -p "$archive" -p "$archive.sha256" \
-                -D "$tmp" </dev/null ||
-                die "gh could not download $archive from release $version of $REPO"
-            ;;
-        token)
-            for name in "$archive" "$archive.sha256"; do
-                id=$(asset_id "$name")
-                case $id in
-                    '' | *[!0-9]*) die "release $version of $REPO has no $name" ;;
-                esac
-                github_curl application/octet-stream "$API/releases/assets/$id" \
-                    -o "$tmp/$name" || die "could not download $name from release $version"
-            done
-            ;;
-    esac
+    if [ -n "${NOOS_TEST_ARCHIVE:-}" ]; then
+        [ "${NOOS_TEST_ARCHIVE##*/}" = "$archive" ] ||
+            die "NOOS_TEST_ARCHIVE is $NOOS_TEST_ARCHIVE, and this machine needs $archive"
+        if ! cp "$NOOS_TEST_ARCHIVE" "$tmp/$archive" ||
+            ! cp "$NOOS_TEST_ARCHIVE.sha256" "$tmp/$archive.sha256"; then
+            die "could not copy $NOOS_TEST_ARCHIVE and its .sha256"
+        fi
+    else
+        for name in "$archive" "$archive.sha256"; do
+            public_curl -fsSL -o "$tmp/$name" "$DOWNLOADS/$version/$name" ||
+                die "could not download $name from release $version"
+        done
+    fi
 
     [ -f "$tmp/$archive" ] && [ -f "$tmp/$archive.sha256" ] ||
         die "the download did not produce $archive and $archive.sha256"
@@ -319,14 +263,20 @@ main() {
 
     detect_target
     archive=noos-cli-$target.tar.xz
-    choose_method
-    resolve_version
+    if [ -n "${NOOS_TEST_ARCHIVE:-}" ]; then
+        version="(from the local archive)"
+        source=$NOOS_TEST_ARCHIVE
+    else
+        command -v curl >/dev/null 2>&1 || die "needs curl to download noos"
+        look_up
+        source=$DOWNLOADS/$version/$archive
+    fi
 
     if [ "$dry_run" = yes ]; then
         say "dry run: nothing is downloaded or changed"
         say "  target: $target"
         say "  version: $version"
-        say "  download: $method_text"
+        say "  download: $source"
         say "  install: $dir/noos"
         exit 0
     fi
