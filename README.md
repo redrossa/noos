@@ -10,29 +10,10 @@ highly encourage you to use Noös with locally run models.
 
 ## Install
 
-Install with [gh](https://cli.github.com).
+On Linux and macOS:
 
 ```sh
-gh api repos/redrossa/noos/contents/install.sh \
-  -H "Accept: application/vnd.github.raw" | sh
-```
-
-Without gh, use a fine-grained GitHub token with **Contents: read** on
-`redrossa/noos`, in `GITHUB_TOKEN`.
-
-```sh
-curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
-  -H "Accept: application/vnd.github.raw" \
-  https://api.github.com/repos/redrossa/noos/contents/install.sh | sh
-```
-
-On Windows, download `noos-cli-x86_64-pc-windows-msvc.zip` from the latest
-release, for example with gh, and unpack it. The folder in it holds
-`noos.exe`: put that folder on your `PATH`.
-
-```powershell
-gh release download --repo redrossa/noos --pattern noos-cli-x86_64-pc-windows-msvc.zip
-Expand-Archive noos-cli-x86_64-pc-windows-msvc.zip -DestinationPath .
+curl -fsSL https://raw.githubusercontent.com/redrossa/noos/main/install.sh | sh
 ```
 
 On Windows, in PowerShell:
