@@ -4,7 +4,7 @@
 //!
 //! | Value   | Linux                                                       | macOS                                     |
 //! |---------|-------------------------------------------------------------|-------------------------------------------|
-//! | arch    | `uname -m`, with `arm64` as `aarch64`                       | `sysctl -n hw.optional.arm64`             |
+//! | arch    | `uname -m`, with `arm64` as `aarch64`, others unknown       | `sysctl -n hw.optional.arm64`             |
 //! | cpu     | `/proc/cpuinfo` or `lscpu`, `/sys` topology, CPU affinity   | `sysctl -n machdep.cpu.brand_string` etc. |
 //! | memory  | `MemTotal` in `/proc/meminfo`                               | `sysctl -n hw.memsize`                    |
 //! | disks   | `/proc/self/mountinfo`, then `df -B1`                       | `mount`, then `df -k`                     |
@@ -779,6 +779,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linux_arch_other_than_x86_64_or_aarch64_is_unknown() {
+        for printed in ["i686", "armv7l", "riscv64", "x86_64 extra"] {
+            let machine = Machine::new();
+            machine.tool("uname", &format!("echo '{printed}'"));
+            assert_eq!(
+                machine.hardware(Os::Linux).await.arch,
+                None,
+                "uname -m: {printed}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn macos_arch_is_aarch64_when_hw_optional_arm64_is_1() {
         let machine = Machine::new();
         machine.tool(
@@ -1320,9 +1333,9 @@ mod tests {
         let first = machine.dir.path().join("first");
         let second = machine.bin();
         fs::create_dir_all(&first).expect("a second tools dir");
-        machine.tool("uname", "echo second");
+        machine.tool("uname", "echo x86_64");
         let at = first.join("uname");
-        fs::write(&at, "#!/bin/sh\necho first\n").expect("write a tool");
+        fs::write(&at, "#!/bin/sh\necho aarch64\n").expect("write a tool");
         fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).expect("runnable");
 
         let path = std::env::join_paths([&first, &second]).expect("a search path");
