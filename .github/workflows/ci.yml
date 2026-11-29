@@ -28,29 +28,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Lint Rust
-        run: cargo clippy --all-targets --locked -- -D warnings
-
-      - name: Lint Markdown
-        run: rumdl check .
-
-      - name: Lint shell scripts
-        run: shellcheck install.sh scripts/test-install.sh
-
-      # release.yml is generated from dist-workspace.toml and .github/build-setup.yml, so a
-      # change to either that was not regenerated fails here rather than at a release tag.
-      - name: Check the release workflow is generated
-        run: dist generate --check
-
-      - name: Test
-        run: cargo test --locked
-
-      # install.sh against stubs, under dash and under bash as sh (macOS's sh).
-      - name: Test install.sh
-        run: sh scripts/test-install.sh
+      # CONTRIBUTING.md's checks, listed once in scripts/checks.sh. Every check runs, even
+      # after a failure, and the job fails if any did.
+      - name: Run the checks
+        run: sh scripts/checks.sh
 
       # And on Alpine, whose busybox runs stubs from PATH where Ubuntu's would run its own
       # applets. xz is only for the test's own archives: busybox's tar unpacks them itself.
