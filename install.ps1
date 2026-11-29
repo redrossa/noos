@@ -188,21 +188,16 @@
         }
     }
 
-    # Whether one of the PATH values holds $Folder: an entry that, with its variables expanded
-    # and written the same way, is the same folder, ignoring case.
+    # Whether one of the PATH values holds $Folder: an entry that, with its variables
+    # expanded, is written exactly like it, ignoring letter case.
     function Test-InPath([string] $Folder, [object[]] $Values) {
         foreach ($value in $Values) {
             if (-not $value) {
                 continue
             }
             foreach ($entry in ([string] $value).Split(';')) {
-                $expanded = [Environment]::ExpandEnvironmentVariables($entry).Trim().Trim('"')
-                if ($expanded -notmatch '\A([A-Za-z]:[\\/]|[\\/]{2})') {
-                    continue
-                }
-                $resolved = Resolve-Folder $expanded
-                if ($resolved -and
-                    [string]::Equals($resolved, $Folder, [StringComparison]::OrdinalIgnoreCase)) {
+                $expanded = [Environment]::ExpandEnvironmentVariables($entry)
+                if ([string]::Equals($expanded, $Folder, [StringComparison]::OrdinalIgnoreCase)) {
                     return $true
                 }
             }
