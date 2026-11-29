@@ -500,6 +500,7 @@ impl Running {
     }
 
     /// Whether it has exited, without waiting.
+    #[cfg(unix)]
     pub fn try_wait(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().expect("poll the noos binary")
     }
@@ -1028,12 +1029,17 @@ pub fn test_secret() -> [u8; Invite::SECRET_LEN] {
 /// state lives. So a test that wants it writes one, in the shape [`Node::spawn`] reads
 /// (`version`, `counter`, `network`, `nodes`), the same way `noos-node`'s own tests seed a node.
 pub fn seed_network(dir: &TempDir, members: &[EndpointAddr]) -> NetworkId {
+    seed_network_in(dir, NetworkId::generate(), members)
+}
+
+/// [`seed_network`] for a network the test names, so two nodes can be seeded into one network
+/// with member lists that disagree.
+pub fn seed_network_in(dir: &TempDir, network: NetworkId, members: &[EndpointAddr]) -> NetworkId {
     let config = test_config(dir.path());
     config
         .create_data_dir()
         .expect("create the data directory to write a record into");
 
-    let network = NetworkId::generate();
     // One version 2 entry per member: joined at stamp 1, recorded by the member itself.
     let nodes: Vec<serde_json::Value> = members
         .iter()

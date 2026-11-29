@@ -68,6 +68,8 @@ use tokio::runtime::{Builder, Runtime};
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
@@ -95,8 +97,11 @@ const STOP_POLL: Duration = Duration::from_millis(20);
 const NET_COLUMNS: usize = "network".len() + 2;
 
 /// Private distributed harness for personal assistant agents.
+///
+/// `bin_name` too, because clap otherwise names the program after the file it was run from,
+/// which on Windows is `noos.exe`: usage lines and errors read `noos` on every platform.
 #[derive(Debug, Parser)]
-#[command(name = "noos", version, about)]
+#[command(name = "noos", bin_name = "noos", version, about)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -239,17 +244,15 @@ impl App {
     ///
     /// The child gets a process group of its own and no terminal, so it survives this
     /// command: Ctrl+C in the shell that ran the command, or the terminal closing,
-    /// must not reach the node.
+    /// must not reach the node. On Windows that is no console at all: a console is a window
+    /// there, and Ctrl+C and closing it reach every process attached to it.
     fn start_daemon(&mut self, config: &Config) -> io::Result<()> {
         // The directory has to exist before its log can be opened, and this is the
         // same call the daemon itself makes, with the same mode.
         config.create_data_dir().map_err(node_error)?;
 
         let log_path = config.log_path();
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)?;
+        let log = config.open_log().map_err(node_error)?;
 
         let mut command = ProcessCommand::new(std::env::current_exe()?);
         command
@@ -268,7 +271,10 @@ impl App {
         #[cfg(unix)]
         command.process_group(0);
 
+        #[cfg(unix)]
         let mut child = command.spawn()?;
+        #[cfg(windows)]
+        let mut child = spawn_detached(&mut command)?;
 
         let deadline = Instant::now() + START_TIMEOUT;
         let mut failed = None;
@@ -327,12 +333,51 @@ impl App {
         })
     }
 
-    /// The node has no local socket protocol and no signal handling outside Unix.
-    #[cfg(not(unix))]
+    /// Run this node until Ctrl+C, Ctrl+Break, its console closing, or a shutdown request
+    /// stops it.
+    ///
+    /// Windows has no SIGTERM: what a console sends is a console event, and these are the
+    /// ones a person makes. A console that closes ends its processes a few seconds after it
+    /// says so, which is time to shut down rather than be cut off.
+    #[cfg(windows)]
     fn run_in_foreground(&mut self) -> io::Result<()> {
-        Err(io::Error::other(
-            "`noos start --foreground` is only supported on Unix",
-        ))
+        use tokio::signal::windows::{ctrl_break, ctrl_close};
+
+        let config = Self::config()?;
+
+        self.runtime.block_on(async move {
+            let node = Node::spawn(config).await.map_err(node_error)?;
+
+            honour_ctrl_c();
+            // A node with no console, which is every node started in the background, gets
+            // none of these, so one that cannot be listened for is one that never comes.
+            let ctrl_c = async {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let ctrl_break = async {
+                match ctrl_break() {
+                    Ok(mut events) => drop(events.recv().await),
+                    Err(_) => std::future::pending().await,
+                }
+            };
+            let ctrl_close = async {
+                match ctrl_close() {
+                    Ok(mut events) => drop(events.recv().await),
+                    Err(_) => std::future::pending().await,
+                }
+            };
+
+            tokio::select! {
+                _ = node.shutdown_requested() => (),
+                _ = ctrl_c => (),
+                _ = ctrl_break => (),
+                _ = ctrl_close => (),
+            }
+
+            node.shutdown().await.map_err(node_error)
+        })
     }
 }
 
@@ -365,8 +410,10 @@ impl App {
         let deadline = Instant::now() + limit;
         loop {
             // A socket file left behind by a node that was killed is no node: only one this
-            // command asked to stop has a socket to remove on its way out.
-            let gone = !lock_is_held(config)? && !(asked && config.socket_path.exists());
+            // command asked to stop has a socket to remove on its way out. A Windows node has a
+            // pipe rather than a file, which it closes before it lets go of the lock.
+            let socket_left = cfg!(unix) && asked && config.socket_path.exists();
+            let gone = !lock_is_held(config)? && !socket_left;
             if gone {
                 return Ok(());
             }
@@ -660,4 +707,62 @@ fn lock_is_held(config: &Config) -> io::Result<bool> {
 #[cfg(unix)]
 fn catch_signal(kind: SignalKind) -> io::Result<tokio::signal::unix::Signal> {
     signal(kind)
+}
+
+/// Start `command` with no console, in a process group of its own, and outside the job this
+/// command runs in where that job allows it.
+///
+/// No console is what keeps the node out of reach of the console this command ran in: Ctrl+C
+/// there, and closing it, reach only the processes attached to it, and a node with no console
+/// shows no window either. A job is how some terminals and remote shells end everything they
+/// started when they close; a job that does not let a process leave refuses the start, which
+/// is then made inside it.
+///
+/// A child on Windows also inherits every handle of its parent that may be inherited, which
+/// includes this command's own stdin, stdout and stderr. A node holding them would hold open
+/// whatever reads this command's output, a pipe in a script say, so `noos start | more` would
+/// never end. They stop being inheritable first; the node gets its log and nothing else.
+#[cfg(windows)]
+fn spawn_detached(command: &mut ProcessCommand) -> io::Result<std::process::Child> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, HANDLE_FLAG_INHERIT, SetHandleInformation},
+        System::{
+            Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+            Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS},
+        },
+    };
+
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: a handle this process holds, or none; one that is not there, or that cannot
+        // be changed, is one nothing can inherit through here anyway.
+        unsafe {
+            let handle = GetStdHandle(which);
+            if !handle.is_null() {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+
+    let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    match command
+        .creation_flags(detached | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+    {
+        Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            command.creation_flags(detached).spawn()
+        }
+        spawned => spawned,
+    }
+}
+
+/// Let Ctrl+C reach this process's handlers even if whatever started it chose to ignore it.
+///
+/// Ignoring Ctrl+C is inherited on Windows, and a process started in a new process group
+/// begins ignoring it, so a node in the foreground has to say it wants it.
+#[cfg(windows)]
+fn honour_ctrl_c() {
+    // SAFETY: no handler, FALSE: clears this process's flag to ignore Ctrl+C.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+    }
 }
