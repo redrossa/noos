@@ -272,6 +272,7 @@ mod connections;
 mod error;
 mod frame;
 mod fs;
+mod hardware;
 mod invite;
 mod lock;
 mod membership;
@@ -280,6 +281,7 @@ mod network_id;
 mod network_store;
 mod node;
 mod node_id;
+mod probe;
 mod protocol;
 mod remote;
 
@@ -289,9 +291,10 @@ pub use client::{
 };
 pub use config::{
     Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_IDLE_LIMIT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT,
-    DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, NETWORK_LOCAL, NetworkMode,
+    DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, ENV_TEST_ROOT, NETWORK_LOCAL, NetworkMode,
 };
 pub use error::{Error, Result};
+pub use hardware::{Cpu, Disk, Gpu, GpuMemory, Hardware, MemberHardware, Resources};
 pub use invite::Invite;
 pub use network::{Member, Network, Pong, Route};
 pub use network_id::NetworkId;

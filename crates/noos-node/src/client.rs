@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    Config, Error, Invite, Member, Network, NetworkId, NodeId, Pong, Result, frame,
+    Config, Error, Invite, Member, Network, NetworkId, NodeId, Pong, Resources, Result, frame,
     protocol::{Failure, Reply, Request},
 };
 use iroh::EndpointId;
@@ -341,6 +341,15 @@ impl Client {
             network: network.map(NetworkId::from_bytes),
             members,
         })
+    }
+
+    /// Ask the local node for the hardware of every node in its network (`noos resources`).
+    ///
+    /// Answered from what the node has, without dialling anybody: its own hardware, read when
+    /// it started, and for each member the hardware that member last gave it, or `None` for a
+    /// member that has given none since it last joined.
+    pub async fn resources(&mut self) -> Result<Resources> {
+        todo!("ask the node for its resources")
     }
 
     /// Ask the local node to ping another node (`noos ping`).

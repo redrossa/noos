@@ -19,6 +19,7 @@ enum Call {
     Leave,
     Net,
     Ping(PingArgs),
+    Resources,
     Start(StartArgs),
     Status,
     Stop,
@@ -32,6 +33,7 @@ impl Call {
             Call::Leave => "leave",
             Call::Net => "net",
             Call::Ping(_) => "ping",
+            Call::Resources => "resources",
             Call::Start(_) => "start",
             Call::Status => "status",
             Call::Stop => "stop",
@@ -68,6 +70,11 @@ impl Handler for Recorder {
 
     fn ping(&mut self, args: &PingArgs, _out: &mut dyn Write) -> io::Result<()> {
         self.calls.push(Call::Ping(args.clone()));
+        Ok(())
+    }
+
+    fn resources(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Resources);
         Ok(())
     }
 
@@ -117,6 +124,7 @@ fn every_command_runs_its_own_handler() {
         (&["leave"], Call::Leave),
         (&["net"], Call::Net),
         (&["ping", STRANGER_HEX], ping(STRANGER_HEX)),
+        (&["resources"], Call::Resources),
         (&["start"], Call::Start(StartArgs { foreground: false })),
         (&["status"], Call::Status),
         (&["stop"], Call::Stop),

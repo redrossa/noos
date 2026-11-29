@@ -25,3 +25,4 @@ mod lifecycle;
 mod network;
 mod ping;
 mod protocols;
+mod resources;

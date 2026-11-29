@@ -124,6 +124,12 @@ pub enum Command {
     Net,
     /// Ping another node in the network and wait for its pong.
     Ping(PingArgs),
+    /// Show the hardware of every node in this network.
+    ///
+    /// Lists this node and every member, each with its system, CPU, memory, disks and GPUs.
+    /// A member whose hardware this node hasn't received shows unknown. It never starts a
+    /// node.
+    Resources,
     /// Start this node in the background.
     ///
     /// Nothing happens if it is already running. With `--foreground` it runs in this
@@ -168,6 +174,7 @@ pub trait Handler {
     fn leave(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn net(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()>;
+    fn resources(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn start(&mut self, args: &StartArgs, out: &mut dyn Write) -> io::Result<()>;
     fn status(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn stop(&mut self, out: &mut dyn Write) -> io::Result<()>;
@@ -181,6 +188,7 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
         Command::Leave => handler.leave(out),
         Command::Net => handler.net(out),
         Command::Ping(args) => handler.ping(&args, out),
+        Command::Resources => handler.resources(out),
         Command::Start(args) => handler.start(&args, out),
         Command::Status => handler.status(out),
         Command::Stop => handler.stop(out),
@@ -504,6 +512,11 @@ impl Handler for App {
         )
     }
 
+    /// Print the hardware of this node and of every member it lists, one block each.
+    fn resources(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+        todo!("print the resources")
+    }
+
     /// Start this node in the background unless it is running, and print nothing.
     ///
     /// The same start every command that needs a node makes, so a node started here is the
@@ -610,6 +623,13 @@ fn link_word(link: Option<Route>) -> &'static str {
 /// machine) from reading as `0 ms`, without implying more accuracy than the measurement has.
 pub fn format_rtt(rtt: Duration) -> String {
     format!("{:.1} ms", rtt.as_secs_f64() * 1000.0)
+}
+
+/// A size in bytes as `noos resources` prints it: the largest of B, KiB, MiB, GiB and TiB in
+/// which it is at least 1, with one decimal, halves rounded up, and bytes with none.
+pub fn format_size(bytes: u64) -> String {
+    let _ = bytes;
+    todo!("format a size")
 }
 
 /// The words for a route, in the lower case of a column rather than the name of a variant.

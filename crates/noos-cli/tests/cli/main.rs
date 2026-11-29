@@ -27,6 +27,9 @@ mod leave;
 mod net;
 #[cfg(unix)]
 mod ping;
+// `noos resources` reports on a node, and its tests give that node a Linux machine.
+#[cfg(target_os = "linux")]
+mod resources;
 mod smoke;
 // `noos start` and `noos stop` run and stop a node, which needs a Unix socket.
 #[cfg(unix)]
