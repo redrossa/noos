@@ -614,6 +614,32 @@ impl NetworkStore {
             .collect()
     }
 
+    /// Every member, on the address this node has for it, with the join that made it one.
+    /// Empty in no network.
+    ///
+    /// A member's join is what its hardware is kept under: a member that leaves and joins
+    /// again has a new one, so nothing kept from before it left is shown for it.
+    pub(crate) fn members_with_joins(&self) -> Vec<(EndpointAddr, Change)> {
+        let state = self.lock();
+        if state.network.is_none() {
+            return Vec::new();
+        }
+
+        state
+            .members()
+            .map(|entry| (entry.addr.addr.clone(), entry.change))
+            .collect()
+    }
+
+    /// The join that made `node` a member of this node's network, or `None` when it is not
+    /// one: this node is in no network, or does not list `node`, or `node` left.
+    pub(crate) fn membership(&self, node: NodeId) -> Option<Change> {
+        let state = self.lock();
+        state.network?;
+
+        state.member(node).map(|entry| entry.change)
+    }
+
     /// Record that `node` left, at `stamp` and by `node` itself: what this node does when a
     /// member answers that it is not in this node's network.
     ///

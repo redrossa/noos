@@ -13,8 +13,8 @@
 //! way to say which thing went wrong.
 //!
 //! [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`],
-//! [`Request::Network`], [`Request::Join`], [`Request::Ping`] and [`Request::Leave`] exist
-//! today.
+//! [`Request::Network`], [`Request::Join`], [`Request::Ping`], [`Request::Leave`] and
+//! [`Request::Resources`] exist today.
 //!
 //! [`frame`]: crate::frame
 
@@ -23,7 +23,7 @@ use std::time::Duration;
 use iroh::EndpointAddr;
 use serde::{Deserialize, Serialize};
 
-use crate::{Invite, NetworkId, Route};
+use crate::{Hardware, Invite, NetworkId, Route};
 
 /// The protocol version a node reports in its [`Reply::Hello`].
 ///
@@ -35,7 +35,9 @@ use crate::{Invite, NetworkId, Route};
 ///
 /// # Versions
 ///
-/// - **5**, today: [`Request::Leave`], [`Reply::Left`] and [`Failure::NotInNetwork`] were
+/// - **6**, today: [`Request::Resources`] and [`Reply::Resources`] were added, each as the
+///   last variant, so nothing older moved.
+/// - **5**: [`Request::Leave`], [`Reply::Left`] and [`Failure::NotInNetwork`] were
 ///   added, each as the last variant, so nothing older moved.
 /// - **4**: [`Request::Ping`] and [`Reply::Pong`] were added, [`Failure::NotMember`]
 ///   was added as the last failure variant, and a member in [`Reply::Network`] now carries the
@@ -50,7 +52,7 @@ use crate::{Invite, NetworkId, Route};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 5;
+pub(crate) const PROTOCOL_VERSION: u32 = 6;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -98,6 +100,10 @@ pub(crate) enum Request {
     ///
     /// Refused with [`Failure::NotInNetwork`] when this node is in no network.
     Leave,
+    /// What hardware does this node have, and what did each member give it?
+    ///
+    /// Read-only, like [`Request::Network`]: nothing is dialled to answer it.
+    Resources,
 }
 
 /// A reply from [`Node`](crate::Node) to [`Client`](crate::Client).
@@ -160,6 +166,23 @@ pub(crate) enum Reply {
     /// A [`Request::Leave`] is done: the members this node could reach were told, and the
     /// network is forgotten.
     Left,
+    /// This node's hardware, and each member's as it last gave it.
+    Resources {
+        /// This node's own, read when it started.
+        hardware: Hardware,
+        /// Every other member, sorted by node ID.
+        members: Vec<ReportedHardware>,
+    },
+}
+
+/// One member in a [`Reply::Resources`].
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ReportedHardware {
+    /// The member, as the 32 bytes of its node ID.
+    pub(crate) node: [u8; 32],
+    /// What it last gave this node, or `None` when it has given nothing since it last
+    /// joined.
+    pub(crate) hardware: Option<Hardware>,
 }
 
 /// One member in a [`Reply::Network`]: who it is, and what a dial of it last saw.

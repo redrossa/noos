@@ -16,8 +16,13 @@
 # The Rust that mise.toml pins, which CI tests with too: a runner's own Rust can be older
 # than the workspace's rust-version. dist runs plain `cargo` and `rustup`, so the toolchain
 # is named for every later step rather than left to whatever mise-action exports.
+#
+# Only Rust: the other tools in mise.toml aren't needed to build a release, and one of them,
+# ttyd, has no macOS build, which would fail the macOS jobs.
 - name: Install the pinned Rust
   uses: jdx/mise-action@v5
+  with:
+    install_args: rust
 - name: Build with the pinned Rust
   shell: bash
   run: |

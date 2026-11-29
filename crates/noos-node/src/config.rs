@@ -1,6 +1,7 @@
 //! Where a node keeps its state and how it reaches other nodes.
 
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -17,6 +18,13 @@ pub const ENV_HOME: &str = "NOOS_HOME";
 /// `local` means [`NetworkMode::LocalOnly`]; unset means [`NetworkMode::N0`]. Anything
 /// else is an error, so a typo cannot silently change how a node reaches other nodes.
 pub const ENV_NETWORK: &str = "NOOS_NETWORK";
+
+/// Environment variable naming a directory a node reads its system files inside, for tests.
+///
+/// With it set, a node that reads its hardware reads `/proc/cpuinfo` as
+/// `$NOOS_TEST_ROOT/proc/cpuinfo`, and so on for every file under `/proc` and `/sys` it
+/// reads, so a test can give a node the machine it wants. It exists only for tests.
+pub const ENV_TEST_ROOT: &str = "NOOS_TEST_ROOT";
 
 /// The value of [`ENV_NETWORK`] that means [`NetworkMode::LocalOnly`].
 pub const NETWORK_LOCAL: &str = "local";
@@ -318,6 +326,18 @@ pub struct Config {
     ///
     /// [`DEFAULT_IDLE_LIMIT`]: crate::DEFAULT_IDLE_LIMIT
     pub idle_limit: Duration,
+    /// The directory this node reads its system files inside, instead of `/`, when it reads
+    /// its hardware as it starts: [`ENV_TEST_ROOT`], for tests. `None` reads the real ones.
+    pub test_root: Option<PathBuf>,
+    /// Where this node looks for the tools it reads its hardware with (`df`, `uname` and the
+    /// like), as a `PATH`. `None` is this process's own `PATH` when the node starts.
+    pub tool_path: Option<OsString>,
+    /// Whether this node shares hardware with its members, on `noos/resources/1`.
+    ///
+    /// `true` unless a test turns it off, which makes the node stand in for a node on noos
+    /// 0.1.0: one that neither answers nor dials that protocol, and is otherwise the same on
+    /// the wire.
+    pub share_hardware: bool,
 }
 
 impl Config {
@@ -349,6 +369,9 @@ impl Config {
             join_limit: DEFAULT_JOIN_LIMIT,
             ping_limit: DEFAULT_PING_LIMIT,
             idle_limit: DEFAULT_IDLE_LIMIT,
+            test_root: None,
+            tool_path: None,
+            share_hardware: true,
         }
     }
 
@@ -359,6 +382,7 @@ impl Config {
     ///   `$HOME/Library/Application Support/noos` on macOS.
     /// - [`ENV_NETWORK`]: `local` for [`NetworkMode::LocalOnly`], unset for
     ///   [`NetworkMode::N0`], anything else is [`Error::InvalidNetworkMode`].
+    /// - [`ENV_TEST_ROOT`]: [`Config::test_root`], for tests. Unset (or empty) is `None`.
     ///
     /// Nothing is created or checked here: it is paths and a mode only, and
     /// [`Node::spawn`](crate::Node::spawn) is what creates the directory.
@@ -396,8 +420,11 @@ impl Config {
             None => NetworkMode::default(),
         };
 
+        let test_root = value(&var, ENV_TEST_ROOT).map(PathBuf::from);
+
         Ok(Config {
             network,
+            test_root,
             ..Config::new_on(platform, data_dir)
         })
     }
@@ -431,6 +458,16 @@ impl Config {
     /// [`Node::spawn`]: crate::Node::spawn
     pub fn network_path(&self) -> PathBuf {
         self.data_dir.join("network.json")
+    }
+
+    /// Path of the hardware this node last received from each member,
+    /// `<data_dir>/resources.json`.
+    ///
+    /// Kept so a member that cannot be reached is still reported with the hardware it last
+    /// gave, across restarts of this node. JSON, mode `0600`. Its absence means this node has
+    /// received nobody's hardware.
+    pub fn resources_path(&self) -> PathBuf {
+        self.data_dir.join("resources.json")
     }
 
     /// Create the data directory if it is not there, with mode `0700`.

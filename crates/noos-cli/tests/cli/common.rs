@@ -188,6 +188,21 @@ pub const SPECS: &[Spec] = &[
         needs_member: true,
     },
     Spec {
+        name: "resources",
+        about: "Show the hardware of every node in this network",
+        long_about: "Lists this node and every member, each with its system, CPU, memory, disks \
+                     and GPUs. A member whose hardware this node hasn't received shows unknown. \
+                     It never starts a node.",
+        positionals: &[],
+        options: &[],
+        sample_args: &[],
+        needs_invite: false,
+        // It never starts a node, so a run that works needs one running.
+        needs_node: true,
+        needs_network: false,
+        needs_member: false,
+    },
+    Spec {
         name: "start",
         about: "Start this node in the background",
         long_about: "Nothing happens if it is already running. With `--foreground` it runs in \
@@ -322,9 +337,9 @@ impl Noos {
         self.reset_args()
     }
 
-    // Only the Windows tests need these so far.
-    #[cfg(windows)]
-    /// Set a variable for this run, on top of the `NOOS_HOME` and `NOOS_NETWORK` it has.
+    /// Set a variable for this run, on top of the `NOOS_HOME` and `NOOS_NETWORK` it has, and
+    /// for any node it starts in the background, which inherits it. It stays set after
+    /// [`reset_args`](Self::reset_args), like the program does.
     pub fn env(&mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> &mut Self {
         let (key, value) = (key.as_ref().to_owned(), value.as_ref().to_owned());
         self.command.env(&key, &value);
@@ -345,6 +360,25 @@ impl Noos {
     pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
         self.command.arg(arg);
         self
+    }
+
+    /// Run this command under `wrapper`, such as `taskset -c 0`, and wait for it: the same
+    /// program, arguments and environment, started by the wrapper.
+    // Only the Linux `noos resources` tests need it so far.
+    #[cfg(target_os = "linux")]
+    pub fn output_under(&self, wrapper: &[&str]) -> io::Result<Output> {
+        let (program, rest) = wrapper.split_first().expect("a wrapper names a program");
+        let mut command = StdCommand::new(program);
+        command
+            .args(rest)
+            .arg(self.command.get_program())
+            .args(self.command.get_args());
+        for (key, value) in self.command.get_envs() {
+            if let Some(value) = value {
+                command.env(key, value);
+            }
+        }
+        command.stdin(Stdio::null()).output()
     }
 
     pub fn args<I, S>(&mut self, args: I) -> &mut Self
@@ -967,6 +1001,17 @@ impl Inviter {
         Self(LocalNode::spawn())
     }
 
+    /// An inviter in a data directory of its own, with `change` made to its config first.
+    // Only the Linux `noos resources` tests need these two so far.
+    #[cfg(target_os = "linux")]
+    pub fn spawn_with(change: impl FnOnce(&mut Config)) -> Self {
+        let dir = tempfile::tempdir().expect("temp NOOS_HOME for a node");
+        let mut config = test_config(dir.path());
+        change(&mut config);
+
+        Self(LocalNode::start(config, Some(dir)))
+    }
+
     /// The inviting node's ID.
     pub fn id(&self) -> NodeId {
         self.0.id()
@@ -980,6 +1025,12 @@ impl Inviter {
     /// The config of the node in this test's `NOOS_HOME`, for [`network`] and [`node_id`].
     pub fn config(&self) -> &Config {
         self.0.config()
+    }
+
+    /// Join `inviter`'s network, the way `noos join` would ask.
+    #[cfg(target_os = "linux")]
+    pub fn join(&self, inviter: &Inviter) {
+        self.0.join(inviter);
     }
 
     /// A fresh code from this node, as `noos invite` would print it.

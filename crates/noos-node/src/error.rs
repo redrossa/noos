@@ -172,6 +172,15 @@ pub enum Error {
         /// How long we waited before giving up.
         after: std::time::Duration,
     },
+    /// The local node runs an older version of noos, which cannot answer this request.
+    #[error(
+        "the node runs an older version of noos (protocol {protocol}); restart it with noos stop \
+         and noos start"
+    )]
+    NodeOutdated {
+        /// The protocol version the node said it speaks.
+        protocol: u32,
+    },
     /// Reading or writing files and sockets failed.
     ///
     /// This is also what a [`Config::network_path`](crate::Config::network_path) this

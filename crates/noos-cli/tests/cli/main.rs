@@ -24,7 +24,13 @@ mod leave;
 #[cfg(unix)]
 mod leftover;
 mod net;
+// A node on an older noos, a stand-in on a Unix socket.
+#[cfg(unix)]
+mod outdated;
 mod ping;
+// `noos resources` reports on a node, and its tests give that node a Linux machine.
+#[cfg(target_os = "linux")]
+mod resources;
 mod smoke;
 mod start;
 mod status;

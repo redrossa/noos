@@ -1711,7 +1711,7 @@ async fn member_dial(member: &Peer, node: &TestNode, network: NetworkId) -> Conn
 }
 
 /// Why a node closed a connection it refused, as the dialler is told it.
-async fn refusal(connection: &Connection) -> String {
+pub(crate) async fn refusal(connection: &Connection) -> String {
     match connection.closed().await {
         ConnectionError::ApplicationClosed(close) => {
             String::from_utf8_lossy(close.reason.as_ref()).into_owned()
@@ -1819,7 +1819,7 @@ async fn leaving(
 }
 
 /// Send one frame: the 4-byte big-endian length, then that many bytes of postcard.
-async fn write_frame<W, M>(writer: &mut W, message: &M) -> std::io::Result<()>
+pub(crate) async fn write_frame<W, M>(writer: &mut W, message: &M) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
     M: Serialize,
@@ -1833,7 +1833,7 @@ where
 }
 
 /// Read one frame, panicking on a frame that is not there or not the message expected.
-async fn read_frame<R, M>(reader: &mut R) -> M
+pub(crate) async fn read_frame<R, M>(reader: &mut R) -> M
 where
     R: AsyncRead + Unpin,
     M: DeserializeOwned,

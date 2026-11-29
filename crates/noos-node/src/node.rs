@@ -27,8 +27,10 @@ use crate::{
     local::{self, Listener, ServerStream},
     lock::NodeLock,
     network_store::NetworkStore,
-    protocol::{Failure, PROTOCOL_VERSION, Reply, ReportedMember, Request},
+    probe::{Os, Probe},
+    protocol::{Failure, PROTOCOL_VERSION, Reply, ReportedHardware, ReportedMember, Request},
     remote::{self, JoinBudget, JoinHandler},
+    resources::{HardwareStore, RESOURCES_ALPN, ResourcesHandler},
 };
 
 /// How long an invite waits for this node to learn its home relay before it is issued
@@ -117,7 +119,28 @@ pub struct Node {
     /// The sync with every member this node starts with, stopped by
     /// [`shutdown`](Self::shutdown) if it is still dialling.
     start_up: JoinHandle<()>,
+    /// The reading of this node's machine, stopped by [`shutdown`](Self::shutdown) if a tool
+    /// is still running.
+    probing: AbortOnDrop,
+    /// The task that exchanges hardware with every member, for as long as this node runs,
+    /// or `None` for a node that does not share hardware.
+    sharing: Option<JoinHandle<()>>,
 }
+
+/// A task stopped when this is dropped, so a start that fails partway leaves no reading of
+/// the machine, nor the tools it runs, behind.
+#[derive(Debug)]
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How long [`Node::spawn`] waits for the node to read its machine before it returns
+/// anyway: well within the time the CLI gives a node to start.
+const PROBE_WAIT: Duration = Duration::from_secs(1);
 
 impl Node {
     /// Start a node with `config`.
@@ -157,6 +180,22 @@ impl Node {
             NodeId::from(secret_key.public()),
         )?);
 
+        // What a node reports is the machine it started on, read in the background so a slow
+        // tool never holds up the start. Until the reading is done, asking for this node's
+        // hardware waits for it.
+        let probe = Probe::new(
+            Os::host(),
+            config.test_root.clone(),
+            config.tool_path.clone(),
+        );
+        let hardware = Arc::new(HardwareStore::open(config.resources_path()));
+        let probing = {
+            let hardware = Arc::clone(&hardware);
+            AbortOnDrop(tokio::spawn(async move {
+                hardware.set_own(probe.hardware().await);
+            }))
+        };
+
         let endpoint = bind_endpoint(&config, secret_key).await?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -174,7 +213,17 @@ impl Node {
         let member =
             remote::MemberHandler::new(Arc::clone(&network), connections.clone(), endpoint.clone());
 
-        let router = Router::builder(endpoint.clone())
+        // A node on noos 0.1.0 has no resources protocol, so one that stands in for it in a test
+        // neither offers it nor dials it.
+        let resources = config.share_hardware.then(|| {
+            ResourcesHandler::new(
+                Arc::clone(&network),
+                Arc::clone(&hardware),
+                endpoint.clone(),
+            )
+        });
+
+        let mut router = Router::builder(endpoint.clone())
             .accept(
                 remote::JOIN_ALPN,
                 JoinHandler::new(
@@ -186,8 +235,17 @@ impl Node {
                     member.clone(),
                 ),
             )
-            .accept(remote::MEMBER_ALPN, member.clone())
-            .spawn();
+            .accept(remote::MEMBER_ALPN, member.clone());
+        if let Some(resources) = &resources {
+            router = router.accept(RESOURCES_ALPN, resources.clone());
+        }
+        let router = router.spawn();
+
+        // A machine usually reads in milliseconds, so the start waits a moment for it before
+        // it answers anyone: then a node that answers has read its machine, as it was, and no
+        // tool it runs outlives the command that started it. A slow tool is left to finish
+        // in the background.
+        let _ = tokio::time::timeout(PROBE_WAIT, hardware.own()).await;
 
         // The socket comes last, after the lock, the key, the endpoint and its
         // protocols, so that a socket which answers means a node is ready to answer
@@ -200,6 +258,7 @@ impl Node {
             endpoint: endpoint.clone(),
             invites: Arc::clone(&invites),
             store: network,
+            hardware: Arc::clone(&hardware),
             // What this node holds to its members, shared by every task that answers a request or
             // speaks the member protocol: a ping one client asked for is what puts a link in the
             // next `noos net`.
@@ -222,6 +281,7 @@ impl Node {
             let within = config.announce_timeout;
             tokio::spawn(async move { member.sync_with_members(within).await })
         };
+        let sharing = resources.map(|resources| tokio::spawn(resources.share()));
 
         Ok(Node {
             config,
@@ -234,6 +294,8 @@ impl Node {
             accept,
             closed,
             start_up,
+            probing,
+            sharing,
         })
     }
 
@@ -305,6 +367,10 @@ impl Node {
         let _ = self.shutdown_tx.send(true);
         self.accept.abort();
         self.start_up.abort();
+        self.probing.0.abort();
+        if let Some(sharing) = &self.sharing {
+            sharing.abort();
+        }
 
         // Every connection from a command closes with the task answering it, which ends on
         // the flag above. A Windows pipe is there until its last handle closes, and the next
@@ -355,6 +421,8 @@ struct LocalRequests {
     endpoint: Endpoint,
     invites: Arc<InviteSlot>,
     store: Arc<NetworkStore>,
+    /// This node's hardware and what each member gave it.
+    hardware: Arc<HardwareStore>,
     connections: Connections,
     member: remote::MemberHandler,
     /// How this node reaches other nodes, which decides what its own address can advertise.
@@ -565,6 +633,27 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::Resources => {
+                // Like the network, straight from what this node holds: nothing is dialled.
+                let members = requests
+                    .hardware
+                    .report(&requests.store)
+                    .into_iter()
+                    .map(|(node, hardware)| ReportedHardware {
+                        node: *EndpointId::from(node).as_bytes(),
+                        hardware,
+                    })
+                    .collect();
+                // This node's own may still be being read, for a node that just started.
+                let reply = Reply::Resources {
+                    hardware: requests.hardware.own().await,
+                    members,
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
             Request::Leave => {
                 let reply = match leave(&requests).await {
                     Ok(()) => Reply::Left,
@@ -611,6 +700,8 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
 
     requests.store.forget_network().map_err(io_failure)?;
     requests.connections.forget_all();
+    // What the members gave was theirs to give as members of the network this node left.
+    requests.hardware.forget_all();
 
     Ok(())
 }
