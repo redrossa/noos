@@ -50,6 +50,12 @@
 //! before anything reaches a node: a ping goes to one node, so it takes its ID in full, the way
 //! `noos net` prints it, rather than a prefix that could name any number of nodes.
 //!
+//! `noos resources` prints one block per node: this node first, as its full ID and ` (self)`,
+//! then every member by node ID, with an empty line between blocks. Each block lists the
+//! node's system, CPU, memory, disks and GPUs, one labelled line each, and a member whose
+//! hardware this node has not received is the one line `unknown`. Like `noos net`, it reports
+//! a node that is already running and starts none.
+//!
 //! Naming follows one rule: a subcommand is short (`noos net`), while what it reports
 //! is a *network*, spelled out in prose and in `noos_node`'s API
 //! ([`noos_node::Network`]).
@@ -62,7 +68,8 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 use noos_node::{
-    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Node, NodeId, Route,
+    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, GpuMemory, Hardware, Invite, Node,
+    NodeId, Route,
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -94,6 +101,9 @@ const STOP_POLL: Duration = Duration::from_millis(20);
 /// spaces.
 const NET_COLUMNS: usize = "network".len() + 2;
 
+/// How wide `noos resources` pads each line's label, after the two spaces it is indented by.
+const RESOURCE_LABEL: usize = 8;
+
 /// Private distributed harness for personal assistant agents.
 #[derive(Debug, Parser)]
 #[command(name = "noos", version, about)]
@@ -124,6 +134,12 @@ pub enum Command {
     Net,
     /// Ping another node in the network and wait for its pong.
     Ping(PingArgs),
+    /// Show the hardware of every node in this network.
+    ///
+    /// Lists this node and every member, each with its system, CPU, memory, disks and GPUs.
+    /// A member whose hardware this node hasn't received shows unknown. It never starts a
+    /// node.
+    Resources,
     /// Start this node in the background.
     ///
     /// Nothing happens if it is already running. With `--foreground` it runs in this
@@ -168,6 +184,7 @@ pub trait Handler {
     fn leave(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn net(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()>;
+    fn resources(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn start(&mut self, args: &StartArgs, out: &mut dyn Write) -> io::Result<()>;
     fn status(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn stop(&mut self, out: &mut dyn Write) -> io::Result<()>;
@@ -181,6 +198,7 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
         Command::Leave => handler.leave(out),
         Command::Net => handler.net(out),
         Command::Ping(args) => handler.ping(&args, out),
+        Command::Resources => handler.resources(out),
         Command::Start(args) => handler.start(&args, out),
         Command::Status => handler.status(out),
         Command::Stop => handler.stop(out),
@@ -504,6 +522,38 @@ impl Handler for App {
         )
     }
 
+    /// Print the hardware of this node and of every member it lists, one block each.
+    ///
+    /// This node first, then the members by node ID, with an empty line between blocks. Like
+    /// `noos net`, this reports a node that is already there, so it starts none.
+    fn resources(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        let config = Self::config()?;
+
+        let (this_node, resources) = self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+            let this_node = client.node_id();
+            let resources = client.resources().await.map_err(node_error)?;
+
+            Ok::<_, io::Error>((this_node, resources))
+        })?;
+
+        writeln!(out, "{this_node} (self)")?;
+        write_hardware(out, &resources.hardware)?;
+
+        let mut members = resources.members;
+        members.sort_by_key(|member| member.node);
+        for member in members {
+            writeln!(out)?;
+            writeln!(out, "{}", member.node)?;
+            match &member.hardware {
+                Some(hardware) => write_hardware(out, hardware)?,
+                None => writeln!(out, "  unknown")?,
+            }
+        }
+
+        Ok(())
+    }
+
     /// Start this node in the background unless it is running, and print nothing.
     ///
     /// The same start every command that needs a node makes, so a node started here is the
@@ -610,6 +660,69 @@ fn link_word(link: Option<Route>) -> &'static str {
 /// machine) from reading as `0 ms`, without implying more accuracy than the measurement has.
 pub fn format_rtt(rtt: Duration) -> String {
     format!("{:.1} ms", rtt.as_secs_f64() * 1000.0)
+}
+
+/// A size in bytes as `noos resources` prints it: the largest of B, KiB, MiB, GiB and TiB in
+/// which it is at least 1, with one decimal, halves rounded up, and bytes with none.
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+
+    let bytes = u128::from(bytes);
+    let mut unit = None;
+    for (power, name) in UNITS.iter().enumerate() {
+        let size = 1u128 << (10 * (power + 1));
+        if bytes >= size {
+            unit = Some((size, *name));
+        }
+    }
+
+    let Some((size, name)) = unit else {
+        return format!("{bytes} B");
+    };
+    // Tenths of the unit, with a half rounded up: (bytes * 10 / size), rounded.
+    let tenths = (bytes * 20 + size) / (size * 2);
+    format!("{}.{} {name}", tenths / 10, tenths % 10)
+}
+
+/// The lines of one block after its first: system, CPU, memory, then each disk and GPU.
+fn write_hardware(out: &mut dyn Write, hardware: &Hardware) -> io::Result<()> {
+    let line = |out: &mut dyn Write, label: &str, value: &str| {
+        writeln!(out, "  {label:RESOURCE_LABEL$}{value}")
+    };
+
+    let arch = hardware.arch.as_deref().unwrap_or("unknown");
+    line(out, "system", &format!("{} {arch}", hardware.os))?;
+
+    let cpu = match &hardware.cpu {
+        Some(cpu) => match cpu.cores {
+            Some(cores) => format!("{}, {cores} cores, {} threads", cpu.model, cpu.threads),
+            None => format!("{}, {} threads", cpu.model, cpu.threads),
+        },
+        None => "unknown".to_owned(),
+    };
+    line(out, "cpu", &cpu)?;
+
+    let memory = hardware.memory.map_or("unknown".to_owned(), format_size);
+    line(out, "memory", &memory)?;
+
+    for disk in &hardware.disks {
+        line(
+            out,
+            "disk",
+            &format!("{} at {}", format_size(disk.size), disk.path),
+        )?;
+    }
+
+    for gpu in &hardware.gpus {
+        let memory = match gpu.memory {
+            GpuMemory::Bytes(bytes) => format_size(bytes),
+            GpuMemory::Shared => "shared memory".to_owned(),
+            GpuMemory::Unknown => "unknown".to_owned(),
+        };
+        line(out, "gpu", &format!("{}, {memory}", gpu.name))?;
+    }
+
+    Ok(())
 }
 
 /// The words for a route, in the lower case of a column rather than the name of a variant.

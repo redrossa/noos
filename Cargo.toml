@@ -32,6 +32,7 @@ features = [
     "io-util",
     "macros",
     "net",
+    "process",
     "rt",
     "rt-multi-thread",
     "signal",

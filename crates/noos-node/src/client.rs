@@ -7,7 +7,9 @@ use std::{
 };
 
 use crate::{
-    Config, Error, Invite, Member, Network, NetworkId, NodeId, Pong, Result, frame,
+    Config, Error, Invite, Member, MemberHardware, Network, NetworkId, NodeId, Pong, Resources,
+    Result, frame,
+    probe::PROBE_LIMIT,
     protocol::{Failure, Reply, Request},
 };
 use iroh::EndpointId;
@@ -96,6 +98,8 @@ pub struct Client {
     stream: UnixStream,
     /// The node this client is talking to, from its `Hello` answer.
     node: NodeId,
+    /// The protocol version that node speaks, from the same answer.
+    protocol: u32,
 }
 
 impl Client {
@@ -117,14 +121,12 @@ impl Client {
             Error::Io(err)
         })?;
 
-        let node = match request(&mut stream, socket, Request::Hello).await? {
+        let (node, protocol) = match request(&mut stream, socket, Request::Hello).await? {
             Reply::Hello { node, protocol } => {
-                // TODO: report a protocol mismatch once there is something useful to
-                // say about one, e.g. "this node speaks protocol v1, update noos".
-                let _ = protocol;
-                EndpointId::from_bytes(&node)
+                let node = EndpointId::from_bytes(&node)
                     .map(NodeId::from)
-                    .map_err(invalid_answer)?
+                    .map_err(invalid_answer)?;
+                (node, protocol)
             }
             reply => {
                 return Err(invalid_answer_str(format!(
@@ -137,6 +139,7 @@ impl Client {
             socket_path: socket.clone(),
             stream,
             node,
+            protocol,
         })
     }
 
@@ -340,6 +343,55 @@ impl Client {
         })
     }
 
+    /// Ask the local node for the hardware of every node in its network (`noos resources`).
+    ///
+    /// Answered from what the node has, without dialling anybody: its own hardware, read when
+    /// it started, and for each member the hardware that member last gave it, or `None` for a
+    /// member that has given none since it last joined.
+    ///
+    /// Fails with [`crate::Error::NodeOutdated`] for a node that runs a version of noos
+    /// from before this request, which could not read it.
+    ///
+    /// [`crate::Error::NodeOutdated`]: crate::Error::NodeOutdated
+    pub async fn resources(&mut self) -> Result<Resources> {
+        if self.protocol < RESOURCES_PROTOCOL {
+            return Err(Error::NodeOutdated {
+                protocol: self.protocol,
+            });
+        }
+
+        // A node that just started may still be reading its machine, and answers once done.
+        let (hardware, members) = match request_within(
+            &mut self.stream,
+            &self.socket_path,
+            Request::Resources,
+            RESOURCES_REQUEST_TIMEOUT,
+        )
+        .await?
+        {
+            Reply::Resources { hardware, members } => (hardware, members),
+            reply => {
+                return Err(invalid_answer_str(format!(
+                    "the node answered Resources with {reply:?}"
+                )));
+            }
+        };
+
+        let members = members
+            .into_iter()
+            .map(|member| {
+                let id = EndpointId::from_bytes(&member.node).map_err(invalid_answer)?;
+
+                Ok(MemberHardware {
+                    node: NodeId::from(id),
+                    hardware: member.hardware,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(Resources { hardware, members })
+    }
+
     /// Ask the local node to ping another node (`noos ping`).
     ///
     /// The local node dials that member on the member protocol and asks it whether it is there.
@@ -404,6 +456,14 @@ impl Client {
         }
     }
 }
+
+/// How long a [`Client::resources`] request is allowed for: a node that just started may
+/// still be reading its machine, which takes at most 20 seconds, before it can answer.
+pub const RESOURCES_REQUEST_TIMEOUT: Duration =
+    Duration::from_secs(LOCAL_REQUEST_TIMEOUT.as_secs() + PROBE_LIMIT.as_secs());
+
+/// The first protocol version a node answers [`Request::Resources`] in.
+const RESOURCES_PROTOCOL: u32 = 6;
 
 /// Whether a failed connect to `socket` means no node is there.
 ///

@@ -135,6 +135,10 @@ pub fn temp_config() -> (Config, TempDir) {
     let dir = tempfile::tempdir().expect("create a temp parent dir");
     let config = Config {
         network: NetworkMode::LocalOnly,
+        // A search path with no tools: a node reads its hardware as it starts, and the
+        // machine's own tools, such as `system_profiler` on macOS, can take seconds. The
+        // resources tests give their nodes the tools they want.
+        tool_path: Some(dir.path().join("no-tools").into_os_string()),
         ..Config::new(dir.path().join("noos"))
     };
     (config, dir)

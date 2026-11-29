@@ -234,6 +234,27 @@
 //! highest stamp is the one that counts. A node moves its counter past every stamp it
 //! hears about, so a change made after hearing of another is stamped above it.
 //!
+//! # Hardware
+//!
+//! A node reads the hardware of the machine it runs on once, as it starts: its system, CPU,
+//! memory, disks and GPUs ([`Hardware`]). It gives that to every member on a third iroh
+//! protocol, `noos/resources/1`, and keeps what each member gave it, so
+//! [`Client::resources`] can report the whole network without dialling anyone.
+//!
+//! The reading starts with the node and runs beside it: [`Node::spawn`] waits a moment for
+//! it, and a slow tool, such as a cold `system_profiler`, finishes in the background rather
+//! than holding up the start. Until it does, [`Client::resources`] waits for it, within
+//! [`RESOURCES_REQUEST_TIMEOUT`], and the node gives its members nothing.
+//!
+//! A member's hardware comes only from that member, and a node gives its own only to members
+//! of its network. A node keeps trying each member it has not exchanged hardware with since
+//! it started, or since that member last joined, so two members that can reach each other
+//! see each other's current hardware within seconds. What a member gave is kept on disk, at
+//! [`Config::resources_path`], so a member that is offline is still reported with it, and it
+//! is forgotten when that member leaves, or when this node does. A node on noos 0.1.0 does
+//! not speak the protocol, refuses the dial, and is reported with no hardware; nothing else
+//! between the two changes.
+//!
 //! # State
 //!
 //! A node keeps its state in [`Config::data_dir`], which [`Node::spawn`] creates with
@@ -272,6 +293,7 @@ mod connections;
 mod error;
 mod frame;
 mod fs;
+mod hardware;
 mod invite;
 mod lock;
 mod membership;
@@ -280,18 +302,21 @@ mod network_id;
 mod network_store;
 mod node;
 mod node_id;
+mod probe;
 mod protocol;
 mod remote;
+mod resources;
 
 pub use client::{
     Client, JOIN_REQUEST_TIMEOUT, LEAVE_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT,
-    PING_REQUEST_TIMEOUT,
+    PING_REQUEST_TIMEOUT, RESOURCES_REQUEST_TIMEOUT,
 };
 pub use config::{
     Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_IDLE_LIMIT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT,
-    DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, NETWORK_LOCAL, NetworkMode,
+    DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, ENV_TEST_ROOT, NETWORK_LOCAL, NetworkMode,
 };
 pub use error::{Error, Result};
+pub use hardware::{Cpu, Disk, Gpu, GpuMemory, Hardware, MemberHardware, Resources};
 pub use invite::Invite;
 pub use network::{Member, Network, Pong, Route};
 pub use network_id::NetworkId;
