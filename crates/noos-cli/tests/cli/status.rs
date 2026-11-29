@@ -63,6 +63,7 @@ fn a_node_in_another_process_is_running() {
 
 /// A killed node leaves its socket file behind. That file is no node, so `noos status`
 /// does not report one.
+#[cfg(unix)]
 #[test]
 fn a_leftover_socket_file_is_not_running() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");

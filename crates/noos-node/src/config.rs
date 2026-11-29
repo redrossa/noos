@@ -88,6 +88,33 @@ pub const DEFAULT_PING_LIMIT: Duration = Duration::from_secs(10);
 /// [`Config::idle_limit`]: crate::Config::idle_limit
 pub const DEFAULT_IDLE_LIMIT: Duration = Duration::from_secs(30);
 
+/// Which operating system's rules a [`Config`] follows.
+///
+/// The rules are where a node keeps its data when `NOOS_HOME` is unset, how a path in
+/// `NOOS_HOME` is written, and what the local socket the CLI talks to is. They are a value
+/// rather than only a `cfg`, so the rules of every platform can be checked on any of them:
+/// [`Config::from_vars_on`] takes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    /// Linux, and any Unix that is not macOS: XDG directories and a Unix domain socket.
+    Linux,
+    /// macOS: `~/Library/Application Support` and a Unix domain socket.
+    MacOs,
+    /// Windows: `%LOCALAPPDATA%`, Windows paths, and a named pipe.
+    Windows,
+}
+
+impl Platform {
+    /// The platform this build runs on.
+    pub const CURRENT: Platform = if cfg!(windows) {
+        Platform::Windows
+    } else if cfg!(target_os = "macos") {
+        Platform::MacOs
+    } else {
+        Platform::Linux
+    };
+}
+
 /// How a node reaches other nodes.
 ///
 /// Chooses the [iroh preset] used by [`Node::spawn`](crate::Node::spawn).
@@ -227,6 +254,15 @@ impl Config {
     /// checks the rules without mutating the environment it shares with every
     /// other test.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Config> {
+        Self::from_vars_on(Platform::CURRENT, var)
+    }
+
+    /// [`Config::from_vars`], following `platform`'s rules rather than this build's.
+    pub fn from_vars_on(
+        platform: Platform,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<Config> {
+        let _ = platform;
         let data_dir = match value(&var, ENV_HOME) {
             Some(dir) => PathBuf::from(dir),
             None => default_data_dir(&var)?,
@@ -321,7 +357,9 @@ fn default_data_dir(var: &impl Fn(&str) -> Option<String>) -> Result<PathBuf> {
         return Ok(PathBuf::from(xdg).join("noos"));
     }
 
-    let home = value(var, "HOME").ok_or(Error::MissingDataDir)?;
+    let home = value(var, "HOME").ok_or(Error::MissingDataDir {
+        platform: crate::Platform::CURRENT,
+    })?;
     // XDG on Linux and the usual app-support folder on macOS.
     let rel: &str = if cfg!(target_os = "macos") {
         "Library/Application Support/noos"

@@ -14,10 +14,10 @@
 //! network — the one state a join cannot produce, because a join enrolls both ends.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     future::Future,
     io::{self, BufRead, BufReader, Read},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command as StdCommand, ExitStatus, Output, Stdio},
     sync::mpsc,
     thread,
@@ -264,6 +264,11 @@ pub fn noos() -> Noos {
 #[derive(Debug)]
 pub struct Noos {
     command: Command,
+    /// The program to run instead of the `noos` cargo built, set by [`Noos::program`].
+    program: Option<PathBuf>,
+    /// Variables set or removed on top of [`cargo_noos`]'s, in order, kept so
+    /// [`Noos::reset_args`] keeps them too.
+    envs: Vec<(OsString, Option<OsString>)>,
     /// The config this run's node uses: the same `NOOS_HOME` the subprocess sees, so a
     /// test can connect to that node with `noos_node::Client`.
     config: Config,
@@ -286,12 +291,55 @@ impl Noos {
         Self::at(test_config(dir.path()), None)
     }
 
+    // Only the Windows tests need these so far.
+    #[cfg(windows)]
+    /// A run whose node keeps its state in `data_dir` itself, which the caller keeps, rather than
+    /// in a `noos` folder this creates: for a test that needs the data directory to be a folder
+    /// that already exists.
+    pub fn with_data_dir(data_dir: &Path) -> Self {
+        let config = Config {
+            network: NetworkMode::LocalOnly,
+            ..Config::new(data_dir)
+        };
+        Self::at(config, None)
+    }
+
     fn at(config: Config, dir: Option<TempDir>) -> Self {
         Self {
             command: cargo_noos(&config),
+            program: None,
+            envs: Vec::new(),
             config,
             dir,
         }
+    }
+
+    // Only the Windows tests need these so far.
+    #[cfg(windows)]
+    /// Run `program` instead of the `noos` cargo built: a copy of it somewhere else, say.
+    pub fn program(&mut self, program: impl Into<PathBuf>) -> &mut Self {
+        self.program = Some(program.into());
+        self.reset_args()
+    }
+
+    // Only the Windows tests need these so far.
+    #[cfg(windows)]
+    /// Set a variable for this run, on top of the `NOOS_HOME` and `NOOS_NETWORK` it has.
+    pub fn env(&mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> &mut Self {
+        let (key, value) = (key.as_ref().to_owned(), value.as_ref().to_owned());
+        self.command.env(&key, &value);
+        self.envs.push((key, Some(value)));
+        self
+    }
+
+    // Only the Windows tests need these so far.
+    #[cfg(windows)]
+    /// Remove a variable for this run, including one this process has.
+    pub fn env_remove(&mut self, key: impl AsRef<OsStr>) -> &mut Self {
+        let key = key.as_ref().to_owned();
+        self.command.env_remove(&key);
+        self.envs.push((key, None));
+        self
     }
 
     pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
@@ -314,7 +362,16 @@ impl Noos {
     /// the node in that directory, and letting it go between two commands would stop the node the
     /// second one needs.
     pub fn reset_args(&mut self) -> &mut Self {
-        self.command = cargo_noos(&self.config);
+        self.command = match &self.program {
+            Some(program) => noos_at(Command::new(program), &self.config),
+            None => cargo_noos(&self.config),
+        };
+        for (key, value) in &self.envs {
+            match value {
+                Some(value) => self.command.env(key, value),
+                None => self.command.env_remove(key),
+            };
+        }
         self
     }
 
@@ -336,13 +393,7 @@ impl Noos {
     /// arguments and the same environment as a plain std command, with its output in pipes
     /// on a background thread each.
     pub fn spawn(&mut self) -> Running {
-        let mut command = StdCommand::new(self.command.get_program());
-        command.args(self.command.get_args());
-        for (key, value) in self.command.get_envs() {
-            if let Some(value) = value {
-                command.env(key, value);
-            }
-        }
+        let mut command = self.std_command();
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -357,6 +408,20 @@ impl Noos {
             stdout,
             stderr,
         }
+    }
+
+    /// The same program, arguments and environment as a plain std command, for a test that has
+    /// to start it some way [`Noos::spawn`] does not.
+    pub fn std_command(&self) -> StdCommand {
+        let mut command = StdCommand::new(self.command.get_program());
+        command.args(self.command.get_args());
+        for (key, value) in self.command.get_envs() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        command
     }
 
     /// The config this run's node uses.
@@ -401,7 +466,11 @@ impl Drop for Noos {
 /// The `noos` binary cargo built, pointed at the node in `config`'s data directory and at no
 /// network but a local one.
 fn cargo_noos(config: &Config) -> Command {
-    let mut command = assert_cmd::cargo::cargo_bin_cmd!("noos");
+    noos_at(assert_cmd::cargo::cargo_bin_cmd!("noos"), config)
+}
+
+/// `command`, pointed at the node in `config`'s data directory and at no network but a local one.
+fn noos_at(mut command: Command, config: &Config) -> Command {
     command
         // The data directory, so nothing here touches the one under ~/.local.
         .env(ENV_HOME, &config.data_dir)
@@ -425,6 +494,7 @@ pub struct Running {
 
 impl Running {
     /// Send this process a signal, by name: `"INT"`, `"TERM"`, `"KILL"`.
+    #[cfg(unix)]
     pub fn signal(&self, name: &str) {
         signal(self.child.id(), name);
     }
@@ -675,6 +745,7 @@ pub fn node_running(config: &Config) -> bool {
 }
 
 /// Send a signal to a process, because [`Child`] can only SIGKILL its own child.
+#[cfg(unix)]
 pub fn signal(pid: u32, name: &str) {
     let status = StdCommand::new("kill")
         .args([format!("-{name}"), pid.to_string()])

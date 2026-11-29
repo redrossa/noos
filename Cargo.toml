@@ -24,6 +24,21 @@ serde_json = "1.0.154"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 
+# Windows only: the Win32 calls std and tokio don't wrap, such as private file permissions and
+# console events. Already in the tree through tokio, so pinning it here compiles nothing new.
+[workspace.dependencies.windows-sys]
+version = "0.61.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+]
+
 # A section rather than a multi-line inline table: the latter is newer TOML syntax
 # that other tools may not parse.
 [workspace.dependencies.tokio]

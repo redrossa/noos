@@ -62,7 +62,10 @@ pub enum Error {
     /// No data directory could be worked out: `NOOS_HOME` is unset and neither
     /// `XDG_DATA_HOME` nor `HOME` is set to build a default from.
     #[error("no data directory: set NOOS_HOME, or XDG_DATA_HOME or HOME for a default")]
-    MissingDataDir,
+    MissingDataDir {
+        /// The platform whose defaults were looked for.
+        platform: crate::Platform,
+    },
     /// A node we dialed refused the request: the invite secret we presented was
     /// unknown, wrong, or already spent, or the node refused the request for a
     /// reason of its own.

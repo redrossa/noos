@@ -2,40 +2,32 @@
 //!
 //! Built as one test binary (with modules) so it compiles once and shares the command
 //! table in [`common`].
+//!
+//! Every module runs on every platform noos supports, so each command is held to the same
+//! output, errors and exit codes on all of them. The exceptions are what only one kind of
+//! platform has: Unix signals and socket files ([`leftover`], and the tests in other modules
+//! marked `cfg(unix)`), and Windows consoles, firewall rules and accounts ([`windows`]).
 
-mod common;
-// Local sockets and signals: Unix only for now.
-#[cfg(unix)]
 mod autostart;
+mod common;
 mod dispatch;
 mod e2e;
 mod errors;
-#[cfg(unix)]
 mod foreground;
 mod help;
-#[cfg(unix)]
+mod interop;
 mod invite;
-// `noos join` needs a node to invite from, which is Unix-only for now like the other
-// node-running commands.
-#[cfg(unix)]
 mod join;
-// `noos net` and `noos ping` report on a node, and a node needs a Unix socket.
-// `noos leave` asks a node, and a node needs a Unix socket.
-#[cfg(unix)]
 mod leave;
-// A leftover file at the socket path of a node that is not running.
+// A leftover file at the socket path of a node that is not running. A Windows node is reached
+// on a named pipe, which goes away with its node, so there is no file to leave behind.
 #[cfg(unix)]
 mod leftover;
-#[cfg(unix)]
 mod net;
-#[cfg(unix)]
 mod ping;
 mod smoke;
-// `noos start` and `noos stop` run and stop a node, which needs a Unix socket.
-#[cfg(unix)]
 mod start;
-// `noos status` reports a node's lock, which a node takes when it runs.
-#[cfg(unix)]
 mod status;
-#[cfg(unix)]
 mod stop;
+#[cfg(windows)]
+mod windows;

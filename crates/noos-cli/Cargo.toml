@@ -28,3 +28,7 @@ iroh.workspace = true
 predicates.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+
+# The Windows tests drive consoles, processes and accounts through Win32.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys.workspace = true

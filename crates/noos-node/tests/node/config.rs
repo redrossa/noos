@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use noos_node::{Config, ENV_HOME, ENV_NETWORK, Error, NetworkMode};
+use noos_node::{Config, ENV_HOME, ENV_NETWORK, Error, NetworkMode, Platform};
 
 /// A variable lookup over a fixed set of variables.
 ///
@@ -26,6 +26,8 @@ fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     }
 }
 
+// Unix paths, joined the way this platform joins them.
+#[cfg(unix)]
 #[test]
 fn noos_home_sets_the_data_dir() {
     let config = Config::from_vars(vars(&[
@@ -52,6 +54,8 @@ fn noos_home_sets_the_data_dir() {
     );
 }
 
+// Unix paths, joined the way this platform joins them.
+#[cfg(unix)]
 #[test]
 fn xdg_data_home_is_the_default_when_noos_home_is_unset() {
     let config = Config::from_vars(vars(&[
@@ -64,6 +68,8 @@ fn xdg_data_home_is_the_default_when_noos_home_is_unset() {
     assert_eq!(config.data_dir, PathBuf::from("/srv/data/noos"));
 }
 
+// Unix paths, joined the way this platform joins them.
+#[cfg(unix)]
 #[test]
 fn home_dir_is_the_default_when_neither_xdg_nor_noos_home_is_set() {
     let config =
@@ -83,7 +89,7 @@ fn no_home_dir_at_all_is_reported() {
     let err =
         Config::from_vars(vars(&[])).expect_err("nothing here says where state may be written");
 
-    assert!(matches!(err, Error::MissingDataDir), "{err:?}");
+    assert!(matches!(err, Error::MissingDataDir { .. }), "{err:?}");
 }
 
 #[test]
@@ -121,4 +127,148 @@ fn an_unrecognized_network_mode_is_reported() {
             other => panic!("expected InvalidNetworkMode for {value:?}, got {other:?}"),
         }
     }
+}
+
+/// Where `LOCALAPPDATA` points on a typical Windows 11 account.
+const LOCAL_APP_DATA: &str = r"C:\Users\reno\AppData\Local";
+
+/// The Linux and macOS message names the variables their defaults come from, unchanged.
+#[test]
+fn no_data_dir_on_unix_names_xdg_data_home_and_home() {
+    for platform in [Platform::Linux, Platform::MacOs] {
+        let err = Config::from_vars_on(platform, vars(&[(ENV_HOME, ""), ("LOCALAPPDATA", "")]))
+            .expect_err("nothing says where state may be written");
+
+        assert_eq!(
+            err.to_string(),
+            "no data directory: set NOOS_HOME, or XDG_DATA_HOME or HOME for a default",
+            "{platform:?}",
+        );
+    }
+}
+
+/// With `NOOS_HOME` unset, a Windows node keeps its data in `%LOCALAPPDATA%\noos`.
+#[test]
+fn localappdata_is_the_default_on_windows() {
+    let config = Config::from_vars_on(
+        Platform::Windows,
+        vars(&[(ENV_HOME, ""), ("LOCALAPPDATA", LOCAL_APP_DATA)]),
+    )
+    .expect("LOCALAPPDATA is the Windows default");
+
+    assert_eq!(
+        config.data_dir,
+        PathBuf::from(r"C:\Users\reno\AppData\Local\noos")
+    );
+}
+
+/// `NOOS_HOME` wins over `LOCALAPPDATA`, as it wins over the Unix defaults.
+#[test]
+fn noos_home_overrides_localappdata_on_windows() {
+    let config = Config::from_vars_on(
+        Platform::Windows,
+        vars(&[(ENV_HOME, r"D:\noos"), ("LOCALAPPDATA", LOCAL_APP_DATA)]),
+    )
+    .expect("NOOS_HOME names the data directory");
+
+    assert_eq!(config.data_dir, PathBuf::from(r"D:\noos"));
+}
+
+/// The Unix variables mean nothing on Windows: without `NOOS_HOME` or `LOCALAPPDATA` there is
+/// no data directory, and the message names the Windows variable.
+#[test]
+fn no_data_dir_on_windows_names_localappdata() {
+    let cases: [&[(&str, &str)]; 3] = [
+        &[],
+        &[(ENV_HOME, ""), ("LOCALAPPDATA", "")],
+        &[("XDG_DATA_HOME", "/srv/data"), ("HOME", "/home/tester")],
+    ];
+    for pairs in cases {
+        let err = Config::from_vars_on(Platform::Windows, vars(pairs))
+            .expect_err("nothing says where state may be written");
+
+        assert!(matches!(err, Error::MissingDataDir { .. }), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "no data directory: set NOOS_HOME, or LOCALAPPDATA for a default",
+            "{pairs:?}",
+        );
+    }
+}
+
+/// A Windows data directory is shown as a Windows path: backslashes, no `.` or `..` parts, and
+/// no trailing separator except on a root.
+#[test]
+fn windows_data_dirs_are_windows_paths() {
+    let cases = [
+        (
+            r"C:/Users/reno/AppData/Local/noos",
+            r"C:\Users\reno\AppData\Local\noos",
+        ),
+        (
+            r"C:\Users\reno\.\AppData\Local\noos\",
+            r"C:\Users\reno\AppData\Local\noos",
+        ),
+        (
+            r"C:\Users\reno\Desktop\..\AppData\Local\noos",
+            r"C:\Users\reno\AppData\Local\noos",
+        ),
+        (r"C:\", r"C:\"),
+        (r"C:/", r"C:\"),
+        (r"\\server\share\noos\", r"\\server\share\noos"),
+    ];
+    for (home, shown) in cases {
+        let config = Config::from_vars_on(Platform::Windows, vars(&[(ENV_HOME, home)]))
+            .expect("NOOS_HOME names the data directory");
+
+        assert_eq!(config.data_dir, PathBuf::from(shown), "{home}");
+    }
+
+    let config = Config::from_vars_on(
+        Platform::Windows,
+        vars(&[("LOCALAPPDATA", r"C:\Users\reno\AppData\Local\")]),
+    )
+    .expect("LOCALAPPDATA is the Windows default");
+    assert_eq!(
+        config.data_dir,
+        PathBuf::from(r"C:\Users\reno\AppData\Local\noos")
+    );
+}
+
+/// The messages that name a data directory name it as Windows writes it.
+#[test]
+fn windows_messages_show_windows_paths() {
+    let config = Config::from_vars_on(Platform::Windows, vars(&[("LOCALAPPDATA", LOCAL_APP_DATA)]))
+        .expect("LOCALAPPDATA is the Windows default");
+
+    let running = Error::AlreadyRunning {
+        data_dir: config.data_dir.clone(),
+    };
+    assert_eq!(
+        running.to_string(),
+        r"a node is already running in C:\Users\reno\AppData\Local\noos",
+    );
+}
+
+/// A Windows node is reached on a named pipe of its own, named after its data directory.
+///
+/// One pipe per data directory, as there is one socket per data directory on Unix. Windows
+/// paths ignore case, so two spellings of one directory are one node, and two directories are
+/// two nodes.
+#[test]
+fn a_windows_node_is_reached_on_a_named_pipe_per_data_dir() {
+    let socket = |home: &str| {
+        Config::from_vars_on(Platform::Windows, vars(&[(ENV_HOME, home)]))
+            .expect("NOOS_HOME names the data directory")
+            .socket_path
+    };
+
+    let pipe = socket(r"C:\Users\reno\AppData\Local\noos");
+    let name = pipe.to_str().expect("a pipe name is text");
+    assert!(name.starts_with(r"\\.\pipe\noos-"), "{name}");
+    assert!(!name[r"\\.\pipe\".len()..].contains('\\'), "{name}");
+
+    assert_eq!(socket(r"c:/users/RENO/AppData/Local/noos/"), pipe);
+    assert_ne!(socket(r"C:\Users\reno\AppData\Local\noos2"), pipe);
+    assert_ne!(socket(r"D:\noos"), pipe);
 }

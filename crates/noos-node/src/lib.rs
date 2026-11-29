@@ -289,7 +289,7 @@ pub use client::{
 };
 pub use config::{
     Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_IDLE_LIMIT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT,
-    DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, NETWORK_LOCAL, NetworkMode,
+    DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, NETWORK_LOCAL, NetworkMode, Platform,
 };
 pub use error::{Error, Result};
 pub use invite::Invite;
