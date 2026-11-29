@@ -1,0 +1,5 @@
+# Windows builds link the C runtime statically, so noos.exe runs on a PC without the Visual
+# C++ Redistributable. Every build gets it, tests included, so the tests check the noos.exe a
+# release ships: see .github/workflows/release-windows.yml.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
