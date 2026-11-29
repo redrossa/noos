@@ -14,7 +14,7 @@ use noos_node::{Config, NetworkMode, NodeId};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, GetShortPathNameW};
 
 use super::{ZIP, install_ps1, ps_quote};
 use crate::common::{node_id, node_running, shutdown_node};
@@ -1197,6 +1197,42 @@ fn relative_install_dir_is_relative_to_the_current_directory() {
         world
             .run(shell)
             .assert(0, &installed(LOCAL, NEW, &world.exe()));
+    }
+}
+
+/// The 8.3 short name Windows gives `path`, such as `LONGFO~1` for `Long folder`, or `path`
+/// itself where the volume makes no short names.
+fn short_path(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut short = vec![0u16; 1024];
+    // SAFETY: a NUL-terminated path and a buffer of the length given.
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
+    assert!(
+        len > 0 && (len as usize) < short.len(),
+        "the short name of {}",
+        path.display()
+    );
+    PathBuf::from(OsString::from_wide(&short[..len as usize]))
+}
+
+#[test]
+fn install_dir_with_a_short_name_is_shown_as_given() {
+    // A temp folder can be a short name, as on GitHub's runners (C:\Users\RUNNER~1\...).
+    // Every PowerShell shows it the same: absolute, with no `.` or `..`, and not lengthened.
+    for shell in SHELLS {
+        let mut world = World::new();
+        world.archive(&zip_of(&stub_exe(NEW)));
+        let long = world.root().join("Long folder name");
+        fs::create_dir_all(&long).unwrap();
+        let folder = short_path(&long).join("noos");
+        world.env("NOOS_INSTALL_DIR", folder.join(r"bin\..\."));
+        let exe = folder.join("noos.exe");
+        world.run(shell).assert(0, &installed(LOCAL, NEW, &exe));
+        assert_eq!(
+            world.user_path,
+            Some(format!("{USER_PATH}{}", folder.display()))
+        );
     }
 }
 
