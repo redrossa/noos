@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# A patched dependency, not a noos crate: see [patch.crates-io].
+exclude = ["vendor/netwatch"]
 
 [workspace.package]
 version = "0.1.2"
@@ -54,6 +56,13 @@ features = [
     "sync",
     "time",
 ]
+
+# iroh's netwatch, with its Windows default route read from the IP Helper API rather than WMI.
+# WMI refuses some accounts, such as a standard user logged on over SSH, only after 5 seconds,
+# and binding a node's endpoint waits for this lookup, so such a node took over 5 seconds to
+# start. Drop this once a netwatch release stops asking WMI.
+[patch.crates-io]
+netwatch = { path = "vendor/netwatch" }
 
 # The profile that 'dist' will build with
 [profile.dist]
