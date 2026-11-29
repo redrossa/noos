@@ -26,6 +26,15 @@ curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
   https://api.github.com/repos/redrossa/noos/contents/install.sh | sh
 ```
 
+On Windows, download `noos-cli-x86_64-pc-windows-msvc.zip` from the latest
+release, for example with gh, and unpack it. The folder in it holds
+`noos.exe`: put that folder on your `PATH`.
+
+```powershell
+gh release download --repo redrossa/noos --pattern noos-cli-x86_64-pc-windows-msvc.zip
+Expand-Archive noos-cli-x86_64-pc-windows-msvc.zip -DestinationPath .
+```
+
 ## Developing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
