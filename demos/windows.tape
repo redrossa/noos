@@ -2,6 +2,9 @@
 #
 # Record on Windows, in PowerShell, from the repo root, with that build of noos on the PATH:
 #   vhs demos/windows.tape
+#
+# The pauses after a start are long enough for a machine where a node takes 5 seconds to
+# start, as on an account that WMI refuses.
 
 Output demos/windows.gif
 
@@ -20,12 +23,12 @@ Type `function laptop { $env:NOOS_HOME = "$D\laptop"; noos @args }` Enter
 Type `function prompt { "> " }; Clear-Host` Enter
 Show
 
-Type "desktop start; desktop status" Sleep 300ms Enter Sleep 2s
-Type "desktop start --foreground; echo exit $LASTEXITCODE" Sleep 300ms Enter Sleep 2s
-Type "laptop join (desktop invite)" Sleep 300ms Enter Sleep 3s
+Type "desktop start; desktop status" Sleep 300ms Enter Sleep 8s
+Type `desktop start --foreground; "exit $LASTEXITCODE"` Sleep 300ms Enter Sleep 2s
+Type "laptop join (desktop invite)" Sleep 300ms Enter Sleep 10s
 Type "laptop net" Sleep 300ms Enter Sleep 2s
 Type "laptop ping ((desktop net) -match '^self' -split '\s+')[1]" Sleep 300ms Enter Sleep 3s
 
 Hide
 Type `laptop stop; desktop stop; Remove-Item -Recurse -Force $D` Enter
-Sleep 2s
+Sleep 4s
