@@ -2,12 +2,14 @@
 //! member's hardware reaches it.
 //!
 //! Each node here runs on a machine of its own: a test root whose `/proc/cpuinfo` names a
-//! CPU model, and an empty tools directory, so the model is what tells two machines apart.
+//! CPU model, and a tools directory with only a `sysctl` that names the same model, so a
+//! node finds it on Linux and on macOS alike, and the model is what tells two machines apart.
 //! A node reads its machine once, as it starts, so a node restarted on another machine is a
 //! node whose hardware changed.
 
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -41,7 +43,7 @@ enum ResourcesWire {
 /// How long a member may take to show another's hardware: the criterion's 10 seconds.
 const WITHIN: Duration = Duration::from_secs(10);
 
-/// A machine for one node: a test root whose CPU is `model`, and no tools at all.
+/// A machine for one node: a test root whose CPU is `model`, and no tools but `sysctl`.
 struct Machine {
     dir: TempDir,
 }
@@ -50,8 +52,8 @@ impl Machine {
     fn new(model: &str) -> Machine {
         let dir = tempfile::tempdir().expect("a temp dir for a machine");
         let machine = Machine { dir };
+        fs::create_dir_all(machine.bin()).expect("a tools dir");
         machine.set_model(model);
-        fs::create_dir_all(machine.bin()).expect("an empty tools dir");
         machine
     }
 
@@ -72,6 +74,22 @@ impl Machine {
             format!("processor\t: 0\nmodel name\t: {model}\n"),
         )
         .expect("write a cpuinfo");
+
+        // What a node on macOS reads instead: the model, and one thread.
+        let sysctl = self.bin().join("sysctl");
+        let quoted = model.replace('\'', "'\\''");
+        fs::write(
+            &sysctl,
+            format!(
+                "#!/bin/sh\ncase \"$2\" in\n\
+                 machdep.cpu.brand_string) echo '{quoted}' ;;\n\
+                 hw.logicalcpu) echo 1 ;;\n\
+                 *) exit 1 ;;\n\
+                 esac\n"
+            ),
+        )
+        .expect("write a sysctl");
+        fs::set_permissions(&sysctl, fs::Permissions::from_mode(0o755)).expect("make it runnable");
     }
 
     /// Run the node `config` describes on this machine.
