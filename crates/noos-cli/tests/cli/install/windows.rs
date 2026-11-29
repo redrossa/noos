@@ -2039,28 +2039,42 @@ fn folder_in_the_users_path_changes_nothing() {
 fn folder_in_the_machines_path_changes_nothing() {
     assert_path_untouched(|world| {
         let dir = world.install_dir().display().to_string();
-        world.machine_path = Some(format!(r"{MACHINE_PATH};{dir}\"));
+        world.machine_path = Some(format!(r"{MACHINE_PATH};{}", dir.to_lowercase()));
     });
 }
 
 #[test]
 fn path_entries_are_compared_expanded_and_written_like_the_folder() {
+    // Equal once its variable is expanded, ignoring case.
     assert_path_untouched(|world| {
         let root = world.root().display().to_string();
         world.env("NOOS_TEST_ROOT", root.to_lowercase());
-        world.user_path = Some(r"%NOOS_TEST_ROOT%\install\.\bin\..\NOOS\;C:\tools".to_owned());
+        world.user_path = Some(r"C:\tools;%NOOS_TEST_ROOT%\install\NOOS".to_owned());
     });
-    // A relative entry is no folder.
-    for shell in SHELLS {
-        let mut world = World::new();
-        world.archive(&zip_of(&stub_exe(NEW)));
-        world.user_path = Some(r"install\noos".to_owned());
-        let lines = installed(LOCAL, NEW, &world.exe());
-        world.run(shell).assert(0, &lines);
-        assert_eq!(
-            world.user_path,
-            Some(format!(r"install\noos;{}", world.install_dir().display()))
-        );
+    // Entries written otherwise, with `.` or `..` parts, a trailing backslash, quotes, spaces,
+    // forward slashes, or relative, are not the folder, which is added after them.
+    for entry in [
+        r"%NOOS_TEST_ROOT%\install\.\bin\..\noos",
+        r"%NOOS_TEST_ROOT%\install\noos\",
+        r#""%NOOS_TEST_ROOT%\install\noos""#,
+        r" %NOOS_TEST_ROOT%\install\noos",
+        r"%NOOS_TEST_ROOT%/install/noos",
+        r"install\noos",
+    ] {
+        for shell in SHELLS {
+            let mut world = World::new();
+            world.archive(&zip_of(&stub_exe(NEW)));
+            let root = world.root().display().to_string();
+            world.env("NOOS_TEST_ROOT", root);
+            world.user_path = Some(entry.to_owned());
+            let lines = installed(LOCAL, NEW, &world.exe());
+            world.run(shell).assert(0, &lines);
+            assert_eq!(
+                world.user_path,
+                Some(format!("{entry};{}", world.install_dir().display())),
+                "{entry} is not the folder"
+            );
+        }
     }
 }
 
