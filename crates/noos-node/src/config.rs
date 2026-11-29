@@ -323,7 +323,8 @@ pub struct Config {
 impl Config {
     /// A config with `data_dir` as its only setting.
     ///
-    /// The socket is `<data_dir>/noos.sock`, the network mode is [`NetworkMode::N0`], an
+    /// The socket is `<data_dir>/noos.sock` (a named pipe named after `data_dir` on Windows),
+    /// the network mode is [`NetworkMode::N0`], an
     /// invite code lasts [`DEFAULT_INVITE_TTL`], a member is waited for
     /// [`DEFAULT_ANNOUNCE_TIMEOUT`], a join gets [`DEFAULT_JOIN_LIMIT`], a ping gets
     /// [`DEFAULT_PING_LIMIT`] and an unused member connection is held for [`DEFAULT_IDLE_LIMIT`].
