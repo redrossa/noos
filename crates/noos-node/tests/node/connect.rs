@@ -119,6 +119,62 @@ async fn connect_to_a_stale_socket_reports_node_not_running() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn connect_to_a_directory_at_the_socket_path_reports_node_not_running() {
+    bounded(async {
+        let (config, _dir) = temp_config();
+        make_data_dir(&config);
+        std::fs::create_dir(&config.socket_path).expect("leave a directory behind");
+
+        let err = Client::connect(&config)
+            .await
+            .expect_err("a directory has no node behind it");
+
+        assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_replaces_an_empty_directory_at_the_socket_path() {
+    bounded(async {
+        let (config, _dir) = temp_config();
+        make_data_dir(&config);
+        std::fs::create_dir(&config.socket_path).expect("leave a directory behind");
+
+        let node = Node::spawn(config.clone())
+            .await
+            .expect("an empty directory is a leftover this node clears");
+
+        let client = Client::connect(&config)
+            .await
+            .expect("the new node answers on a socket it bound itself");
+        assert_eq!(client.node_id(), node.id());
+
+        node.shutdown().await.expect("shut node down");
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_keeps_a_directory_with_contents_at_the_socket_path() {
+    bounded(async {
+        let (config, _dir) = temp_config();
+        make_data_dir(&config);
+        std::fs::create_dir(&config.socket_path).expect("leave a directory behind");
+        let kept = config.socket_path.join("kept");
+        std::fs::write(&kept, b"mine").expect("put a file in it");
+
+        let err = Node::spawn(config.clone())
+            .await
+            .expect_err("what is in the directory is not this node's to delete");
+
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        assert_eq!(std::fs::read(&kept).expect("still there"), b"mine");
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn connect_replaces_a_socket_left_by_an_unclean_exit() {
     bounded(async {
         let (config, _dir) = temp_config();

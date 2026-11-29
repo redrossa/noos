@@ -2,6 +2,7 @@
 
 use std::{
     io,
+    os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
 };
 
@@ -102,17 +103,13 @@ impl Client {
     ///
     /// Fails with [`crate::Error::NodeNotRunning`] when the socket does not exist
     /// or nothing is listening on it, including a socket file a killed node left
-    /// behind.
+    /// behind and any other kind of file at that path.
     ///
     /// [`crate::Error::NodeNotRunning`]: crate::Error::NodeNotRunning
     pub async fn connect(config: &Config) -> Result<Client> {
         let socket = &config.socket_path;
         let mut stream = UnixStream::connect(socket).await.map_err(|err| {
-            // No file, or a file with no node listening on it.
-            if matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) {
+            if no_node_at(socket, &err) {
                 return Error::NodeNotRunning {
                     socket: socket.clone(),
                 };
@@ -406,6 +403,25 @@ impl Client {
             ))),
         }
     }
+}
+
+/// Whether a failed connect to `socket` means no node is there.
+///
+/// No file, or a file with no node listening on it. A socket nothing listens on is refused
+/// everywhere, but what connecting to a file that is not a socket fails with depends on the
+/// platform: Linux refuses it too, while macOS says it is not a socket (`ENOTSOCK`). So
+/// rather than list every error, a path that holds anything other than a socket is no node,
+/// whatever the connect said.
+fn no_node_at(socket: &Path, err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    ) {
+        return true;
+    }
+
+    // A path that cannot be read either way keeps the connect's own error.
+    std::fs::metadata(socket).is_ok_and(|meta| !meta.file_type().is_socket())
 }
 
 /// One request and its answer, on a connection to a local node.
