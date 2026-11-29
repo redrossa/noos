@@ -23,6 +23,8 @@ predicates = "3.1.4"
 rand = "0.10.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# Already in the tree through iroh. Only the release tests use it, to check the Windows zip's checksum.
+sha2 = { version = "0.11.2", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 

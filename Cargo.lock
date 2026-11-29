@@ -1870,6 +1870,7 @@ dependencies = [
  "noos-node",
  "predicates",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
