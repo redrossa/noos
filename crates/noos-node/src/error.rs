@@ -59,9 +59,13 @@ pub enum Error {
         /// The rejected value.
         value: String,
     },
-    /// No data directory could be worked out: `NOOS_HOME` is unset and neither
-    /// `XDG_DATA_HOME` nor `HOME` is set to build a default from.
-    #[error("no data directory: set NOOS_HOME, or XDG_DATA_HOME or HOME for a default")]
+    /// No data directory could be worked out: `NOOS_HOME` is unset and none of the
+    /// variables the platform's default comes from is set: `XDG_DATA_HOME` and `HOME` on
+    /// Linux and macOS, `LOCALAPPDATA` on Windows.
+    #[error(
+        "no data directory: set NOOS_HOME, or {} for a default",
+        .platform.default_dir_vars()
+    )]
     MissingDataDir {
         /// The platform whose defaults were looked for.
         platform: crate::Platform,
