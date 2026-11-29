@@ -4,6 +4,10 @@
 #   docker compose run --rm gate cargo test --workspace --locked   # one command
 #   docker compose -p <name> run --rm gate           # one checkout's own build output
 #
+# And a Windows build of noos under Wine, for demos (see demos/windows.tape):
+#
+#   docker compose run -d --name noos-windows windows   # then: docker exec noos-windows noos-build
+#
 # The checkout is mounted read-only. Build output is a volume per project name, so parallel
 # checkouts run with different -p names don't share it; the cargo registry is one volume
 # for all of them.
@@ -20,7 +24,21 @@ services:
       - target:/target
       - cargo-registry:/opt/cargo/registry
 
+  # A Windows build of noos under Wine, for demos: see docker/windows.Dockerfile. It shares
+  # this machine's network, so its node and a Linux node here reach each other.
+  windows:
+    build:
+      context: .
+      dockerfile: docker/windows.Dockerfile
+    image: noos-windows
+    network_mode: host
+    volumes:
+      - .:/work:ro
+      - windows-target:/target
+      - cargo-registry:/opt/cargo/registry
+
 volumes:
   target:
+  windows-target:
   cargo-registry:
     name: noos-cargo-registry
