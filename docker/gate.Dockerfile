@@ -32,12 +32,9 @@ ENV MISE_DATA_DIR=/opt/mise \
     CARGO_TARGET_DIR=/target \
     CARGO_TERM_COLOR=always
 
-# PowerShell, which install.ps1's tests run, needs ICU unless .NET runs without culture data.
-ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
-
 WORKDIR /opt/tools
 COPY --chown=ubuntu:ubuntu mise.toml ./
-RUN mise install rust cargo-dist rumdl shellcheck powershell
+RUN mise install rust cargo-dist rumdl shellcheck
 
 WORKDIR /work
 ENTRYPOINT ["mise", "x", "--"]
