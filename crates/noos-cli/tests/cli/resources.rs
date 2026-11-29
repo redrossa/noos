@@ -582,3 +582,44 @@ fn a_block_starts_with_the_full_node_id() {
     assert_eq!(first, format!("{id} (self)"));
     assert_eq!(id.to_string().len(), 64);
 }
+
+/// A tool that takes long doesn't hold up the node: `noos start` returns well within the
+/// time it waits for a node, the node answers other commands at once, and `noos resources`
+/// shows the whole machine, slow tool's GPU included, once the tool is done.
+#[test]
+fn a_slow_tool_does_not_hold_up_noos_start() {
+    let machine = Machine::full(MODEL);
+    // The node's PATH is the machine's tools alone, so `sleep` is named by its path.
+    machine.tool(
+        "nvidia-smi",
+        "/bin/sleep 8\necho 'NVIDIA GeForce RTX 4090, 24564'",
+    );
+    let mut run = noos();
+
+    let started = Instant::now();
+    start_on(&machine, &mut run);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "`noos start` took {:?}",
+        started.elapsed(),
+    );
+    let id = node_id(run.config());
+
+    let asked = Instant::now();
+    run.reset_args()
+        .arg("status")
+        .assert()
+        .success()
+        .stdout("running\n");
+    run.reset_args().arg("net").assert().success();
+    assert!(
+        asked.elapsed() < Duration::from_secs(4),
+        "the node took {:?} to answer while its tool ran",
+        asked.elapsed(),
+    );
+
+    assert_eq!(
+        resources(&mut run),
+        format!("{id} (self)\n{}", full_lines(MODEL)),
+    );
+}

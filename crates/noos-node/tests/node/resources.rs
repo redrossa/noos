@@ -193,6 +193,38 @@ async fn a_node_in_no_network_reports_only_its_own_hardware() {
     .await
 }
 
+/// A tool that takes long doesn't hold up a node starting: it answers at once, and reports
+/// its hardware once the tool is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_tool_does_not_hold_up_a_node_starting() {
+    bounded(async {
+        let machine = Machine::new("Slow CPU");
+        // The tools each system runs whatever it finds: GPUs on Linux, GPUs on macOS.
+        for tool in ["nvidia-smi", "system_profiler"] {
+            let at = machine.bin().join(tool);
+            fs::write(&at, "#!/bin/sh\n/bin/sleep 6\n").expect("write a slow tool");
+            fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).expect("make it runnable");
+        }
+
+        let started = Instant::now();
+        let a = node_on(&machine).await;
+        let mut client = a.client().await;
+        client
+            .network()
+            .await
+            .expect("the node answers while its tool runs");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the node took {:?} to answer",
+            started.elapsed(),
+        );
+
+        let shown = resources(&mut client).await;
+        assert_eq!(model(Some(&shown.hardware)).as_deref(), Some("Slow CPU"));
+    })
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_joiner_and_its_inviter_see_each_other_within_10_seconds() {
     bounded(async {
