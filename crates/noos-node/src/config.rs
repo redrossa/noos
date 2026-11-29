@@ -96,6 +96,151 @@ pub const DEFAULT_PING_LIMIT: Duration = Duration::from_secs(10);
 /// [`Config::idle_limit`]: crate::Config::idle_limit
 pub const DEFAULT_IDLE_LIMIT: Duration = Duration::from_secs(30);
 
+/// Which operating system's rules a [`Config`] follows.
+///
+/// The rules are where a node keeps its data when `NOOS_HOME` is unset, how a path in
+/// `NOOS_HOME` is written, and what the local socket the CLI talks to is. They are a value
+/// rather than only a `cfg`, so the rules of every platform can be checked on any of them:
+/// [`Config::from_vars_on`] takes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    /// Linux, and any Unix that is not macOS: XDG directories and a Unix domain socket.
+    Linux,
+    /// macOS: `~/Library/Application Support` and a Unix domain socket.
+    MacOs,
+    /// Windows: `%LOCALAPPDATA%`, Windows paths, and a named pipe.
+    Windows,
+}
+
+impl Platform {
+    /// The platform this build runs on.
+    pub const CURRENT: Platform = if cfg!(windows) {
+        Platform::Windows
+    } else if cfg!(target_os = "macos") {
+        Platform::MacOs
+    } else {
+        Platform::Linux
+    };
+
+    /// The variables this platform's default data directory comes from, as the message for
+    /// [`Error::MissingDataDir`] names them.
+    ///
+    /// [`Error::MissingDataDir`]: crate::Error::MissingDataDir
+    pub fn default_dir_vars(self) -> &'static str {
+        match self {
+            Platform::Linux | Platform::MacOs => "XDG_DATA_HOME or HOME",
+            Platform::Windows => "LOCALAPPDATA",
+        }
+    }
+
+    /// A data directory as this platform writes it, from the text a variable holds.
+    ///
+    /// Unix paths are taken as they are. A Windows path gets backslashes, loses its `.` and
+    /// `..` parts and any trailing separator, and is made absolute when this build runs on
+    /// Windows, so a message that names it names the folder the way Windows does.
+    fn data_dir(self, text: &str) -> PathBuf {
+        match self {
+            Platform::Linux | Platform::MacOs => PathBuf::from(text),
+            Platform::Windows => {
+                // Only Windows can say what a relative Windows path is relative to.
+                #[cfg(windows)]
+                let absolute = std::path::absolute(text)
+                    .ok()
+                    .and_then(|path| path.into_os_string().into_string().ok());
+                #[cfg(windows)]
+                let text = absolute.as_deref().unwrap_or(text);
+
+                PathBuf::from(clean_windows_path(text))
+            }
+        }
+    }
+
+    /// The local socket a node in `data_dir` serves.
+    ///
+    /// `<data_dir>/noos.sock` on Unix. Windows has named pipes instead, which live in one
+    /// namespace of their own rather than in a folder, so a node's pipe is named after its
+    /// data directory: `\\.\pipe\noos-<hash>`, from the directory's path with case ignored,
+    /// the way Windows compares paths.
+    fn socket_path(self, data_dir: &Path) -> PathBuf {
+        match self {
+            Platform::Linux | Platform::MacOs => data_dir.join("noos.sock"),
+            Platform::Windows => {
+                let dir = clean_windows_path(&data_dir.to_string_lossy()).to_lowercase();
+                PathBuf::from(format!(r"\\.\pipe\noos-{:016x}", fnv1a(dir.as_bytes())))
+            }
+        }
+    }
+}
+
+/// A Windows path with backslashes, without `.` or `..` parts, and without a trailing
+/// separator except on a root such as `C:\`.
+///
+/// Done on the text, so it gives the same answer on every platform. A path Windows takes
+/// verbatim (`\\?\` or `\\.\`) is left alone, because those are not normalised by Windows
+/// either.
+fn clean_windows_path(text: &str) -> String {
+    if text.starts_with(r"\\?\") || text.starts_with(r"\\.\") {
+        return text.to_owned();
+    }
+    let text = text.replace('/', r"\");
+
+    // The part no `..` can climb out of: `C:\`, `\\server\share\`, `\`, `C:`, or nothing.
+    let (root, rest) = if let Some(unc) = text.strip_prefix(r"\\") {
+        let mut parts = unc.splitn(3, '\\');
+        let server = parts.next().unwrap_or_default();
+        let share = parts.next().unwrap_or_default();
+        (
+            format!(r"\\{server}\{share}\"),
+            parts.next().unwrap_or_default().to_owned(),
+        )
+    } else if text.len() >= 2
+        && text.as_bytes()[1] == b':'
+        && text.as_bytes()[0].is_ascii_alphabetic()
+    {
+        let (drive, rest) = text.split_at(2);
+        match rest.strip_prefix('\\') {
+            Some(rest) => (format!(r"{drive}\"), rest.to_owned()),
+            None => (drive.to_owned(), rest.to_owned()),
+        }
+    } else if let Some(rest) = text.strip_prefix('\\') {
+        (r"\".to_owned(), rest.to_owned())
+    } else {
+        (String::new(), text.clone())
+    };
+    let rooted = root.ends_with('\\');
+
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "" | "." => (),
+            ".." => match parts.last() {
+                Some(&last) if last != ".." => {
+                    parts.pop();
+                }
+                // Above a root is the root.
+                _ if rooted => (),
+                _ => parts.push(".."),
+            },
+            part => parts.push(part),
+        }
+    }
+
+    let path = root + &parts.join(r"\");
+    if path.is_empty() {
+        ".".to_owned()
+    } else {
+        path
+    }
+}
+
+/// 64-bit FNV-1a: a hash that is the same in every build, which a pipe name has to be, since
+/// nodes and commands from different builds have to find each other by it.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
 /// How a node reaches other nodes.
 ///
 /// Chooses the [iroh preset] used by [`Node::spawn`](crate::Node::spawn).
@@ -126,8 +271,8 @@ pub struct Config {
     /// Directory holding this node's state: its secret key and its network record.
     /// Created on first use.
     pub data_dir: PathBuf,
-    /// Unix domain socket the local node serves, and the only thing the CLI
-    /// connects to.
+    /// The local socket the node serves, and the only thing the CLI connects to: a Unix
+    /// domain socket on Unix, and a named pipe on Windows.
     pub socket_path: PathBuf,
     /// How this node reaches other nodes.
     pub network: NetworkMode,
@@ -198,7 +343,8 @@ pub struct Config {
 impl Config {
     /// A config with `data_dir` as its only setting.
     ///
-    /// The socket is `<data_dir>/noos.sock`, the network mode is [`NetworkMode::N0`], an
+    /// The socket is `<data_dir>/noos.sock` (a named pipe named after `data_dir` on Windows),
+    /// the network mode is [`NetworkMode::N0`], an
     /// invite code lasts [`DEFAULT_INVITE_TTL`], a member is waited for
     /// [`DEFAULT_ANNOUNCE_TIMEOUT`], a join gets [`DEFAULT_JOIN_LIMIT`], a ping gets
     /// [`DEFAULT_PING_LIMIT`] and an unused member connection is held for [`DEFAULT_IDLE_LIMIT`].
@@ -209,9 +355,13 @@ impl Config {
     /// [`DEFAULT_PING_LIMIT`]: crate::DEFAULT_PING_LIMIT
     /// [`DEFAULT_IDLE_LIMIT`]: crate::DEFAULT_IDLE_LIMIT
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
-        let data_dir = data_dir.into();
+        Self::new_on(Platform::CURRENT, data_dir.into())
+    }
+
+    /// [`Config::new`], with `platform`'s local socket.
+    fn new_on(platform: Platform, data_dir: PathBuf) -> Self {
         Self {
-            socket_path: data_dir.join("noos.sock"),
+            socket_path: platform.socket_path(&data_dir),
             data_dir,
             network: NetworkMode::default(),
             invite_ttl: DEFAULT_INVITE_TTL,
@@ -251,9 +401,17 @@ impl Config {
     /// checks the rules without mutating the environment it shares with every
     /// other test.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Config> {
+        Self::from_vars_on(Platform::CURRENT, var)
+    }
+
+    /// [`Config::from_vars`], following `platform`'s rules rather than this build's.
+    pub fn from_vars_on(
+        platform: Platform,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<Config> {
         let data_dir = match value(&var, ENV_HOME) {
-            Some(dir) => PathBuf::from(dir),
-            None => default_data_dir(&var)?,
+            Some(dir) => platform.data_dir(&dir),
+            None => default_data_dir(platform, &var)?,
         };
 
         let network = match value(&var, ENV_NETWORK) {
@@ -267,7 +425,7 @@ impl Config {
         Ok(Config {
             network,
             test_root,
-            ..Config::new(data_dir)
+            ..Config::new_on(platform, data_dir)
         })
     }
 
@@ -337,6 +495,16 @@ impl Config {
         self.data_dir.join("node.log")
     }
 
+    /// Open [`log_path`](Self::log_path) to append to, creating it if it is not there.
+    ///
+    /// The data directory has to exist: [`create_data_dir`](Self::create_data_dir) first. On
+    /// Windows a new log is private to this user, like the secret key, because a folder's
+    /// access list there is not the data directory's own when `NOOS_HOME` names a folder
+    /// other users can read.
+    pub fn open_log(&self) -> Result<std::fs::File> {
+        crate::fs::open_log(&self.log_path())
+    }
+
     /// Path of the lock that says which node owns this data directory,
     /// `<data_dir>/node.lock`.
     ///
@@ -353,14 +521,21 @@ impl Config {
 }
 
 /// The data directory to use when `NOOS_HOME` is unset.
-fn default_data_dir(var: &impl Fn(&str) -> Option<String>) -> Result<PathBuf> {
+fn default_data_dir(platform: Platform, var: &impl Fn(&str) -> Option<String>) -> Result<PathBuf> {
+    let missing = Error::MissingDataDir { platform };
+
+    if platform == Platform::Windows {
+        let local = value(var, "LOCALAPPDATA").ok_or(missing)?;
+        return Ok(platform.data_dir(&format!(r"{local}\noos")));
+    }
+
     if let Some(xdg) = value(var, "XDG_DATA_HOME") {
         return Ok(PathBuf::from(xdg).join("noos"));
     }
 
-    let home = value(var, "HOME").ok_or(Error::MissingDataDir)?;
+    let home = value(var, "HOME").ok_or(missing)?;
     // XDG on Linux and the usual app-support folder on macOS.
-    let rel: &str = if cfg!(target_os = "macos") {
+    let rel: &str = if platform == Platform::MacOs {
         "Library/Application Support/noos"
     } else {
         ".local/share/noos"
@@ -386,7 +561,9 @@ fn create_data_dir(path: &Path) -> Result<()> {
         .map_err(Error::Io)
 }
 
-#[cfg(not(unix))]
+/// The same on Windows: the folder gets an access list that lets in this user only, and that
+/// what is created in it inherits. See [`crate::win`].
+#[cfg(windows)]
 fn create_data_dir(path: &Path) -> Result<()> {
-    std::fs::create_dir_all(path).map_err(Error::Io)
+    crate::win::create_dir(path).map_err(Error::Io)
 }

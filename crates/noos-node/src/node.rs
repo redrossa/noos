@@ -14,8 +14,7 @@ use iroh::{
     protocol::Router,
 };
 use tokio::{
-    net::{UnixListener, UnixStream},
-    sync::watch,
+    sync::{mpsc, watch},
     task::JoinHandle,
     time::{timeout, timeout_at},
 };
@@ -25,6 +24,7 @@ use crate::{
     connections::Connections,
     frame, fs,
     invite::InviteSlot,
+    local::{self, Listener, ServerStream},
     lock::NodeLock,
     network_store::NetworkStore,
     probe::{Os, Probe},
@@ -113,6 +113,9 @@ pub struct Node {
     router: Router,
     /// The task accepting local requests, stopped by [`shutdown`](Self::shutdown).
     accept: JoinHandle<()>,
+    /// Ends once every task holding a connection from a command has, so that
+    /// [`shutdown`](Self::shutdown) can wait for them: see [`LocalRequests::_open`].
+    closed: mpsc::Receiver<()>,
     /// The sync with every member this node starts with, stopped by
     /// [`shutdown`](Self::shutdown) if it is still dialling.
     start_up: JoinHandle<()>,
@@ -244,15 +247,13 @@ impl Node {
         // in the background.
         let _ = tokio::time::timeout(PROBE_WAIT, hardware.own()).await;
 
-        // A socket file left by a node that was killed is not a node, nor is any other
-        // file there: this one owns the directory now, so the leftover goes before a new
-        // socket appears.
-        fs::clear_socket_path(&config.socket_path)?;
-
         // The socket comes last, after the lock, the key, the endpoint and its
         // protocols, so that a socket which answers means a node is ready to answer
-        // both its own commands and other nodes.
-        let listener = UnixListener::bind(&config.socket_path).map_err(Error::Io)?;
+        // both its own commands and other nodes. A socket file left by a node that was
+        // killed is not a node, nor is any other file there: this one owns the directory
+        // now, so binding clears the leftover before a new socket appears.
+        let listener = Listener::bind(&config.socket_path)?;
+        let (open, closed) = mpsc::channel(1);
         let requests = LocalRequests {
             endpoint: endpoint.clone(),
             invites: Arc::clone(&invites),
@@ -268,6 +269,7 @@ impl Node {
             ping_limit: config.ping_limit,
             announce_timeout: config.announce_timeout,
             shutdown: shutdown_tx.clone(),
+            _open: open,
         };
 
         let accept = serve_local_requests(listener, requests);
@@ -290,6 +292,7 @@ impl Node {
             invites,
             router,
             accept,
+            closed,
             start_up,
             probing,
             sharing,
@@ -358,7 +361,7 @@ impl Node {
     /// [`spawn`](Self::spawn) with the same [`Config`] keeps the same ID and the same
     /// network. The invite this node might still have accepted goes with it: a code lives
     /// only in this run's memory.
-    pub async fn shutdown(self) -> Result<()> {
+    pub async fn shutdown(mut self) -> Result<()> {
         // Wake anything waiting on shutdown_requested, and stop the local socket
         // server from accepting another request.
         let _ = self.shutdown_tx.send(true);
@@ -368,6 +371,13 @@ impl Node {
         if let Some(sharing) = &self.sharing {
             sharing.abort();
         }
+
+        // Every connection from a command closes with the task answering it, which ends on
+        // the flag above. A Windows pipe is there until its last handle closes, and the next
+        // node in this directory has to be able to create it, so the lock goes only after.
+        // An aborted task is only dropped once it has been told, which is what awaiting it is.
+        let _ = (&mut self.accept).await;
+        let _ = timeout(CLOSE_WAIT, self.closed.recv()).await;
 
         // Stop answering dials and let the protocol handlers finish: the router closes
         // the endpoint as part of its shutdown. A failed shutdown here means a handler
@@ -383,7 +393,7 @@ impl Node {
         })
         .await;
 
-        fs::remove_if_present(&self.config.socket_path)?;
+        local::remove(&self.config.socket_path)?;
         self.lock.release()?;
 
         Ok(())
@@ -424,13 +434,17 @@ struct LocalRequests {
     announce_timeout: Duration,
     /// Set when a request asks this node to stop.
     shutdown: watch::Sender<bool>,
+    /// Held by every task that holds a connection from a command, through its copy of this
+    /// value, and by nothing else: [`Node::shutdown`] waits for the channel to close, which is
+    /// every one of those connections closed.
+    _open: mpsc::Sender<()>,
 }
 
 /// Accept local requests until this node is asked to stop or its socket is gone.
 ///
 /// Each connection is answered by its own task, so a command that has to wait for a
 /// remote node cannot hold up the next command.
-fn serve_local_requests(listener: UnixListener, requests: LocalRequests) -> JoinHandle<()> {
+fn serve_local_requests(mut listener: Listener, requests: LocalRequests) -> JoinHandle<()> {
     tokio::spawn(async move {
         // A shutdown request flips this flag, and this stops serving with it: the
         // socket goes away with the listener.
@@ -439,8 +453,17 @@ fn serve_local_requests(listener: UnixListener, requests: LocalRequests) -> Join
             tokio::select! {
                 _ = stopped(&mut stopping) => break,
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, _addr)) => {
-                        tokio::spawn(answer_local_requests(stream, requests.clone()));
+                    Ok(stream) => {
+                        // Answered until the client hangs up or this node stops, whichever
+                        // is first: a stopping node closes every connection it has.
+                        let requests = requests.clone();
+                        let mut stopping = requests.shutdown.subscribe();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = answer_local_requests(stream, requests.clone()) => (),
+                                _ = stopped(&mut stopping) => (),
+                            }
+                        });
                     }
                     // Nothing can be accepted any more: stop serving.
                     Err(_) => break,
@@ -451,7 +474,7 @@ fn serve_local_requests(listener: UnixListener, requests: LocalRequests) -> Join
 }
 
 /// Answer one client's requests, until it hangs up or asks this node to stop.
-async fn answer_local_requests(mut stream: UnixStream, requests: LocalRequests) {
+async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests) {
     loop {
         let request = match frame::recv(&mut stream).await {
             Ok(Some(request)) => request,

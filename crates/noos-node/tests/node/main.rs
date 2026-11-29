@@ -25,4 +25,6 @@ mod lifecycle;
 mod network;
 mod ping;
 mod protocols;
+// The machines a node reads here have shell scripts for tools, which Windows can't run.
+#[cfg(unix)]
 mod resources;

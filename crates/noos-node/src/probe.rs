@@ -10,6 +10,10 @@
 //! | disks   | `/proc/self/mountinfo`, then `df -B1`                       | `mount`, then `df -k`                     |
 //! | gpus    | `nvidia-smi`                                                | `system_profiler SPDisplaysDataType`      |
 //!
+//! On Windows a node reads nothing yet: its os is `windows`, and every other value is one
+//! the machine cannot report. Not even its arch, because an x64 build also runs, emulated,
+//! on an ARM64 PC, so the build's own architecture is not the machine's.
+//!
 //! Every tool is the one found first on the search path when the [`Probe`] is made, which
 //! is when the node starts: a tool that moves afterwards is not looked for again. Tools run
 //! with no input, with their error output thrown away and `LC_ALL=C`, so what they print
@@ -66,6 +70,7 @@ const TOOLS: &[&str] = &[
 pub(crate) enum Os {
     Linux,
     Macos,
+    Windows,
 }
 
 impl Os {
@@ -73,6 +78,8 @@ impl Os {
     pub(crate) fn host() -> Os {
         if cfg!(target_os = "macos") {
             Os::Macos
+        } else if cfg!(windows) {
+            Os::Windows
         } else {
             Os::Linux
         }
@@ -83,6 +90,7 @@ impl Os {
         match self {
             Os::Linux => "linux",
             Os::Macos => "macos",
+            Os::Windows => "windows",
         }
     }
 }
@@ -127,7 +135,7 @@ impl Probe {
 
         let affinity = match os {
             Os::Linux => allowed_cpus(),
-            Os::Macos => None,
+            Os::Macos | Os::Windows => None,
         };
 
         Probe {
@@ -140,7 +148,7 @@ impl Probe {
 
     /// The same probe, counting `affinity` as the CPUs this process may run on, so a test
     /// of a Linux machine doesn't depend on the system the test runs on.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_affinity(mut self, affinity: Option<u32>) -> Probe {
         self.affinity = affinity;
         self
@@ -151,6 +159,14 @@ impl Probe {
         match self.os {
             Os::Linux => self.linux().await,
             Os::Macos => self.macos().await,
+            Os::Windows => Hardware {
+                os: Os::Windows.name().to_owned(),
+                arch: None,
+                cpu: None,
+                memory: None,
+                disks: Vec::new(),
+                gpus: Vec::new(),
+            },
         }
     }
 
@@ -411,12 +427,19 @@ fn spawn(program: &Path, args: &[&str]) -> Option<tokio::process::Child> {
 }
 
 /// Whether `path` is a file this user may run.
+#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::metadata(path)
         .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
+}
+
+/// On Windows, where no tool is run yet, any file.
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
 }
 
 /// `text` with its whitespace trimmed, or `None` when nothing is left.
@@ -684,6 +707,30 @@ fn vram_bytes(text: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
+mod windows_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_windows_machine_reports_its_os_and_nothing_else() {
+        let tools = tempfile::tempdir().expect("an empty tools dir");
+        let probe = Probe::new(Os::Windows, None, Some(tools.path().into()));
+
+        assert_eq!(
+            probe.hardware().await,
+            Hardware {
+                os: "windows".to_owned(),
+                arch: None,
+                cpu: None,
+                memory: None,
+                disks: Vec::new(),
+                gpus: Vec::new(),
+            },
+        );
+    }
+}
+
+// The stand-in tools are shell scripts.
+#[cfg(all(test, unix))]
 mod tests {
     //! Each test builds a machine: system files inside a test root, and stand-ins for the
     //! tools a node runs, as shell scripts in a directory of their own that is the whole

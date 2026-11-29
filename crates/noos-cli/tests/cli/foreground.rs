@@ -1,14 +1,20 @@
 //! `noos start --foreground`: a node in this terminal, which stops on a signal or on a
 //! shutdown request and leaves nothing behind.
+//!
+//! Signals are Unix's, so the tests that send one are too. Ctrl+C on Windows is a console
+//! event rather than a signal, and `windows.rs` presses it.
 
 use predicates::prelude::*;
 
-use crate::common::{Noos, node_id, node_running, shutdown_node};
+#[cfg(unix)]
+use crate::common::node_running;
+use crate::common::{Noos, node_id, shutdown_node};
 
 /// The command under test.
 const FOREGROUND: [&str; 2] = ["start", "--foreground"];
 
 /// A foreground node exits 0 on SIGTERM and removes its socket.
+#[cfg(unix)]
 #[test]
 fn a_foreground_node_stops_on_sigterm() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -39,6 +45,7 @@ fn a_foreground_node_stops_on_sigterm() {
 
 /// Closing the terminal that started a node must not kill it, so a foreground node
 /// catches SIGHUP and drops it.
+#[cfg(unix)]
 #[test]
 fn a_foreground_node_ignores_sighup() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -127,6 +134,7 @@ fn a_foreground_node_refuses_to_share_a_data_dir() {
 
 /// The node's key is on disk, so the next node in the same directory is the same node,
 /// which is what makes its node ID stable.
+#[cfg(unix)]
 #[test]
 fn a_foreground_node_keeps_the_same_node_id_across_restarts() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");

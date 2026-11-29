@@ -1,22 +1,19 @@
-//! The CLI side: requests to the local node over its Unix socket.
+//! The CLI side: requests to the local node over its local socket.
 
 use std::{
     io,
-    os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
 };
 
 use crate::{
     Config, Error, Invite, Member, MemberHardware, Network, NetworkId, NodeId, Pong, Resources,
     Result, frame,
+    local::{self, ClientStream},
     probe::PROBE_LIMIT,
     protocol::{Failure, Reply, Request},
 };
 use iroh::EndpointId;
-use tokio::{
-    net::UnixStream,
-    time::{Duration, timeout},
-};
+use tokio::time::{Duration, timeout};
 
 /// How long a request to the local node may take before it is given up on.
 ///
@@ -95,7 +92,7 @@ pub struct Client {
     /// The local node socket this client talks to.
     socket_path: PathBuf,
     /// The connection [`connect`](Self::connect) opened, reused by every request.
-    stream: UnixStream,
+    stream: ClientStream,
     /// The node this client is talking to, from its `Hello` answer.
     node: NodeId,
     /// The protocol version that node speaks, from the same answer.
@@ -112,14 +109,7 @@ impl Client {
     /// [`crate::Error::NodeNotRunning`]: crate::Error::NodeNotRunning
     pub async fn connect(config: &Config) -> Result<Client> {
         let socket = &config.socket_path;
-        let mut stream = UnixStream::connect(socket).await.map_err(|err| {
-            if no_node_at(socket, &err) {
-                return Error::NodeNotRunning {
-                    socket: socket.clone(),
-                };
-            }
-            Error::Io(err)
-        })?;
+        let mut stream = local::connect(socket).await?;
 
         let (node, protocol) = match request(&mut stream, socket, Request::Hello).await? {
             Reply::Hello { node, protocol } => {
@@ -465,27 +455,8 @@ pub const RESOURCES_REQUEST_TIMEOUT: Duration =
 /// The first protocol version a node answers [`Request::Resources`] in.
 const RESOURCES_PROTOCOL: u32 = 6;
 
-/// Whether a failed connect to `socket` means no node is there.
-///
-/// No file, or a file with no node listening on it. A socket nothing listens on is refused
-/// everywhere, but what connecting to a file that is not a socket fails with depends on the
-/// platform: Linux refuses it too, while macOS says it is not a socket (`ENOTSOCK`). So
-/// rather than list every error, a path that holds anything other than a socket is no node,
-/// whatever the connect said.
-fn no_node_at(socket: &Path, err: &io::Error) -> bool {
-    if matches!(
-        err.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-    ) {
-        return true;
-    }
-
-    // A path that cannot be read either way keeps the connect's own error.
-    std::fs::metadata(socket).is_ok_and(|meta| !meta.file_type().is_socket())
-}
-
 /// One request and its answer, on a connection to a local node.
-async fn request(stream: &mut UnixStream, socket: &Path, request: Request) -> Result<Reply> {
+async fn request(stream: &mut ClientStream, socket: &Path, request: Request) -> Result<Reply> {
     request_within(stream, socket, request, LOCAL_REQUEST_TIMEOUT).await
 }
 
@@ -495,7 +466,7 @@ async fn request(stream: &mut UnixStream, socket: &Path, request: Request) -> Re
 /// never need the full [`LOCAL_REQUEST_TIMEOUT`]: it is there so a command cannot hang
 /// forever on a node that is wedged.
 async fn request_within(
-    stream: &mut UnixStream,
+    stream: &mut ClientStream,
     socket: &Path,
     request: Request,
     after: Duration,

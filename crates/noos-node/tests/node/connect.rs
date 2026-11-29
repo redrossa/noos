@@ -4,15 +4,18 @@
 
 use std::time::Duration;
 
+#[cfg(unix)]
+use noos_node::Node;
 use noos_node::{
     Client, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_JOIN_LIMIT, DEFAULT_PING_LIMIT, Error,
-    JOIN_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT, Node, PING_REQUEST_TIMEOUT,
+    JOIN_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT, PING_REQUEST_TIMEOUT,
 };
 
 use crate::common::{TestNode, bounded, temp_config};
 
 /// Make the data directory exist without running a node in it, so a test can put
 /// something odd in it first.
+#[cfg(unix)]
 fn make_data_dir(config: &noos_node::Config) {
     std::fs::create_dir_all(&config.data_dir)
         .unwrap_or_else(|err| panic!("create {}: {err}", config.data_dir.display()));
@@ -101,6 +104,8 @@ async fn connect_without_a_node_reports_node_not_running() {
     .await
 }
 
+// A file at the socket path: Windows nodes have a named pipe instead.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_to_a_stale_socket_reports_node_not_running() {
     bounded(async {
@@ -118,6 +123,8 @@ async fn connect_to_a_stale_socket_reports_node_not_running() {
     .await
 }
 
+// A file at the socket path: Windows nodes have a named pipe instead.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_to_a_directory_at_the_socket_path_reports_node_not_running() {
     bounded(async {
@@ -134,6 +141,8 @@ async fn connect_to_a_directory_at_the_socket_path_reports_node_not_running() {
     .await
 }
 
+// A file at the socket path: Windows nodes have a named pipe instead.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_replaces_an_empty_directory_at_the_socket_path() {
     bounded(async {
@@ -155,6 +164,8 @@ async fn spawn_replaces_an_empty_directory_at_the_socket_path() {
     .await
 }
 
+// A file at the socket path: Windows nodes have a named pipe instead.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_keeps_a_directory_with_contents_at_the_socket_path() {
     bounded(async {
@@ -174,6 +185,8 @@ async fn spawn_keeps_a_directory_with_contents_at_the_socket_path() {
     .await
 }
 
+// A file at the socket path: Windows nodes have a named pipe instead.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_replaces_a_socket_left_by_an_unclean_exit() {
     bounded(async {

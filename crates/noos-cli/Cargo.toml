@@ -20,6 +20,10 @@ clap.workspace = true
 noos-node.workspace = true
 tokio.workspace = true
 
+# Windows console handling that tokio does not wrap.
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 assert_cmd.workspace = true
 # Only to build invite tickets as test input: `noos join` takes an invite, and a failure
@@ -28,3 +32,7 @@ iroh.workspace = true
 predicates.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+
+# The Windows tests drive consoles, processes and accounts through Win32.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys.workspace = true

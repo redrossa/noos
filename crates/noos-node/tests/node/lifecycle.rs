@@ -1,6 +1,7 @@
 //! First start creates the node's state; a restart with the same data directory must
 //! read it back, so a node keeps one identity.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use noos_node::{Error, Node};
@@ -8,6 +9,7 @@ use noos_node::{Error, Node};
 use crate::common::{TestNode, bounded};
 
 /// The mode of a path, as `ls -l` would show its permission bits.
+#[cfg(unix)]
 fn mode(path: &std::path::Path) -> u32 {
     std::fs::metadata(path)
         .unwrap_or_else(|err| panic!("{} should exist: {err}", path.display()))
@@ -27,6 +29,9 @@ async fn spawn_creates_the_secret_key_on_first_start() {
             "the node should have written its secret key to {}",
             key.display(),
         );
+        // Windows has no modes: `windows.rs` in the CLI tests checks that another user
+        // cannot open it.
+        #[cfg(unix)]
         assert_eq!(
             mode(&key),
             0o600,
@@ -48,6 +53,7 @@ async fn spawn_creates_the_secret_key_on_first_start() {
     .await
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_creates_the_data_dir_private_to_its_owner() {
     bounded(async {

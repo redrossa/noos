@@ -22,13 +22,48 @@ pub(crate) fn create_private_file(path: &Path) -> Result<File> {
         .map_err(Error::Io)
 }
 
-#[cfg(not(unix))]
+/// The same on Windows, where a file's access list says who may open it: one that lets in
+/// the user this node runs as and nobody else, set as the file is created. See
+/// [`crate::win`].
+#[cfg(windows)]
 pub(crate) fn create_private_file(path: &Path) -> Result<File> {
+    crate::win::create_new(path).map_err(Error::Io)
+}
+
+/// Open the lock file at `path` to read and write, creating it if it is not there.
+///
+/// Created private on Windows, like everything else a node writes there; on Unix the data
+/// directory's mode already keeps it to its owner.
+#[cfg(unix)]
+pub(crate) fn open_lock_file(path: &Path) -> Result<File> {
     std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
-        .create_new(true)
+        .create(true)
+        .truncate(false)
         .open(path)
         .map_err(Error::Io)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_lock_file(path: &Path) -> Result<File> {
+    crate::win::open_or_create(path).map_err(Error::Io)
+}
+
+/// Open the log at `path` to append to, creating it if it is not there, private on Windows
+/// as [`open_lock_file`] is.
+#[cfg(unix)]
+pub(crate) fn open_log(path: &Path) -> Result<File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(Error::Io)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_log(path: &Path) -> Result<File> {
+    crate::win::append(path).map_err(Error::Io)
 }
 
 /// Remove `path` if it is there.
@@ -46,6 +81,7 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
 }
 
 /// Clear whatever was left at a socket path, if anything is.
+#[cfg(unix)]
 ///
 /// A node that was killed leaves its socket file behind, and anything else may be there
 /// too: a regular file, or an empty directory. None of them is a node, so each is removed

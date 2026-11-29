@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# A patched dependency, not a noos crate: see [patch.crates-io].
+exclude = ["vendor/netwatch"]
 
 [workspace.package]
 version = "0.1.2"
@@ -24,6 +26,21 @@ serde_json = "1.0.154"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 
+# Windows only: the Win32 calls std and tokio don't wrap, such as private file permissions and
+# console events. Already in the tree through tokio, so pinning it here compiles nothing new.
+[workspace.dependencies.windows-sys]
+version = "0.61.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+]
+
 # A section rather than a multi-line inline table: the latter is newer TOML syntax
 # that other tools may not parse.
 [workspace.dependencies.tokio]
@@ -39,6 +56,13 @@ features = [
     "sync",
     "time",
 ]
+
+# iroh's netwatch, with its Windows default route read from the IP Helper API rather than WMI.
+# WMI refuses some accounts, such as a standard user logged on over SSH, only after 5 seconds,
+# and binding a node's endpoint waits for this lookup, so such a node took over 5 seconds to
+# start. Drop this once a netwatch release stops asking WMI.
+[patch.crates-io]
+netwatch = { path = "vendor/netwatch" }
 
 # The profile that 'dist' will build with
 [profile.dist]

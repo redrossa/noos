@@ -926,7 +926,6 @@ mod tests {
         fs::File,
         io::Read,
         net::{Ipv4Addr, SocketAddr},
-        os::unix::fs::PermissionsExt,
     };
 
     use iroh::{EndpointAddr, SecretKey, TransportAddr};
@@ -1085,8 +1084,11 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_record_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = Dir::new();
         let store = dir.open();
         fill(&store);
@@ -1247,8 +1249,13 @@ mod tests {
     }
 
     /// A change whose write fails is not applied: memory never claims more than the file.
+    ///
+    /// Unix only, because a mode is how this makes the write fail.
+    #[cfg(unix)]
     #[test]
     fn a_change_that_cannot_be_saved_is_not_applied() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = Dir::new();
         let first = dir.open();
         fill(&first);

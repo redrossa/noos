@@ -13,12 +13,13 @@
 use std::time::Duration;
 
 use noos_cli::format_rtt;
-use noos_node::NodeId;
+use noos_node::{NetworkId, NodeId};
 use predicates::prelude::*;
 use predicates::str::contains;
 
 use crate::common::{
     Inviter, LocalNode, Noos, STRANGER_HEX, SilentMember, node_running, seed_network,
+    seed_network_in,
 };
 
 /// A pong line, taken apart: the short ID it names, the milliseconds it reports, and the route it
@@ -155,10 +156,16 @@ fn a_member_with_no_address_could_not_be_reached() {
 /// seeded, because the ordinary way to be a member — a join — enrolls both ends.
 #[test]
 fn a_member_that_does_not_list_this_node_refused_it() {
-    // A node in no network: it answers the member protocol by refusing it.
-    let other = Inviter::spawn();
+    // A node in this network that lists nobody: it answers the member protocol by refusing it.
+    // In the same network rather than in none, because a node in none answers "not in your
+    // network", which the node under test takes as a leave when its start-up sync hears it
+    // first, and then the ping is refused before anything is dialled.
+    let network = NetworkId::generate();
+    let other_dir = tempfile::tempdir().expect("temp NOOS_HOME for the other node");
+    seed_network_in(&other_dir, network, &[]);
+    let other = LocalNode::in_dir(&other_dir);
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    seed_network(&dir, &[other.addr()]);
+    seed_network_in(&dir, network, &[other.addr()]);
     let _node = LocalNode::in_dir(&dir);
 
     let member = other.id();
