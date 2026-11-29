@@ -15,7 +15,8 @@ mod e2e;
 mod errors;
 mod foreground;
 mod help;
-// install.ps1, the Windows installer: run on Windows, and refusing to run elsewhere.
+// The installers: install.sh on Linux and macOS, and install.ps1, run on Windows and refusing
+// to run elsewhere.
 mod install;
 mod interop;
 mod invite;
