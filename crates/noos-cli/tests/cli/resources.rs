@@ -347,8 +347,14 @@ fn threads_are_the_cpus_the_node_may_run_on() {
     let machine = Machine::full(MODEL);
     let mut run = noos();
     machine.host(run.reset_args().arg("start"));
+    // Found on this test's own PATH: the run's PATH is the machine's tools, which have none.
+    let taskset = std::env::split_paths(&std::env::var_os("PATH").expect("a PATH"))
+        .map(|dir| dir.join("taskset"))
+        .find(|candidate| candidate.is_file())
+        .expect("taskset, from util-linux, is installed");
+    let taskset = taskset.to_str().expect("a UTF-8 path");
     let started = run
-        .output_under(&["taskset", "-c", "0"])
+        .output_under(&[taskset, "-c", "0"])
         .expect("run noos start under taskset");
     assert!(started.status.success(), "{started:?}");
 

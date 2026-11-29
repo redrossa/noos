@@ -284,6 +284,7 @@ mod node_id;
 mod probe;
 mod protocol;
 mod remote;
+mod resources;
 
 pub use client::{
     Client, JOIN_REQUEST_TIMEOUT, LEAVE_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT,

@@ -62,7 +62,8 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 use noos_node::{
-    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Node, NodeId, Route,
+    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, GpuMemory, Hardware, Invite, Node,
+    NodeId, Route,
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -93,6 +94,9 @@ const STOP_POLL: Duration = Duration::from_millis(20);
 /// The column `noos net` starts each row's values in: its longest label, `network`, and then two
 /// spaces.
 const NET_COLUMNS: usize = "network".len() + 2;
+
+/// How wide `noos resources` pads each line's label, after the two spaces it is indented by.
+const RESOURCE_LABEL: usize = 8;
 
 /// Private distributed harness for personal assistant agents.
 #[derive(Debug, Parser)]
@@ -513,8 +517,35 @@ impl Handler for App {
     }
 
     /// Print the hardware of this node and of every member it lists, one block each.
-    fn resources(&mut self, _out: &mut dyn Write) -> io::Result<()> {
-        todo!("print the resources")
+    ///
+    /// This node first, then the members by node ID, with an empty line between blocks. Like
+    /// `noos net`, this reports a node that is already there, so it starts none.
+    fn resources(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        let config = Self::config()?;
+
+        let (this_node, resources) = self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+            let this_node = client.node_id();
+            let resources = client.resources().await.map_err(node_error)?;
+
+            Ok::<_, io::Error>((this_node, resources))
+        })?;
+
+        writeln!(out, "{this_node} (self)")?;
+        write_hardware(out, &resources.hardware)?;
+
+        let mut members = resources.members;
+        members.sort_by_key(|member| member.node);
+        for member in members {
+            writeln!(out)?;
+            writeln!(out, "{}", member.node)?;
+            match &member.hardware {
+                Some(hardware) => write_hardware(out, hardware)?,
+                None => writeln!(out, "  unknown")?,
+            }
+        }
+
+        Ok(())
     }
 
     /// Start this node in the background unless it is running, and print nothing.
@@ -628,8 +659,64 @@ pub fn format_rtt(rtt: Duration) -> String {
 /// A size in bytes as `noos resources` prints it: the largest of B, KiB, MiB, GiB and TiB in
 /// which it is at least 1, with one decimal, halves rounded up, and bytes with none.
 pub fn format_size(bytes: u64) -> String {
-    let _ = bytes;
-    todo!("format a size")
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+
+    let bytes = u128::from(bytes);
+    let mut unit = None;
+    for (power, name) in UNITS.iter().enumerate() {
+        let size = 1u128 << (10 * (power + 1));
+        if bytes >= size {
+            unit = Some((size, *name));
+        }
+    }
+
+    let Some((size, name)) = unit else {
+        return format!("{bytes} B");
+    };
+    // Tenths of the unit, with a half rounded up: (bytes * 10 / size), rounded.
+    let tenths = (bytes * 20 + size) / (size * 2);
+    format!("{}.{} {name}", tenths / 10, tenths % 10)
+}
+
+/// The lines of one block after its first: system, CPU, memory, then each disk and GPU.
+fn write_hardware(out: &mut dyn Write, hardware: &Hardware) -> io::Result<()> {
+    let line = |out: &mut dyn Write, label: &str, value: &str| {
+        writeln!(out, "  {label:RESOURCE_LABEL$}{value}")
+    };
+
+    let arch = hardware.arch.as_deref().unwrap_or("unknown");
+    line(out, "system", &format!("{} {arch}", hardware.os))?;
+
+    let cpu = match &hardware.cpu {
+        Some(cpu) => match cpu.cores {
+            Some(cores) => format!("{}, {cores} cores, {} threads", cpu.model, cpu.threads),
+            None => format!("{}, {} threads", cpu.model, cpu.threads),
+        },
+        None => "unknown".to_owned(),
+    };
+    line(out, "cpu", &cpu)?;
+
+    let memory = hardware.memory.map_or("unknown".to_owned(), format_size);
+    line(out, "memory", &memory)?;
+
+    for disk in &hardware.disks {
+        line(
+            out,
+            "disk",
+            &format!("{} at {}", format_size(disk.size), disk.path),
+        )?;
+    }
+
+    for gpu in &hardware.gpus {
+        let memory = match gpu.memory {
+            GpuMemory::Bytes(bytes) => format_size(bytes),
+            GpuMemory::Shared => "shared memory".to_owned(),
+            GpuMemory::Unknown => "unknown".to_owned(),
+        };
+        line(out, "gpu", &format!("{}, {memory}", gpu.name))?;
+    }
+
+    Ok(())
 }
 
 /// The words for a route, in the lower case of a column rather than the name of a variant.
