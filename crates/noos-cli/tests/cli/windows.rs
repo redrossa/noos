@@ -317,6 +317,7 @@ fn every_command_needs_noos_home_or_localappdata() {
         &["leave"],
         &["net"],
         &["ping", STRANGER_HEX],
+        &["resources"],
         &["start"],
         &["start", "--foreground"],
         &["status"],
@@ -345,6 +346,23 @@ fn every_command_needs_noos_home_or_localappdata() {
             .stdout("")
             .stderr(NO_DATA_DIR);
     }
+}
+
+/// A Windows node reads none of its hardware yet, so it reports its system and nothing else.
+#[test]
+fn resources_on_windows_shows_the_system_and_unknown_hardware() {
+    let mut run = noos();
+    run.arg("start").assert().success();
+    let id = node_id(run.config());
+
+    run.reset_args()
+        .arg("resources")
+        .assert()
+        .success()
+        .stdout(format!(
+            "{id} (self)\n  system  windows unknown\n  cpu     unknown\n  memory  unknown\n"
+        ))
+        .stderr("");
 }
 
 #[test]
