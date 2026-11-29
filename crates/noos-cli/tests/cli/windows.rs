@@ -7,7 +7,8 @@
 //! The firewall and account tests change the machine: they add a firewall rule and a local
 //! user, and remove them again when they finish, so they need an administrator, which the Gate
 //! workflow's Windows runner is. Run by a standard user, they say so on stderr and check
-//! nothing, as the `taskkill` test does where Windows refuses this account `taskkill` itself.
+//! nothing, except on CI (`CI` set, as GitHub Actions sets it), where they fail instead, so
+//! the Gate workflow's run is the one that proves them.
 //!
 //! A console can only be driven from a process attached to it, and the test process is
 //! attached to its own. So the tests that press Ctrl+C in a node's console, close a console, or
@@ -42,7 +43,7 @@ use windows_sys::Win32::{
         Pipes::GetNamedPipeServerProcessId,
         Threading::{
             CREATE_NEW_CONSOLE, DETACHED_PROCESS, GetCurrentProcess, OpenProcess, OpenProcessToken,
-            PROCESS_SYNCHRONIZE, WaitForSingleObject,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
         },
     },
     UI::WindowsAndMessaging::{
@@ -51,8 +52,8 @@ use windows_sys::Win32::{
 };
 
 use crate::common::{
-    Inviter, Noos, SAMPLE_INVITE, STRANGER_HEX, block_on, listed, network, node_id, node_running,
-    noos, wait_for_client, wait_until,
+    Inviter, Noos, SAMPLE_INVITE, STRANGER_HEX, listed, network, node_id, node_running, noos,
+    wait_for_client, wait_until,
 };
 
 /// The variable [`console_helper`] reads its job from: `<action> <pid>`.
@@ -263,53 +264,60 @@ fn elevated() -> bool {
     }
 }
 
-/// Say on stderr why a test checks nothing on this machine, and so pass.
-fn skip(why: &str) {
-    eprintln!("skipped: {why}");
+/// Whether a test that needs an administrator can run, saying on stderr why not if it can't.
+///
+/// On CI it has to: a runner there that is not an administrator fails the test rather than
+/// letting it pass without checking anything.
+fn can_administer(what: &str) -> bool {
+    if elevated() {
+        return true;
+    }
+    let on_ci = std::env::var_os("CI").is_some_and(|value| !value.is_empty());
+    assert!(
+        !on_ci,
+        "{what} takes an administrator, which CI runs these tests as"
+    );
+    eprintln!("skipped: {what} takes an administrator");
+    false
 }
 
-/// Whether `taskkill /F` can end a process this test started.
+/// End process `pid` as `taskkill /F /PID <pid>` does: at once, with no chance to clean up.
 ///
-/// `taskkill` asks WMI for the process, and WMI refuses some accounts, such as a standard user
-/// logged on over SSH, whatever process they ask about.
-fn taskkill_works() -> bool {
-    let mut child = StdCommand::new("ping")
-        .args(["-n", "30", "127.0.0.1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start a process to end");
-    let ended = StdCommand::new("taskkill")
-        .args(["/F", "/PID", &child.id().to_string()])
+/// `taskkill` finds the process through WMI, which refuses some accounts, such as a standard
+/// user logged on over SSH, so it can't end even a process of their own. On such an account
+/// this makes the call `taskkill /F` makes, `TerminateProcess`, which is the same ending. On CI,
+/// where `taskkill` works, it has to be `taskkill`.
+fn force_kill(pid: u32) {
+    let output = StdCommand::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
         .output()
-        .expect("run taskkill")
-        .status
-        .success();
-    let _ = child.kill();
-    let _ = child.wait();
-    ended
-}
-
-/// How long binding an iroh endpoint, which every node does as it starts, takes on this machine.
-///
-/// The fastest of three, so a slow first bind is not mistaken for a slow machine.
-fn endpoint_bind_time() -> Duration {
-    (0..3)
-        .map(|_| {
-            let started = Instant::now();
-            block_on(async {
-                iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-                    .bind()
-                    .await
-                    .expect("bind an endpoint")
-                    .close()
-                    .await;
-            });
-            started.elapsed()
-        })
-        .min()
-        .expect("three binds")
+        .expect("run taskkill");
+    if output.status.success() {
+        return;
+    }
+    let on_ci = std::env::var_os("CI").is_some_and(|value| !value.is_empty());
+    assert!(
+        !on_ci,
+        "taskkill failed on CI: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    eprintln!(
+        "taskkill can't run here ({}), so the node is ended with TerminateProcess",
+        String::from_utf8_lossy(&output.stdout).trim(),
+    );
+    // SAFETY: a handle opened here and closed here, used once in between.
+    unsafe {
+        let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        assert!(
+            !process.is_null(),
+            "open {pid}: {}",
+            io::Error::last_os_error()
+        );
+        let ended = TerminateProcess(process, 1) != 0;
+        let error = io::Error::last_os_error();
+        CloseHandle(process);
+        assert!(ended, "end {pid}: {error}");
+    }
 }
 
 #[test]
@@ -445,18 +453,7 @@ fn start_returns_within_five_seconds_and_its_node_owns_no_window() {
     let started = Instant::now();
     run.arg("start").assert().success().stdout("").stderr("");
     let took = started.elapsed();
-
-    // Windows answers iroh's question about the default route over WMI, which refuses some
-    // accounts, such as a standard user logged on over SSH, only after 5 seconds. Where it
-    // does, no node can start within 5 seconds, and the 5 seconds are held to what noos adds.
-    let bind = endpoint_bind_time();
-    let limit = if bind < Duration::from_secs(1) {
-        Duration::from_secs(5)
-    } else {
-        eprintln!("binding an endpoint takes {bind:?} here, which the 5 seconds don't count");
-        Duration::from_secs(5) + bind
-    };
-    assert!(took < limit, "`noos start` took {took:?}");
+    assert!(took < Duration::from_secs(5), "`noos start` took {took:?}");
 
     let pid = node_pid(run.config());
     assert_eq!(visible_windows(pid), 0, "the node {pid} shows a window");
@@ -552,18 +549,13 @@ fn ctrl_c_stops_a_foreground_node_within_two_seconds() {
 
 #[test]
 fn a_node_ended_with_taskkill_is_not_running_and_starts_again_as_the_same_node() {
-    if !taskkill_works() {
-        skip("taskkill /F can't end a process this account started on this machine");
-        return;
-    }
-
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = Noos::in_dir(&dir);
     run.arg("start").assert().success();
     let id = node_id(run.config());
     let pid = node_pid(run.config());
 
-    run_ok("taskkill", &["/F", "/PID", &pid.to_string()]);
+    force_kill(pid);
     assert!(
         wait_for_exit(pid, Duration::from_secs(10)),
         "taskkill ended the node"
@@ -626,8 +618,7 @@ impl Drop for BlockInbound {
 
 #[test]
 fn a_node_whose_inbound_traffic_is_blocked_still_joins_and_pings() {
-    if !elevated() {
-        skip("adding a Windows Firewall rule takes an administrator");
+    if !can_administer("adding a Windows Firewall rule") {
         return;
     }
 
@@ -748,8 +739,7 @@ impl Drop for OtherUser {
 
 #[test]
 fn another_user_cannot_open_the_node_s_private_files() {
-    if !elevated() {
-        skip("adding a local user takes an administrator");
+    if !can_administer("adding a local user") {
         return;
     }
 
