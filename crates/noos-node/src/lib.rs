@@ -234,6 +234,22 @@
 //! highest stamp is the one that counts. A node moves its counter past every stamp it
 //! hears about, so a change made after hearing of another is stamped above it.
 //!
+//! # Hardware
+//!
+//! A node reads the hardware of the machine it runs on once, as it starts: its system, CPU,
+//! memory, disks and GPUs ([`Hardware`]). It gives that to every member on a third iroh
+//! protocol, `noos/resources/1`, and keeps what each member gave it, so
+//! [`Client::resources`] can report the whole network without dialling anyone.
+//!
+//! A member's hardware comes only from that member, and a node gives its own only to members
+//! of its network. A node keeps trying each member it has not exchanged hardware with since
+//! it started, or since that member last joined, so two members that can reach each other
+//! see each other's current hardware within seconds. What a member gave is kept on disk, at
+//! [`Config::resources_path`], so a member that is offline is still reported with it, and it
+//! is forgotten when that member leaves, or when this node does. A node on noos 0.1.0 does
+//! not speak the protocol, refuses the dial, and is reported with no hardware; nothing else
+//! between the two changes.
+//!
 //! # State
 //!
 //! A node keeps its state in [`Config::data_dir`], which [`Node::spawn`] creates with

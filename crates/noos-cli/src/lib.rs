@@ -50,6 +50,12 @@
 //! before anything reaches a node: a ping goes to one node, so it takes its ID in full, the way
 //! `noos net` prints it, rather than a prefix that could name any number of nodes.
 //!
+//! `noos resources` prints one block per node: this node first, as its full ID and ` (self)`,
+//! then every member by node ID, with an empty line between blocks. Each block lists the
+//! node's system, CPU, memory, disks and GPUs, one labelled line each, and a member whose
+//! hardware this node has not received is the one line `unknown`. Like `noos net`, it reports
+//! a node that is already running and starts none.
+//!
 //! Naming follows one rule: a subcommand is short (`noos net`), while what it reports
 //! is a *network*, spelled out in prose and in `noos_node`'s API
 //! ([`noos_node::Network`]).
