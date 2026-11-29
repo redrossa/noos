@@ -299,11 +299,11 @@ fn force_kill(pid: u32) {
     assert!(
         !on_ci,
         "taskkill failed on CI: {}",
-        String::from_utf8_lossy(&output.stdout)
+        String::from_utf8_lossy(&output.stderr)
     );
     eprintln!(
         "taskkill can't run here ({}), so the node is ended with TerminateProcess",
-        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim(),
     );
     // SAFETY: a handle opened here and closed here, used once in between.
     unsafe {
