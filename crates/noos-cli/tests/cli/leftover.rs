@@ -2,7 +2,7 @@
 //! where the socket goes, while no node is running.
 //!
 //! It is no node, whatever kind of file it is. The commands that report on a node (`noos net`,
-//! `noos ping`) say the node is not running, `noos stop` has nothing to stop, `noos status` says
+//! `noos ping`, `noos resources`) say the node is not running, `noos stop` has nothing to stop, `noos status` says
 //! `not running`, and the commands that need a node start one the same way as with no leftover,
 //! replacing the leftover with the new node's socket.
 //!
@@ -92,6 +92,27 @@ fn net_and_ping_with_a_leftover_say_the_node_is_not_running() {
                 args[0],
             );
         }
+    }
+}
+
+/// `noos resources` reports on a node like `noos net`, so it finds no node behind any leftover
+/// either: exit 1, the reason on stderr, nothing on stdout, and no node started.
+#[test]
+fn resources_with_a_leftover_says_the_node_is_not_running() {
+    for leftover in LEFTOVERS {
+        let dir = home_with(leftover);
+        let mut run = Noos::in_dir(&dir);
+
+        run.arg("resources")
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr("noos: the node is not running\n");
+
+        assert!(
+            !node_running(run.config()),
+            "`noos resources` started a node over a {leftover:?}",
+        );
     }
 }
 

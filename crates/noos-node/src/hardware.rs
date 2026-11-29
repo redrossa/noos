@@ -17,8 +17,8 @@ use crate::NodeId;
 pub struct Hardware {
     /// The operating system: `linux` or `macos`.
     pub os: String,
-    /// The machine's processor architecture, such as `x86_64` or `aarch64`, or `None` when
-    /// the machine could not say.
+    /// The machine's processor architecture, `x86_64` or `aarch64`, or `None` when the
+    /// machine could not say or names another one.
     pub arch: Option<String>,
     /// The processor, or `None` when its model or its thread count could not be read.
     pub cpu: Option<Cpu>,
