@@ -240,6 +240,7 @@ dist generate --check				# checks release.yml is generated
 cargo test --workspace --locked			# runs all tests
 sh scripts/test-install.sh			# tests install.sh against stubs
 sh scripts/test-checks.sh			# tests checks.sh against stubs
+sh scripts/test-gate-inputs.sh		# tests the Gate workflow's inputs
 ```
 
 Run them all with `sh scripts/checks.sh`, which runs every check even after a
@@ -255,6 +256,15 @@ docker compose -p <name> run --rm gate        # a checkout's own build output
 The container has the tools pinned in mise.toml, mounts the checkout
 read-only, and keeps build output in a volume per project name, with one
 cargo registry shared by all. It may use 4 CPUs, or `GATE_CPUS`.
+
+To run the tests on platforms you can't run yourself, start the Gate workflow
+for a pushed commit. It runs `cargo test --workspace --locked` in a job per
+platform, named `test (<platform>)`, and the platforms default to
+`linux,macos`:
+
+```sh
+gh workflow run gate.yml -f sha=<commit> -f platforms=linux,macos,windows
+```
 
 ## Releasing
 
