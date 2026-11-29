@@ -135,6 +135,8 @@ jobs:
         shell: "bash"
       - name: "Install the pinned Rust"
         uses: "jdx/mise-action@v5"
+        with:
+          "install_args": "rust"
       - name: "Build with the pinned Rust"
         run: |
           pinned="$(mise current rust)"

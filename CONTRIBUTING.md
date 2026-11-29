@@ -171,7 +171,8 @@ smaller issues and link them with relationships.
 
 Every PR shows its change working in a terminal recording, made with
 [VHS](https://github.com/charmbracelet/vhs) from a tape committed with the PR.
-Anyone can re-record it from the tape.
+Anyone can re-record it from the tape. VHS needs ttyd, which mise installs on
+Linux and Windows; on macOS, install it with `brew install ttyd`.
 
 1. Write `demos/<name>.tape`, which runs the change's happy path. Start from
    `demos/net.tape`, which shows how to run nodes on a local-only network and
