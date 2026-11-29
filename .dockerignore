@@ -1,0 +1,3 @@
+# The gate image only needs mise.toml: see docker/gate.Dockerfile.
+*
+!mise.toml

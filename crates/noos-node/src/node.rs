@@ -214,9 +214,10 @@ impl Node {
         }
         let router = router.spawn();
 
-        // A socket file left by a node that was killed is not a node: this one owns
-        // the directory now, so the leftover goes before a new one appears.
-        fs::remove_if_present(&config.socket_path)?;
+        // A socket file left by a node that was killed is not a node, nor is any other
+        // file there: this one owns the directory now, so the leftover goes before a new
+        // socket appears.
+        fs::clear_socket_path(&config.socket_path)?;
 
         // The socket comes last, after the lock, the key, the endpoint and its
         // protocols, so that a socket which answers means a node is ready to answer

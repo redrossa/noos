@@ -25,7 +25,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug, Error)]
 pub enum Error {
     /// No node answers on the local socket: the socket file is missing, or nothing
-    /// is listening on it (a stale socket left by a dead node).
+    /// is listening on it (a stale socket left by a dead node, or any other file there).
     ///
     /// Start the node with `noos start`.
     #[error("no node is running on {}", .socket.display())]

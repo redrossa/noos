@@ -45,6 +45,22 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
+/// Clear whatever was left at a socket path, if anything is.
+///
+/// A node that was killed leaves its socket file behind, and anything else may be there
+/// too: a regular file, or an empty directory. None of them is a node, so each is removed
+/// like [`remove_if_present`] removes a file. A directory with something in it is the one
+/// exception: what it holds is not this node's to delete, so it stays, and this fails with
+/// the OS error that says why.
+pub(crate) fn clear_socket_path(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir(path).map_err(Error::Io),
+        Ok(_) => remove_if_present(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(Error::Io(err)),
+    }
+}
+
 /// Sync the directory at `path`.
 ///
 /// Syncing a file makes its contents survive a crash; the rename that moves a temp file

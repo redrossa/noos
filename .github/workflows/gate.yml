@@ -1,0 +1,66 @@
+# The tests on Linux, macOS and Windows for any commit, on demand:
+#
+#   gh workflow run gate.yml -f sha=<full commit hash> -f platforms=linux,macos,windows
+#
+# Each listed platform gets a job named `test (<platform>)`, which runs
+# `cargo test --workspace --locked` at that commit with the pinned Rust. One failing job
+# doesn't stop the others. The inputs are checked first, by scripts/gate-inputs.sh, which
+# also builds the list of platforms the test jobs run on.
+
+name: Gate
+run-name: gate ${{ inputs.sha }} ${{ inputs.platforms }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: The commit to test, as a full 40-character hash
+        required: true
+        type: string
+      platforms:
+        description: Comma-separated platforms to test on, from linux, macos and windows
+        required: false
+        default: linux,macos
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  inputs:
+    name: inputs
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.check.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      # Inputs go through the environment, never into the script's text.
+      - id: check
+        name: Check the inputs
+        env:
+          SHA: ${{ inputs.sha }}
+          PLATFORMS: ${{ inputs.platforms }}
+        run: sh scripts/gate-inputs.sh "$SHA" "$PLATFORMS" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: test (${{ matrix.platform }})
+    needs: inputs
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.inputs.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      # Only Rust: the other tools in mise.toml aren't needed, and some don't run on Windows.
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace --locked
