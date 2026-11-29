@@ -1,0 +1,26 @@
+# CONTRIBUTING.md's checks in a container:
+#
+#   docker compose run --rm gate                     # all checks
+#   docker compose run --rm gate cargo test --workspace --locked   # one command
+#   docker compose -p <name> run --rm gate           # one checkout's own build output
+#
+# The checkout is mounted read-only. Build output is a volume per project name, so parallel
+# checkouts run with different -p names don't share it; the cargo registry is one volume
+# for all of them.
+
+services:
+  gate:
+    build:
+      context: .
+      dockerfile: docker/gate.Dockerfile
+    image: noos-gate
+    cpus: ${GATE_CPUS:-4}
+    volumes:
+      - .:/work:ro
+      - target:/target
+      - cargo-registry:/opt/cargo/registry
+
+volumes:
+  target:
+  cargo-registry:
+    name: noos-cargo-registry
