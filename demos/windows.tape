@@ -14,13 +14,15 @@ Set TypingSpeed 35ms
 
 # "desktop" keeps its data in the default folder, %LOCALAPPDATA%\noos, of a temporary
 # LOCALAPPDATA; "laptop" and "tablet" in their own folders, through NOOS_HOME. All on a
-# local-only network.
+# local-only network. noos runs once first, off camera: Windows checks a program the first
+# time it starts, which would otherwise be what the recording shows.
 Hide
 Type `$env:NOOS_NETWORK = "local"; $D = New-Item -ItemType Directory (Join-Path $env:TEMP ([guid]::NewGuid()))` Enter
 Type `function desktop { $env:NOOS_HOME = ""; $env:LOCALAPPDATA = "$D"; noos @args }` Enter
 Type `function laptop { $env:NOOS_HOME = "$D\laptop"; noos @args }` Enter
 Type `function tablet { $env:NOOS_HOME = "$D\tablet"; noos @args }` Enter
-Type `function prompt { "> " }; Clear-Host` Enter
+Type `noos --version | Out-Null; function prompt { "> " }; Clear-Host` Enter
+Sleep 2s
 Show
 
 Type "desktop start; desktop status" Sleep 300ms Enter Sleep 2s
