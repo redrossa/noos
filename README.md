@@ -35,6 +35,12 @@ gh release download --repo redrossa/noos --pattern noos-cli-x86_64-pc-windows-ms
 Expand-Archive noos-cli-x86_64-pc-windows-msvc.zip -DestinationPath .
 ```
 
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/redrossa/noos/main/install.ps1 | iex
+```
+
 ## Developing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
