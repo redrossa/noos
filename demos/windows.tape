@@ -35,4 +35,4 @@ Type `"exit $LASTEXITCODE"; tablet status` Sleep 300ms Enter Sleep 3s
 
 Hide
 Type `laptop stop; desktop stop; Remove-Item -Recurse -Force $D` Enter
-Sleep 3s
+Sleep 6s
