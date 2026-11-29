@@ -1245,6 +1245,18 @@ async fn starting_does_not_wait_for_the_sync_it_starts() {
         // The default limit: a start that waited for this member would take 5 seconds.
         let (config, _network, dir) = seeded_config(&[silent.addr()]);
 
+        // What binding an endpoint costs on this machine, which every start pays and which is
+        // not the sync: on Windows it asks WMI for the default route, and WMI refuses some
+        // accounts, such as a standard user logged on over SSH, only after 5 seconds.
+        let bound = Instant::now();
+        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .bind()
+            .await
+            .expect("bind an endpoint")
+            .close()
+            .await;
+        let bind = bound.elapsed();
+
         let started = Instant::now();
         let a = TestNode::spawn_in(config, dir).await;
         let network = a.client().await.network().await.expect("network on A");
@@ -1252,8 +1264,8 @@ async fn starting_does_not_wait_for_the_sync_it_starts() {
 
         assert!(network.is_member(silent.id()), "{network:?}");
         assert!(
-            took < Duration::from_secs(2),
-            "starting waited {took:?} for a member that never answers",
+            took < Duration::from_secs(2) + bind,
+            "starting waited {took:?} for a member that never answers, binding takes {bind:?}",
         );
 
         // The node first: stopping it ends the dial it is still waiting on, which the
