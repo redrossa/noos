@@ -116,10 +116,28 @@ pub struct Node {
     /// The sync with every member this node starts with, stopped by
     /// [`shutdown`](Self::shutdown) if it is still dialling.
     start_up: JoinHandle<()>,
+    /// The reading of this node's machine, stopped by [`shutdown`](Self::shutdown) if a tool
+    /// is still running.
+    probing: AbortOnDrop,
     /// The task that exchanges hardware with every member, for as long as this node runs,
     /// or `None` for a node that does not share hardware.
     sharing: Option<JoinHandle<()>>,
 }
+
+/// A task stopped when this is dropped, so a start that fails partway leaves no reading of
+/// the machine, nor the tools it runs, behind.
+#[derive(Debug)]
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How long [`Node::spawn`] waits for the node to read its machine before it returns
+/// anyway: well within the time the CLI gives a node to start.
+const PROBE_WAIT: Duration = Duration::from_secs(1);
 
 impl Node {
     /// Start a node with `config`.
@@ -159,15 +177,21 @@ impl Node {
             NodeId::from(secret_key.public()),
         )?);
 
-        // Read once, before anyone can ask: what a node reports is the machine it started on.
-        let own = Probe::new(
+        // What a node reports is the machine it started on, read in the background so a slow
+        // tool never holds up the start. Until the reading is done, asking for this node's
+        // hardware waits for it.
+        let probe = Probe::new(
             Os::host(),
             config.test_root.clone(),
             config.tool_path.clone(),
-        )
-        .hardware()
-        .await;
-        let hardware = Arc::new(HardwareStore::open(config.resources_path(), own));
+        );
+        let hardware = Arc::new(HardwareStore::open(config.resources_path()));
+        let probing = {
+            let hardware = Arc::clone(&hardware);
+            AbortOnDrop(tokio::spawn(async move {
+                hardware.set_own(probe.hardware().await);
+            }))
+        };
 
         let endpoint = bind_endpoint(&config, secret_key).await?;
 
@@ -214,6 +238,12 @@ impl Node {
         }
         let router = router.spawn();
 
+        // A machine usually reads in milliseconds, so the start waits a moment for it before
+        // it answers anyone: then a node that answers has read its machine, as it was, and no
+        // tool it runs outlives the command that started it. A slow tool is left to finish
+        // in the background.
+        let _ = tokio::time::timeout(PROBE_WAIT, hardware.own()).await;
+
         // A socket file left by a node that was killed is not a node, nor is any other
         // file there: this one owns the directory now, so the leftover goes before a new
         // socket appears.
@@ -227,7 +257,7 @@ impl Node {
             endpoint: endpoint.clone(),
             invites: Arc::clone(&invites),
             store: network,
-            hardware,
+            hardware: Arc::clone(&hardware),
             // What this node holds to its members, shared by every task that answers a request or
             // speaks the member protocol: a ping one client asked for is what puts a link in the
             // next `noos net`.
@@ -261,6 +291,7 @@ impl Node {
             router,
             accept,
             start_up,
+            probing,
             sharing,
         })
     }
@@ -333,6 +364,7 @@ impl Node {
         let _ = self.shutdown_tx.send(true);
         self.accept.abort();
         self.start_up.abort();
+        self.probing.0.abort();
         if let Some(sharing) = &self.sharing {
             sharing.abort();
         }
@@ -589,8 +621,9 @@ async fn answer_local_requests(mut stream: UnixStream, requests: LocalRequests) 
                         hardware,
                     })
                     .collect();
+                // This node's own may still be being read, for a node that just started.
                 let reply = Reply::Resources {
-                    hardware: requests.hardware.own().clone(),
+                    hardware: requests.hardware.own().await,
                     members,
                 };
 

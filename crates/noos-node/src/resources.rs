@@ -69,6 +69,7 @@ use iroh::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
+    sync::watch,
     task::JoinSet,
     time::{Instant, timeout},
 };
@@ -126,8 +127,8 @@ enum ResourcesMessage {
 pub(crate) struct HardwareStore {
     /// `<data_dir>/resources.json`.
     path: PathBuf,
-    /// This node's own, read when it started.
-    own: Hardware,
+    /// This node's own, read when it started: `None` until that reading is done.
+    own: watch::Sender<Option<Hardware>>,
     kept: Mutex<Kept>,
 }
 
@@ -169,19 +170,19 @@ struct StoredJoin {
 }
 
 impl HardwareStore {
-    /// This node's `own` hardware, and what [`path`](crate::Config::resources_path) kept of
-    /// its members'.
+    /// What [`path`](crate::Config::resources_path) kept of this node's members' hardware,
+    /// with this node's own still to come, from [`set_own`](Self::set_own).
     ///
     /// A file this build cannot read is a node that has kept nothing: unlike the network
     /// record, it says nothing about whom to trust, and every member gives its hardware again
     /// the next time the two meet.
-    pub(crate) fn open(path: PathBuf, own: Hardware) -> HardwareStore {
+    pub(crate) fn open(path: PathBuf) -> HardwareStore {
         let _ = fs::remove_if_present(&temp_path(&path));
         let received = read_file(&path).unwrap_or_default();
 
         HardwareStore {
             path,
-            own,
+            own: watch::Sender::new(None),
             kept: Mutex::new(Kept {
                 received,
                 exchanged: HashSet::new(),
@@ -189,9 +190,19 @@ impl HardwareStore {
         }
     }
 
-    /// This node's own hardware.
-    pub(crate) fn own(&self) -> &Hardware {
-        &self.own
+    /// Keep `hardware` as this node's own, once it has read its machine.
+    pub(crate) fn set_own(&self, hardware: Hardware) {
+        self.own.send_replace(Some(hardware));
+    }
+
+    /// This node's own hardware, waiting for the node to finish reading its machine.
+    pub(crate) async fn own(&self) -> Hardware {
+        let mut read = self.own.subscribe();
+        let own = read
+            .wait_for(Option::is_some)
+            .await
+            .expect("the store holds the sender");
+        own.clone().expect("waited until it was read")
     }
 
     /// Every member in `network`, by node ID, with the hardware it gave by its current join,
@@ -296,6 +307,9 @@ impl ResourcesHandler {
     /// Exchange hardware with every member, for as long as this node runs: see [when it
     /// happens](self#when-it-happens).
     pub(crate) async fn share(self) {
+        // Nothing to give before this node has read its machine.
+        self.hardware.own().await;
+
         let mut attempts: JoinSet<(NodeId, bool)> = JoinSet::new();
         let mut dialling: HashSet<NodeId> = HashSet::new();
         let mut not_before: HashMap<NodeId, Instant> = HashMap::new();
@@ -384,7 +398,7 @@ impl ResourcesHandler {
         self.hardware.receive(node, join, hardware);
 
         let own = ResourcesMessage::Hardware {
-            hardware: self.hardware.own().clone(),
+            hardware: self.hardware.own().await,
         };
         frame::send(&mut send, &own).await.ok()?;
         send.finish().ok()?;
@@ -420,8 +434,10 @@ impl ResourcesHandler {
             return Ok(false);
         };
 
+        // Within the exchange's limit: a dialler that asks before this node has read its
+        // machine gives up, and tries again later.
         let own = ResourcesMessage::Hardware {
-            hardware: self.hardware.own().clone(),
+            hardware: self.hardware.own().await,
         };
         frame::send(&mut send, &own)
             .await

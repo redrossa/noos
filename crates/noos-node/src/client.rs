@@ -9,6 +9,7 @@ use std::{
 use crate::{
     Config, Error, Invite, Member, MemberHardware, Network, NetworkId, NodeId, Pong, Resources,
     Result, frame,
+    probe::PROBE_LIMIT,
     protocol::{Failure, Reply, Request},
 };
 use iroh::EndpointId;
@@ -359,15 +360,22 @@ impl Client {
             });
         }
 
-        let (hardware, members) =
-            match request(&mut self.stream, &self.socket_path, Request::Resources).await? {
-                Reply::Resources { hardware, members } => (hardware, members),
-                reply => {
-                    return Err(invalid_answer_str(format!(
-                        "the node answered Resources with {reply:?}"
-                    )));
-                }
-            };
+        // A node that just started may still be reading its machine, and answers once done.
+        let (hardware, members) = match request_within(
+            &mut self.stream,
+            &self.socket_path,
+            Request::Resources,
+            RESOURCES_REQUEST_TIMEOUT,
+        )
+        .await?
+        {
+            Reply::Resources { hardware, members } => (hardware, members),
+            reply => {
+                return Err(invalid_answer_str(format!(
+                    "the node answered Resources with {reply:?}"
+                )));
+            }
+        };
 
         let members = members
             .into_iter()
@@ -448,6 +456,11 @@ impl Client {
         }
     }
 }
+
+/// How long a [`Client::resources`] request is allowed for: a node that just started may
+/// still be reading its machine, which takes at most 20 seconds, before it can answer.
+pub const RESOURCES_REQUEST_TIMEOUT: Duration =
+    Duration::from_secs(LOCAL_REQUEST_TIMEOUT.as_secs() + PROBE_LIMIT.as_secs());
 
 /// The first protocol version a node answers [`Request::Resources`] in.
 const RESOURCES_PROTOCOL: u32 = 6;

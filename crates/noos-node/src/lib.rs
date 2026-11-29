@@ -241,6 +241,11 @@
 //! protocol, `noos/resources/1`, and keeps what each member gave it, so
 //! [`Client::resources`] can report the whole network without dialling anyone.
 //!
+//! The reading starts with the node and runs beside it: [`Node::spawn`] waits a moment for
+//! it, and a slow tool, such as a cold `system_profiler`, finishes in the background rather
+//! than holding up the start. Until it does, [`Client::resources`] waits for it, within
+//! [`RESOURCES_REQUEST_TIMEOUT`], and the node gives its members nothing.
+//!
 //! A member's hardware comes only from that member, and a node gives its own only to members
 //! of its network. A node keeps trying each member it has not exchanged hardware with since
 //! it started, or since that member last joined, so two members that can reach each other
@@ -304,7 +309,7 @@ mod resources;
 
 pub use client::{
     Client, JOIN_REQUEST_TIMEOUT, LEAVE_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT,
-    PING_REQUEST_TIMEOUT,
+    PING_REQUEST_TIMEOUT, RESOURCES_REQUEST_TIMEOUT,
 };
 pub use config::{
     Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_IDLE_LIMIT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT,
