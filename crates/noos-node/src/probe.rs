@@ -31,15 +31,24 @@ use std::{
     time::Duration,
 };
 
-use tokio::{process::Command, time::timeout};
+use tokio::{
+    process::Command,
+    time::{Instant, timeout_at},
+};
 
 use crate::{Cpu, Disk, Gpu, GpuMemory, Hardware};
 
 /// How long one tool may run before its answer is given up on.
 ///
 /// Generous, because a node reads its machine once and `system_profiler` can take a few
-/// seconds; bounded, because a wedged `nvidia-smi` must not keep a node from starting.
+/// seconds; bounded, because a wedged `nvidia-smi` must not keep a node from ever saying
+/// what it has. A node reads its machine in the background, so a slow tool never holds up
+/// its start.
 const TOOL_LIMIT: Duration = Duration::from_secs(10);
+
+/// The longest reading a machine can take: at most two rounds of tools, one after the
+/// other (a mount table, then every `df` at once), each round within [`TOOL_LIMIT`].
+pub(crate) const PROBE_LIMIT: Duration = Duration::from_secs(2 * TOOL_LIMIT.as_secs());
 
 /// The tools a probe may run, looked up once when it is made.
 const TOOLS: &[&str] = &[
@@ -295,12 +304,15 @@ impl Probe {
     /// Each of `paths` with the size `df <flag>` reports for it, times `unit`, ordered by
     /// path. A path whose size cannot be read is left out.
     ///
-    /// One `df` after another: a machine has a handful of disks, and each answers in a few
-    /// milliseconds.
+    /// Every `df` runs at once, so a slow disk costs one [`TOOL_LIMIT`] rather than one
+    /// per disk.
     async fn sized(&self, paths: Vec<String>, flag: &str, unit: u64) -> Vec<Disk> {
+        let calls: Vec<Vec<&str>> = paths.iter().map(|path| vec![flag, path.as_str()]).collect();
+        let printed_all = self.run_all("df", &calls).await;
+
         let mut disks = Vec::new();
-        for path in paths {
-            let Some(printed) = self.run("df", &[flag, path.as_str()]).await else {
+        for (path, printed) in paths.iter().zip(printed_all) {
+            let Some(printed) = printed else {
                 continue;
             };
             let Some(size) = df_size(&printed).and_then(|size| size.checked_mul(unit)) else {
@@ -337,18 +349,38 @@ impl Probe {
 
     /// Run the tool `name` with `args`, and what it printed when it succeeded.
     async fn run(&self, name: &str, args: &[&str]) -> Option<String> {
-        let program = self.tools.get(name)?;
+        self.run_all(name, &[args.to_vec()]).await.pop().flatten()
+    }
 
-        let child = spawn(program, args)?;
-        let output = timeout(TOOL_LIMIT, child.wait_with_output())
-            .await
-            .ok()?
-            .ok()?;
-        if !output.status.success() {
-            return None;
+    /// Run the tool `name` once with each of `calls`, all at once, and what each printed
+    /// when it succeeded, in the same order. All of them share one [`TOOL_LIMIT`].
+    async fn run_all(&self, name: &str, calls: &[Vec<&str>]) -> Vec<Option<String>> {
+        let Some(program) = self.tools.get(name) else {
+            return vec![None; calls.len()];
+        };
+
+        let deadline = Instant::now() + TOOL_LIMIT;
+        // Every child starts before any is waited on, so they run side by side.
+        let children: Vec<_> = calls.iter().map(|args| spawn(program, args)).collect();
+
+        let mut printed = Vec::with_capacity(children.len());
+        for child in children {
+            let output = match child {
+                Some(child) => timeout_at(deadline, child.wait_with_output()).await,
+                None => {
+                    printed.push(None);
+                    continue;
+                }
+            };
+            printed.push(match output {
+                Ok(Ok(output)) if output.status.success() => {
+                    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+                }
+                _ => None,
+            });
         }
 
-        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        printed
     }
 }
 
