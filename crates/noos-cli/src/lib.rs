@@ -85,15 +85,7 @@ use tokio::signal::unix::{SignalKind, signal};
 ///
 /// The node binds its socket last, so an answering socket is the only readiness signal
 /// there is.
-#[cfg(not(windows))]
 const START_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// On Windows, longer: binding the node's endpoint asks Windows for the default route over
-/// WMI, and WMI refuses some accounts, such as a standard user logged on over SSH, only after
-/// 5 seconds. A node there starts fine, just later, and a start that would succeed is not
-/// reported as a failure.
-#[cfg(windows)]
-const START_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How often [`App::start_daemon`] asks whether the node it started is answering yet.
 const START_POLL: Duration = Duration::from_millis(50);
