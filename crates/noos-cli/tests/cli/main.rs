@@ -23,6 +23,9 @@ mod join;
 // `noos leave` asks a node, and a node needs a Unix socket.
 #[cfg(unix)]
 mod leave;
+// A leftover file at the socket path of a node that is not running.
+#[cfg(unix)]
+mod leftover;
 #[cfg(unix)]
 mod net;
 #[cfg(unix)]
