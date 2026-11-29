@@ -1,8 +1,56 @@
 //! Reading the machine a node runs on: what [`Hardware`] it has.
+//!
+//! A node reads its machine once, as it starts, and this is how. Where a value comes from:
+//!
+//! | Value   | Linux                                                       | macOS                                     |
+//! |---------|-------------------------------------------------------------|-------------------------------------------|
+//! | arch    | `uname -m`, with `arm64` as `aarch64`                       | `sysctl -n hw.optional.arm64`             |
+//! | cpu     | `/proc/cpuinfo` or `lscpu`, `/sys` topology, CPU affinity   | `sysctl -n machdep.cpu.brand_string` etc. |
+//! | memory  | `MemTotal` in `/proc/meminfo`                               | `sysctl -n hw.memsize`                    |
+//! | disks   | `/proc/self/mountinfo`, then `df -B1`                       | `mount`, then `df -k`                     |
+//! | gpus    | `nvidia-smi`                                                | `system_profiler SPDisplaysDataType`      |
+//!
+//! Every tool is the one found first on the search path when the [`Probe`] is made, which
+//! is when the node starts: a tool that moves afterwards is not looked for again. Tools run
+//! with no input, with their error output thrown away and `LC_ALL=C`, so what they print
+//! is in the words this module reads. A tool that is missing, fails, runs too long or
+//! prints something this cannot read is a value the machine cannot report.
+//!
+//! With a test root ([`Config::test_root`](crate::Config::test_root)), every file under
+//! `/proc` and `/sys` named above is read at the same path inside it, and a Linux mount
+//! path is checked for being a directory there too. `df` is still asked about the mount
+//! path itself, never the one inside the root. The CPUs this process may run on are the
+//! one thing read from the real `/proc` regardless, because they are this process's own.
 
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
-use crate::Hardware;
+use tokio::{process::Command, time::timeout};
+
+use crate::{Cpu, Disk, Gpu, GpuMemory, Hardware};
+
+/// How long one tool may run before its answer is given up on.
+///
+/// Generous, because a node reads its machine once and `system_profiler` can take a few
+/// seconds; bounded, because a wedged `nvidia-smi` must not keep a node from starting.
+const TOOL_LIMIT: Duration = Duration::from_secs(10);
+
+/// The tools a probe may run, looked up once when it is made.
+const TOOLS: &[&str] = &[
+    "uname",
+    "lscpu",
+    "nvidia-smi",
+    "sysctl",
+    "system_profiler",
+    "mount",
+    "df",
+];
 
 /// The operating systems a node reads hardware on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,28 +68,567 @@ impl Os {
             Os::Linux
         }
     }
+
+    /// How `noos resources` names it.
+    fn name(self) -> &'static str {
+        match self {
+            Os::Linux => "linux",
+            Os::Macos => "macos",
+        }
+    }
 }
 
-/// How to read one machine.
+/// How to read one machine: which system it is, where its system files are, and which
+/// tool each name runs.
 #[derive(Debug, Clone)]
 pub(crate) struct Probe {
     os: Os,
+    /// The directory system files are read inside, or `None` for `/`.
     root: Option<PathBuf>,
-    path: Option<OsString>,
+    /// Each tool found on the search path, by name, as the path that was found.
+    tools: BTreeMap<&'static str, PathBuf>,
 }
 
 impl Probe {
     /// A probe for `os`, reading system files inside `root` when it is set, and running the
     /// tools found first in `path`, or in this process's `PATH` when it is `None`.
+    ///
+    /// The tools are looked up here, once.
     pub(crate) fn new(os: Os, root: Option<PathBuf>, path: Option<OsString>) -> Probe {
-        Probe { os, root, path }
+        let path = path
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path)
+            // An empty entry means the working directory, which is no place to look for the
+            // tools a daemon runs.
+            .filter(|dir| dir.is_absolute())
+            .collect();
+
+        let tools = TOOLS
+            .iter()
+            .filter_map(|name| {
+                dirs.iter()
+                    .map(|dir| dir.join(name))
+                    .find(|candidate| is_executable(candidate))
+                    .map(|found| (*name, found))
+            })
+            .collect();
+
+        Probe { os, root, tools }
     }
 
     /// Read the machine.
     pub(crate) async fn hardware(&self) -> Hardware {
-        let _ = (&self.os, &self.root, &self.path);
-        todo!("read the machine")
+        match self.os {
+            Os::Linux => self.linux().await,
+            Os::Macos => self.macos().await,
+        }
     }
+
+    async fn linux(&self) -> Hardware {
+        let (arch, cpu, gpus, disks) = tokio::join!(
+            self.linux_arch(),
+            self.linux_cpu(),
+            self.linux_gpus(),
+            self.linux_disks(),
+        );
+        let memory = self
+            .file("/proc/meminfo")
+            .as_deref()
+            .and_then(meminfo_total);
+
+        Hardware {
+            os: Os::Linux.name().to_owned(),
+            arch,
+            cpu,
+            memory,
+            disks,
+            gpus,
+        }
+    }
+
+    async fn macos(&self) -> Hardware {
+        let (arm64, model, cores, threads, memory, gpus, disks) = tokio::join!(
+            self.sysctl("hw.optional.arm64"),
+            self.sysctl("machdep.cpu.brand_string"),
+            self.sysctl("hw.physicalcpu"),
+            self.sysctl("hw.logicalcpu"),
+            self.sysctl("hw.memsize"),
+            self.macos_gpus(),
+            self.macos_disks(),
+        );
+
+        let arch = if arm64.as_deref() == Some("1") {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        let cpu = match (model, threads.as_deref().and_then(parse_u32)) {
+            (Some(model), Some(threads)) => Some(Cpu {
+                model,
+                cores: cores.as_deref().and_then(parse_u32),
+                threads,
+            }),
+            _ => None,
+        };
+
+        Hardware {
+            os: Os::Macos.name().to_owned(),
+            arch: Some(arch.to_owned()),
+            cpu,
+            memory: memory.as_deref().and_then(|text| text.parse().ok()),
+            disks,
+            gpus,
+        }
+    }
+
+    async fn linux_arch(&self) -> Option<String> {
+        let printed = trimmed(self.run("uname", &["-m"]).await?)?;
+        Some(if printed == "arm64" {
+            "aarch64".to_owned()
+        } else {
+            printed
+        })
+    }
+
+    async fn linux_cpu(&self) -> Option<Cpu> {
+        let model = match self
+            .file("/proc/cpuinfo")
+            .as_deref()
+            .and_then(cpuinfo_model)
+        {
+            Some(model) => model,
+            None => lscpu_model(&self.run("lscpu", &[]).await?)?,
+        };
+        let threads = allowed_cpus()?;
+
+        Some(Cpu {
+            model,
+            cores: self.linux_cores(),
+            threads,
+        })
+    }
+
+    /// Distinct pairs of package and core among the online CPUs, or `None` when any of them
+    /// lacks either.
+    fn linux_cores(&self) -> Option<u32> {
+        let online = cpu_list(&self.file("/sys/devices/system/cpu/online")?)?;
+
+        let mut cores = BTreeSet::new();
+        for cpu in online {
+            let topology = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
+            let package = trimmed(self.file(&format!("{topology}/physical_package_id"))?)?;
+            let core = trimmed(self.file(&format!("{topology}/core_id"))?)?;
+            cores.insert((package, core));
+        }
+
+        u32::try_from(cores.len()).ok()
+    }
+
+    async fn linux_gpus(&self) -> Vec<Gpu> {
+        let printed = self
+            .run(
+                "nvidia-smi",
+                &[
+                    "--query-gpu=name,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+            )
+            .await;
+
+        printed.as_deref().map(nvidia_gpus).unwrap_or_default()
+    }
+
+    async fn linux_disks(&self) -> Vec<Disk> {
+        let Some(table) = self.file("/proc/self/mountinfo") else {
+            return Vec::new();
+        };
+
+        let mounts = mountinfo_devices(&table)
+            .into_iter()
+            .filter(|(_, path)| self.inside(path).is_dir());
+
+        self.sized(shortest_per_device(mounts), "-B1", 1).await
+    }
+
+    async fn macos_gpus(&self) -> Vec<Gpu> {
+        let printed = self.run("system_profiler", &["SPDisplaysDataType"]).await;
+
+        printed.as_deref().map(display_adapters).unwrap_or_default()
+    }
+
+    async fn macos_disks(&self) -> Vec<Disk> {
+        let Some(table) = self.run("mount", &[]).await else {
+            return Vec::new();
+        };
+
+        let mounts = mount_table(&table).into_iter().filter(|(_, path)| {
+            path == "/"
+                || path
+                    .strip_prefix("/Volumes/")
+                    .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+        });
+
+        self.sized(shortest_per_device(mounts), "-k", 1024).await
+    }
+
+    /// Each of `paths` with the size `df <flag>` reports for it, times `unit`, ordered by
+    /// path. A path whose size cannot be read is left out.
+    ///
+    /// One `df` after another: a machine has a handful of disks, and each answers in a few
+    /// milliseconds.
+    async fn sized(&self, paths: Vec<String>, flag: &str, unit: u64) -> Vec<Disk> {
+        let mut disks = Vec::new();
+        for path in paths {
+            let Some(printed) = self.run("df", &[flag, path.as_str()]).await else {
+                continue;
+            };
+            let Some(size) = df_size(&printed).and_then(|size| size.checked_mul(unit)) else {
+                continue;
+            };
+            disks.push(Disk {
+                path: path.trim().to_owned(),
+                size,
+            });
+        }
+
+        disks.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        disks
+    }
+
+    /// What `sysctl -n <key>` prints, trimmed, or `None`.
+    async fn sysctl(&self, key: &str) -> Option<String> {
+        trimmed(self.run("sysctl", &["-n", key]).await?)
+    }
+
+    /// The system file `path`, read inside the test root when there is one.
+    fn file(&self, path: &str) -> Option<String> {
+        let bytes = std::fs::read(self.inside(path)).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Where `path` is for this probe: inside the test root, or itself.
+    fn inside(&self, path: &str) -> PathBuf {
+        match &self.root {
+            Some(root) => root.join(path.trim_start_matches('/')),
+            None => PathBuf::from(path),
+        }
+    }
+
+    /// Run the tool `name` with `args`, and what it printed when it succeeded.
+    async fn run(&self, name: &str, args: &[&str]) -> Option<String> {
+        let program = self.tools.get(name)?;
+
+        let child = spawn(program, args)?;
+        let output = timeout(TOOL_LIMIT, child.wait_with_output())
+            .await
+            .ok()?
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+/// Start `program`, retrying a moment later when it is busy being written: a tool written
+/// just before it runs, as a test does, can still be open for writing in a process that was
+/// forked at that instant.
+fn spawn(program: &Path, args: &[&str]) -> Option<tokio::process::Child> {
+    for _ in 0..50 {
+        let started = Command::new(program)
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+
+        match started {
+            Ok(child) => return Some(child),
+            Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+
+    None
+}
+
+/// Whether `path` is a file this user may run.
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// `text` with its whitespace trimmed, or `None` when nothing is left.
+fn trimmed(text: String) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn parse_u32(text: &str) -> Option<u32> {
+    text.trim().parse().ok()
+}
+
+/// The value of the first line of `text` whose key, before a `:`, is `key`.
+fn first_value(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim() == key)
+        .and_then(|(_, value)| trimmed(value.to_owned()))
+}
+
+/// The first `model name` in a `/proc/cpuinfo`.
+fn cpuinfo_model(text: &str) -> Option<String> {
+    first_value(text, "model name")
+}
+
+/// The first `Model name` that `lscpu` prints.
+fn lscpu_model(text: &str) -> Option<String> {
+    first_value(text, "Model name")
+}
+
+/// The CPUs a list such as `0-3,6` names, or `None` when it is not one.
+fn cpu_list(text: &str) -> Option<Vec<u32>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+
+    let mut cpus = Vec::new();
+    for part in text.split(',') {
+        match part.split_once('-') {
+            Some((from, to)) => {
+                let (from, to) = (parse_u32(from)?, parse_u32(to)?);
+                if from > to {
+                    return None;
+                }
+                cpus.extend(from..=to);
+            }
+            None => cpus.push(parse_u32(part)?),
+        }
+    }
+
+    Some(cpus)
+}
+
+/// How many CPUs this process may run on: its CPU affinity.
+fn allowed_cpus() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let list = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
+    let cpus: BTreeSet<u32> = cpu_list(list)?.into_iter().collect();
+
+    u32::try_from(cpus.len()).ok().filter(|count| *count > 0)
+}
+
+/// `MemTotal` from a `/proc/meminfo`, in bytes.
+fn meminfo_total(text: &str) -> Option<u64> {
+    let value = first_value(text, "MemTotal")?;
+    let kib = value.strip_suffix("kB").unwrap_or(&value).trim();
+
+    kib.parse::<u64>().ok()?.checked_mul(1024)
+}
+
+/// The mounts of block devices in a `/proc/self/mountinfo`, as their `major:minor` and
+/// their decoded mount path.
+fn mountinfo_devices(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split(' ').collect();
+            let device = *fields.get(2)?;
+            let path = decode(fields.get(4)?);
+            // Optional fields come next, as many as there are, and a lone `-` ends them.
+            let separator = fields.iter().skip(6).position(|field| *field == "-")? + 6;
+            let source = decode(fields.get(separator + 2)?);
+
+            let block = source.starts_with("/dev/") && !source.starts_with("/dev/loop");
+            block.then(|| (device.to_owned(), path))
+        })
+        .collect()
+}
+
+/// A path from the mount table with its escapes, such as `\040` for a space, decoded.
+fn decode(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+
+    let mut i = 0;
+    while i < bytes.len() {
+        let octal = bytes.get(i + 1..i + 4).filter(|digits| {
+            bytes[i] == b'\\' && digits.iter().all(|digit| (b'0'..=b'7').contains(digit))
+        });
+        match octal.and_then(|digits| u8::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok())
+        {
+            Some(byte) => {
+                decoded.push(byte);
+                i += 4;
+            }
+            None => {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// One path per device, out of `(device, path)` mounts: the one with the fewest bytes, and
+/// of those the first in byte order.
+fn shortest_per_device(mounts: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    let mut shortest: BTreeMap<String, String> = BTreeMap::new();
+
+    for (device, path) in mounts {
+        let better = match shortest.get(&device) {
+            Some(kept) => (path.len(), path.as_bytes()) < (kept.len(), kept.as_bytes()),
+            None => true,
+        };
+        if better {
+            shortest.insert(device, path);
+        }
+    }
+
+    shortest.into_values().collect()
+}
+
+/// The mounts in what macOS's `mount` prints, as their source and their mount path: the
+/// text before the first ` on `, and the text after it up to the last ` (`.
+fn mount_table(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let (source, rest) = line.split_once(" on ")?;
+            let (path, _options) = rest.rsplit_once(" (")?;
+            Some((source.to_owned(), path.to_owned()))
+        })
+        .collect()
+}
+
+/// The size column of what `df` prints for one path: the first number after the
+/// filesystem's name.
+fn df_size(text: &str) -> Option<u64> {
+    let mut lines = text.lines();
+    let _header = lines.next()?;
+    let rest: Vec<&str> = lines.flat_map(str::split_whitespace).collect();
+
+    rest.iter()
+        .skip(1)
+        .find(|token| token.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|token| token.parse().ok())
+}
+
+/// The GPUs in what `nvidia-smi --query-gpu=name,memory.total` prints as CSV, in MiB.
+fn nvidia_gpus(text: &str) -> Vec<Gpu> {
+    text.lines()
+        .filter_map(|line| {
+            let (name, memory) = line.rsplit_once(',')?;
+            let name = trimmed(name.to_owned())?;
+            let memory = match memory.trim().parse::<u64>() {
+                Ok(mib) => mib
+                    .checked_mul(1 << 20)
+                    .map_or(GpuMemory::Unknown, GpuMemory::Bytes),
+                Err(_) => GpuMemory::Unknown,
+            };
+            Some(Gpu { name, memory })
+        })
+        .collect()
+}
+
+/// The display adapters in what `system_profiler SPDisplaysDataType` prints that have a
+/// `Chipset Model`, in its order.
+///
+/// An adapter is a section one level below `Graphics/Displays:`, and its own values are
+/// the lines one level below that, which leaves out its `Displays:` subsection.
+fn display_adapters(text: &str) -> Vec<Gpu> {
+    let lines: Vec<(usize, &str)> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| (line.len() - line.trim_start().len(), line.trim()))
+        .collect();
+
+    let Some(start) = lines
+        .iter()
+        .position(|(_, line)| *line == "Graphics/Displays:")
+    else {
+        return Vec::new();
+    };
+    let top = lines[start].0;
+    let section: Vec<(usize, &str)> = lines[start + 1..]
+        .iter()
+        .copied()
+        .take_while(|(indent, _)| *indent > top)
+        .collect();
+    let Some(adapter_indent) = section.iter().map(|(indent, _)| *indent).min() else {
+        return Vec::new();
+    };
+
+    let mut gpus = Vec::new();
+    let mut i = 0;
+    while i < section.len() {
+        if section[i].0 != adapter_indent {
+            i += 1;
+            continue;
+        }
+        let body: Vec<(usize, &str)> = section[i + 1..]
+            .iter()
+            .copied()
+            .take_while(|(indent, _)| *indent > adapter_indent)
+            .collect();
+        i += 1 + body.len();
+
+        let Some(value_indent) = body.iter().map(|(indent, _)| *indent).min() else {
+            continue;
+        };
+        let values: Vec<(&str, &str)> = body
+            .iter()
+            .filter(|(indent, _)| *indent == value_indent)
+            .filter_map(|(_, line)| line.split_once(':'))
+            .map(|(key, value)| (key.trim(), value.trim()))
+            .collect();
+        let value = |key: &str| {
+            values
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| *value)
+        };
+
+        let Some(name) = value("Chipset Model").filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        let memory = value("VRAM (Total)")
+            .and_then(vram_bytes)
+            .map_or(GpuMemory::Shared, GpuMemory::Bytes);
+        gpus.push(Gpu {
+            name: name.to_owned(),
+            memory,
+        });
+    }
+
+    gpus
+}
+
+/// A `VRAM (Total)` such as `4 GB` in bytes: a whole number of MB or GB.
+fn vram_bytes(text: &str) -> Option<u64> {
+    let (count, unit) = text.split_once(' ')?;
+    if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let count: u64 = count.parse().ok()?;
+    let unit = match unit {
+        "MB" => 1 << 20,
+        "GB" => 1 << 30,
+        _ => return None,
+    };
+
+    count.checked_mul(unit)
 }
 
 #[cfg(test)]
