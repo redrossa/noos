@@ -1862,7 +1862,7 @@ dependencies = [
 
 [[package]]
 name = "noos-cli"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -1878,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "noos-node"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "iroh",
  "iroh-tickets",

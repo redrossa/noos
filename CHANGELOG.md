@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/redrossa/noos/compare/v0.1.6...v0.1.7) - 2026-11-30
+
+### Fixed
+
+- keep the developer note on cli out of noos --help ([#35](https://github.com/redrossa/noos/pull/35))
+
 ## [0.1.6](https://github.com/redrossa/noos/compare/v0.1.5...v0.1.6) - 2026-11-29
 
 ### Added
