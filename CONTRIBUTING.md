@@ -1,6 +1,7 @@
 # Contributing
 
-Every change starts as a feature issue and lands as one pull request (PR).
+Every change starts as an issue, a feature request or a bug report, and lands
+as one pull request (PR).
 
 ## Getting started
 
@@ -39,9 +40,10 @@ Before pushing, run the [checks](#checks).
 
 ## Workflow
 
-1. Open a feature request issue.
+1. Open an issue: a feature request or a bug report.
 2. Claim it: open a draft PR that says `Closes #<issue>`.
-3. Write failing tests for each acceptance criterion, then make them pass.
+3. Write failing tests for each acceptance criterion, then make them pass. For
+   a bug, the first failing test reproduces it.
 4. Mark the PR ready for review once every criterion maps to a passing test.
 5. Squash merge the PR. This closes the issue.
 
@@ -62,6 +64,40 @@ Link related features under **Relationships** in the issue sidebar:
 
 - **Blocked by:** predecessors, features that must be done first.
 - **Blocking:** successors, features that build on this one.
+
+## Bug reports
+
+Use the bug report issue template. It has four parts:
+
+- **Description:** 1-3 sentences on what goes wrong.
+- **Steps to reproduce:** a numbered list of steps that shows the bug on
+  `main` or the latest release.
+- **Video:** a recording of those steps showing the bug.
+- **Expected behavior:** what noos should do instead. It is the bug's
+  acceptance criterion, so the [spec conventions](#spec-conventions) apply to
+  it: two people fixing the bug must build the same behavior.
+
+A bug is fixed when a test that reproduces it fails without the fix and passes
+with it.
+
+Record the video like a PR's demo (see [Demos](#demos)), from a tape that runs
+the steps, and publish its GIF on the `demos` branch at
+`issue-<number>/<name>.gif`:
+
+```sh
+printf '{"branch":"demos","message":"%s","content":"%s"}' \
+  "chore: add the <name> video of #<number>" \
+  "$(base64 < demos/<name>.gif | tr -d '\n')" |
+  gh api -X PUT repos/redrossa/noos/contents/issue-<number>/<name>.gif --input -
+```
+
+Then embed it in the Video field:
+
+```markdown
+![<name>](https://raw.githubusercontent.com/redrossa/noos/demos/issue-<number>/<name>.gif)
+```
+
+A screen recording attached to the issue works too.
 
 ## Spec conventions
 
@@ -149,12 +185,16 @@ An issue is claimed as soon as any PR, or draft, links it. Open a
 draft PR when you start work, so others can see the issue is taken.
 
 Once claimed, the issue's scope is frozen, i.e. its user story and acceptance
-criteria must never change. Relationships are not scope and may still be
+criteria must never change. For a bug report, that is its description, steps
+to reproduce and expected behavior. Relationships are not scope and may still be
 edited. If a claimed issue turns out wrong, close it and open new issues instead.
 
 ## Pull requests
 
-Use the pull request template. A PR closes exactly one issue, in full.
+Use the pull request template. A PR closes exactly one issue, in full. A
+feature PR has a summary. A bug PR has the root cause and the changes that
+fix it instead, and its one acceptance criterion is the issue's expected
+behavior.
 
 The only exception is the release PR, which release-plz opens on its own
 `release-plz-*` branch. It closes no issue. See [Releasing](#releasing).
@@ -174,9 +214,10 @@ Every PR shows its change working in a terminal recording, made with
 Anyone can re-record it from the tape. VHS needs ttyd, which mise installs on
 Linux and Windows; on macOS, install it with `brew install ttyd`.
 
-1. Write `demos/<name>.tape`, which runs the change's happy path. Start from
-   `demos/net.tape`, which shows how to run nodes on a local-only network and
-   clean up after them.
+1. Write `demos/<name>.tape`, which runs the change's happy path. For a bug,
+   it runs the issue's steps to reproduce, now giving the expected behavior.
+   Start from `demos/net.tape`, which shows how to run nodes on a local-only
+   network and clean up after them.
 
 2. Build noos, then record the tape from the repo root. It writes
    `demos/<name>.gif`, which git ignores.
@@ -215,7 +256,7 @@ Linux and Windows; on macOS, install it with `brew install ttyd`.
 ## Branches
 
 Name branches `<type>/<short-description>`, using a Conventional Commits type.
-For example: `feat/join-invite`, `docs/dev-guidelines`.
+For example: `feat/join-invite`, `fix/help-text`, `docs/dev-guidelines`.
 
 ## Commits and merging
 
