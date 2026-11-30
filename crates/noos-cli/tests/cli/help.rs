@@ -56,6 +56,38 @@ fn top_level_help_lists_every_command() {
     assert!(help.contains("Usage: noos <COMMAND>"));
 }
 
+/// The first lines of `noos --help`: the description, a blank line, and usage.
+const TOP_LEVEL_HEAD: [&str; 3] = [
+    "Private distributed harness for personal assistant agents.",
+    "",
+    "Usage: noos <COMMAND>",
+];
+
+#[test]
+fn top_level_long_help_starts_with_description_then_usage() {
+    let help = stdout_of(&["--help"]);
+
+    let head: Vec<_> = help.lines().take(3).collect();
+    assert_eq!(head, TOP_LEVEL_HEAD, "`noos --help` printed:\n{help}");
+}
+
+/// `noos -h` keeps its own, shorter description: the package's.
+#[test]
+fn top_level_short_help_starts_with_description_then_usage() {
+    let help = stdout_of(&["-h"]);
+
+    let head: Vec<_> = help.lines().take(3).collect();
+    assert_eq!(
+        head,
+        [
+            "Command-line interface for Noös",
+            "",
+            "Usage: noos <COMMAND>"
+        ],
+        "`noos -h` printed:\n{help}"
+    );
+}
+
 #[test]
 fn command_help_shows_description_usage_and_arguments() {
     for spec in SPECS {

@@ -107,11 +107,15 @@ const NET_COLUMNS: usize = "network".len() + 2;
 const RESOURCE_LABEL: usize = 8;
 
 /// Private distributed harness for personal assistant agents.
-///
-/// `bin_name` too, because clap otherwise names the program after the file it was run from,
-/// which on Windows is `noos.exe`: usage lines and errors read `noos` on every platform.
+//
+// Only the `///` lines above are help text: clap prints every paragraph of them in `--help`, so
+// notes for developers go in `//` comments like this one. `long_about` prints them in `--help`,
+// and `about` is the package description, which `-h` prints.
+//
+// `bin_name` too, because clap otherwise names the program after the file it was run from,
+// which on Windows is `noos.exe`: usage lines and errors read `noos` on every platform.
 #[derive(Debug, Parser)]
-#[command(name = "noos", bin_name = "noos", version, about)]
+#[command(name = "noos", bin_name = "noos", version, about, long_about)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
