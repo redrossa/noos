@@ -1,6 +1,6 @@
 //! The container image, `ghcr.io/redrossa/noos`.
 //!
-//! The image is built from `docker/noos.Dockerfile`, around the `noos` in a release's Linux
+//! The image is built from the repo root's `Dockerfile`, around the `noos` in a release's Linux
 //! archives: `scripts/image-context.sh` takes it out of `noos-cli-x86_64-unknown-linux-musl.tar.xz`
 //! for `linux/amd64` and `noos-cli-aarch64-unknown-linux-musl.tar.xz` for `linux/arm64`.
 //!
@@ -98,7 +98,7 @@ fn image_release_pushes_the_version_and_latest_for_both_platforms() {
             "docker/setup-qemu-action",
             "docker buildx build",
             "--platform linux/amd64,linux/arm64",
-            "-f docker/noos.Dockerfile",
+            "-f Dockerfile",
             r#"--build-arg VERSION="${TAG#v}""#,
             "--push",
             &format!(r#"sh scripts/image-tags.sh {IMAGE} "$TAG""#),
@@ -200,7 +200,7 @@ fn image_ci_builds_both_platforms_from_this_commit_and_tests_them() {
         &[
             "sh scripts/image-context.sh",
             "docker build --platform ${{ matrix.platform }}",
-            "-f docker/noos.Dockerfile",
+            "-f Dockerfile",
             "NOOS_TEST_IMAGE:",
             "NOOS_TEST_IMAGE_ARCHIVES:",
             "cargo test --locked -p noos-cli --test cli image::",
