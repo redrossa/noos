@@ -39,3 +39,88 @@ jobs:
         run: >-
           docker run --rm -v "$PWD":/repo:ro alpine:3.24
           sh -c 'apk add --no-cache xz >/dev/null && sh /repo/scripts/test-install.sh'
+
+  # This commit's own Linux release archives, built the way dist builds a release's, on a
+  # runner of each platform. The image jobs build the container image from them.
+  linux-build:
+    name: Linux build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Only what the build needs: the pinned Rust, and dist.
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust cargo-dist
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # A C compiler for musl, as dist's release jobs install, for ring (under iroh).
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build the archive
+        run: |
+          pinned="$(mise current rust)"
+          RUSTUP_TOOLCHAIN="$pinned" dist build --artifacts=local --target=${{ matrix.target }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-build-${{ matrix.target }}
+          path: target/distrib/noos-cli-${{ matrix.target }}.tar.xz
+
+  # The container image of this commit, built on a runner of each platform from both archives
+  # and never published. image.rs's tests run its containers.
+  image:
+    name: Image (${{ matrix.platform }})
+    needs: linux-build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Only Rust, for the tests and for the version the image is labelled with.
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: linux-build-*
+          path: ${{ runner.temp }}/archives
+          merge-multiple: true
+
+      - name: Build the image
+        run: |
+          sh scripts/image-context.sh "$RUNNER_TEMP/archives" "$RUNNER_TEMP/image"
+          version="$(cargo metadata --no-deps --format-version 1 --locked |
+            jq -r '.packages[] | select(.name == "noos-cli") | .version')"
+          docker build --platform ${{ matrix.platform }} -f Dockerfile \
+            --build-arg VERSION="$version" --tag noos:ci "$RUNNER_TEMP/image"
+
+      - name: Test the image
+        env:
+          NOOS_TEST_IMAGE: noos:ci
+          NOOS_TEST_IMAGE_ARCHIVES: ${{ runner.temp }}/archives
+        # A block, since YAML reads a plain value ending in `:` as a key.
+        run: |
+          cargo test --locked -p noos-cli --test cli image::
