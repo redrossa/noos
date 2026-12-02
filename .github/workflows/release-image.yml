@@ -1,0 +1,118 @@
+# The container image of every release, ghcr.io/redrossa/noos, published once dist's Release
+# workflow (release.yml) has published the release.
+#
+# The image is docker/noos.Dockerfile around the noos in the release's own Linux archives, for
+# linux/amd64 from noos-cli-x86_64-unknown-linux-musl.tar.xz and for linux/arm64 from
+# noos-cli-aarch64-unknown-linux-musl.tar.xz. It is tagged X.Y.Z, and latest unless a newer
+# release exists (scripts/image-tags.sh), and then checked without logging in: each platform
+# pulls, its noos is the archive's, and it prints `noos X.Y.Z`.
+#
+# This workflow only reads the release, so a failure here leaves the release and its assets as
+# they were. Fix it and re-run the failed job from the Actions tab: it pushes the same tags
+# again.
+#
+# The first release's package starts out private on GitHub. The check then fails, saying so:
+# make the package public in its settings, once, and re-run the job.
+
+name: Release image
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  contents: read
+  packages: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  image:
+    name: publish (ghcr.io/redrossa/noos)
+    # Release only runs for tags, and only a successful run published a release.
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # A tag's run names the tag as its branch.
+      TAG: ${{ github.event.workflow_run.head_branch }}
+      IMAGE: ghcr.io/redrossa/noos
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      # The same check as .github/build-setup.yml's, on the tag that started Release.
+      - name: Check the tag is vX.Y.Z
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::a release tag is vX.Y.Z, not $TAG"
+            exit 1
+          fi
+
+      - name: Take noos out of the release's Linux archives
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/archives" \
+            --pattern noos-cli-x86_64-unknown-linux-musl.tar.xz \
+            --pattern noos-cli-x86_64-unknown-linux-musl.tar.xz.sha256 \
+            --pattern noos-cli-aarch64-unknown-linux-musl.tar.xz \
+            --pattern noos-cli-aarch64-unknown-linux-musl.tar.xz.sha256
+          (cd "$RUNNER_TEMP/archives" && sha256sum -c ./*.sha256)
+          sh scripts/image-context.sh "$RUNNER_TEMP/archives" "$RUNNER_TEMP/image"
+
+      - name: Pick the tags
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+            --limit 1000 --json tagName --jq '.[].tagName' |
+            sh scripts/image-tags.sh ghcr.io/redrossa/noos "$TAG" > "$RUNNER_TEMP/tags"
+          cat "$RUNNER_TEMP/tags"
+
+      # QEMU runs the arm64 build's RUN step on this amd64 runner.
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the image
+        run: |
+          tags=()
+          while IFS= read -r tag; do tags+=(--tag "$tag"); done < "$RUNNER_TEMP/tags"
+          docker buildx build --platform linux/amd64,linux/arm64 -f docker/noos.Dockerfile \
+            --build-arg VERSION="${TAG#v}" "${tags[@]}" --push "$RUNNER_TEMP/image"
+
+      - name: Check the image without logging in
+        run: |
+          docker logout ghcr.io
+          version="${TAG#v}"
+          for platform in linux/amd64 linux/arm64; do
+            arch="${platform#linux/}"
+            if ! docker pull --platform "$platform" "$IMAGE:$version"; then
+              echo "::error::$IMAGE:$version can't be pulled without logging in: make the package public in its settings, then re-run this job"
+              exit 1
+            fi
+            docker run --rm --platform "$platform" --entrypoint cat "$IMAGE:$version" \
+              /usr/local/bin/noos > "$RUNNER_TEMP/noos-$arch"
+            if ! cmp "$RUNNER_TEMP/noos-$arch" "$RUNNER_TEMP/image/$arch/noos"; then
+              echo "::error::the $platform image's noos is not the release archive's"
+              exit 1
+            fi
+            printed="$(docker run --rm --platform "$platform" "$IMAGE:$version" noos --version)"
+            if [ "$printed" != "noos $version" ]; then
+              echo "::error::the $platform image's noos --version printed '$printed'"
+              exit 1
+            fi
+          done
+          if grep -qx "$IMAGE:latest" "$RUNNER_TEMP/tags"; then
+            digest() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
+            if [ "$(digest "$IMAGE:latest")" != "$(digest "$IMAGE:$version")" ]; then
+              echo "::error::$IMAGE:latest is not $IMAGE:$version"
+              exit 1
+            fi
+          fi
