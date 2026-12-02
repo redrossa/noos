@@ -114,7 +114,7 @@ jobs:
           sh scripts/image-context.sh "$RUNNER_TEMP/archives" "$RUNNER_TEMP/image"
           version="$(cargo metadata --no-deps --format-version 1 --locked |
             jq -r '.packages[] | select(.name == "noos-cli") | .version')"
-          docker build --platform ${{ matrix.platform }} -f docker/noos.Dockerfile \
+          docker build --platform ${{ matrix.platform }} -f Dockerfile \
             --build-arg VERSION="$version" --tag noos:ci "$RUNNER_TEMP/image"
 
       - name: Test the image

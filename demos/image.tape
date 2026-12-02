@@ -4,7 +4,7 @@
 # On linux/amd64:
 #   cargo build --profile dist --locked -p noos-cli --target x86_64-unknown-linux-musl
 #   mkdir -p target/image/amd64 && cp target/x86_64-unknown-linux-musl/dist/noos target/image/amd64/
-#   docker build -f docker/noos.Dockerfile --build-arg VERSION=<X.Y.Z> -t noos:demo target/image
+#   docker build -f Dockerfile --build-arg VERSION=<X.Y.Z> -t noos:demo target/image
 #   mise x -- vhs demos/image.tape
 
 Output demos/image.gif

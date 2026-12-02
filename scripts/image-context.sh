@@ -5,7 +5,7 @@
 #
 # <context>/amd64/noos is the noos in <archives>/noos-cli-x86_64-unknown-linux-musl.tar.xz,
 # and <context>/arm64/noos the one in noos-cli-aarch64-unknown-linux-musl.tar.xz, byte for
-# byte. docker/noos.Dockerfile copies the one for the platform it builds. If an archive is
+# byte. The repo root's Dockerfile copies the one for the platform it builds. If an archive is
 # missing or unreadable, it prints why on stderr, exits 1 and leaves no <context>. Run by the
 # image jobs in .github/workflows/ci.yml and release-image.yml, and tested by
 # crates/noos-cli/tests/cli/image.rs.

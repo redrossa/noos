@@ -1,7 +1,7 @@
 # The container image of every release, ghcr.io/redrossa/noos, published once dist's Release
 # workflow (release.yml) has published the release.
 #
-# The image is docker/noos.Dockerfile around the noos in the release's own Linux archives, for
+# The image is the repo root's Dockerfile around the noos in the release's own Linux archives, for
 # linux/amd64 from noos-cli-x86_64-unknown-linux-musl.tar.xz and for linux/arm64 from
 # noos-cli-aarch64-unknown-linux-musl.tar.xz. It is tagged X.Y.Z, and latest unless a newer
 # release exists (scripts/image-tags.sh), and then checked without logging in: each platform
@@ -84,7 +84,7 @@ jobs:
         run: |
           tags=()
           while IFS= read -r tag; do tags+=(--tag "$tag"); done < "$RUNNER_TEMP/tags"
-          docker buildx build --platform linux/amd64,linux/arm64 -f docker/noos.Dockerfile \
+          docker buildx build --platform linux/amd64,linux/arm64 -f Dockerfile \
             --build-arg VERSION="${TAG#v}" "${tags[@]}" --push "$RUNNER_TEMP/image"
 
       - name: Check the image without logging in

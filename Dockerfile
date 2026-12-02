@@ -4,7 +4,7 @@
 # with the noos for each platform in <context>/<arch>/noos, byte for byte the archive's:
 #
 #   sh scripts/image-context.sh <archives> <context>
-#   docker build --platform linux/amd64 -f docker/noos.Dockerfile --build-arg VERSION=X.Y.Z <context>
+#   docker build --platform linux/amd64 -f Dockerfile --build-arg VERSION=X.Y.Z <context>
 #
 # CI builds it on every pull request from that commit's own archives, and
 # .github/workflows/release-image.yml publishes it for every release.
