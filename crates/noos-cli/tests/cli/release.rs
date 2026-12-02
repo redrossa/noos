@@ -17,16 +17,16 @@ use std::{fs, path::PathBuf};
 const WINDOWS_ARCHIVE: &str = "noos-cli-x86_64-pc-windows-msvc";
 
 /// The repo root, where the workflows, dist's settings and the archives' files are.
-fn repo() -> PathBuf {
+pub(crate) fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn repo_file(path: &str) -> String {
+pub(crate) fn repo_file(path: &str) -> String {
     fs::read_to_string(repo().join(path)).unwrap_or_else(|e| panic!("read {path}: {e}"))
 }
 
 /// The lines of a file with their indentation, and comments, removed.
-fn code_lines(text: &str) -> Vec<&str> {
+pub(crate) fn code_lines(text: &str) -> Vec<&str> {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))

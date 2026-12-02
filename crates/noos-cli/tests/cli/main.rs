@@ -15,6 +15,9 @@ mod e2e;
 mod errors;
 mod foreground;
 mod help;
+// The container image: its workflows and scripts everywhere, and its containers where
+// NOOS_TEST_IMAGE names one.
+mod image;
 // The installers: install.sh on Linux and macOS, and install.ps1, run on Windows and refusing
 // to run elsewhere.
 mod install;
