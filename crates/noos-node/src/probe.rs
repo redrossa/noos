@@ -5,10 +5,15 @@
 //! | Value   | Linux                                                       | macOS                                     |
 //! |---------|-------------------------------------------------------------|-------------------------------------------|
 //! | arch    | `uname -m`, with `arm64` as `aarch64`, others unknown       | `sysctl -n hw.optional.arm64`             |
-//! | cpu     | `/proc/cpuinfo` or `lscpu`, `/sys` topology, CPU affinity   | `sysctl -n machdep.cpu.brand_string` etc. |
-//! | memory  | `MemTotal` in `/proc/meminfo`                               | `sysctl -n hw.memsize`                    |
+//! | cpu     | `/proc/cpuinfo` or `lscpu`, `/sys` topology, CPU affinity,  | `sysctl -n machdep.cpu.brand_string` etc. |
+//! |         | cgroup CPU quotas                                           |                                           |
+//! | memory  | `MemTotal` in `/proc/meminfo`, cgroup memory limits         | `sysctl -n hw.memsize`                    |
 //! | disks   | `/proc/self/mountinfo`, then `df -B1`                       | `mount`, then `df -k`                     |
 //! | gpus    | `nvidia-smi`                                                | `system_profiler SPDisplaysDataType`      |
+//!
+//! On Linux a node shows what it may use, not what the host has: a container or another
+//! cgroup (a Linux group of processes the kernel holds to limits) caps its memory and its
+//! threads (see [`Cgroups`]), and its cores are only those of the CPUs it may run on.
 //!
 //! On Windows a node reads nothing yet: its os is `windows`, and every other value is one
 //! the machine cannot report. Not even its arch, because an x64 build also runs, emulated,
@@ -172,16 +177,21 @@ impl Probe {
     }
 
     async fn linux(&self) -> Hardware {
+        let cgroups = self.cgroups();
         let (arch, cpu, gpus, disks) = tokio::join!(
             self.linux_arch(),
-            self.linux_cpu(),
+            self.linux_cpu(&cgroups),
             self.linux_gpus(),
             self.linux_disks(),
         );
         let memory = self
             .file("/proc/meminfo")
             .as_deref()
-            .and_then(meminfo_total);
+            .and_then(meminfo_total)
+            .map(|total| match self.memory_limit(&cgroups) {
+                Some(limit) => total.min(limit),
+                None => total,
+            });
 
         Hardware {
             os: Os::Linux.name().to_owned(),
@@ -237,7 +247,7 @@ impl Probe {
         }
     }
 
-    async fn linux_cpu(&self) -> Option<Cpu> {
+    async fn linux_cpu(&self, cgroups: &Cgroups) -> Option<Cpu> {
         let model = match self
             .file("/proc/cpuinfo")
             .as_deref()
@@ -246,22 +256,24 @@ impl Probe {
             Some(model) => model,
             None => lscpu_model(&self.run("lscpu", &[]).await?)?,
         };
-        let threads = u32::try_from(self.affinity.as_ref()?.len()).ok()?;
+        let affinity = self.affinity.as_ref()?;
+        let mut threads = u32::try_from(affinity.len()).ok()?;
+        if let Some(quota) = self.cpu_quota(cgroups) {
+            threads = threads.min(u32::try_from(quota).unwrap_or(u32::MAX));
+        }
 
         Some(Cpu {
             model,
-            cores: self.linux_cores(),
+            cores: self.linux_cores(affinity).map(|cores| cores.min(threads)),
             threads,
         })
     }
 
-    /// Distinct pairs of package and core among the online CPUs, or `None` when any of them
-    /// lacks either.
-    fn linux_cores(&self) -> Option<u32> {
-        let online = cpu_list(&self.file("/sys/devices/system/cpu/online")?)?;
-
+    /// Distinct pairs of package and core among the CPUs in `affinity`, or `None` when any
+    /// of them lacks either.
+    fn linux_cores(&self, affinity: &[u32]) -> Option<u32> {
         let mut cores = BTreeSet::new();
-        for cpu in online {
+        for &cpu in affinity {
             let topology = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
             let package = trimmed(self.file(&format!("{topology}/physical_package_id"))?)?;
             let core = trimmed(self.file(&format!("{topology}/core_id"))?)?;
@@ -269,6 +281,59 @@ impl Probe {
         }
 
         u32::try_from(cores.len()).ok()
+    }
+
+    /// This process's cgroups, as `/proc/self/cgroup` names them, or none when it can't be
+    /// read.
+    fn cgroups(&self) -> Cgroups {
+        self.file("/proc/self/cgroup")
+            .as_deref()
+            .map(Cgroups::parse)
+            .unwrap_or_default()
+    }
+
+    /// The smallest memory limit, in bytes, of `cgroups` and the cgroups above them, or
+    /// `None` when none sets one that can be read.
+    fn memory_limit(&self, cgroups: &Cgroups) -> Option<u64> {
+        let v2 = up_to_root(V2_ROOT, cgroups.unified.as_deref())
+            .into_iter()
+            .filter_map(|dir| {
+                let text = trimmed(self.file(&format!("{dir}/memory.max"))?)?;
+                text.parse::<u64>().ok()
+            });
+        let v1 = up_to_root(V1_MEMORY_ROOT, cgroups.memory.as_deref())
+            .into_iter()
+            .filter_map(|dir| {
+                let text = trimmed(self.file(&format!("{dir}/memory.limit_in_bytes"))?)?;
+                text.parse::<u64>().ok()
+            });
+
+        v2.chain(v1).min()
+    }
+
+    /// The smallest CPU quota of `cgroups` and the cgroups above them, in whole CPUs rounded
+    /// up, or `None` when none sets one that can be read.
+    fn cpu_quota(&self, cgroups: &Cgroups) -> Option<u64> {
+        let v2 = up_to_root(V2_ROOT, cgroups.unified.as_deref())
+            .into_iter()
+            .filter_map(|dir| {
+                let text = self.file(&format!("{dir}/cpu.max"))?;
+                let mut fields = text.split_whitespace();
+                let (quota, period) = (fields.next()?, fields.next()?);
+                if fields.next().is_some() {
+                    return None;
+                }
+                whole_cpus(quota.parse().ok()?, period.parse().ok()?)
+            });
+        let v1 = up_to_root(V1_CPU_ROOT, cgroups.cpu.as_deref())
+            .into_iter()
+            .filter_map(|dir| {
+                let quota = self.file(&format!("{dir}/cpu.cfs_quota_us"))?;
+                let period = self.file(&format!("{dir}/cpu.cfs_period_us"))?;
+                whole_cpus(quota.trim().parse().ok()?, period.trim().parse().ok()?)
+            });
+
+        v2.chain(v1).min()
     }
 
     async fn linux_gpus(&self) -> Vec<Gpu> {
@@ -504,6 +569,88 @@ fn allowed_cpus() -> Option<Vec<u32>> {
     let cpus: BTreeSet<u32> = cpu_list(list)?.into_iter().collect();
 
     (!cpus.is_empty()).then(|| cpus.into_iter().collect())
+}
+
+/// Where cgroup v2 is mounted.
+const V2_ROOT: &str = "/sys/fs/cgroup";
+/// Where cgroup v1's `memory` hierarchy is mounted.
+const V1_MEMORY_ROOT: &str = "/sys/fs/cgroup/memory";
+/// Where cgroup v1's `cpu` hierarchy is mounted.
+const V1_CPU_ROOT: &str = "/sys/fs/cgroup/cpu";
+
+/// The cgroups this process is in, by the paths `/proc/self/cgroup` names, each relative to
+/// its hierarchy's root.
+///
+/// For example, in a Docker container on cgroup v1, a line `11:memory:/docker/abc` puts the
+/// process's memory limits in `/sys/fs/cgroup/memory/docker/abc`, and in the directories
+/// above it, up to `/sys/fs/cgroup/memory`. On cgroup v2 there is one hierarchy, and its
+/// line is `0::/docker/abc`.
+#[derive(Debug, Default)]
+struct Cgroups {
+    /// The cgroup v2 path, from the line `0::<path>`.
+    unified: Option<String>,
+    /// The cgroup v1 path of the hierarchy whose controllers include `memory`.
+    memory: Option<String>,
+    /// The cgroup v1 path of the hierarchy whose controllers include `cpu`.
+    cpu: Option<String>,
+}
+
+impl Cgroups {
+    fn parse(text: &str) -> Cgroups {
+        let mut cgroups = Cgroups::default();
+        for line in text.lines() {
+            let mut fields = line.splitn(3, ':');
+            let (Some(id), Some(controllers), Some(path)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let path = path.trim().to_owned();
+            if id == "0" && controllers.is_empty() {
+                cgroups.unified = Some(path);
+                continue;
+            }
+            let has = |name: &str| controllers.split(',').any(|controller| controller == name);
+            if has("memory") {
+                cgroups.memory = Some(path.clone());
+            }
+            if has("cpu") {
+                cgroups.cpu = Some(path);
+            }
+        }
+        cgroups
+    }
+}
+
+/// The directory of the cgroup at `path` under `root`, then each directory above it up to
+/// `root` itself; none when there is no `path`, or it isn't a plain absolute path.
+fn up_to_root(root: &str, path: Option<&str>) -> Vec<String> {
+    let Some(path) = path.and_then(|path| path.strip_prefix('/')) else {
+        return Vec::new();
+    };
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.iter().any(|part| *part == "." || *part == "..") {
+        return Vec::new();
+    }
+
+    (0..=parts.len())
+        .rev()
+        .map(|depth| {
+            parts[..depth]
+                .iter()
+                .fold(root.to_owned(), |dir, part| format!("{dir}/{part}"))
+        })
+        .collect()
+}
+
+/// A CPU quota of `quota` per `period` as whole CPUs, rounded up, or `None` when it sets no
+/// quota (a negative one, as cgroup v1's `-1`) or can't be one.
+fn whole_cpus(quota: i64, period: i64) -> Option<u64> {
+    let (quota, period) = (u64::try_from(quota).ok()?, u64::try_from(period).ok()?);
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    Some(quota.div_ceil(period))
 }
 
 /// `MemTotal` from a `/proc/meminfo`, in bytes.
