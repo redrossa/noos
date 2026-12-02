@@ -241,12 +241,19 @@ mod scripts {
             .stderr(Stdio::piped())
             .spawn()
             .expect("run sh");
-        child
+        // A script that refuses its tag exits before it reads stdin, which then breaks the pipe.
+        let written = child
             .stdin
             .take()
             .expect("stdin")
-            .write_all(releases.as_bytes())
-            .expect("write the releases");
+            .write_all(releases.as_bytes());
+        if let Err(error) = written {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "write the releases: {error}"
+            );
+        }
         child.wait_with_output().expect("wait for sh")
     }
 
