@@ -44,6 +44,9 @@ impl Machine {
 
     /// A whole machine: an x86_64 Linux box whose CPU is `model`, with 6 cores of 2 threads,
     /// 31.2 GiB of memory, two disks and one GPU.
+    ///
+    /// Every CPU this test process may run on has a topology, so a node started from it can
+    /// count its cores: CPU `n` is core `n % 6`.
     fn full(model: &str) -> Machine {
         let machine = Machine::bare();
         machine.tool("uname", "[ \"$*\" = -m ] || exit 9\necho x86_64");
@@ -54,7 +57,8 @@ impl Machine {
             ),
         );
         machine.file("/sys/devices/system/cpu/online", "0-11\n");
-        for cpu in 0..12 {
+        let last = allowed_cpu_list().into_iter().max().unwrap_or(0);
+        for cpu in 0..=last.max(11) {
             let dir = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
             machine.file(&format!("{dir}/physical_package_id"), "0\n");
             machine.file(&format!("{dir}/core_id"), &format!("{}\n", cpu % 6));
@@ -138,8 +142,8 @@ fn write_tool(dir: &Path, name: &str, script: &str) {
     fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).expect("make it runnable");
 }
 
-/// How many CPUs this test process may run on, which a node it starts inherits.
-fn allowed_cpus() -> u32 {
+/// The CPUs this test process may run on, which a node it starts inherits.
+fn allowed_cpu_list() -> Vec<u32> {
     let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
     let list = status
         .lines()
@@ -147,26 +151,52 @@ fn allowed_cpus() -> u32 {
         .expect("a Cpus_allowed_list line")
         .trim();
     list.split(',')
-        .map(|part| match part.split_once('-') {
+        .flat_map(|part| match part.split_once('-') {
             Some((from, to)) => {
-                to.parse::<u32>().expect("a cpu") - from.parse::<u32>().expect("a cpu") + 1
+                from.parse::<u32>().expect("a cpu")..=to.parse::<u32>().expect("a cpu")
             }
-            None => 1,
+            None => {
+                let cpu = part.parse::<u32>().expect("a cpu");
+                cpu..=cpu
+            }
         })
-        .sum()
+        .collect()
+}
+
+/// How many CPUs this test process may run on.
+fn allowed_cpus() -> u32 {
+    u32::try_from(allowed_cpu_list().len()).expect("a CPU count")
+}
+
+/// How many cores of a [`Machine::full`] the CPUs this test process may run on are on.
+fn allowed_cores() -> usize {
+    let cores: std::collections::BTreeSet<u32> =
+        allowed_cpu_list().into_iter().map(|cpu| cpu % 6).collect();
+    cores.len()
 }
 
 /// The block a [`Machine::full`] node with CPU `model` prints as, without its first line.
 fn full_lines(model: &str) -> String {
     format!(
         "  system  linux x86_64\n\
-         \x20 cpu     {model}, 6 cores, {} threads\n\
+         \x20 cpu     {model}, {} cores, {} threads\n\
          \x20 memory  31.2 GiB\n\
          \x20 disk    476.9 GiB at /\n\
          \x20 disk    931.5 GiB at /data\n\
          \x20 gpu     NVIDIA GeForce RTX 4090, 24.0 GiB\n",
+        allowed_cores(),
         allowed_cpus(),
     )
+}
+
+/// `taskset`, found on this test's own PATH: a node's PATH is its machine's tools, which
+/// have none.
+fn taskset() -> String {
+    let taskset = std::env::split_paths(&std::env::var_os("PATH").expect("a PATH"))
+        .map(|dir| dir.join("taskset"))
+        .find(|candidate| candidate.is_file())
+        .expect("taskset, from util-linux, is installed");
+    taskset.to_str().expect("a UTF-8 path").to_owned()
 }
 
 /// Start the node in `run`'s directory on `machine`.
@@ -322,11 +352,10 @@ fn values_the_machine_cannot_report_show_as_unknown() {
 #[test]
 fn a_cpu_whose_cores_cannot_be_counted_shows_only_threads() {
     let machine = Machine::full(MODEL);
-    fs::remove_file(
-        machine
-            .root()
-            .join("sys/devices/system/cpu/cpu7/topology/physical_package_id"),
-    )
+    let cpu = allowed_cpu_list()[0];
+    fs::remove_file(machine.root().join(format!(
+        "sys/devices/system/cpu/cpu{cpu}/topology/physical_package_id"
+    )))
     .expect("remove one topology file");
     let mut run = noos();
     start_on(&machine, &mut run);
@@ -347,23 +376,107 @@ fn threads_are_the_cpus_the_node_may_run_on() {
     let machine = Machine::full(MODEL);
     let mut run = noos();
     machine.host(run.reset_args().arg("start"));
-    // Found on this test's own PATH: the run's PATH is the machine's tools, which have none.
-    let taskset = std::env::split_paths(&std::env::var_os("PATH").expect("a PATH"))
-        .map(|dir| dir.join("taskset"))
-        .find(|candidate| candidate.is_file())
-        .expect("taskset, from util-linux, is installed");
-    let taskset = taskset.to_str().expect("a UTF-8 path");
     let started = run
-        .output_under(&[taskset, "-c", "0"])
+        .output_under(&[&taskset(), "-c", "0"])
         .expect("run noos start under taskset");
     assert!(started.status.success(), "{started:?}");
 
     let shown = resources(&mut run);
 
     assert!(
-        shown.contains(&format!("\n  cpu     {MODEL}, 6 cores, 1 threads\n")),
+        shown.contains(&format!("\n  cpu     {MODEL}, 1 cores, 1 threads\n")),
+        "cores count only the CPUs the node may run on: {shown}",
+    );
+}
+
+/// The issue's steps: a node in a container limited to CPUs 0 and 1 and 2 GB of memory,
+/// as Docker's `--cpuset-cpus 0-1 --memory 2g` sets it up on cgroup v2.
+#[test]
+fn a_node_in_a_container_shows_its_cpu_and_memory_limits() {
+    let machine = Machine::full(MODEL);
+    machine.file("/proc/self/cgroup", "0::/system.slice/docker-1234.scope\n");
+    machine.file(
+        "/sys/fs/cgroup/system.slice/docker-1234.scope/memory.max",
+        "2147483648\n",
+    );
+    machine.file(
+        "/sys/fs/cgroup/system.slice/docker-1234.scope/cpu.max",
+        "max 100000\n",
+    );
+    machine.file("/sys/fs/cgroup/system.slice/memory.max", "max\n");
+    let mut run = noos();
+    machine.host(run.reset_args().arg("start"));
+    let started = run
+        .output_under(&[&taskset(), "-c", "0-1"])
+        .expect("run noos start under taskset");
+    assert!(started.status.success(), "{started:?}");
+    let id = node_id(run.config());
+
+    let shown = resources(&mut run);
+
+    assert_eq!(
+        shown,
+        format!(
+            "{id} (self)\n\
+             \x20 system  linux x86_64\n\
+             \x20 cpu     {MODEL}, 2 cores, 2 threads\n\
+             \x20 memory  2.0 GiB\n\
+             \x20 disk    476.9 GiB at /\n\
+             \x20 disk    931.5 GiB at /data\n\
+             \x20 gpu     NVIDIA GeForce RTX 4090, 24.0 GiB\n",
+        ),
+    );
+}
+
+/// A cgroup v1 node: its quota of CPU time limits its threads, rounded up to a whole CPU,
+/// and the smallest memory limit on the way up to the root limits its memory.
+#[test]
+fn a_node_in_a_cgroup_v1_shows_its_quota_and_memory_limit() {
+    let machine = Machine::full(MODEL);
+    machine.file(
+        "/proc/self/cgroup",
+        "12:memory:/docker/1234\n4:cpu,cpuacct:/docker/1234\n",
+    );
+    machine.file(
+        "/sys/fs/cgroup/memory/docker/1234/memory.limit_in_bytes",
+        "9223372036854771712\n",
+    );
+    machine.file(
+        "/sys/fs/cgroup/memory/docker/memory.limit_in_bytes",
+        "1610612736\n",
+    );
+    machine.file("/sys/fs/cgroup/cpu/docker/1234/cpu.cfs_quota_us", "50000\n");
+    machine.file(
+        "/sys/fs/cgroup/cpu/docker/1234/cpu.cfs_period_us",
+        "100000\n",
+    );
+    let mut run = noos();
+    start_on(&machine, &mut run);
+
+    let shown = resources(&mut run);
+
+    assert!(
+        shown.contains(&format!("\n  cpu     {MODEL}, 1 cores, 1 threads\n")),
         "{shown}",
     );
+    assert!(shown.contains("\n  memory  1.5 GiB\n"), "{shown}");
+}
+
+/// A cgroup whose files say nothing a node can read limits nothing: the node shows what its
+/// machine has.
+#[test]
+fn cgroup_limits_that_cannot_be_read_are_skipped() {
+    let machine = Machine::full(MODEL);
+    machine.file("/proc/self/cgroup", "0::/a/b\n");
+    machine.file("/sys/fs/cgroup/a/b/memory.max", "lots\n");
+    machine.file("/sys/fs/cgroup/a/b/cpu.max", "some 100000\n");
+    let mut run = noos();
+    start_on(&machine, &mut run);
+    let id = node_id(run.config());
+
+    let shown = resources(&mut run);
+
+    assert_eq!(shown, format!("{id} (self)\n{}", full_lines(MODEL)));
 }
 
 #[test]
