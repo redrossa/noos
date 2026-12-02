@@ -121,4 +121,6 @@ jobs:
         env:
           NOOS_TEST_IMAGE: noos:ci
           NOOS_TEST_IMAGE_ARCHIVES: ${{ runner.temp }}/archives
-        run: cargo test --locked -p noos-cli --test cli image::
+        # A block, since YAML reads a plain value ending in `:` as a key.
+        run: |
+          cargo test --locked -p noos-cli --test cli image::
