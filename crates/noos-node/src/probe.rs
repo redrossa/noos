@@ -5,10 +5,15 @@
 //! | Value   | Linux                                                       | macOS                                     |
 //! |---------|-------------------------------------------------------------|-------------------------------------------|
 //! | arch    | `uname -m`, with `arm64` as `aarch64`, others unknown       | `sysctl -n hw.optional.arm64`             |
-//! | cpu     | `/proc/cpuinfo` or `lscpu`, `/sys` topology, CPU affinity   | `sysctl -n machdep.cpu.brand_string` etc. |
-//! | memory  | `MemTotal` in `/proc/meminfo`                               | `sysctl -n hw.memsize`                    |
+//! | cpu     | `/proc/cpuinfo` or `lscpu`, `/sys` topology, CPU affinity,  | `sysctl -n machdep.cpu.brand_string` etc. |
+//! |         | cgroup CPU quotas                                           |                                           |
+//! | memory  | `MemTotal` in `/proc/meminfo`, cgroup memory limits         | `sysctl -n hw.memsize`                    |
 //! | disks   | `/proc/self/mountinfo`, then `df -B1`                       | `mount`, then `df -k`                     |
 //! | gpus    | `nvidia-smi`                                                | `system_profiler SPDisplaysDataType`      |
+//!
+//! On Linux a node shows what it may use, not what the host has: a container or another
+//! cgroup (a Linux group of processes the kernel holds to limits) caps its memory and its
+//! threads (see [`Cgroups`]), and its cores are only those of the CPUs it may run on.
 //!
 //! On Windows a node reads nothing yet: its os is `windows`, and every other value is one
 //! the machine cannot report. Not even its arch, because an x64 build also runs, emulated,
@@ -104,8 +109,9 @@ pub(crate) struct Probe {
     root: Option<PathBuf>,
     /// Each tool found on the search path, by name, as the path that was found.
     tools: BTreeMap<&'static str, PathBuf>,
-    /// How many CPUs this process could run on when the probe was made, on Linux.
-    affinity: Option<u32>,
+    /// The CPUs this process could run on when the probe was made, on Linux, each once and
+    /// in order.
+    affinity: Option<Vec<u32>>,
 }
 
 impl Probe {
@@ -146,10 +152,10 @@ impl Probe {
         }
     }
 
-    /// The same probe, counting `affinity` as the CPUs this process may run on, so a test
-    /// of a Linux machine doesn't depend on the system the test runs on.
+    /// The same probe, taking `affinity` as the CPUs this process may run on, so a test of
+    /// a Linux machine doesn't depend on the system the test runs on.
     #[cfg(all(test, unix))]
-    fn with_affinity(mut self, affinity: Option<u32>) -> Probe {
+    fn with_affinity(mut self, affinity: Option<Vec<u32>>) -> Probe {
         self.affinity = affinity;
         self
     }
@@ -171,16 +177,21 @@ impl Probe {
     }
 
     async fn linux(&self) -> Hardware {
+        let cgroups = self.cgroups();
         let (arch, cpu, gpus, disks) = tokio::join!(
             self.linux_arch(),
-            self.linux_cpu(),
+            self.linux_cpu(&cgroups),
             self.linux_gpus(),
             self.linux_disks(),
         );
         let memory = self
             .file("/proc/meminfo")
             .as_deref()
-            .and_then(meminfo_total);
+            .and_then(meminfo_total)
+            .map(|total| match self.memory_limit(&cgroups) {
+                Some(limit) => total.min(limit),
+                None => total,
+            });
 
         Hardware {
             os: Os::Linux.name().to_owned(),
@@ -236,7 +247,7 @@ impl Probe {
         }
     }
 
-    async fn linux_cpu(&self) -> Option<Cpu> {
+    async fn linux_cpu(&self, cgroups: &Cgroups) -> Option<Cpu> {
         let model = match self
             .file("/proc/cpuinfo")
             .as_deref()
@@ -245,22 +256,24 @@ impl Probe {
             Some(model) => model,
             None => lscpu_model(&self.run("lscpu", &[]).await?)?,
         };
-        let threads = self.affinity?;
+        let affinity = self.affinity.as_ref()?;
+        let mut threads = u32::try_from(affinity.len()).ok()?;
+        if let Some(quota) = self.cpu_quota(cgroups) {
+            threads = threads.min(u32::try_from(quota).unwrap_or(u32::MAX));
+        }
 
         Some(Cpu {
             model,
-            cores: self.linux_cores(),
+            cores: self.linux_cores(affinity).map(|cores| cores.min(threads)),
             threads,
         })
     }
 
-    /// Distinct pairs of package and core among the online CPUs, or `None` when any of them
-    /// lacks either.
-    fn linux_cores(&self) -> Option<u32> {
-        let online = cpu_list(&self.file("/sys/devices/system/cpu/online")?)?;
-
+    /// Distinct pairs of package and core among the CPUs in `affinity`, or `None` when any
+    /// of them lacks either.
+    fn linux_cores(&self, affinity: &[u32]) -> Option<u32> {
         let mut cores = BTreeSet::new();
-        for cpu in online {
+        for &cpu in affinity {
             let topology = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
             let package = trimmed(self.file(&format!("{topology}/physical_package_id"))?)?;
             let core = trimmed(self.file(&format!("{topology}/core_id"))?)?;
@@ -268,6 +281,59 @@ impl Probe {
         }
 
         u32::try_from(cores.len()).ok()
+    }
+
+    /// This process's cgroups, as `/proc/self/cgroup` names them, or none when it can't be
+    /// read.
+    fn cgroups(&self) -> Cgroups {
+        self.file("/proc/self/cgroup")
+            .as_deref()
+            .map(Cgroups::parse)
+            .unwrap_or_default()
+    }
+
+    /// The smallest memory limit, in bytes, of `cgroups` and the cgroups above them, or
+    /// `None` when none sets one that can be read.
+    fn memory_limit(&self, cgroups: &Cgroups) -> Option<u64> {
+        let v2 = up_to_root(V2_ROOT, cgroups.unified.as_deref())
+            .into_iter()
+            .filter_map(|dir| {
+                let text = trimmed(self.file(&format!("{dir}/memory.max"))?)?;
+                text.parse::<u64>().ok()
+            });
+        let v1 = up_to_root(V1_MEMORY_ROOT, cgroups.memory.as_deref())
+            .into_iter()
+            .filter_map(|dir| {
+                let text = trimmed(self.file(&format!("{dir}/memory.limit_in_bytes"))?)?;
+                text.parse::<u64>().ok()
+            });
+
+        v2.chain(v1).min()
+    }
+
+    /// The smallest CPU quota of `cgroups` and the cgroups above them, in whole CPUs rounded
+    /// up, or `None` when none sets one that can be read.
+    fn cpu_quota(&self, cgroups: &Cgroups) -> Option<u64> {
+        let v2 = up_to_root(V2_ROOT, cgroups.unified.as_deref())
+            .into_iter()
+            .filter_map(|dir| {
+                let text = self.file(&format!("{dir}/cpu.max"))?;
+                let mut fields = text.split_whitespace();
+                let (quota, period) = (fields.next()?, fields.next()?);
+                if fields.next().is_some() {
+                    return None;
+                }
+                whole_cpus(quota.parse().ok()?, period.parse().ok()?)
+            });
+        let v1 = up_to_root(V1_CPU_ROOT, cgroups.cpu.as_deref())
+            .into_iter()
+            .filter_map(|dir| {
+                let quota = self.file(&format!("{dir}/cpu.cfs_quota_us"))?;
+                let period = self.file(&format!("{dir}/cpu.cfs_period_us"))?;
+                whole_cpus(quota.trim().parse().ok()?, period.trim().parse().ok()?)
+            });
+
+        v2.chain(v1).min()
     }
 
     async fn linux_gpus(&self) -> Vec<Gpu> {
@@ -494,15 +560,97 @@ fn cpu_list(text: &str) -> Option<Vec<u32>> {
     Some(cpus)
 }
 
-/// How many CPUs this process may run on: its CPU affinity.
-fn allowed_cpus() -> Option<u32> {
+/// The CPUs this process may run on, its CPU affinity, each once and in order.
+fn allowed_cpus() -> Option<Vec<u32>> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let list = status
         .lines()
         .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
     let cpus: BTreeSet<u32> = cpu_list(list)?.into_iter().collect();
 
-    u32::try_from(cpus.len()).ok().filter(|count| *count > 0)
+    (!cpus.is_empty()).then(|| cpus.into_iter().collect())
+}
+
+/// Where cgroup v2 is mounted.
+const V2_ROOT: &str = "/sys/fs/cgroup";
+/// Where cgroup v1's `memory` hierarchy is mounted.
+const V1_MEMORY_ROOT: &str = "/sys/fs/cgroup/memory";
+/// Where cgroup v1's `cpu` hierarchy is mounted.
+const V1_CPU_ROOT: &str = "/sys/fs/cgroup/cpu";
+
+/// The cgroups this process is in, by the paths `/proc/self/cgroup` names, each relative to
+/// its hierarchy's root.
+///
+/// For example, in a Docker container on cgroup v1, a line `11:memory:/docker/abc` puts the
+/// process's memory limits in `/sys/fs/cgroup/memory/docker/abc`, and in the directories
+/// above it, up to `/sys/fs/cgroup/memory`. On cgroup v2 there is one hierarchy, and its
+/// line is `0::/docker/abc`.
+#[derive(Debug, Default)]
+struct Cgroups {
+    /// The cgroup v2 path, from the line `0::<path>`.
+    unified: Option<String>,
+    /// The cgroup v1 path of the hierarchy whose controllers include `memory`.
+    memory: Option<String>,
+    /// The cgroup v1 path of the hierarchy whose controllers include `cpu`.
+    cpu: Option<String>,
+}
+
+impl Cgroups {
+    fn parse(text: &str) -> Cgroups {
+        let mut cgroups = Cgroups::default();
+        for line in text.lines() {
+            let mut fields = line.splitn(3, ':');
+            let (Some(id), Some(controllers), Some(path)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let path = path.trim().to_owned();
+            if id == "0" && controllers.is_empty() {
+                cgroups.unified = Some(path);
+                continue;
+            }
+            let has = |name: &str| controllers.split(',').any(|controller| controller == name);
+            if has("memory") {
+                cgroups.memory = Some(path.clone());
+            }
+            if has("cpu") {
+                cgroups.cpu = Some(path);
+            }
+        }
+        cgroups
+    }
+}
+
+/// The directory of the cgroup at `path` under `root`, then each directory above it up to
+/// `root` itself; none when there is no `path`, or it isn't a plain absolute path.
+fn up_to_root(root: &str, path: Option<&str>) -> Vec<String> {
+    let Some(path) = path.and_then(|path| path.strip_prefix('/')) else {
+        return Vec::new();
+    };
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.iter().any(|part| *part == "." || *part == "..") {
+        return Vec::new();
+    }
+
+    (0..=parts.len())
+        .rev()
+        .map(|depth| {
+            parts[..depth]
+                .iter()
+                .fold(root.to_owned(), |dir, part| format!("{dir}/{part}"))
+        })
+        .collect()
+}
+
+/// A CPU quota of `quota` per `period` as whole CPUs, rounded up, or `None` when it sets no
+/// quota (a negative one, as cgroup v1's `-1`) or can't be one.
+fn whole_cpus(quota: i64, period: i64) -> Option<u64> {
+    let (quota, period) = (u64::try_from(quota).ok()?, u64::try_from(period).ok()?);
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    Some(quota.div_ceil(period))
 }
 
 /// `MemTotal` from a `/proc/meminfo`, in bytes.
@@ -796,15 +944,20 @@ mod tests {
         }
 
         async fn hardware(&self, os: Os) -> Hardware {
+            self.hardware_on(os, (0..THREADS).collect()).await
+        }
+
+        /// The hardware of this machine, for a process that may run on the CPUs `affinity`.
+        async fn hardware_on(&self, os: Os, affinity: Vec<u32>) -> Hardware {
             Probe::new(os, Some(self.root()), Some(self.bin().into_os_string()))
-                .with_affinity(Some(THREADS))
+                .with_affinity(Some(affinity))
                 .hardware()
                 .await
         }
     }
 
-    /// The CPUs a test machine's process may run on.
-    const THREADS: u32 = 12;
+    /// How many CPUs a test machine's process may run on: CPUs 0 to 3.
+    const THREADS: u32 = 4;
 
     /// How many CPUs this test process may run on, which is what a node started from it
     /// counts as its threads.
@@ -970,8 +1123,9 @@ mod tests {
     async fn linux_cores_count_distinct_package_and_core_pairs() {
         let machine = Machine::new();
         machine.file("/proc/cpuinfo", CPUINFO);
-        // CPUs 0 and 2 to 3: the same core ID in two packages is two cores.
-        machine.file("/sys/devices/system/cpu/online", "0,2-3\n");
+        // The process may run on CPUs 0 and 2 to 3: the same core ID in two packages is two
+        // cores. CPU 1 is online, and not one this process may run on.
+        machine.file("/sys/devices/system/cpu/online", "0-3\n");
         for (cpu, package, core) in [(0, 0, 0), (1, 0, 5), (2, 1, 0), (3, 1, 0)] {
             let dir = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
             machine.file(
@@ -981,7 +1135,11 @@ mod tests {
             machine.file(&format!("{dir}/core_id"), &format!("{core}\n"));
         }
 
-        let cpu = machine.hardware(Os::Linux).await.cpu.expect("a cpu");
+        let cpu = machine
+            .hardware_on(Os::Linux, vec![0, 2, 3])
+            .await
+            .cpu
+            .expect("a cpu");
 
         assert_eq!(cpu.cores, Some(2));
     }
@@ -1021,13 +1179,16 @@ mod tests {
 
         let cpu = machine.hardware(Os::Linux).await.cpu.expect("a cpu");
 
-        assert_eq!(cpu.cores, None, "one online CPU lacks its core_id");
+        assert_eq!(
+            cpu.cores, None,
+            "one CPU the process may run on lacks its core_id"
+        );
         assert_eq!(cpu.threads, THREADS);
 
-        let no_online = Machine::new();
-        no_online.file("/proc/cpuinfo", CPUINFO);
-        let cpu = no_online.hardware(Os::Linux).await.cpu.expect("a cpu");
-        assert_eq!(cpu.cores, None, "no list of online CPUs");
+        let no_topology = Machine::new();
+        no_topology.file("/proc/cpuinfo", CPUINFO);
+        let cpu = no_topology.hardware(Os::Linux).await.cpu.expect("a cpu");
+        assert_eq!(cpu.cores, None, "no topology at all");
     }
 
     #[tokio::test]
@@ -1429,6 +1590,180 @@ mod tests {
         );
     }
 
+    // --- cgroup limits ------------------------------------------------------------------
+
+    /// A machine with 32 GiB of memory, the CPUs of [`two_core_topology`], and the node's
+    /// cgroups named by `cgroups`, as `/proc/self/cgroup` lists them.
+    fn limited(cgroups: &str) -> Machine {
+        let machine = Machine::new();
+        machine.file("/proc/cpuinfo", CPUINFO);
+        machine.file("/proc/meminfo", "MemTotal:       33554432 kB\n");
+        two_core_topology(&machine);
+        machine.file("/proc/self/cgroup", cgroups);
+        machine
+    }
+
+    #[tokio::test]
+    async fn linux_memory_is_the_smallest_cgroup_v2_memory_max_up_to_the_root() {
+        let machine = limited("0::/a/b/c\n");
+        machine.file("/sys/fs/cgroup/a/b/c/memory.max", "max\n");
+        machine.file("/sys/fs/cgroup/a/b/memory.max", "3221225472\n");
+        machine.file("/sys/fs/cgroup/a/memory.max", "2147483648\n");
+        // A sibling's limit is not the node's.
+        machine.file("/sys/fs/cgroup/a/other/memory.max", "1073741824\n");
+
+        assert_eq!(machine.hardware(Os::Linux).await.memory, Some(2 * GIB));
+    }
+
+    #[tokio::test]
+    async fn linux_memory_is_memtotal_when_it_is_below_every_limit() {
+        let machine = limited("0::/a\n");
+        machine.file("/sys/fs/cgroup/a/memory.max", &format!("{}\n", 64 * GIB));
+
+        assert_eq!(machine.hardware(Os::Linux).await.memory, Some(32 * GIB));
+    }
+
+    #[tokio::test]
+    async fn linux_memory_is_the_smallest_cgroup_v1_memory_limit_in_bytes() {
+        let machine = limited("12:cpu,cpuacct:/x\n11:memory:/docker/abc\n");
+        // What cgroup v1 shows for no limit: a number above any machine's memory.
+        machine.file(
+            "/sys/fs/cgroup/memory/docker/abc/memory.limit_in_bytes",
+            "9223372036854771712\n",
+        );
+        machine.file(
+            "/sys/fs/cgroup/memory/docker/memory.limit_in_bytes",
+            "1073741824\n",
+        );
+        // The cpu hierarchy holds no memory limit of the node's.
+        machine.file("/sys/fs/cgroup/cpu/x/memory.limit_in_bytes", "1048576\n");
+
+        assert_eq!(machine.hardware(Os::Linux).await.memory, Some(GIB));
+    }
+
+    #[tokio::test]
+    async fn linux_memory_limits_that_cannot_be_read_are_skipped() {
+        let garbled = limited("0::/a/b\n");
+        garbled.file("/sys/fs/cgroup/a/b/memory.max", "lots\n");
+        garbled.file("/sys/fs/cgroup/a/memory.max", "\n");
+        assert_eq!(
+            garbled.hardware(Os::Linux).await.memory,
+            Some(32 * GIB),
+            "unparseable limits",
+        );
+
+        let partly = limited("0::/a/b\n");
+        partly.file("/sys/fs/cgroup/a/b/memory.max", "lots\n");
+        partly.file("/sys/fs/cgroup/a/memory.max", "1073741824\n");
+        assert_eq!(
+            partly.hardware(Os::Linux).await.memory,
+            Some(GIB),
+            "an unparseable limit leaves the others",
+        );
+
+        let unnamed = Machine::new();
+        unnamed.file("/proc/meminfo", "MemTotal:       33554432 kB\n");
+        unnamed.file("/sys/fs/cgroup/memory.max", "1073741824\n");
+        assert_eq!(
+            unnamed.hardware(Os::Linux).await.memory,
+            Some(32 * GIB),
+            "no /proc/self/cgroup",
+        );
+    }
+
+    #[tokio::test]
+    async fn linux_memory_is_unknown_without_memtotal_even_with_a_limit() {
+        let machine = Machine::new();
+        machine.file("/proc/self/cgroup", "0::/a\n");
+        machine.file("/sys/fs/cgroup/a/memory.max", "1073741824\n");
+
+        assert_eq!(machine.hardware(Os::Linux).await.memory, None);
+    }
+
+    #[tokio::test]
+    async fn linux_threads_are_the_smallest_cgroup_v2_cpu_max_rounded_up() {
+        let machine = limited("0::/a/b/c\n");
+        machine.file("/sys/fs/cgroup/a/b/c/cpu.max", "max 100000\n");
+        machine.file("/sys/fs/cgroup/a/b/cpu.max", "150000 100000\n");
+        machine.file("/sys/fs/cgroup/a/cpu.max", "300000 100000\n");
+
+        let cpu = machine.hardware(Os::Linux).await.cpu.expect("a cpu");
+
+        assert_eq!(cpu.threads, 2, "1.5 CPUs round up to 2");
+        assert_eq!(cpu.cores, Some(2));
+    }
+
+    #[tokio::test]
+    async fn linux_threads_are_the_smallest_cgroup_v1_cfs_quota_rounded_up() {
+        let machine = limited("5:cpuset:/s\n4:cpu,cpuacct:/k/j\n");
+        machine.file("/sys/fs/cgroup/cpu/k/j/cpu.cfs_quota_us", "-1\n");
+        machine.file("/sys/fs/cgroup/cpu/k/j/cpu.cfs_period_us", "100000\n");
+        machine.file("/sys/fs/cgroup/cpu/k/cpu.cfs_quota_us", "250000\n");
+        machine.file("/sys/fs/cgroup/cpu/k/cpu.cfs_period_us", "100000\n");
+        // `cpuset` is not `cpu`: its hierarchy holds no quota of the node's.
+        machine.file("/sys/fs/cgroup/cpu/s/cpu.cfs_quota_us", "100000\n");
+        machine.file("/sys/fs/cgroup/cpu/s/cpu.cfs_period_us", "100000\n");
+
+        let cpu = machine.hardware(Os::Linux).await.cpu.expect("a cpu");
+
+        assert_eq!(cpu.threads, 3);
+    }
+
+    #[tokio::test]
+    async fn linux_threads_are_the_affinity_when_it_is_below_every_quota() {
+        let machine = limited("0::/a\n");
+        machine.file("/sys/fs/cgroup/a/cpu.max", "800000 100000\n");
+
+        let cpu = machine.hardware(Os::Linux).await.cpu.expect("a cpu");
+
+        assert_eq!(cpu.threads, THREADS);
+    }
+
+    #[tokio::test]
+    async fn linux_cpu_quotas_that_cannot_be_read_are_skipped() {
+        for (file, contents) in [
+            ("cpu.max", "lots 100000\n"),
+            ("cpu.max", "100000 0\n"),
+            ("cpu.max", "100000\n"),
+            ("cpu.max", "\n"),
+        ] {
+            let machine = limited("0::/a\n");
+            machine.file(&format!("/sys/fs/cgroup/a/{file}"), contents);
+            let cpu = machine.hardware(Os::Linux).await.cpu.expect("a cpu");
+            assert_eq!(cpu.threads, THREADS, "{file}: {contents:?}");
+        }
+
+        let no_period = limited("4:cpu:/k\n");
+        no_period.file("/sys/fs/cgroup/cpu/k/cpu.cfs_quota_us", "100000\n");
+        let cpu = no_period.hardware(Os::Linux).await.cpu.expect("a cpu");
+        assert_eq!(cpu.threads, THREADS, "a quota without a period");
+    }
+
+    #[tokio::test]
+    async fn linux_cores_are_never_more_than_threads() {
+        let machine = limited("0::/a\n");
+        machine.file("/sys/fs/cgroup/a/cpu.max", "50000 100000\n");
+
+        let cpu = machine.hardware(Os::Linux).await.cpu.expect("a cpu");
+
+        assert_eq!((cpu.cores, cpu.threads), (Some(1), 1));
+    }
+
+    #[tokio::test]
+    async fn linux_cores_count_only_the_cpus_the_process_may_run_on() {
+        let machine = Machine::new();
+        machine.file("/proc/cpuinfo", CPUINFO);
+        two_core_topology(&machine);
+
+        let cpu = machine
+            .hardware_on(Os::Linux, vec![0, 1])
+            .await
+            .cpu
+            .expect("a cpu");
+
+        assert_eq!((cpu.cores, cpu.threads), (Some(1), 2));
+    }
+
     // --- tools and files ----------------------------------------------------------------
 
     #[tokio::test]
@@ -1474,7 +1809,8 @@ mod tests {
     fn linux_threads_are_the_cpus_this_process_may_run_on_when_the_probe_is_made() {
         let probe = Probe::new(Os::Linux, None, Some(OsString::new()));
 
-        assert_eq!(probe.affinity, Some(process_affinity()));
+        let count = probe.affinity.map(|cpus| cpus.len());
+        assert_eq!(count, Some(process_affinity() as usize));
     }
 
     #[tokio::test]
