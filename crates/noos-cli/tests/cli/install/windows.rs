@@ -74,28 +74,6 @@ impl Shell {
     }
 }
 
-/// `script` as `-EncodedCommand` takes it: base64 of its UTF-16 code units, which keeps every
-/// quote and newline as it is.
-fn encoded(script: &str) -> String {
-    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, byte)| n | u32::from(*byte) << (16 - 8 * i));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 /// One of the few turns the installer runs share.
 ///
 /// A run starts PowerShell, which takes a second or two of CPU, and dozens of cases at once
@@ -103,7 +81,7 @@ fn encoded(script: &str) -> String {
 /// returning within five seconds. So only a few run at a time.
 struct Turn;
 
-/// How many installer runs, and the tests' own PowerShell setup, may go at once.
+/// How many installer runs may go at once.
 const TURNS: usize = 2;
 
 static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
@@ -132,30 +110,6 @@ impl Drop for Turn {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) -= 1;
         freed.notify_one();
     }
-}
-
-/// Runs PowerShell code in Windows PowerShell 5.1, for the tests' own setup.
-fn powershell(script: &str, envs: &[(&str, &str)]) -> Output {
-    let _turn = Turn::take();
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-        ])
-        .arg(encoded(script))
-        .envs(envs.iter().copied())
-        .env_remove("PSModulePath")
-        .output()
-        .expect("run powershell.exe");
-    assert!(
-        output.status.success(),
-        "powershell failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
 }
 
 // --- Fake GitHub and registry ------------------------------------------------------------------
@@ -248,60 +202,6 @@ function Set-ItemProperty {
 
 // --- Fixtures ------------------------------------------------------------------------------------
 
-/// The stub noos.exe: `{VERSION}` is replaced with its version.
-///
-/// - `--version` prints `noos <version>`.
-/// - `status`, `stop` and `start` read and write `running` or `not running` in the file
-///   `STUB_NOOS_STATE` names, and print some noise on stderr, and `stop` and `start` on stdout
-///   too, which the installer must not show.
-/// - A command named in `STUB_NOOS_FAIL` as `<version>:<command>` fails, exiting 1.
-/// - Every run appends `<version> <command> <its path> <NOOS_HOME>` to `STUB_NOOS_LOG`.
-const STUB_SOURCE: &str = r#"
-using System;
-using System.IO;
-
-public static class NoosStub {
-    public static int Main(string[] args) {
-        string version = "{VERSION}";
-        string command = args.Length > 0 ? args[0] : "";
-        string exe = System.Reflection.Assembly.GetEntryAssembly().Location;
-        string log = Environment.GetEnvironmentVariable("STUB_NOOS_LOG");
-        if (!String.IsNullOrEmpty(log)) {
-            File.AppendAllText(log, version + " " + command + " " + exe + " "
-                + Environment.GetEnvironmentVariable("NOOS_HOME") + "\n");
-        }
-        string fail = " " + (Environment.GetEnvironmentVariable("STUB_NOOS_FAIL") ?? "") + " ";
-        if (command != "--version") {
-            Console.Error.WriteLine("stub noos " + version + " " + command + " on stderr");
-        }
-        if (command == "stop" || command == "start") {
-            Console.Out.WriteLine("stub noos " + version + " " + command + " on stdout");
-        }
-        if (fail.Contains(" " + version + ":" + command + " ")) {
-            return 1;
-        }
-        string state = Environment.GetEnvironmentVariable("STUB_NOOS_STATE");
-        switch (command) {
-            case "--version":
-                Console.Out.WriteLine("noos " + version);
-                return 0;
-            case "status":
-                bool running = !String.IsNullOrEmpty(state) && File.Exists(state)
-                    && File.ReadAllText(state) == "running";
-                Console.Out.WriteLine(running ? "running" : "not running");
-                return 0;
-            case "stop":
-                File.WriteAllText(state, "not running");
-                return 0;
-            case "start":
-                File.WriteAllText(state, "running");
-                return 0;
-        }
-        return 2;
-    }
-}
-"#;
-
 /// Where fixtures are kept between runs: cargo's folder for integration tests' files.
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("install-ps1")
@@ -342,22 +242,14 @@ fn short_hash(bytes: &[u8]) -> String {
     sha256_hex(bytes)[..16].to_owned()
 }
 
-/// The stub noos.exe of `version`.
+/// The stub noos.exe of `version`, `OLD` or `NEW`, which cargo built from `tests/stub`. See
+/// `tests/stub/stub.rs` for what it does.
 fn stub_exe(version: &str) -> PathBuf {
-    let source = STUB_SOURCE.replace("{VERSION}", version);
-    let folder = fixture(&format!("stub-{}", short_hash(source.as_bytes())), |dir| {
-        let out = dir.join("noos.exe");
-        powershell(
-            "Add-Type -OutputType ConsoleApplication -OutputAssembly $env:STUB_OUT \
-             -TypeDefinition $env:STUB_SOURCE",
-            &[
-                ("STUB_OUT", &out.display().to_string()),
-                ("STUB_SOURCE", &source),
-            ],
-        );
-        assert!(out.is_file(), "Add-Type compiled the stub");
-    });
-    folder.join("noos.exe")
+    PathBuf::from(match version {
+        OLD => env!("CARGO_BIN_EXE_noos-test-stub-old"),
+        NEW => env!("CARGO_BIN_EXE_noos-test-stub-new"),
+        _ => panic!("no stub noos {version}"),
+    })
 }
 
 /// The noos.exe cargo built.
@@ -2279,25 +2171,16 @@ fn cases_write_no_programs_but_copies_of_cargo_built_ones() {
         );
     }
 
-    // An upgrade over a running old stub, which makes the fixtures the cases share: zips of
-    // both noos.exe cargo built and a stub.
-    let mut world = World::new();
-    world.place_old(&stub_exe(OLD));
-    world.set_state("running");
-    zip_of(&real_exe());
-    world.archive(&zip_of(&stub_exe(NEW)));
-    let run = world.run(Shell::Desktop);
-    assert_eq!(run.code, Some(0), "the upgrade succeeds: {run:?}");
-    assert_eq!(version_of(&world.exe()), format!("noos {NEW}"));
-
-    // The programs in the fixtures, in their zips, and in the case's folder.
+    // Every zip fixture the cases make, of noos.exe cargo built or of a stub, with what it
+    // holds unzipped.
     let unzipped = tempfile::tempdir().expect("a temp folder");
-    for (index, zip) in fs::read_dir(fixtures())
-        .expect("read the fixtures")
-        .map(|entry| entry.expect("a fixture").path().join(ZIP))
-        .filter(|zip| zip.is_file())
+    let mut folders = vec![unzipped.path().to_owned()];
+    for (index, exe) in [real_exe(), stub_exe(OLD), stub_exe(NEW)]
+        .iter()
         .enumerate()
     {
+        let zip = zip_of(exe);
+        folders.push(zip.parent().expect("the zip's fixture folder").to_owned());
         let into = unzipped.path().join(index.to_string());
         fs::create_dir_all(&into).expect("create a folder to unzip into");
         let status = Command::new("tar")
@@ -2309,12 +2192,20 @@ fn cases_write_no_programs_but_copies_of_cargo_built_ones() {
             .expect("run tar");
         assert!(status.success(), "tar unzipped {}", zip.display());
     }
-    let written: Vec<_> = [fixtures().as_path(), unzipped.path(), world.root()]
-        .into_iter()
-        .flat_map(exes_in)
-        .collect();
+
+    // An upgrade over a running old stub, which leaves the case's folder with the new one.
+    let mut world = World::new();
+    world.place_old(&stub_exe(OLD));
+    world.set_state("running");
+    world.archive(&zip_of(&stub_exe(NEW)));
+    let run = world.run(Shell::Desktop);
+    assert_eq!(run.code, Some(0), "the upgrade succeeds: {run:?}");
+    assert_eq!(version_of(&world.exe()), format!("noos {NEW}"));
+    folders.push(world.root().to_owned());
+
+    let written: Vec<_> = folders.iter().flat_map(|folder| exes_in(folder)).collect();
     assert!(
-        written.len() >= 3,
+        written.len() >= 4,
         "found the zipped and installed programs: {written:?}"
     );
     for exe in &written {
