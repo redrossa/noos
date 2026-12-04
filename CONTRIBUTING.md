@@ -173,6 +173,25 @@ when they say otherwise.
   version such as `0.1.0`: `join`, `net` and `ping` between them behave as
   before.
 
+### Security
+
+Like every convention, an issue's criteria override these rules only where
+they say so explicitly.
+
+- A node accepts a connection from another node only when that node is a
+  member of its network, except to join with an invite that is still valid.
+- A feature that lets a member act on another node, such as running commands
+  or reaching its sockets, is off on that node until its owner turns it on.
+- Files and sockets noos creates that hold secrets, record what members did,
+  or give control of the node can be read, written and connected to only by
+  the user the node runs as.
+- An address a feature serves on for clients on the same machine, such as a
+  TCP address a local program connects to, is a loopback address:
+  `127.0.0.1`, `[::1]` or `localhost`. The connections between nodes are not
+  covered.
+- Secrets, such as tokens and keys, never appear in output, errors or logs.
+  An invite code is printed only by `noos invite`, which exists to print it.
+
 ### Anything else
 
 - Anything an issue and these conventions leave open follows the closest
