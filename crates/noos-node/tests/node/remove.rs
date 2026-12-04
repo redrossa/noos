@@ -156,11 +156,14 @@ async fn a_removed_member_is_not_listed_and_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removal_survives_a_restart() {
     bounded(async {
-        let (a, b, c, mut client_a, _client_b, _client_c) = joined_trio().await;
-        client_a.remove(b.id()).await.expect("A removes B");
-        drop(client_a);
+        // On a port of its own, so B still reaches it after the restart, to be refused.
+        let mut nodes = network_of(&[FIXED, NEW, NEW]).await;
+        let c = nodes.pop().expect("C");
+        let b = nodes.pop().expect("B");
+        let a = nodes.pop().expect("A");
+        remove(&a, b.id()).await;
 
-        let a = a.restart().await;
+        let a = a.stop().await.start_on_its_port().await;
         until_lists(&a, "A after a restart", &[c.id()], &[b.id()]).await;
         expect_refused(&b, &a).await;
     })
@@ -320,14 +323,14 @@ async fn a_member_that_let_a_removed_node_join_removes_it_once_it_hears() {
         let m_offline = m.stop().await;
         remove(&a, b.id()).await;
         let a_offline = a.stop().await;
-        let m = m_offline.start().await;
+        let m = m_offline.start_on_its_port().await;
 
         let mut client_b = b.client().await;
         client_b.leave().await.expect("B leaves");
         join(&b, &m).await;
         until_lists(&m, "M lets B join", &[b.id()], &[]).await;
 
-        let a = a_offline.start().await;
+        let a = a_offline.start_on_its_port().await;
         until_lists(&m, "M hears of the removal", &[a.id()], &[b.id()]).await;
         expect_refused(&b, &m).await;
     })
@@ -358,10 +361,10 @@ async fn removals_made_at_once_hold_at_each_member_as_heard_first() {
         let (a_id, c_id) = (a.id(), c.id());
         let _a_offline = a.stop().await;
         let c_offline = c.stop().await;
-        let d = d_offline.start().await;
+        let d = d_offline.start_on_its_port().await;
         until_lists(&d, "D hears of B's removal first", &[b.id(), c_id], &[a_id]).await;
 
-        let c = c_offline.start().await;
+        let c = c_offline.start_on_its_port().await;
         until_lists(
             &c,
             "C hears of B's removal from D",
