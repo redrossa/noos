@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     Config, Error, Invite, Member, MemberHardware, Network, NetworkId, NodeId, Pong, Resources,
-    Result, frame,
+    Result, Usage, frame,
     local::{self, ClientStream},
     probe::PROBE_LIMIT,
     protocol::{Failure, Reply, Request},
@@ -405,11 +405,16 @@ impl Client {
                 Ok(MemberHardware {
                     node: NodeId::from(id),
                     hardware: member.hardware,
+                    usage: Usage::default(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
 
-        Ok(Resources { hardware, members })
+        Ok(Resources {
+            hardware,
+            usage: Usage::default(),
+            members,
+        })
     }
 
     /// Ask the local node to ping another node (`noos ping`).

@@ -29,3 +29,6 @@ mod remove;
 // The machines a node reads here have shell scripts for tools, which Windows can't run.
 #[cfg(unix)]
 mod resources;
+// The same: a node's free memory comes from files and a shell-script `vm_stat`.
+#[cfg(unix)]
+mod usage;

@@ -343,7 +343,7 @@ pub use config::{
     DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, ENV_TEST_ROOT, NETWORK_LOCAL, NetworkMode, Platform,
 };
 pub use error::{Error, Result};
-pub use hardware::{Cpu, Disk, Gpu, GpuMemory, Hardware, MemberHardware, Resources};
+pub use hardware::{Cpu, Disk, Gpu, GpuMemory, Hardware, MemberHardware, Resources, Usage};
 pub use invite::Invite;
 pub use network::{Member, Network, Pong, Route};
 pub use network_id::NetworkId;

@@ -45,7 +45,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{Cpu, Disk, Gpu, GpuMemory, Hardware};
+use crate::{Cpu, Disk, Gpu, GpuMemory, Hardware, Usage};
 
 /// How long one tool may run before its answer is given up on.
 ///
@@ -466,6 +466,35 @@ impl Probe {
     }
 }
 
+/// What measures a machine's [`Usage`], every 10 seconds for as long as a node runs.
+#[derive(Debug)]
+pub(crate) struct Meter {
+    probe: Probe,
+}
+
+impl Meter {
+    /// A meter for the machine `probe` reads, starting now.
+    pub(crate) fn start(probe: Probe) -> Meter {
+        Meter::start_at(probe, Instant::now())
+    }
+
+    /// A meter for the machine `probe` reads, starting `at`.
+    pub(crate) fn start_at(probe: Probe, _at: Instant) -> Meter {
+        Meter { probe }
+    }
+
+    /// Measure the machine now.
+    pub(crate) async fn measure(&mut self) -> Usage {
+        self.measure_at(Instant::now()).await
+    }
+
+    /// Measure the machine, as of `at`.
+    pub(crate) async fn measure_at(&mut self, _at: Instant) -> Usage {
+        let _ = &self.probe;
+        Usage::default()
+    }
+}
+
 /// Start `program`, retrying a moment later when it is busy being written: a tool written
 /// just before it runs, as a test does, can still be open for writing in a process that was
 /// forked at that instant.
@@ -874,6 +903,38 @@ mod windows_tests {
                 gpus: Vec::new(),
             },
         );
+    }
+
+    #[tokio::test]
+    async fn a_windows_machine_measures_no_usage() {
+        let tools = tempfile::tempdir().expect("an empty tools dir");
+        let probe = Probe::new(Os::Windows, None, Some(tools.path().into()));
+        let start = Instant::now();
+        let mut meter = Meter::start_at(probe, start);
+
+        let usage = meter.measure_at(start + Duration::from_secs(10)).await;
+
+        assert_eq!(usage, Usage::default());
+    }
+}
+
+/// The CPU load macOS reports can't be faked, so on a Mac this measures the real one, and
+/// checks only its form.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn macos_busy_is_a_whole_percent_from_0_to_100() {
+        let tools = tempfile::tempdir().expect("an empty tools dir");
+        let probe = Probe::new(Os::Macos, None, Some(tools.path().into()));
+        let start = Instant::now();
+        let mut meter = Meter::start_at(probe, start);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let busy = meter.measure_at(Instant::now()).await.busy;
+
+        assert!(busy.is_some_and(|busy| busy <= 100), "busy: {busy:?}");
     }
 }
 
@@ -1829,5 +1890,478 @@ mod tests {
         .await;
 
         assert_eq!(hardware.cpu, None);
+    }
+
+    // --- usage --------------------------------------------------------------------------
+
+    /// What a meter started on `machine` measures 10 seconds later, for a process that may
+    /// run on the CPUs `affinity`, with `change` made to the machine in between.
+    async fn usage_after(
+        machine: &Machine,
+        os: Os,
+        affinity: Vec<u32>,
+        change: impl FnOnce(&Machine),
+    ) -> Usage {
+        let probe = Probe::new(
+            os,
+            Some(machine.root()),
+            Some(machine.bin().into_os_string()),
+        )
+        .with_affinity(Some(affinity));
+        let start = Instant::now();
+        let mut meter = Meter::start_at(probe, start);
+        change(machine);
+        meter.measure_at(start + Duration::from_secs(10)).await
+    }
+
+    /// A `/proc/stat` with the aggregate line and one line per CPU, each with its ten fields:
+    /// user, nice, system, idle, iowait, irq, softirq, steal, guest and guest_nice.
+    fn proc_stat(cpus: &[[u64; 10]]) -> String {
+        let mut total = [0u64; 10];
+        for cpu in cpus {
+            for (sum, field) in total.iter_mut().zip(cpu) {
+                *sum += field;
+            }
+        }
+        let line = |name: String, fields: &[u64; 10]| {
+            let fields: Vec<String> = fields.iter().map(u64::to_string).collect();
+            format!("{name} {}\n", fields.join(" "))
+        };
+        let mut text = line("cpu".to_owned(), &total);
+        for (n, cpu) in cpus.iter().enumerate() {
+            text.push_str(&line(format!("cpu{n}"), cpu));
+        }
+        text.push_str("intr 12345 0 0\nctxt 999\nbtime 1700000000\n");
+        text
+    }
+
+    /// Ticks of each kind added to `before`.
+    fn plus(before: [u64; 10], added: [u64; 10]) -> [u64; 10] {
+        let mut after = before;
+        for (field, more) in after.iter_mut().zip(added) {
+            *field += more;
+        }
+        after
+    }
+
+    const START: [u64; 10] = [100, 10, 50, 800, 5, 1, 1, 0, 0, 0];
+
+    /// Busy is the used share of the ticks of the CPUs the node may run on: iowait counts as
+    /// idle, steal as used, and guest time, which `user` and `nice` already hold, once.
+    #[tokio::test]
+    async fn usage_linux_busy_is_the_used_share_of_the_affinity_cpus_in_proc_stat() {
+        let machine = Machine::new();
+        machine.file("/proc/stat", &proc_stat(&[START, START, START]));
+
+        let usage = usage_after(&machine, Os::Linux, vec![0, 1], |machine| {
+            machine.file(
+                "/proc/stat",
+                &proc_stat(&[
+                    // 300 used (user, nice, system, irq, softirq and steal) of 1000.
+                    plus(START, [100, 50, 50, 500, 200, 25, 25, 50, 100, 20]),
+                    // Idle all along.
+                    plus(START, [0, 0, 0, 1000, 0, 0, 0, 0, 0, 0]),
+                    // Busy all along, and not a CPU the node may run on.
+                    plus(START, [1000, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                ]),
+            );
+        })
+        .await;
+
+        assert_eq!(usage.busy, Some(15), "300 of 2000 ticks");
+    }
+
+    #[tokio::test]
+    async fn usage_linux_busy_rounds_to_the_nearest_percent_with_halves_up() {
+        for (used, expected) in [(4, 0), (5, 1), (994, 99), (995, 100), (1000, 100)] {
+            let machine = Machine::new();
+            machine.file("/proc/stat", &proc_stat(&[START]));
+
+            let usage = usage_after(&machine, Os::Linux, vec![0], |machine| {
+                let added = [used, 0, 0, 1000 - used, 0, 0, 0, 0, 0, 0];
+                machine.file("/proc/stat", &proc_stat(&[plus(START, added)]));
+            })
+            .await;
+
+            assert_eq!(usage.busy, Some(expected), "{used} of 1000 ticks used");
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_linux_busy_is_unknown_when_proc_stat_cannot_say() {
+        let missing = Machine::new();
+        let usage = usage_after(&missing, Os::Linux, vec![0], |_| {}).await;
+        assert_eq!(usage.busy, None, "no /proc/stat");
+
+        let unchanged = Machine::new();
+        unchanged.file("/proc/stat", &proc_stat(&[START]));
+        let usage = usage_after(&unchanged, Os::Linux, vec![0], |_| {}).await;
+        assert_eq!(usage.busy, None, "no tick passed");
+
+        let garbled = Machine::new();
+        garbled.file("/proc/stat", &proc_stat(&[START]));
+        let usage = usage_after(&garbled, Os::Linux, vec![0], |machine| {
+            machine.file("/proc/stat", "cpu0 lots of ticks\n");
+        })
+        .await;
+        assert_eq!(usage.busy, None, "an unparseable /proc/stat");
+
+        let elsewhere = Machine::new();
+        elsewhere.file("/proc/stat", &proc_stat(&[START]));
+        let usage = usage_after(&elsewhere, Os::Linux, vec![5], |machine| {
+            machine.file("/proc/stat", &proc_stat(&[plus(START, [10; 10])]));
+        })
+        .await;
+        assert_eq!(usage.busy, None, "none of the node's CPUs is listed");
+    }
+
+    /// The machine of [`limited`], whose CPUs are idle all along.
+    fn limited_and_idle(cgroups: &str) -> Machine {
+        let machine = limited(cgroups);
+        machine.file("/proc/stat", &proc_stat(&[START; 4]));
+        machine
+    }
+
+    fn idle_stat(machine: &Machine) {
+        let idle = plus(START, [0, 0, 0, 1000, 0, 0, 0, 0, 0, 0]);
+        machine.file("/proc/stat", &proc_stat(&[idle; 4]));
+    }
+
+    /// Under a cgroup v2 quota, busy is the usage of the cgroup that sets the smallest quota,
+    /// over the CPU time that quota gives in the same time.
+    #[tokio::test]
+    async fn usage_linux_busy_is_the_cgroup_v2_usage_over_its_quota() {
+        let machine = limited_and_idle("0::/a/b/c\n");
+        machine.file("/sys/fs/cgroup/a/b/c/cpu.max", "max 100000\n");
+        machine.file("/sys/fs/cgroup/a/b/cpu.max", "50000 100000\n");
+        machine.file("/sys/fs/cgroup/a/cpu.max", "300000 100000\n");
+        machine.file("/sys/fs/cgroup/a/b/c/cpu.stat", "usage_usec 0\n");
+        machine.file(
+            "/sys/fs/cgroup/a/b/cpu.stat",
+            "usage_usec 1000000\nuser_usec 900000\nsystem_usec 100000\n",
+        );
+        machine.file("/sys/fs/cgroup/a/cpu.stat", "usage_usec 0\n");
+
+        let usage = usage_after(&machine, Os::Linux, (0..THREADS).collect(), |machine| {
+            idle_stat(machine);
+            // 2.5 seconds of the 5 that half a CPU has in 10 seconds.
+            machine.file(
+                "/sys/fs/cgroup/a/b/cpu.stat",
+                "usage_usec 3500000\nuser_usec 3000000\nsystem_usec 500000\n",
+            );
+            machine.file("/sys/fs/cgroup/a/b/c/cpu.stat", "usage_usec 9000000\n");
+            machine.file("/sys/fs/cgroup/a/cpu.stat", "usage_usec 9000000\n");
+        })
+        .await;
+
+        assert_eq!(usage.busy, Some(50));
+    }
+
+    #[tokio::test]
+    async fn usage_linux_busy_under_a_quota_is_capped_at_100() {
+        let machine = limited_and_idle("0::/a\n");
+        machine.file("/sys/fs/cgroup/a/cpu.max", "50000 100000\n");
+        machine.file("/sys/fs/cgroup/a/cpu.stat", "usage_usec 0\n");
+
+        let usage = usage_after(&machine, Os::Linux, (0..THREADS).collect(), |machine| {
+            idle_stat(machine);
+            machine.file("/sys/fs/cgroup/a/cpu.stat", "usage_usec 20000000\n");
+        })
+        .await;
+
+        assert_eq!(usage.busy, Some(100));
+    }
+
+    #[tokio::test]
+    async fn usage_linux_busy_is_the_cgroup_v1_cpuacct_usage_over_its_quota() {
+        let machine = limited_and_idle("5:cpuset:/s\n4:cpu,cpuacct:/docker/1234\n");
+        machine.file(
+            "/sys/fs/cgroup/cpu/docker/1234/cpu.cfs_quota_us",
+            "200000\n",
+        );
+        machine.file(
+            "/sys/fs/cgroup/cpu/docker/1234/cpu.cfs_period_us",
+            "100000\n",
+        );
+        machine.file(
+            "/sys/fs/cgroup/cpu/docker/1234/cpuacct.usage",
+            "1000000000\n",
+        );
+
+        let usage = usage_after(&machine, Os::Linux, (0..THREADS).collect(), |machine| {
+            idle_stat(machine);
+            // 5 seconds of the 20 that 2 CPUs have in 10 seconds.
+            machine.file(
+                "/sys/fs/cgroup/cpu/docker/1234/cpuacct.usage",
+                "6000000000\n",
+            );
+        })
+        .await;
+
+        assert_eq!(usage.busy, Some(25));
+    }
+
+    #[tokio::test]
+    async fn usage_linux_busy_under_a_quota_is_unknown_without_the_cgroups_usage() {
+        let machine = limited_and_idle("0::/a\n");
+        machine.file("/sys/fs/cgroup/a/cpu.max", "50000 100000\n");
+
+        let usage = usage_after(&machine, Os::Linux, (0..THREADS).collect(), |machine| {
+            let busy = plus(START, [1000, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            machine.file("/proc/stat", &proc_stat(&[busy; 4]));
+        })
+        .await;
+
+        assert_eq!(usage.busy, None);
+    }
+
+    #[tokio::test]
+    async fn usage_linux_free_is_memavailable() {
+        let machine = Machine::new();
+        machine.file(
+            "/proc/meminfo",
+            "MemTotal:       33554432 kB\nMemFree:         1000000 kB\n",
+        );
+
+        let usage = usage_after(&machine, Os::Linux, vec![0], |machine| {
+            machine.file(
+                "/proc/meminfo",
+                "MemTotal:       33554432 kB\nMemFree:         1000000 kB\n\
+                 MemAvailable:   20971520 kB\n",
+            );
+        })
+        .await;
+
+        assert_eq!(usage.free, Some(20 * GIB), "read when measured");
+    }
+
+    #[tokio::test]
+    async fn usage_linux_free_is_unknown_without_memavailable() {
+        let missing = Machine::new();
+        assert_eq!(
+            usage_after(&missing, Os::Linux, vec![0], |_| {}).await.free,
+            None
+        );
+
+        let garbled = Machine::new();
+        garbled.file(
+            "/proc/meminfo",
+            "MemTotal: 1024 kB\nMemAvailable: lots kB\n",
+        );
+        assert_eq!(
+            usage_after(&garbled, Os::Linux, vec![0], |_| {}).await.free,
+            None
+        );
+
+        let limited = Machine::new();
+        limited.file("/proc/meminfo", "MemTotal: 33554432 kB\n");
+        limited.file("/proc/self/cgroup", "0::/a\n");
+        limited.file("/sys/fs/cgroup/a/memory.max", "1073741824\n");
+        limited.file("/sys/fs/cgroup/a/memory.current", "0\n");
+        assert_eq!(
+            usage_after(&limited, Os::Linux, vec![0], |_| {}).await.free,
+            None,
+            "a cgroup limit, and no MemAvailable",
+        );
+    }
+
+    /// A machine with 20 GiB available and the node's cgroups named by `cgroups`.
+    fn available(cgroups: &str) -> Machine {
+        let machine = Machine::new();
+        machine.file(
+            "/proc/meminfo",
+            "MemTotal:       33554432 kB\nMemAvailable:   20971520 kB\n",
+        );
+        machine.file("/proc/self/cgroup", cgroups);
+        machine
+    }
+
+    #[tokio::test]
+    async fn usage_linux_free_is_the_smallest_cgroup_v2_limit_minus_its_usage() {
+        let machine = available("0::/a/b/c\n");
+        machine.file("/sys/fs/cgroup/a/b/c/memory.max", "max\n");
+        machine.file("/sys/fs/cgroup/a/b/c/memory.current", "1073741824\n");
+        machine.file("/sys/fs/cgroup/a/b/memory.max", &format!("{}\n", 8 * GIB));
+        machine.file(
+            "/sys/fs/cgroup/a/b/memory.current",
+            &format!("{}\n", 5 * GIB),
+        );
+        machine.file("/sys/fs/cgroup/a/memory.max", &format!("{}\n", 6 * GIB));
+        machine.file("/sys/fs/cgroup/a/memory.current", &format!("{}\n", 2 * GIB));
+        // A sibling's limit is not the node's.
+        machine.file("/sys/fs/cgroup/a/other/memory.max", "1\n");
+        machine.file("/sys/fs/cgroup/a/other/memory.current", "0\n");
+
+        let usage = usage_after(&machine, Os::Linux, vec![0], |_| {}).await;
+
+        assert_eq!(
+            usage.free,
+            Some(3 * GIB),
+            "8 GiB less 5, below 6 less 2, and 20"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_linux_free_is_memavailable_when_it_is_below_every_limit() {
+        let machine = available("0::/a\n");
+        machine.file("/sys/fs/cgroup/a/memory.max", &format!("{}\n", 64 * GIB));
+        machine.file("/sys/fs/cgroup/a/memory.current", &format!("{}\n", GIB));
+
+        let usage = usage_after(&machine, Os::Linux, vec![0], |_| {}).await;
+
+        assert_eq!(usage.free, Some(20 * GIB));
+    }
+
+    #[tokio::test]
+    async fn usage_linux_free_is_the_smallest_cgroup_v1_limit_minus_its_usage() {
+        let machine = available("12:cpu,cpuacct:/x\n11:memory:/docker/abc\n");
+        machine.file(
+            "/sys/fs/cgroup/memory/docker/abc/memory.limit_in_bytes",
+            "9223372036854771712\n",
+        );
+        machine.file(
+            "/sys/fs/cgroup/memory/docker/abc/memory.usage_in_bytes",
+            "1073741824\n",
+        );
+        machine.file(
+            "/sys/fs/cgroup/memory/docker/memory.limit_in_bytes",
+            &format!("{}\n", 2 * GIB),
+        );
+        machine.file(
+            "/sys/fs/cgroup/memory/docker/memory.usage_in_bytes",
+            &format!("{}\n", 3 * GIB / 2),
+        );
+
+        let usage = usage_after(&machine, Os::Linux, vec![0], |_| {}).await;
+
+        assert_eq!(usage.free, Some(GIB / 2));
+    }
+
+    #[tokio::test]
+    async fn usage_linux_free_is_never_less_than_0() {
+        let machine = available("0::/a\n");
+        machine.file("/sys/fs/cgroup/a/memory.max", &format!("{}\n", GIB));
+        machine.file("/sys/fs/cgroup/a/memory.current", &format!("{}\n", 2 * GIB));
+
+        let usage = usage_after(&machine, Os::Linux, vec![0], |_| {}).await;
+
+        assert_eq!(usage.free, Some(0));
+    }
+
+    /// A limit whose usage can't be read is skipped, as a limit that can't be read is.
+    #[tokio::test]
+    async fn usage_linux_free_skips_a_limit_whose_usage_cannot_be_read() {
+        let machine = available("0::/a/b\n");
+        machine.file("/sys/fs/cgroup/a/b/memory.max", &format!("{}\n", GIB));
+        machine.file("/sys/fs/cgroup/a/b/memory.current", "lots\n");
+        machine.file("/sys/fs/cgroup/a/memory.max", &format!("{}\n", 4 * GIB));
+        machine.file("/sys/fs/cgroup/a/memory.current", &format!("{}\n", GIB));
+
+        let usage = usage_after(&machine, Os::Linux, vec![0], |_| {}).await;
+
+        assert_eq!(usage.free, Some(3 * GIB));
+    }
+
+    #[tokio::test]
+    async fn usage_linux_gpu_free_is_nvidia_smi_memory_free_in_its_order() {
+        let machine = Machine::new();
+        machine.tool(
+            "nvidia-smi",
+            &format!(
+                "[ \"$*\" = '--query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits' ] || exit 9\n{}",
+                prints(&[
+                    "NVIDIA GeForce RTX 4090, 24564, 23040",
+                    "Odd, Name, [N/A], [N/A]",
+                    "Tesla T4, 15360, 1024",
+                ]),
+            ),
+        );
+
+        let usage = usage_after(&machine, Os::Linux, vec![0], |_| {}).await;
+
+        assert_eq!(usage.gpus, [Some(23040 * MIB), None, Some(GIB)]);
+    }
+
+    #[tokio::test]
+    async fn usage_linux_gpu_free_is_empty_without_nvidia_smi() {
+        let missing = Machine::new();
+        assert_eq!(
+            usage_after(&missing, Os::Linux, vec![0], |_| {}).await.gpus,
+            []
+        );
+
+        let failing = Machine::new();
+        failing.tool(
+            "nvidia-smi",
+            "echo 'NVIDIA GeForce RTX 4090, 24564, 23040'\nexit 9",
+        );
+        assert_eq!(
+            usage_after(&failing, Os::Linux, vec![0], |_| {}).await.gpus,
+            []
+        );
+    }
+
+    const VM_STAT: &[&str] = &[
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+        "Pages free:                               12345.",
+        "Pages active:                            100000.",
+        "Pages inactive:                           20000.",
+        "Pages speculative:                         3000.",
+        "Pages throttled:                              0.",
+        "Pages wired down:                         50000.",
+        "Pages purgeable:                            700.",
+    ];
+
+    #[tokio::test]
+    async fn usage_macos_free_is_free_inactive_and_speculative_pages_of_vm_stat() {
+        let machine = Machine::new();
+        machine.tool(
+            "vm_stat",
+            &format!("[ $# = 0 ] || exit 9\n{}", prints(VM_STAT)),
+        );
+
+        let usage = usage_after(&machine, Os::Macos, vec![0], |_| {}).await;
+
+        assert_eq!(usage.free, Some((12345 + 20000 + 3000) * 16384));
+        assert_eq!(usage.gpus, [], "a Mac's GPUs have no free memory to show");
+    }
+
+    #[tokio::test]
+    async fn usage_macos_free_is_unknown_when_vm_stat_cannot_say() {
+        let missing = Machine::new();
+        assert_eq!(
+            usage_after(&missing, Os::Macos, vec![0], |_| {}).await.free,
+            None
+        );
+
+        let failing = Machine::new();
+        failing.tool("vm_stat", &format!("{}\nexit 1", prints(VM_STAT)));
+        assert_eq!(
+            usage_after(&failing, Os::Macos, vec![0], |_| {}).await.free,
+            None
+        );
+
+        let no_page_size = Machine::new();
+        no_page_size.tool("vm_stat", &prints(&VM_STAT[1..]));
+        assert_eq!(
+            usage_after(&no_page_size, Os::Macos, vec![0], |_| {})
+                .await
+                .free,
+            None,
+        );
+
+        let no_speculative = Machine::new();
+        let lines: Vec<&str> = VM_STAT
+            .iter()
+            .copied()
+            .filter(|line| !line.starts_with("Pages speculative"))
+            .collect();
+        no_speculative.tool("vm_stat", &prints(&lines));
+        assert_eq!(
+            usage_after(&no_speculative, Os::Macos, vec![0], |_| {})
+                .await
+                .free,
+            None,
+        );
     }
 }

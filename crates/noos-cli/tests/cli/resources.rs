@@ -43,10 +43,12 @@ impl Machine {
     }
 
     /// A whole machine: an x86_64 Linux box whose CPU is `model`, with 6 cores of 2 threads,
-    /// 31.2 GiB of memory, two disks and one GPU.
+    /// 31.2 GiB of memory of which 19.5 GiB is available, two disks and one GPU with 22.5 GiB
+    /// of its 24.0 GiB free.
     ///
     /// Every CPU this test process may run on has a topology, so a node started from it can
-    /// count its cores: CPU `n` is core `n % 6`.
+    /// count its cores: CPU `n` is core `n % 6`. Each has the ticks [`STAT_START`] in
+    /// `/proc/stat`, which stay the same until a test changes them.
     fn full(model: &str) -> Machine {
         let machine = Machine::bare();
         machine.tool("uname", "[ \"$*\" = -m ] || exit 9\necho x86_64");
@@ -63,9 +65,10 @@ impl Machine {
             machine.file(&format!("{dir}/physical_package_id"), "0\n");
             machine.file(&format!("{dir}/core_id"), &format!("{}\n", cpu % 6));
         }
+        machine.stat(|_| [0; 10]);
         machine.file(
             "/proc/meminfo",
-            "MemTotal:       32734504 kB\nMemFree:  10 kB\n",
+            "MemTotal:       32734504 kB\nMemFree:  10 kB\nMemAvailable:   20447232 kB\n",
         );
         machine.file(
             "/proc/self/mountinfo",
@@ -76,12 +79,60 @@ impl Machine {
         machine.dir_at("/data");
         machine.dir_at("/proc");
         machine.df(&[("/", 512_110_190_592), ("/data", 1_000_204_886_016)]);
-        machine.tool(
-            "nvidia-smi",
-            "[ \"$*\" = '--query-gpu=name,memory.total --format=csv,noheader,nounits' ] || exit 9\n\
-             echo 'NVIDIA GeForce RTX 4090, 24564'",
-        );
+        machine.nvidia_smi(&[("NVIDIA GeForce RTX 4090", "24564", "23040")]);
         machine
+    }
+
+    /// A `/proc/stat` whose line for each CPU of a [`Machine::full`] has the ticks
+    /// [`STAT_START`] plus what `added` gives for that CPU, and whose aggregate `cpu` line has
+    /// their sum.
+    fn stat(&self, added: impl Fn(u32) -> [u64; 10]) {
+        let last = allowed_cpu_list().into_iter().max().unwrap_or(0).max(11);
+        let mut lines = Vec::new();
+        let mut total = [0u64; 10];
+        for cpu in 0..=last {
+            let ticks: Vec<u64> = STAT_START
+                .iter()
+                .zip(added(cpu))
+                .map(|(start, more)| start + more)
+                .collect();
+            for (sum, tick) in total.iter_mut().zip(&ticks) {
+                *sum += tick;
+            }
+            let ticks: Vec<String> = ticks.iter().map(u64::to_string).collect();
+            lines.push(format!("cpu{cpu} {}", ticks.join(" ")));
+        }
+        let total: Vec<String> = total.iter().map(u64::to_string).collect();
+        let mut text = format!("cpu {}\n", total.join(" "));
+        for line in lines {
+            text.push_str(&format!("{line}\n"));
+        }
+        text.push_str("ctxt 1234\n");
+        self.file("/proc/stat", &text);
+    }
+
+    /// An `nvidia-smi` that lists `gpus`, each as its name, total and free MiB, to the
+    /// queries a node makes, and fails for anything else.
+    fn nvidia_smi(&self, gpus: &[(&str, &str, &str)]) {
+        let hardware: Vec<String> = gpus
+            .iter()
+            .map(|(name, total, _)| format!("'{name}, {total}'"))
+            .collect();
+        let usage: Vec<String> = gpus
+            .iter()
+            .map(|(name, total, free)| format!("'{name}, {total}, {free}'"))
+            .collect();
+        self.tool(
+            "nvidia-smi",
+            &format!(
+                "case \"$*\" in\n\
+                 '--query-gpu=name,memory.total --format=csv,noheader,nounits') printf '%s\\n' {};;\n\
+                 '--query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits') printf '%s\\n' {};;\n\
+                 *) exit 9;;\nesac",
+                hardware.join(" "),
+                usage.join(" "),
+            ),
+        );
     }
 
     fn root(&self) -> PathBuf {
@@ -175,7 +226,43 @@ fn allowed_cores() -> usize {
     cores.len()
 }
 
-/// The block a [`Machine::full`] node with CPU `model` prints as, without its first line.
+/// The ticks each CPU of a [`Machine::full`] starts with in `/proc/stat`: user, nice, system,
+/// idle, iowait, irq, softirq, steal, guest and guest_nice.
+const STAT_START: [u64; 10] = [1000, 10, 500, 8000, 50, 1, 1, 0, 0, 0];
+
+/// What `noos resources` prints without its usage: no `busy` or `free` lines, and no free
+/// memory at the end of a `gpu` line. What the tests of hardware compare.
+fn without_usage(shown: &str) -> String {
+    shown
+        .lines()
+        .filter(|line| !line.starts_with("  busy    ") && !line.starts_with("  free    "))
+        .map(|line| match line.rfind(", ") {
+            Some(at) if line.starts_with("  gpu     ") && line.ends_with(" free") => &line[..at],
+            _ => line,
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// The block a [`Machine::full`] node with CPU `model` prints as, without its first line,
+/// with `busy`, `free` and the GPU's free memory as given.
+fn full_block(model: &str, busy: &str, free: &str, gpu_free: &str) -> String {
+    format!(
+        "  system  linux x86_64\n\
+         \x20 cpu     {model}, {} cores, {} threads\n\
+         \x20 busy    {busy}\n\
+         \x20 memory  31.2 GiB\n\
+         \x20 free    {free}\n\
+         \x20 disk    476.9 GiB at /\n\
+         \x20 disk    931.5 GiB at /data\n\
+         \x20 gpu     NVIDIA GeForce RTX 4090, 24.0 GiB, {gpu_free} free\n",
+        allowed_cores(),
+        allowed_cpus(),
+    )
+}
+
+/// The block a [`Machine::full`] node with CPU `model` prints as, without its first line or
+/// its usage.
 fn full_lines(model: &str) -> String {
     format!(
         "  system  linux x86_64\n\
@@ -229,12 +316,13 @@ fn resources(run: &mut Noos) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
-/// Run `noos resources` until what it prints is `expected`, failing after [`WITHIN`].
+/// Run `noos resources` until what it prints, without its usage, is `expected`, failing
+/// after [`WITHIN`].
 fn until_resources(run: &mut Noos, expected: &str) {
     let deadline = Instant::now() + WITHIN;
     loop {
         let shown = resources(run);
-        if shown == expected {
+        if without_usage(&shown) == expected {
             return;
         }
         assert!(
@@ -252,7 +340,7 @@ fn outside_a_network_it_prints_only_this_nodes_block() {
     start_on(&machine, &mut run);
     let id = node_id(run.config());
 
-    let shown = resources(&mut run);
+    let shown = without_usage(&resources(&mut run));
 
     assert_eq!(shown, format!("{id} (self)\n{}", full_lines(MODEL)));
 }
@@ -296,7 +384,7 @@ fn a_member_whose_hardware_has_not_arrived_shows_unknown() {
     start_on(&machine, &mut run);
     let this = node_id(run.config());
 
-    let shown = resources(&mut run);
+    let shown = without_usage(&resources(&mut run));
 
     assert_eq!(
         shown,
@@ -321,7 +409,7 @@ fn a_member_on_noos_0_1_0_shows_unknown() {
     let this = node_id(run.config());
     std::thread::sleep(Duration::from_secs(2));
 
-    let shown = resources(&mut run);
+    let shown = without_usage(&resources(&mut run));
 
     assert_eq!(
         shown,
@@ -344,7 +432,10 @@ fn values_the_machine_cannot_report_show_as_unknown() {
 
     assert_eq!(
         shown,
-        format!("{id} (self)\n  system  linux unknown\n  cpu     unknown\n  memory  unknown\n"),
+        format!(
+            "{id} (self)\n  system  linux unknown\n  cpu     unknown\n  busy    unknown\n\
+             \x20 memory  unknown\n  free    unknown\n"
+        ),
         "no disks and no GPUs are lines of their own",
     );
 }
@@ -412,7 +503,7 @@ fn a_node_in_a_container_shows_its_cpu_and_memory_limits() {
     assert!(started.status.success(), "{started:?}");
     let id = node_id(run.config());
 
-    let shown = resources(&mut run);
+    let shown = without_usage(&resources(&mut run));
 
     assert_eq!(
         shown,
@@ -474,7 +565,7 @@ fn cgroup_limits_that_cannot_be_read_are_skipped() {
     start_on(&machine, &mut run);
     let id = node_id(run.config());
 
-    let shown = resources(&mut run);
+    let shown = without_usage(&resources(&mut run));
 
     assert_eq!(shown, format!("{id} (self)\n{}", full_lines(MODEL)));
 }
@@ -543,7 +634,7 @@ fn a_gpu_whose_memory_is_not_a_number_shows_unknown_memory() {
     let mut run = noos();
     start_on(&machine, &mut run);
 
-    let shown = resources(&mut run);
+    let shown = without_usage(&resources(&mut run));
 
     let gpus: Vec<&str> = shown
         .lines()
@@ -586,7 +677,7 @@ fn it_reports_the_hardware_the_node_had_when_it_started() {
     machine.tool("uname", "echo aarch64");
     machine.tool("nvidia-smi", "exit 1");
 
-    let shown = resources(&mut run);
+    let shown = without_usage(&resources(&mut run));
 
     assert_eq!(shown, format!("{id} (self)\n{}", full_lines(MODEL)));
 }
@@ -733,7 +824,191 @@ fn a_slow_tool_does_not_hold_up_noos_start() {
     );
 
     assert_eq!(
-        resources(&mut run),
+        without_usage(&resources(&mut run)),
         format!("{id} (self)\n{}", full_lines(MODEL)),
     );
+}
+
+/// How long a node may take to first measure its usage, 10 seconds after it starts, and a
+/// little for the command.
+const MEASURED_WITHIN: Duration = Duration::from_secs(13);
+
+/// How long a member's usage may take to show on another node: its first measurement, 15
+/// seconds for it to arrive, and a little for the command.
+const MEMBER_WITHIN: Duration = Duration::from_secs(28);
+
+/// Run `noos resources` until `settled` holds for what it prints, failing after `within`.
+fn until_shown(
+    run: &mut Noos,
+    within: Duration,
+    what: &str,
+    settled: impl Fn(&str) -> bool,
+) -> String {
+    let deadline = Instant::now() + within;
+    loop {
+        let shown = resources(run);
+        if settled(&shown) {
+            return shown;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: `noos resources` still prints\n{shown}",
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Until it first measures, 10 seconds after it starts, a node knows none of its usage.
+#[test]
+fn usage_is_unknown_until_the_node_first_measures() {
+    let machine = Machine::full(MODEL);
+    let mut run = noos();
+    start_on(&machine, &mut run);
+    let id = node_id(run.config());
+
+    let shown = resources(&mut run);
+
+    assert_eq!(
+        shown,
+        format!(
+            "{id} (self)\n{}",
+            full_block(MODEL, "unknown", "unknown", "unknown")
+        ),
+    );
+}
+
+/// A `busy` line follows `cpu` and a `free` line follows `memory`: busy is the share of the
+/// ticks of the node's CPUs in `/proc/stat` that were used over the last 10 seconds, free
+/// is `MemAvailable`, and each GPU ends with its free memory, all read inside the test root.
+#[test]
+fn busy_follows_cpu_and_free_follows_memory_once_the_node_has_measured() {
+    let machine = Machine::full(MODEL);
+    let mut run = noos();
+    start_on(&machine, &mut run);
+    let id = node_id(run.config());
+
+    // A quarter of each CPU's ticks used, iowait counted as idle.
+    machine.stat(|_| [200, 0, 50, 650, 100, 0, 0, 0, 0, 0]);
+
+    let expected = format!(
+        "{id} (self)\n{}",
+        full_block(MODEL, "25%", "19.5 GiB", "22.5 GiB")
+    );
+    until_shown(&mut run, MEASURED_WITHIN, "the node measured", |shown| {
+        shown == expected
+    });
+}
+
+/// Under a cgroup v2 quota and memory limit, as Docker's `--cpus 0.5 --memory 2g` sets them
+/// up, busy is the cgroup's usage over the quota's CPU time, and free what the limit leaves.
+#[test]
+fn a_node_in_a_cgroup_shows_busy_of_its_quota_and_free_under_its_limit() {
+    let machine = Machine::full(MODEL);
+    let scope = "/sys/fs/cgroup/system.slice/docker-1234.scope";
+    machine.file("/proc/self/cgroup", "0::/system.slice/docker-1234.scope\n");
+    machine.file(&format!("{scope}/memory.max"), "2147483648\n");
+    machine.file(&format!("{scope}/memory.current"), "1610612736\n");
+    machine.file(&format!("{scope}/cpu.max"), "50000 100000\n");
+    machine.file(&format!("{scope}/cpu.stat"), "usage_usec 1000000\n");
+    let mut run = noos();
+    start_on(&machine, &mut run);
+
+    // 2.5 seconds of the 5 that half a CPU has in 10.
+    machine.file(&format!("{scope}/cpu.stat"), "usage_usec 3500000\n");
+
+    until_shown(&mut run, MEASURED_WITHIN, "the node measured", |shown| {
+        shown.contains(&format!(
+            "\n  cpu     {MODEL}, 1 cores, 1 threads\n  busy    50%\n"
+        )) && shown.contains("\n  memory  2.0 GiB\n  free    512.0 MiB\n")
+    });
+}
+
+#[test]
+fn a_gpu_whose_free_memory_is_not_a_number_shows_unknown_free() {
+    let machine = Machine::full(MODEL);
+    machine.nvidia_smi(&[
+        ("NVIDIA GeForce RTX 4090", "24564", "[N/A]"),
+        ("Tesla T4", "15360", "1024"),
+    ]);
+    let mut run = noos();
+    start_on(&machine, &mut run);
+
+    until_shown(&mut run, MEASURED_WITHIN, "the node measured", |shown| {
+        let gpus: Vec<&str> = shown
+            .lines()
+            .filter(|line| line.starts_with("  gpu"))
+            .collect();
+        gpus == [
+            "  gpu     NVIDIA GeForce RTX 4090, 24.0 GiB, unknown free",
+            "  gpu     Tesla T4, 15.0 GiB, 1.0 GiB free",
+        ]
+    });
+}
+
+/// A member's usage reaches this node, which shows it in the member's block.
+#[test]
+fn a_members_usage_is_shown_in_its_block() {
+    let machines = [Machine::full("Self CPU"), Machine::full("Inviter CPU")];
+    let inviter = Inviter::spawn_with(|config| machines[1].host_config(config));
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+    machines[0]
+        .host(run.args(["join", &inviter.invite().to_string()]))
+        .assert()
+        .success();
+
+    // The inviter's ticks don't move, so its busy is unknown: no time passed on its CPUs.
+    let expected = format!(
+        "\n{}\n{}",
+        inviter.id(),
+        full_block("Inviter CPU", "unknown", "19.5 GiB", "22.5 GiB")
+    );
+    until_shown(
+        &mut run,
+        MEMBER_WITHIN,
+        "the inviter's usage arrived",
+        |shown| shown.ends_with(&expected),
+    );
+}
+
+/// A member on noos 0.1.11 or earlier gives no usage: its hardware shows as before, with
+/// busy and free unknown, and it still joins, lists and pings.
+#[test]
+fn a_member_on_noos_0_1_11_shows_its_hardware_with_unknown_usage() {
+    let machines = [Machine::full("Self CPU"), Machine::full("Old CPU")];
+    let old = Inviter::spawn_with(|config| {
+        machines[1].host_config(config);
+        config.share_usage = false;
+    });
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+    machines[0]
+        .host(run.args(["join", &old.invite().to_string()]))
+        .assert()
+        .success();
+    let this = node_id(run.config());
+
+    let expected = format!(
+        "{this} (self)\n{}\n{}\n{}",
+        full_block("Self CPU", "unknown", "19.5 GiB", "22.5 GiB"),
+        old.id(),
+        full_block("Old CPU", "unknown", "unknown", "unknown"),
+    );
+    // Once this node has measured, it has had the time to hear from the old one twice over.
+    until_shown(&mut run, MEMBER_WITHIN, "this node measured", |shown| {
+        shown.contains("\n  free    19.5 GiB\n") && shown.contains("Old CPU")
+    });
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(resources(&mut run), expected);
+
+    let net = run.reset_args().arg("net").output().expect("run noos net");
+    assert!(net.status.success(), "{net:?}");
+    assert!(
+        String::from_utf8_lossy(&net.stdout).contains(&old.id().to_string()),
+        "{net:?}"
+    );
+    run.reset_args()
+        .args(["ping", &old.id().to_string()])
+        .assert()
+        .success();
 }

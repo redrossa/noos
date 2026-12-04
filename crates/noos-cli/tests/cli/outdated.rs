@@ -22,6 +22,12 @@ use crate::common::{Noos, STRANGER_HEX};
 /// each, spelled out here because the order of the variants is part of the encoding.
 const HELLO: u8 = 0;
 
+/// The variant index of `Resources` in the local protocol's requests.
+const RESOURCES_REQUEST: u8 = 7;
+
+/// The variant index of `Resources` in the local protocol's replies.
+const RESOURCES_REPLY: u8 = 8;
+
 /// A stand-in node on `run`'s socket path that answers `Hello` as a node on `protocol`
 /// does, and keeps the body of every request it is sent.
 struct OldNode {
@@ -32,6 +38,11 @@ struct OldNode {
 
 impl OldNode {
     fn serve(run: &Noos, protocol: u8) -> OldNode {
+        OldNode::serve_with(run, protocol, None)
+    }
+
+    /// The same, answering a `Resources` request with `resources`, the body of its reply.
+    fn serve_with(run: &Noos, protocol: u8, resources: Option<Vec<u8>>) -> OldNode {
         let config = run.config();
         config.create_data_dir().expect("create the data directory");
         let listener = UnixListener::bind(&config.socket_path).expect("bind the node's socket");
@@ -46,7 +57,9 @@ impl OldNode {
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
-                        Ok((stream, _)) => answer(stream, protocol, &requests),
+                        Ok((stream, _)) => {
+                            answer(stream, protocol, resources.as_deref(), &requests)
+                        }
                         Err(_) => std::thread::sleep(Duration::from_millis(10)),
                     }
                 }
@@ -75,9 +88,14 @@ impl Drop for OldNode {
     }
 }
 
-/// Answer one connection: `Hello` with this node's ID and `protocol`, and nothing else,
-/// until the client hangs up.
-fn answer(mut stream: UnixStream, protocol: u8, requests: &Mutex<Vec<Vec<u8>>>) {
+/// Answer one connection: `Hello` with this node's ID and `protocol`, `Resources` with
+/// `resources` when there is one, and nothing else, until the client hangs up.
+fn answer(
+    mut stream: UnixStream,
+    protocol: u8,
+    resources: Option<&[u8]>,
+    requests: &Mutex<Vec<Vec<u8>>>,
+) {
     stream.set_nonblocking(false).expect("a blocking stream");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -92,16 +110,19 @@ fn answer(mut stream: UnixStream, protocol: u8, requests: &Mutex<Vec<Vec<u8>>>) 
             return;
         }
         requests.lock().expect("requests lock").push(body.clone());
-        if body != [HELLO] {
+        let reply = match (body.as_slice(), resources) {
+            // `Reply::Hello { node, protocol }`: the variant, the 32 bytes of the ID, then the
+            // protocol as a varint, which is one byte below 128.
+            ([HELLO], _) => {
+                let mut reply = vec![HELLO];
+                reply.extend(hex(STRANGER_HEX));
+                reply.push(protocol);
+                reply
+            }
+            ([RESOURCES_REQUEST], Some(resources)) => resources.to_vec(),
             // A node on this protocol cannot read anything newer: it hangs up.
-            return;
-        }
-
-        // `Reply::Hello { node, protocol }`: the variant, the 32 bytes of the ID, then the
-        // protocol as a varint, which is one byte below 128.
-        let mut reply = vec![HELLO];
-        reply.extend(hex(STRANGER_HEX));
-        reply.push(protocol);
+            _ => return,
+        };
         let mut frame = (reply.len() as u32).to_be_bytes().to_vec();
         frame.extend(reply);
         if stream.write_all(&frame).is_err() {
@@ -153,4 +174,31 @@ fn resources_against_a_node_on_protocol_6_sends_the_request() {
     assert_eq!(requests.len(), 2, "the hello and the request: {requests:?}");
     assert_eq!(requests[0], [HELLO]);
     assert_ne!(requests[1], [HELLO], "the second is the Resources request");
+}
+
+/// Against a node on protocol 7, from before nodes measured their usage, `noos resources`
+/// asks for its resources and nothing more, and shows its busy and free as unknown.
+#[test]
+fn resources_against_a_node_on_protocol_7_shows_busy_and_free_unknown() {
+    let mut run = Noos::new();
+    // `Reply::Resources`: a Linux machine that knows nothing else, and no members.
+    let mut reply = vec![RESOURCES_REPLY, 5];
+    reply.extend(b"linux");
+    reply.extend([0, 0, 0, 0, 0, 0]);
+    let node = OldNode::serve_with(&run, 7, Some(reply));
+
+    run.arg("resources")
+        .assert()
+        .success()
+        .stderr("")
+        .stdout(format!(
+            "{STRANGER_HEX} (self)\n  system  linux unknown\n  cpu     unknown\n  busy    unknown\n\
+         \x20 memory  unknown\n  free    unknown\n"
+        ));
+
+    assert_eq!(
+        node.requests(),
+        [vec![HELLO], vec![RESOURCES_REQUEST]],
+        "only the hello and the Resources request were sent",
+    );
 }
