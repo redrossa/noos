@@ -14,7 +14,12 @@
 //!
 //! [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`],
 //! [`Request::Network`], [`Request::Join`], [`Request::Ping`], [`Request::Leave`],
-//! [`Request::Resources`], [`Request::Remove`] and [`Request::Usage`] exist today.
+//! [`Request::Resources`], [`Request::Remove`], [`Request::Usage`], [`Request::Expose`],
+//! [`Request::Unexpose`], [`Request::Exposed`] and [`Request::Forward`] exist today.
+//!
+//! [`Request::Forward`] is the one request after which a connection stops carrying frames: once
+//! the node answers [`Reply::Forwarding`], the connection carries the bytes of the socket it was
+//! joined to, both ways, until either end closes.
 //!
 //! [`frame`]: crate::frame
 
@@ -35,7 +40,11 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///
 /// # Versions
 ///
-/// - **8**, today: [`Request::Usage`] and [`Reply::Usage`] were added, each as the last
+/// - **9**, today: [`Request::Expose`], [`Request::Unexpose`], [`Request::Exposed`] and
+///   [`Request::Forward`], their replies, and the failures [`Failure::InsideDataDir`],
+///   [`Failure::NotExposed`], [`Failure::DoesNotExpose`] and [`Failure::CouldNotConnect`] were
+///   added, each after the last variant, so nothing older moved.
+/// - **8**: [`Request::Usage`] and [`Reply::Usage`] were added, each as the last
 ///   variant, so nothing older moved. [`Reply::Resources`] keeps its shape, so a command on an
 ///   older noos still reads it.
 /// - **7**: [`Request::Remove`], [`Reply::Removed`], [`Failure::RemoveSelf`] and
@@ -57,7 +66,7 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 8;
+pub(crate) const PROTOCOL_VERSION: u32 = 9;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -123,6 +132,35 @@ pub(crate) enum Request {
     ///
     /// Read-only, like [`Request::Resources`]: nothing is dialled to answer it.
     Usage,
+    /// Offer the Unix socket at `path` to the members of this node's network as `name`,
+    /// replacing the path `name` had.
+    ///
+    /// Refused with [`Failure::InsideDataDir`] for a path inside the node's data folder.
+    Expose {
+        /// The name, as [`SocketName`](crate::SocketName) reads it.
+        name: String,
+        /// The path, absolute.
+        path: String,
+    },
+    /// Stop offering `name`. Refused with [`Failure::NotExposed`] when it isn't offered.
+    Unexpose {
+        /// The name.
+        name: String,
+    },
+    /// Which sockets does this node offer?
+    Exposed,
+    /// Join this connection to a new connection to the socket `node` exposes as `name`.
+    ///
+    /// `node` may be this node. Answered with [`Reply::Forwarding`], after which the connection
+    /// is the socket's, or refused with [`Failure::NotInNetwork`], [`Failure::NotMember`],
+    /// [`Failure::Unreachable`], [`Failure::Rejected`] (the member doesn't list this node),
+    /// [`Failure::DoesNotExpose`] or [`Failure::CouldNotConnect`].
+    Forward {
+        /// The node, as the 32 bytes of its node ID.
+        node: [u8; 32],
+        /// The name it exposes.
+        name: String,
+    },
 }
 
 /// A reply from [`Node`](crate::Node) to [`Client`](crate::Client).
@@ -201,6 +239,27 @@ pub(crate) enum Reply {
         /// Every other member, sorted by node ID.
         members: Vec<ReportedUsage>,
     },
+    /// A [`Request::Expose`] is done.
+    Exposed,
+    /// A [`Request::Unexpose`] is done.
+    Unexposed,
+    /// The sockets this node offers, ordered by name.
+    Sockets {
+        /// Each name with its path.
+        sockets: Vec<ReportedSocket>,
+    },
+    /// A [`Request::Forward`] is joined: from here on, the connection carries the socket's
+    /// bytes, and no more frames.
+    Forwarding,
+}
+
+/// One socket in a [`Reply::Sockets`].
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ReportedSocket {
+    /// The name it is offered under.
+    pub(crate) name: String,
+    /// Its path, absolute.
+    pub(crate) path: String,
 }
 
 /// One member in a [`Reply::Usage`].
@@ -306,6 +365,30 @@ pub(crate) enum Failure {
     Removed {
         /// The inviter.
         node: [u8; 32],
+    },
+    /// A [`Request::Expose`] named a path inside the node's data folder.
+    InsideDataDir {
+        /// The path, absolute.
+        path: String,
+    },
+    /// A [`Request::Unexpose`] named a name this node doesn't expose.
+    NotExposed {
+        /// The name.
+        name: String,
+    },
+    /// The node a [`Request::Forward`] was for doesn't expose that name.
+    DoesNotExpose {
+        /// The node.
+        node: [u8; 32],
+        /// The name.
+        name: String,
+    },
+    /// The node a [`Request::Forward`] was for exposes that name, and couldn't connect to it.
+    CouldNotConnect {
+        /// The node.
+        node: [u8; 32],
+        /// The name.
+        name: String,
     },
 }
 

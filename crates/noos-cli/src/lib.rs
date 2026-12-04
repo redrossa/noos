@@ -555,20 +555,69 @@ impl App {
 }
 
 impl Handler for App {
-    fn expose(&mut self, _args: &ExposeArgs, _out: &mut dyn Write) -> io::Result<()> {
-        Err(io::Error::other("not implemented yet"))
+    /// Offer a Unix socket to the members of this network under a name, and print nothing.
+    ///
+    /// The path is made absolute here, against the directory this command runs in, because the
+    /// node runs somewhere else. Windows has no Unix sockets to offer, so there this refuses
+    /// before it starts anything.
+    fn expose(&mut self, args: &ExposeArgs, _out: &mut dyn Write) -> io::Result<()> {
+        if cfg!(windows) {
+            return Err(no_unix_sockets());
+        }
+        let config = self.ensure_node()?;
+
+        self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            client
+                .expose(&args.name, &args.path)
+                .await
+                .map_err(sockets_error)
+        })
     }
 
-    fn exposed(&mut self, _out: &mut dyn Write) -> io::Result<()> {
-        Err(io::Error::other("not implemented yet"))
+    /// Print the sockets this node offers, one line each, ordered by name: the name, padded to
+    /// the longest name's length plus two, then the path. Nothing at all when there are none.
+    fn exposed(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        let config = self.ensure_node()?;
+
+        let sockets = self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            client.exposed().await.map_err(node_error)
+        })?;
+
+        let width = sockets
+            .iter()
+            .map(|socket| socket.name.as_str().len())
+            .max()
+            .unwrap_or(0)
+            + 2;
+        for socket in sockets {
+            writeln!(
+                out,
+                "{:width$}{}",
+                socket.name.as_str(),
+                socket.path.display()
+            )?;
+        }
+
+        Ok(())
     }
 
     fn forward(&mut self, _args: &ForwardArgs, _out: &mut dyn Write) -> io::Result<()> {
         Err(io::Error::other("not implemented yet"))
     }
 
-    fn unexpose(&mut self, _args: &UnexposeArgs, _out: &mut dyn Write) -> io::Result<()> {
-        Err(io::Error::other("not implemented yet"))
+    /// Stop offering a socket, and print nothing. Connections already open through it stay open.
+    fn unexpose(&mut self, args: &UnexposeArgs, _out: &mut dyn Write) -> io::Result<()> {
+        let config = self.ensure_node()?;
+
+        self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            client.unexpose(&args.name).await.map_err(sockets_error)
+        })
     }
 
     /// Print one invite code from this node.
@@ -819,6 +868,26 @@ fn remove_error(err: NodeError, node: NodeId) -> io::Error {
         NodeError::NotMember { .. } => {
             io::Error::other(format!("{node} is not a member of this network"))
         }
+        err => node_error(err),
+    }
+}
+
+/// What `noos expose`, `noos forward` and `noos unexpose` refuse with on Windows, which has no
+/// Unix sockets for them to offer or serve.
+fn no_unix_sockets() -> io::Error {
+    io::Error::other("Unix sockets are not supported on Windows")
+}
+
+/// The `noos expose` and `noos unexpose` failures a person can act on, said in their words: the
+/// path is inside the data folder, or the name isn't exposed. Anything else keeps the node's own
+/// words.
+fn sockets_error(err: NodeError) -> io::Error {
+    match err {
+        NodeError::InsideDataDir { path } => io::Error::other(format!(
+            "{} is inside the node's data folder",
+            path.display()
+        )),
+        NodeError::NotExposed { name } => io::Error::other(format!("{name} is not exposed")),
         err => node_error(err),
     }
 }

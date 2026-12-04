@@ -365,4 +365,4 @@ pub use network::{Member, Network, Pong, Route};
 pub use network_id::NetworkId;
 pub use node::Node;
 pub use node_id::NodeId;
-pub use sockets::{Exposed, SocketName};
+pub use sockets::{Exposed, SocketName, absolute_path};

@@ -20,7 +20,7 @@ use tokio::{
 };
 
 use crate::{
-    Config, Error, Invite, NetworkMode, NodeId, Result,
+    Config, Error, Invite, NetworkMode, NodeId, Result, SocketName,
     connections::Connections,
     frame, fs,
     invite::InviteSlot,
@@ -30,11 +30,13 @@ use crate::{
     network_store::Removal,
     probe::{Meter, Os, Probe},
     protocol::{
-        Failure, PROTOCOL_VERSION, Reply, ReportedHardware, ReportedMember, ReportedUsage, Request,
+        Failure, PROTOCOL_VERSION, Reply, ReportedHardware, ReportedMember, ReportedSocket,
+        ReportedUsage, Request,
     },
     remote::{self, JoinBudget, JoinHandler},
     removals::{REMOVALS_ALPN, RemovalsHandler},
     resources::{HardwareStore, RESOURCES_ALPN, ResourcesHandler},
+    sockets::{ExposedStore, Exposing},
     usage::{USAGE_ALPN, UsageHandler, UsageStore},
 };
 
@@ -191,6 +193,10 @@ impl Node {
             NodeId::from(secret_key.public()),
         )?);
 
+        // The names this node offers its sockets under, which a node that can't read them
+        // doesn't start without, as with its network record.
+        let exposed = Arc::new(ExposedStore::open(config.exposed_path(), &config.data_dir)?);
+
         // What a node reports is the machine it started on, read in the background so a slow
         // tool never holds up the start. Until the reading is done, asking for this node's
         // hardware waits for it.
@@ -304,6 +310,7 @@ impl Node {
             connections,
             member: member.clone(),
             removals: removals.clone(),
+            exposed,
             network: config.network,
             join_limit: config.join_limit,
             ping_limit: config.ping_limit,
@@ -481,6 +488,8 @@ struct LocalRequests {
     member: remote::MemberHandler,
     /// What removes a member, and tells the others.
     removals: RemovalsHandler,
+    /// The sockets this node offers its members, by name.
+    exposed: Arc<ExposedStore>,
     /// How this node reaches other nodes, which decides what its own address can advertise.
     network: NetworkMode,
     join_limit: Duration,
@@ -740,6 +749,52 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::Expose { name, path } => {
+                let reply = match expose(&requests, &name, &path) {
+                    Ok(()) => Reply::Exposed,
+                    Err(failure) => Reply::Failed(failure),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
+            Request::Unexpose { name } => {
+                let reply = match unexpose(&requests, &name) {
+                    Ok(()) => Reply::Unexposed,
+                    Err(failure) => Reply::Failed(failure),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
+            Request::Exposed => {
+                let sockets = requests
+                    .exposed
+                    .list()
+                    .into_iter()
+                    .map(|socket| ReportedSocket {
+                        name: socket.name.to_string(),
+                        path: socket.path.to_string_lossy().into_owned(),
+                    })
+                    .collect();
+
+                if frame::send(&mut stream, &Reply::Sockets { sockets })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Request::Forward { .. } => {
+                let reply = Reply::Failed(Failure::Io {
+                    message: "not implemented yet".to_owned(),
+                });
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
             Request::Leave => {
                 let reply = match leave(&requests).await {
                     Ok(()) => Reply::Left,
@@ -808,6 +863,36 @@ fn remove(requests: &LocalRequests, node: [u8; 32]) -> Result<(), Failure> {
         Removal::NotInNetwork => Err(Failure::NotInNetwork),
         Removal::Itself => Err(Failure::RemoveSelf),
         Removal::NotMember => Err(Failure::NotMember { node }),
+    }
+}
+
+/// Offer the socket at `path` as `name`, unless the path is inside the data folder.
+fn expose(requests: &LocalRequests, name: &str, path: &str) -> Result<(), Failure> {
+    let name: SocketName = name.parse().map_err(io_failure)?;
+
+    match requests
+        .exposed
+        .expose(name, Path::new(path))
+        .map_err(io_failure)?
+    {
+        Exposing::Exposed => Ok(()),
+        Exposing::InsideDataDir(path) => Err(Failure::InsideDataDir {
+            path: path.to_string_lossy().into_owned(),
+        }),
+    }
+}
+
+/// Stop offering `name`, refused when it isn't offered.
+fn unexpose(requests: &LocalRequests, name: &str) -> Result<(), Failure> {
+    let not_exposed = || Failure::NotExposed {
+        name: name.to_owned(),
+    };
+    let name: SocketName = name.parse().map_err(|_| not_exposed())?;
+
+    if requests.exposed.unexpose(&name).map_err(io_failure)? {
+        Ok(())
+    } else {
+        Err(not_exposed())
     }
 }
 
