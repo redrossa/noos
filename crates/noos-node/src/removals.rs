@@ -61,7 +61,7 @@
 //! that still lists the node: the entry can say what it likes, the removal keeps it out.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -287,16 +287,16 @@ impl RemovalsHandler {
         let Ok(connection) = self.endpoint.connect(member, REMOVALS_ALPN).await else {
             return false;
         };
+        let offered = removed.len();
         let done = self.ask(&connection, node, network, removed).await;
         let refused = !done && refused(&connection);
         connection.close(CLOSE_DONE, b"done");
 
         if refused {
-            // Not until this node has more to give: the member dials this node once it takes
-            // it as one.
-            if let Some((network, removed)) = self.store.removals() {
-                self.gave(node, network, removed.len());
-            }
+            // Not until this node has more to give than it offered: the member dials this node
+            // once it takes it as one. The set offered, not the set now, because the set may
+            // have grown during the exchange, and the member must be dialled for that.
+            self.gave(node, network, offered);
             return true;
         }
 
@@ -313,7 +313,7 @@ impl RemovalsHandler {
     ) -> bool {
         let given = RemovalsMessage::Removals {
             network: *network.as_bytes(),
-            removed: removed.into_iter().map(EndpointId::from).collect(),
+            removed: removed.iter().copied().map(EndpointId::from).collect(),
         };
 
         let answered = async {
@@ -324,7 +324,7 @@ impl RemovalsHandler {
         };
         let Some(RemovalsMessage::Removals {
             network: theirs,
-            removed,
+            removed: answer,
         }) = answered.await
         else {
             return false;
@@ -333,14 +333,21 @@ impl RemovalsHandler {
             return false;
         }
 
-        match self.learn(network, node, &removed) {
+        match self.learn(network, node, &answer) {
             Ok(Some(())) => {}
             // Not a member any more, or the record could not be written.
             Ok(None) | Err(_) => return false,
         }
-        if let Some((network, removed)) = self.store.removals() {
-            self.gave(node, network, removed.len());
-        }
+        // What the member holds now: what it was given and what it answered with. Not this
+        // node's set read again, which may have grown during the exchange: then its size differs,
+        // and the member is dialled again for what it missed.
+        let this_node = NodeId::from(self.endpoint.id());
+        let held: BTreeSet<NodeId> = removed
+            .into_iter()
+            .chain(answer.into_iter().map(NodeId::from))
+            .filter(|removed| *removed != this_node)
+            .collect();
+        self.gave(node, network, held.len());
 
         true
     }
