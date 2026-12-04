@@ -1608,16 +1608,8 @@ fn zip_without_noos_exe_fails() {
 
 #[test]
 fn noos_that_does_not_run_fails() {
-    let path = format!("{FOLDER}/noos.exe");
-    // Not a program, and a program whose --version fails.
-    assert_fails_changing_nothing(
-        |world| custom_archive(world, &[(&path, b"MZ not a program")]),
-        &[
-            say(&format!("downloading noos {LOCAL} for {TARGET}")),
-            error("the downloaded noos does not run on this machine"),
-        ],
-        true,
-    );
+    // A program whose --version fails. A noos.exe that isn't a program at all would be one the
+    // case wrote itself, which antivirus may remove, so the cases have none.
     assert_fails_changing_nothing(
         |world| {
             world.archive(&zip_of(&stub_exe(NEW)));
@@ -1627,7 +1619,7 @@ fn noos_that_does_not_run_fails() {
             say(&format!("downloading noos {LOCAL} for {TARGET}")),
             error("the downloaded noos does not run on this machine"),
         ],
-        false,
+        true,
     );
 }
 
