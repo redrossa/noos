@@ -22,6 +22,7 @@ use tokio::{
 use crate::{
     Config, Error, Invite, NetworkMode, NodeId, Result, SocketName,
     connections::Connections,
+    forward::{self, FORWARD_ALPN, ForwardHandler},
     frame, fs,
     invite::InviteSlot,
     local::{self, Listener, ServerStream},
@@ -272,6 +273,14 @@ impl Node {
         }
         if config.share_removals {
             router = router.accept(REMOVALS_ALPN, removals.clone());
+        }
+        // A node on noos 0.1.12 or earlier has no forward protocol, so one that stands in for it
+        // in a test doesn't offer it.
+        if config.share_sockets {
+            router = router.accept(
+                FORWARD_ALPN,
+                ForwardHandler::new(Arc::clone(&network), Arc::clone(&exposed)),
+            );
         }
         // A node on noos 0.1.11 or earlier has no usage protocol, so one that stands in for it in
         // a test neither offers it nor dials it.
@@ -787,11 +796,18 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
-            Request::Forward { .. } => {
-                let reply = Reply::Failed(Failure::Io {
-                    message: "not implemented yet".to_owned(),
-                });
-                if frame::send(&mut stream, &reply).await.is_err() {
+            Request::Forward { node, name } => {
+                // Joined, the connection is the socket's until either end closes, and then
+                // there is nothing more to answer on it.
+                let refused = match forward_to(&mut stream, &requests, node, &name).await {
+                    Ok(()) => return,
+                    Err(failure) => failure,
+                };
+
+                if frame::send(&mut stream, &Reply::Failed(refused))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -894,6 +910,84 @@ fn unexpose(requests: &LocalRequests, name: &str) -> Result<(), Failure> {
     } else {
         Err(not_exposed())
     }
+}
+
+/// Join `stream` to a new connection to the socket `node` exposes as `name`, answering
+/// [`Reply::Forwarding`] first, and carry the bytes until either end closes. The failure, without
+/// having answered, when it can't: see [`forward`].
+///
+/// This node's own socket is connected to here; another node's is reached through
+/// `noos/forward/1`, and only for a member of this node's network.
+#[cfg(unix)]
+async fn forward_to(
+    stream: &mut ServerStream,
+    requests: &LocalRequests,
+    node: [u8; 32],
+    name: &str,
+) -> Result<(), Failure> {
+    use crate::sockets::Refusal;
+
+    let target = EndpointId::from_bytes(&node)
+        .map(NodeId::from)
+        .map_err(|err| Failure::Io {
+            message: format!("that is not a node id: {err}"),
+        })?;
+
+    if target == NodeId::from(requests.endpoint.id()) {
+        let socket = requests
+            .exposed
+            .connect(name)
+            .await
+            .map_err(|refusal| match refusal {
+                Refusal::NotExposed => Failure::DoesNotExpose {
+                    node,
+                    name: name.to_owned(),
+                },
+                Refusal::CouldNotConnect => Failure::CouldNotConnect {
+                    node,
+                    name: name.to_owned(),
+                },
+            })?;
+        if frame::send(stream, &Reply::Forwarding).await.is_ok() {
+            forward::join_streams(stream, socket).await;
+        }
+        return Ok(());
+    }
+
+    let network = requests.store.network_id().ok_or(Failure::NotInNetwork)?;
+    let member = requests
+        .store
+        .member_addr(target)
+        .ok_or(Failure::NotMember { node })?;
+
+    let (connection, send, recv) = forward::open(
+        &requests.endpoint,
+        &requests.member,
+        &member,
+        network,
+        name,
+        requests.ping_limit,
+    )
+    .await?;
+    if frame::send(stream, &Reply::Forwarding).await.is_ok() {
+        forward::carry(&connection, stream, send, recv).await;
+    }
+    connection.close(0u32.into(), b"done");
+
+    Ok(())
+}
+
+/// Windows has no Unix sockets, and no command asks a node there for one.
+#[cfg(not(unix))]
+async fn forward_to(
+    _stream: &mut ServerStream,
+    _requests: &LocalRequests,
+    _node: [u8; 32],
+    _name: &str,
+) -> Result<(), Failure> {
+    Err(Failure::Io {
+        message: "Unix sockets are not supported on Windows".to_owned(),
+    })
 }
 
 /// A failure with no shape of its own, as the message it would print.

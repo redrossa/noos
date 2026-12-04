@@ -603,10 +603,34 @@ impl Client {
     /// for a name it doesn't expose, including a member on noos 0.1.12 or earlier; and
     /// [`Error::CouldNotConnect`] when nothing accepts connections at its path, or the path
     /// leads into its data folder.
+    ///
+    /// The node allows itself its [`Config::ping_limit`] to reach the member and be answered,
+    /// and this client allows it [`PING_REQUEST_TIMEOUT`], so it is the node that gives up and
+    /// says why.
+    ///
+    /// [`Config::ping_limit`]: crate::Config::ping_limit
     #[cfg(unix)]
-    pub async fn forward(self, node: NodeId, name: &SocketName) -> Result<ClientStream> {
-        let _ = (node, name);
-        Err(Error::Io(io::Error::other("not implemented yet")))
+    pub async fn forward(mut self, node: NodeId, name: &SocketName) -> Result<ClientStream> {
+        self.speaks(SOCKETS_PROTOCOL)?;
+
+        let asked = Request::Forward {
+            node: *EndpointId::from(node).as_bytes(),
+            name: name.to_string(),
+        };
+        match request_within(
+            &mut self.stream,
+            &self.socket_path,
+            asked,
+            PING_REQUEST_TIMEOUT,
+        )
+        .await?
+        {
+            Reply::Forwarding => Ok(self.stream),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered Forward with {reply:?}"
+            ))),
+        }
     }
 
     /// Fail with [`Error::NodeOutdated`] unless the node speaks `protocol` or later.
