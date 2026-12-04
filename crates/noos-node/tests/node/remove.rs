@@ -218,9 +218,13 @@ async fn remove_refuses_no_network_itself_and_non_members() {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_member_learns_of_a_removal_within_10_seconds() {
     bounded(async {
-        let (a, b, c, mut client_a, _client_b, _client_c) = joined_trio().await;
+        // C invites both, so every node knows every other from a join, not from an announcement
+        // that may come late: B knows C to ping it, and C knows B to learn it was removed.
+        let (a, b, c) = (spawn(NEW).await, spawn(NEW).await, spawn(NEW).await);
+        join(&b, &c).await;
+        join(&a, &c).await;
 
-        client_a.remove(b.id()).await.expect("A removes B");
+        remove(&a, b.id()).await;
 
         until_lists(&c, "C learns that B was removed", &[a.id()], &[b.id()]).await;
         expect_refused(&b, &c).await;
@@ -233,15 +237,18 @@ async fn every_member_learns_of_a_removal_within_10_seconds() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_was_offline_learns_of_a_removal_when_it_starts() {
     bounded(async {
-        let (a, b, c, mut client_a, _client_b, _client_c) = joined_trio().await;
+        // C invites both, so every node knows every other from a join, not from an announcement
+        // that may come late. C comes back on its own port, so the address B holds for it still
+        // reaches it: on a new port, B's ping could fail for finding nobody at the old one, not
+        // for C refusing it.
+        let (a, b, c) = (spawn(NEW).await, spawn(NEW).await, spawn(FIXED).await);
+        join(&b, &c).await;
+        join(&a, &c).await;
         let c_offline = c.stop().await;
 
-        client_a
-            .remove(b.id())
-            .await
-            .expect("A removes B while C is offline");
+        remove(&a, b.id()).await;
 
-        let c = c_offline.start().await;
+        let c = c_offline.start_on_its_port().await;
         until_lists(
             &c,
             "C learns of the removal as it starts",
@@ -259,18 +266,26 @@ async fn a_member_that_was_offline_learns_of_a_removal_when_it_starts() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_passes_on_a_removal_it_learned() {
     bounded(async {
-        let mut nodes = network_of(&[NEW, NEW, NEW, NEW]).await;
-        let d = nodes.pop().expect("D");
-        let c = nodes.pop().expect("C");
-        let b = nodes.pop().expect("B");
-        let a = nodes.pop().expect("A");
+        // Each pair that has to know each other does so from a join, not from an announcement
+        // that may come late: D invites B and C, so B and D know each other, and C and D do; C
+        // invites A, so A knows B, and A and C know each other. D comes back on its own port, so
+        // the address B holds for it still reaches it.
+        let (a, b, c, d) = (
+            spawn(NEW).await,
+            spawn(NEW).await,
+            spawn(NEW).await,
+            spawn(FIXED).await,
+        );
+        join(&b, &d).await;
+        join(&c, &d).await;
+        join(&a, &c).await;
         let d_offline = d.stop().await;
 
         remove(&a, b.id()).await;
         until_lists(&c, "C learns from A", &[a.id()], &[b.id()]).await;
         let _a_offline = a.stop().await;
 
-        let d = d_offline.start().await;
+        let d = d_offline.start_on_its_port().await;
         until_lists(&d, "D learns from C", &[c.id()], &[b.id()]).await;
         expect_refused(&b, &d).await;
     })
