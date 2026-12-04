@@ -141,6 +141,8 @@ pub(crate) enum Exposing {
 
 /// Why a node won't join a connection to the socket a name stands for.
 #[derive(Debug, PartialEq, Eq)]
+// Windows has no Unix sockets, so a node there connects to none.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum Refusal {
     /// It doesn't expose that name.
     NotExposed,

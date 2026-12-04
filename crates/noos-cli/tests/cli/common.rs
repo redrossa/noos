@@ -36,7 +36,7 @@ use iroh::{
 };
 use noos_node::{
     Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Network, NetworkId,
-    NetworkMode, Node, NodeId, SocketName,
+    NetworkMode, Node, NodeId,
 };
 use tempfile::TempDir;
 
@@ -500,6 +500,8 @@ impl Noos {
 
     /// Run this command in `dir`, and every command after [`reset_args`](Self::reset_args)
     /// too: for a command that takes a relative path.
+    // Only the Unix tests of `noos expose` and `noos forward` need it so far.
+    #[cfg(unix)]
     pub fn current_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
         let dir = dir.into();
         self.command.current_dir(&dir);
@@ -706,6 +708,7 @@ impl Running {
     }
 
     /// The next line on stderr, without its newline.
+    #[cfg(unix)]
     pub fn stderr_line(&mut self) -> String {
         self.stderr.next_line()
     }
@@ -1087,8 +1090,9 @@ impl LocalNode {
     }
 
     /// Expose the socket at `path` as `name`, the way `noos expose` would ask.
+    #[cfg(unix)]
     pub fn expose(&self, name: &str, path: &Path) {
-        let name: SocketName = name.parse().expect("a valid name");
+        let name: noos_node::SocketName = name.parse().expect("a valid name");
 
         self.block_on(async {
             let mut client = Client::connect(&self.config)
@@ -1099,8 +1103,9 @@ impl LocalNode {
     }
 
     /// Stop exposing `name`, the way `noos unexpose` would ask.
+    #[cfg(unix)]
     pub fn unexpose(&self, name: &str) {
-        let name: SocketName = name.parse().expect("a valid name");
+        let name: noos_node::SocketName = name.parse().expect("a valid name");
 
         self.block_on(async {
             let mut client = Client::connect(&self.config)

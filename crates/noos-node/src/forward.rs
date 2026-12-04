@@ -48,6 +48,10 @@
 //! waits, and the side that reads that finish, having passed every byte on, is the one that
 //! closes the connection.
 
+// A Windows node answers the protocol, exposing nothing, and never dials it: its commands don't
+// forward, since there are no Unix sockets to serve there.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use std::{sync::Arc, time::Duration};
 
 use iroh::{
@@ -62,8 +66,11 @@ use tokio::{
 };
 
 use crate::{
-    NetworkId, NodeId, frame, network_store::NetworkStore, protocol::Failure, remote,
-    sockets::ExposedStore,
+    NetworkId, NodeId, frame,
+    network_store::NetworkStore,
+    protocol::Failure,
+    remote,
+    sockets::{ExposedStore, Refusal},
 };
 
 /// The ALPN a member forwards an exposed socket on.
@@ -129,7 +136,7 @@ impl ProtocolHandler for ForwardHandler {
             Some((send, recv, message))
         })
         .await;
-        let Ok(Some((mut send, recv, ForwardMessage::Open { network, name }))) = opened else {
+        let Ok(Some((send, recv, ForwardMessage::Open { network, name }))) = opened else {
             connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
             return Ok(());
         };
@@ -142,43 +149,61 @@ impl ProtocolHandler for ForwardHandler {
             return Ok(());
         }
 
-        #[cfg(unix)]
-        let socket = self.exposed.connect(&name).await;
         // Windows has no Unix sockets, so there is nothing to expose there.
         #[cfg(not(unix))]
-        let socket: Result<tokio::io::Empty, _> = {
-            let _ = (&self.exposed, name);
-            Err(crate::sockets::Refusal::NotExposed)
-        };
+        {
+            let _ = (&self.exposed, name, recv);
+            refuse(&connection, send, Refusal::NotExposed).await;
+            Ok(())
+        }
 
-        let socket = match socket {
-            Ok(socket) => socket,
-            Err(refusal) => {
-                let answer = match refusal {
-                    crate::sockets::Refusal::NotExposed => ForwardMessage::NotExposed,
-                    crate::sockets::Refusal::CouldNotConnect => ForwardMessage::CouldNotConnect,
-                };
-                let _ = frame::send(&mut send, &answer).await;
-                let _ = send.finish();
-                // Held until the dialler hangs up, which it does once it has the answer:
-                // closing first is how an answer that was sent turns into one that never
-                // arrived.
-                let _ = timeout(OPEN_LIMIT, connection.closed()).await;
-                return Ok(());
-            }
-        };
+        #[cfg(unix)]
+        {
+            let socket = match self.exposed.connect(&name).await {
+                Ok(socket) => socket,
+                Err(refusal) => {
+                    refuse(&connection, send, refusal).await;
+                    return Ok(());
+                }
+            };
+            self.connected(&connection, socket, send, recv).await;
+            Ok(())
+        }
+    }
+}
 
+impl ForwardHandler {
+    /// Say the connection is joined to `socket`, and carry its bytes until either end closes.
+    #[cfg(unix)]
+    async fn connected(
+        &self,
+        connection: &Connection,
+        socket: tokio::net::UnixStream,
+        mut send: SendStream,
+        recv: RecvStream,
+    ) {
         if frame::send(&mut send, &ForwardMessage::Connected)
             .await
             .is_err()
         {
-            return Ok(());
+            return;
         }
-        carry(&connection, socket, send, recv).await;
+        carry(connection, socket, send, recv).await;
         connection.close(CLOSE_DONE, b"done");
-
-        Ok(())
     }
+}
+
+/// Answer `refusal`, and hold the connection until the dialler hangs up, which it does once it
+/// has the answer: closing first is how an answer that was sent turns into one that never
+/// arrived.
+async fn refuse(connection: &Connection, mut send: SendStream, refusal: Refusal) {
+    let answer = match refusal {
+        Refusal::NotExposed => ForwardMessage::NotExposed,
+        Refusal::CouldNotConnect => ForwardMessage::CouldNotConnect,
+    };
+    let _ = frame::send(&mut send, &answer).await;
+    let _ = send.finish();
+    let _ = timeout(OPEN_LIMIT, connection.closed()).await;
 }
 
 /// A connection to the socket `name` that `member` exposes, ready for its bytes: the iroh
