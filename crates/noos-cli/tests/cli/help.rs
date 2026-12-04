@@ -156,3 +156,34 @@ fn help_subcommand_matches_help_flag() {
         );
     }
 }
+
+/// The commands that offer and serve sockets read as the issue gives them in `noos --help`,
+/// aligned with the other commands, and in alphabetical order with them.
+#[test]
+fn top_level_help_lists_the_socket_commands_aligned() {
+    let help = stdout_of(&["--help"]);
+    let lines: Vec<&str> = help.lines().collect();
+
+    for line in [
+        "  expose     Offer a local socket to the members of this network",
+        "  exposed    List the sockets this node offers",
+        "  forward    Serve a member's exposed socket at a local path",
+        "  unexpose   Stop offering a socket",
+        // An existing command, to show the column is the one they all share.
+        "  resources  Show the hardware of every node in this network",
+    ] {
+        assert!(
+            lines.contains(&line),
+            "`noos --help` lists {line:?}:\n{help}"
+        );
+    }
+
+    let names: Vec<String> = help_section(&help, "Commands:")
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name != "help")
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted, "commands in alphabetical order");
+}

@@ -25,7 +25,11 @@ enum Answer {
 /// `noos leave` has nothing to leave, and `noos remove` nothing to remove from, and each says
 /// so. `noos start` is here because starting the node is all it does, the same way.
 fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, Answer)> {
-    vec![
+    #[allow(
+        unused_mut,
+        reason = "only Unix adds the commands that serve Unix sockets"
+    )]
+    let mut commands = vec![
         ("start", vec![], Answer::Silent),
         ("invite", vec![], Answer::Prints),
         ("join", vec![inviter.invite().to_string()], Answer::Silent),
@@ -39,7 +43,29 @@ fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, Answer)> 
             vec![STRANGER_HEX.to_string()],
             Answer::Fails("noos: this node is not in a network\n"),
         ),
-    ]
+        ("exposed", vec![], Answer::Silent),
+        (
+            "unexpose",
+            vec!["web".to_owned()],
+            Answer::Fails("noos: web is not exposed\n"),
+        ),
+    ];
+    // Windows has no Unix sockets for these to offer or serve, so there they refuse to run
+    // before they start anything: see `expose.rs`.
+    #[cfg(unix)]
+    commands.extend([
+        (
+            "expose",
+            vec!["web".to_owned(), "web.sock".to_owned()],
+            Answer::Silent,
+        ),
+        (
+            "forward",
+            vec![format!("{STRANGER_HEX}:web"), "web.sock".to_owned()],
+            Answer::Fails("noos: this node is not in a network\n"),
+        ),
+    ]);
+    commands
 }
 
 /// The commands that never start a node: there is nothing to show or ping without one, so the ID

@@ -1850,3 +1850,200 @@ where
 
     postcard::from_bytes(&body).expect("decode a message")
 }
+
+/// The ALPN a member forwards an exposed socket on, spelled out for the same reason as the
+/// others.
+#[cfg(unix)]
+const FORWARD_ALPN: &[u8] = b"noos/forward/1";
+
+/// The messages on the forward protocol: what the dialler opens with, and the three answers.
+/// After `Connected`, the stream carries the socket's bytes and nothing else.
+#[cfg(unix)]
+#[derive(Debug, Serialize, Deserialize)]
+enum ForwardWire {
+    /// "Join this stream to the socket you expose as `name`": the network the dialler claims,
+    /// and the name.
+    Open { network: [u8; 16], name: String },
+    /// "Joined": from here on, the stream is the socket's.
+    Connected,
+    /// "I don't expose that name."
+    NotExposed,
+    /// "I expose it, and couldn't connect to it."
+    CouldNotConnect,
+}
+
+/// A node with `member` in its network that exposes a socket of the test's own as `web`, and
+/// that socket's listener.
+#[cfg(unix)]
+async fn exposing_node(member: &Peer) -> (TestNode, NetworkId, tokio::net::UnixListener) {
+    let (config, network, dir) = seeded_config(&[member.addr()]);
+    let path = dir.path().join("web.sock");
+    let listener = tokio::net::UnixListener::bind(&path).expect("bind the exposed socket");
+    let node = TestNode::spawn_in(config, dir).await;
+    node.client()
+        .await
+        .expose(&"web".parse().expect("a name"), &path)
+        .await
+        .expect("expose the socket");
+
+    (node, network, listener)
+}
+
+/// Open a forward on `connection` for `name`, claiming `network`, and read the answer.
+#[cfg(unix)]
+async fn open_forward(
+    connection: &Connection,
+    network: NetworkId,
+    name: &str,
+) -> (
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+    ForwardWire,
+) {
+    let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
+    write_frame(
+        &mut send,
+        &ForwardWire::Open {
+            network: *network.as_bytes(),
+            name: name.to_owned(),
+        },
+    )
+    .await
+    .expect("ask for a name");
+    let answer = read_frame(&mut recv).await;
+
+    (send, recv, answer)
+}
+
+/// A stranger that asks a node for a name it exposes is closed on as not a member, and the socket
+/// is never connected to.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_cannot_reach_an_exposed_socket() {
+    bounded(async {
+        let member = Peer::bind().await;
+        let (node, network, listener) = exposing_node(&member).await;
+        let stranger = Peer::bind().await;
+
+        let connection = stranger
+            .dial(node.addr(), FORWARD_ALPN)
+            .await
+            .expect("a node offers the forward protocol to anyone who asks");
+        let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
+        let open = ForwardWire::Open {
+            network: *network.as_bytes(),
+            name: "web".to_owned(),
+        };
+        write_frame(&mut send, &open).await.ok();
+
+        let reason = refusal(&connection).await;
+        assert!(reason.contains("not a member"), "{reason:?}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                .await
+                .is_err(),
+            "the exposed socket was never connected to"
+        );
+
+        stranger.close().await;
+        member.close().await;
+    })
+    .await
+}
+
+/// A member that claims another network is refused the same way.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_claiming_another_network_cannot_reach_an_exposed_socket() {
+    bounded(async {
+        let member = Peer::bind().await;
+        let (node, _network, listener) = exposing_node(&member).await;
+
+        let connection = member
+            .dial(node.addr(), FORWARD_ALPN)
+            .await
+            .expect("a node offers the forward protocol");
+        let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
+        let open = ForwardWire::Open {
+            network: *NetworkId::generate().as_bytes(),
+            name: "web".to_owned(),
+        };
+        write_frame(&mut send, &open).await.ok();
+
+        let reason = refusal(&connection).await;
+        assert!(reason.contains("not a member"), "{reason:?}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                .await
+                .is_err(),
+            "the exposed socket was never connected to"
+        );
+
+        member.close().await;
+    })
+    .await
+}
+
+/// A member is told a name the node doesn't expose is not exposed, and is joined to the socket of
+/// one it does: what it writes arrives there, and what the socket writes comes back.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_reaches_only_the_names_a_node_exposes() {
+    bounded(async {
+        let member = Peer::bind().await;
+        let (node, network, listener) = exposing_node(&member).await;
+
+        let connection = member
+            .dial(node.addr(), FORWARD_ALPN)
+            .await
+            .expect("a node offers the forward protocol");
+        let (_send, _recv, answer) = open_forward(&connection, network, "db").await;
+        assert!(matches!(answer, ForwardWire::NotExposed), "{answer:?}");
+        member.close_connection(&connection).await;
+
+        let connection = member
+            .dial(node.addr(), FORWARD_ALPN)
+            .await
+            .expect("a node offers the forward protocol");
+        let (mut send, mut recv, answer) = open_forward(&connection, network, "web").await;
+        assert!(matches!(answer, ForwardWire::Connected), "{answer:?}");
+
+        let (mut socket, _) = listener.accept().await.expect("the socket is connected to");
+        send.write_all(b"ping").await.expect("write to the socket");
+        let mut asked = [0; 4];
+        socket.read_exact(&mut asked).await.expect("read the bytes");
+        assert_eq!(&asked, b"ping");
+        socket.write_all(b"pong").await.expect("answer");
+        let mut answered = [0; 4];
+        recv.read_exact(&mut answered)
+            .await
+            .expect("read the answer");
+        assert_eq!(&answered, b"pong");
+
+        member.close_connection(&connection).await;
+        member.close().await;
+    })
+    .await
+}
+
+/// A member is told a node couldn't connect to a name whose socket has nothing accepting on it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_with_nothing_accepting_is_answered_could_not_connect() {
+    bounded(async {
+        let member = Peer::bind().await;
+        let (node, network, listener) = exposing_node(&member).await;
+        drop(listener);
+
+        let connection = member
+            .dial(node.addr(), FORWARD_ALPN)
+            .await
+            .expect("a node offers the forward protocol");
+        let (_send, _recv, answer) = open_forward(&connection, network, "web").await;
+        assert!(matches!(answer, ForwardWire::CouldNotConnect), "{answer:?}");
+
+        member.close_connection(&connection).await;
+        member.close().await;
+    })
+    .await
+}

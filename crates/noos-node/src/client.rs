@@ -7,8 +7,8 @@ use std::{
 };
 
 use crate::{
-    Config, Error, Invite, Member, MemberHardware, Network, NetworkId, NodeId, Pong, Resources,
-    Result, Usage, frame,
+    Config, Error, Exposed, Invite, Member, MemberHardware, Network, NetworkId, NodeId, Pong,
+    Resources, Result, SocketName, Usage, frame,
     local::{self, ClientStream},
     probe::PROBE_LIMIT,
     protocol::{Failure, Reply, Request},
@@ -514,6 +514,53 @@ impl Client {
             ))),
         }
     }
+}
+
+impl Client {
+    /// Offer the Unix socket at `path` to the members of this node's network as `name`
+    /// (`noos expose`), replacing the path `name` had.
+    ///
+    /// `path` is made absolute, without `.` or `..` parts, relative to this process's
+    /// directory. It need not exist yet. Fails with [`Error::InsideDataDir`], changing
+    /// nothing, for a path inside the node's data folder.
+    pub async fn expose(&mut self, name: &SocketName, path: &Path) -> Result<()> {
+        let _ = (name, path);
+        Err(not_yet())
+    }
+
+    /// Stop offering `name` (`noos unexpose`). Connections already open through it stay open.
+    ///
+    /// Fails with [`Error::NotExposed`] when this node doesn't expose `name`.
+    pub async fn unexpose(&mut self, name: &SocketName) -> Result<()> {
+        let _ = name;
+        Err(not_yet())
+    }
+
+    /// The sockets this node offers (`noos exposed`), ordered by name.
+    pub async fn exposed(&mut self) -> Result<Vec<Exposed>> {
+        Err(not_yet())
+    }
+
+    /// Join this connection to a new connection to the socket `node` exposes as `name`
+    /// (`noos forward`), and return it: bytes written to it arrive at that socket, and
+    /// bytes that socket writes can be read from it.
+    ///
+    /// `node` may be this node, in a network or not. Fails with [`Error::NotMember`] for a
+    /// node this node doesn't list, or one that doesn't list this node;
+    /// [`Error::Unreachable`] for a member that can't be reached; [`Error::DoesNotExpose`]
+    /// for a name it doesn't expose, including a member on noos 0.1.12 or earlier; and
+    /// [`Error::CouldNotConnect`] when nothing accepts connections at its path, or the path
+    /// leads into its data folder.
+    #[cfg(unix)]
+    pub async fn forward(self, node: NodeId, name: &SocketName) -> Result<ClientStream> {
+        let _ = (node, name);
+        Err(not_yet())
+    }
+}
+
+/// What a request this build doesn't answer yet fails with.
+fn not_yet() -> Error {
+    Error::Io(io::Error::other("not implemented yet"))
 }
 
 /// How long a [`Client::resources`] request is allowed for: a node that just started may

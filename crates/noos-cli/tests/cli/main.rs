@@ -13,7 +13,12 @@ mod common;
 mod dispatch;
 mod e2e;
 mod errors;
+// `noos expose`, `noos unexpose` and `noos exposed`, and their refusals on Windows.
+mod expose;
 mod foreground;
+// `noos forward`, which serves a Unix socket.
+#[cfg(unix)]
+mod forward;
 mod help;
 // The container image: its workflows and scripts everywhere, and its containers where
 // NOOS_TEST_IMAGE names one.

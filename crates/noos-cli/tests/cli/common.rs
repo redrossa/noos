@@ -36,7 +36,7 @@ use iroh::{
 };
 use noos_node::{
     Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Network, NetworkId,
-    NetworkMode, Node, NodeId,
+    NetworkMode, Node, NodeId, SocketName,
 };
 use tempfile::TempDir;
 
@@ -92,6 +92,15 @@ pub struct Spec {
     /// — names a node no test runs, and [`live_args`] swaps in the inviter, which a node prepared
     /// by [`joined_node`] does list.
     pub needs_member: bool,
+    /// Whether the command needs a name exposed to work: `noos unexpose` stops offering one, and
+    /// fails for a name that isn't.
+    pub needs_exposed: bool,
+    /// Whether the command only works on Unix: `noos expose` and `noos forward` refuse to run on
+    /// Windows, which has no Unix sockets for them to offer or serve.
+    pub unix_only: bool,
+    /// Whether the command exits by itself. `noos forward` runs until a signal stops it, and
+    /// `forward.rs` starts it, uses it, and stops it.
+    pub exits: bool,
 }
 
 /// A well-formed invite code, for the tests that need clap to *accept* one.
@@ -115,6 +124,71 @@ pub const OTHER_HEX: &str = "1992d53c02cdc04566e5c0edb1ce83305cd550297953a047a44
 /// CLI, so a new command can't be added without tests noticing.
 pub const SPECS: &[Spec] = &[
     Spec {
+        name: "expose",
+        about: "Offer a local socket to the members of this network",
+        long_about: "They reach it with `noos forward`. Exposing a name again replaces its path, \
+                     and the names are kept across restarts. Nothing is printed when it works.",
+        positionals: &[
+            (
+                "<NAME>",
+                "Name to offer the socket under: lowercase letters, digits and -",
+            ),
+            ("<PATH>", "Path of the Unix socket to offer"),
+        ],
+        options: &[],
+        // A relative path, which need not exist: exposing only records it.
+        sample_args: &["web", "web.sock"],
+        needs_invite: false,
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+        needs_exposed: false,
+        unix_only: true,
+        exits: true,
+    },
+    Spec {
+        name: "exposed",
+        about: "List the sockets this node offers",
+        long_about: "",
+        positionals: &[],
+        options: &[],
+        sample_args: &[],
+        needs_invite: false,
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
+    },
+    Spec {
+        name: "forward",
+        about: "Serve a member's exposed socket at a local path",
+        long_about: "Runs until Ctrl+C or SIGTERM, then removes the socket it made. Each \
+                     connection to it is joined to a new connection to the socket the member \
+                     exposes. The member may be this node.",
+        positionals: &[
+            (
+                "<NODE_ID:NAME>",
+                "Full ID of the member, as `noos net` prints it, and the name it exposes",
+            ),
+            ("<PATH>", "Path to create the local socket at"),
+        ],
+        options: &[],
+        // [`STRANGER_HEX`] and a name: it only has to parse.
+        sample_args: &[
+            "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6:web",
+            "web.sock",
+        ],
+        needs_invite: false,
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+        needs_exposed: false,
+        unix_only: true,
+        exits: false,
+    },
+    Spec {
         name: "invite",
         about: "Print a one-time code another node can use to join this node's network",
         long_about: "The code is valid for 10 minutes and works once. Running `noos invite` \
@@ -126,6 +200,9 @@ pub const SPECS: &[Spec] = &[
         needs_node: false,
         needs_network: false,
         needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
     },
     Spec {
         name: "join",
@@ -142,6 +219,9 @@ pub const SPECS: &[Spec] = &[
         needs_node: false,
         needs_network: false,
         needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
     },
     Spec {
         name: "leave",
@@ -156,6 +236,9 @@ pub const SPECS: &[Spec] = &[
         needs_node: false,
         needs_network: true,
         needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
     },
     Spec {
         name: "net",
@@ -168,6 +251,9 @@ pub const SPECS: &[Spec] = &[
         needs_node: true,
         needs_network: false,
         needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
     },
     Spec {
         name: "ping",
@@ -186,6 +272,9 @@ pub const SPECS: &[Spec] = &[
         needs_node: true,
         needs_network: false,
         needs_member: true,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
     },
     Spec {
         name: "remove",
@@ -204,6 +293,9 @@ pub const SPECS: &[Spec] = &[
         needs_node: false,
         needs_network: true,
         needs_member: true,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
     },
     Spec {
         name: "resources",
@@ -219,6 +311,9 @@ pub const SPECS: &[Spec] = &[
         needs_node: true,
         needs_network: false,
         needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
     },
     Spec {
         name: "start",
@@ -235,6 +330,9 @@ pub const SPECS: &[Spec] = &[
         needs_node: false,
         needs_network: false,
         needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
     },
     Spec {
         name: "status",
@@ -249,6 +347,9 @@ pub const SPECS: &[Spec] = &[
         needs_node: false,
         needs_network: false,
         needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
     },
     Spec {
         name: "stop",
@@ -263,6 +364,25 @@ pub const SPECS: &[Spec] = &[
         needs_node: true,
         needs_network: false,
         needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
+    },
+    Spec {
+        name: "unexpose",
+        about: "Stop offering a socket",
+        long_about: "Connections already open through it stay open.",
+        positionals: &[("<NAME>", "Name of the socket to stop offering")],
+        options: &[],
+        sample_args: &["web"],
+        needs_invite: false,
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+        // A name that isn't exposed is a failure, so a run that works exposes one first.
+        needs_exposed: true,
+        unix_only: false,
+        exits: true,
     },
 ];
 
@@ -302,6 +422,8 @@ pub struct Noos {
     /// Variables set or removed on top of [`cargo_noos`]'s, in order, kept so
     /// [`Noos::reset_args`] keeps them too.
     envs: Vec<(OsString, Option<OsString>)>,
+    /// The directory the command runs in, set by [`Noos::current_dir`], kept the same way.
+    cwd: Option<PathBuf>,
     /// The config this run's node uses: the same `NOOS_HOME` the subprocess sees, so a
     /// test can connect to that node with `noos_node::Client`.
     config: Config,
@@ -342,6 +464,7 @@ impl Noos {
             command: cargo_noos(&config),
             program: None,
             envs: Vec::new(),
+            cwd: None,
             config,
             dir,
         }
@@ -372,6 +495,15 @@ impl Noos {
         let key = key.as_ref().to_owned();
         self.command.env_remove(&key);
         self.envs.push((key, None));
+        self
+    }
+
+    /// Run this command in `dir`, and every command after [`reset_args`](Self::reset_args)
+    /// too: for a command that takes a relative path.
+    pub fn current_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
+        let dir = dir.into();
+        self.command.current_dir(&dir);
+        self.cwd = Some(dir);
         self
     }
 
@@ -424,6 +556,9 @@ impl Noos {
                 None => self.command.env_remove(key),
             };
         }
+        if let Some(dir) = &self.cwd {
+            self.command.current_dir(dir);
+        }
         self
     }
 
@@ -467,6 +602,9 @@ impl Noos {
     pub fn std_command(&self) -> StdCommand {
         let mut command = StdCommand::new(self.command.get_program());
         command.args(self.command.get_args());
+        if let Some(dir) = &self.cwd {
+            command.current_dir(dir);
+        }
         for (key, value) in self.command.get_envs() {
             match value {
                 Some(value) => command.env(key, value),
@@ -565,6 +703,11 @@ impl Running {
     /// The next line on stdout, without its newline.
     pub fn stdout_line(&mut self) -> String {
         self.stdout.next_line()
+    }
+
+    /// The next line on stderr, without its newline.
+    pub fn stderr_line(&mut self) -> String {
+        self.stderr.next_line()
     }
 
     /// Whatever is left on stdout, up to EOF.
@@ -813,7 +956,8 @@ pub fn signal(pid: u32, name: &str) {
 /// A command with only a one-line description gets its arguments inline
 /// (`<NODE_ID>  ID of the node to ping`); a command with a longer description gets clap's
 /// roomier layout, where the name stands alone and its description follows on the next
-/// line. Both are one row here, so a test does not have to know which layout clap chose.
+/// line, with an empty line between rows when there are several. Both are one row here, so a test
+/// does not have to know which layout clap chose. The section ends at the next header.
 pub fn help_section(help: &str, header: &str) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
 
@@ -821,7 +965,8 @@ pub fn help_section(help: &str, header: &str) -> Vec<(String, String)> {
         .lines()
         .skip_while(|line| *line != header)
         .skip(1)
-        .take_while(|line| !line.trim().is_empty())
+        .take_while(|line| line.trim().is_empty() || line.starts_with(' '))
+        .filter(|line| !line.trim().is_empty())
     {
         // A row starts at the section's indentation; a deeper line continues the row before
         // it rather than naming anything of its own.
@@ -941,6 +1086,30 @@ impl LocalNode {
         });
     }
 
+    /// Expose the socket at `path` as `name`, the way `noos expose` would ask.
+    pub fn expose(&self, name: &str, path: &Path) {
+        let name: SocketName = name.parse().expect("a valid name");
+
+        self.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the node");
+            client.expose(&name, path).await.expect("expose a socket");
+        });
+    }
+
+    /// Stop exposing `name`, the way `noos unexpose` would ask.
+    pub fn unexpose(&self, name: &str) {
+        let name: SocketName = name.parse().expect("a valid name");
+
+        self.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the node");
+            client.unexpose(&name).await.expect("unexpose a socket");
+        });
+    }
+
     fn start(config: Config, dir: Option<TempDir>) -> Self {
         // Worker threads, so this node keeps answering dials while the test is doing something else
         // on the test thread.
@@ -1020,8 +1189,8 @@ impl Inviter {
     }
 
     /// An inviter in a data directory of its own, with `change` made to its config first.
-    // Only the Linux `noos resources` tests need these two so far.
-    #[cfg(target_os = "linux")]
+    // Only the Linux `noos resources` tests and the Unix `noos forward` tests need it so far.
+    #[cfg(unix)]
     pub fn spawn_with(change: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().expect("temp NOOS_HOME for a node");
         let mut config = test_config(dir.path());
@@ -1033,6 +1202,12 @@ impl Inviter {
     /// The inviting node's ID.
     pub fn id(&self) -> NodeId {
         self.0.id()
+    }
+
+    /// The node itself, for what a test asks of it beyond invites.
+    #[cfg(unix)]
+    pub fn node(&self) -> &LocalNode {
+        &self.0
     }
 
     /// Where the inviting node can be dialed, for a test that writes a code of its own.

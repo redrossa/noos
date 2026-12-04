@@ -71,14 +71,16 @@
 
 use std::{
     io::{self, Write},
+    path::PathBuf,
     process::{Command as ProcessCommand, Stdio},
+    str::FromStr,
     time::{Duration, Instant},
 };
 
 use clap::{Args, Parser, Subcommand};
 use noos_node::{
     Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, GpuMemory, Hardware, Invite, Node,
-    NodeId, Route, Usage,
+    NodeId, Route, SocketName, Usage,
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -132,6 +134,19 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Offer a local socket to the members of this network.
+    ///
+    /// They reach it with `noos forward`. Exposing a name again replaces its path, and the
+    /// names are kept across restarts. Nothing is printed when it works.
+    Expose(ExposeArgs),
+    /// List the sockets this node offers.
+    Exposed,
+    /// Serve a member's exposed socket at a local path.
+    ///
+    /// Runs until Ctrl+C or SIGTERM, then removes the socket it made. Each connection to it is
+    /// joined to a new connection to the socket the member exposes. The member may be this
+    /// node.
+    Forward(ForwardArgs),
     /// Print a one-time code another node can use to join this node's network.
     ///
     /// The code is valid for 10 minutes and works once. Running `noos invite` again
@@ -177,6 +192,55 @@ pub enum Command {
     ///
     /// Waits until the node has exited. Nothing happens if it is not running.
     Stop,
+    /// Stop offering a socket.
+    ///
+    /// Connections already open through it stay open.
+    Unexpose(UnexposeArgs),
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct ExposeArgs {
+    /// Name to offer the socket under: lowercase letters, digits and -
+    pub name: SocketName,
+    /// Path of the Unix socket to offer
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct ForwardArgs {
+    /// Full ID of the member, as `noos net` prints it, and the name it exposes
+    #[arg(value_name = "NODE_ID:NAME")]
+    pub target: ForwardTarget,
+    /// Path to create the local socket at
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct UnexposeArgs {
+    /// Name of the socket to stop offering
+    pub name: SocketName,
+}
+
+/// What `noos forward` serves: a node's full ID, as `noos net` prints it, then `:`, then a name
+/// that node exposes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardTarget {
+    pub node: NodeId,
+    pub name: SocketName,
+}
+
+impl FromStr for ForwardTarget {
+    type Err = String;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let (node, name) = input
+            .split_once(':')
+            .ok_or_else(|| "expected <NODE_ID>:<NAME>".to_owned())?;
+        Ok(ForwardTarget {
+            node: node.parse().map_err(|err: NodeError| err.to_string())?,
+            name: name.parse().map_err(|err: NodeError| err.to_string())?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -208,6 +272,9 @@ pub struct StartArgs {
 ///
 /// `out` is stdout: what a command prints that the user is meant to read or copy.
 pub trait Handler {
+    fn expose(&mut self, args: &ExposeArgs, out: &mut dyn Write) -> io::Result<()>;
+    fn exposed(&mut self, out: &mut dyn Write) -> io::Result<()>;
+    fn forward(&mut self, args: &ForwardArgs, out: &mut dyn Write) -> io::Result<()>;
     fn invite(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn join(&mut self, args: &JoinArgs, out: &mut dyn Write) -> io::Result<()>;
     fn leave(&mut self, out: &mut dyn Write) -> io::Result<()>;
@@ -218,11 +285,15 @@ pub trait Handler {
     fn start(&mut self, args: &StartArgs, out: &mut dyn Write) -> io::Result<()>;
     fn status(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn stop(&mut self, out: &mut dyn Write) -> io::Result<()>;
+    fn unexpose(&mut self, args: &UnexposeArgs, out: &mut dyn Write) -> io::Result<()>;
 }
 
 /// Sends a parsed command to its handler.
 pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Result<()> {
     match cli.command {
+        Command::Expose(args) => handler.expose(&args, out),
+        Command::Exposed => handler.exposed(out),
+        Command::Forward(args) => handler.forward(&args, out),
         Command::Invite => handler.invite(out),
         Command::Join(args) => handler.join(&args, out),
         Command::Leave => handler.leave(out),
@@ -233,6 +304,7 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
         Command::Start(args) => handler.start(&args, out),
         Command::Status => handler.status(out),
         Command::Stop => handler.stop(out),
+        Command::Unexpose(args) => handler.unexpose(&args, out),
     }
 }
 
@@ -472,6 +544,22 @@ impl App {
 }
 
 impl Handler for App {
+    fn expose(&mut self, _args: &ExposeArgs, _out: &mut dyn Write) -> io::Result<()> {
+        Err(io::Error::other("not implemented yet"))
+    }
+
+    fn exposed(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+        Err(io::Error::other("not implemented yet"))
+    }
+
+    fn forward(&mut self, _args: &ForwardArgs, _out: &mut dyn Write) -> io::Result<()> {
+        Err(io::Error::other("not implemented yet"))
+    }
+
+    fn unexpose(&mut self, _args: &UnexposeArgs, _out: &mut dyn Write) -> io::Result<()> {
+        Err(io::Error::other("not implemented yet"))
+    }
+
     /// Print one invite code from this node.
     ///
     /// The code is the whole answer, so it goes to stdout alone and nothing else is said:
