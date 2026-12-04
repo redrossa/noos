@@ -143,6 +143,11 @@ pub enum Command {
     Net,
     /// Ping another node in the network and wait for its pong.
     Ping(PingArgs),
+    /// Remove a member from this network.
+    ///
+    /// The member can never join this network again. Nothing is printed when it works: the
+    /// other members learn of it from any member that knows of it.
+    Remove(RemoveArgs),
     /// Show the hardware of every node in this network.
     ///
     /// Lists this node and every member, each with its system, CPU, memory, disks and GPUs.
@@ -178,6 +183,12 @@ pub struct PingArgs {
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct RemoveArgs {
+    /// Full ID of the member to remove, as `noos net` prints it
+    pub node_id: NodeId,
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct StartArgs {
     /// Run the node in this terminal instead of the background
     #[arg(long)]
@@ -193,6 +204,7 @@ pub trait Handler {
     fn leave(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn net(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()>;
+    fn remove(&mut self, args: &RemoveArgs, out: &mut dyn Write) -> io::Result<()>;
     fn resources(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn start(&mut self, args: &StartArgs, out: &mut dyn Write) -> io::Result<()>;
     fn status(&mut self, out: &mut dyn Write) -> io::Result<()>;
@@ -207,6 +219,7 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
         Command::Leave => handler.leave(out),
         Command::Net => handler.net(out),
         Command::Ping(args) => handler.ping(&args, out),
+        Command::Remove(args) => handler.remove(&args, out),
         Command::Resources => handler.resources(out),
         Command::Start(args) => handler.start(&args, out),
         Command::Status => handler.status(out),
@@ -571,6 +584,12 @@ impl Handler for App {
             format_rtt(pong.rtt),
             route_word(pong.route),
         )
+    }
+
+    /// Remove a member from this node's network for good, and print nothing.
+    fn remove(&mut self, args: &RemoveArgs, _out: &mut dyn Write) -> io::Result<()> {
+        let _ = args;
+        Err(io::Error::other("noos remove is not implemented yet"))
     }
 
     /// Print the hardware of this node and of every member it lists, one block each.

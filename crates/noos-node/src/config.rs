@@ -338,6 +338,20 @@ pub struct Config {
     /// 0.1.0: one that neither answers nor dials that protocol, and is otherwise the same on
     /// the wire.
     pub share_hardware: bool,
+    /// Whether this node shares the members removed from its network with its members, on
+    /// `noos/removals/1`.
+    ///
+    /// `true` unless a test turns it off, which makes the node stand in for a node on noos
+    /// 0.1.9: one that neither answers nor dials that protocol, so it never learns of a
+    /// removal, and is otherwise the same on the wire.
+    pub share_removals: bool,
+    /// The UDP port this node's endpoint binds, on IPv4 only.
+    ///
+    /// `None` unless a test sets one, which lets the system pick a port, on IPv4 and IPv6. A
+    /// node's members dial it on the addresses they hold for it, so a test that stops a node
+    /// and starts it again on the same port keeps it reachable by members that did not see it
+    /// restart.
+    pub bind_port: Option<u16>,
 }
 
 impl Config {
@@ -372,6 +386,8 @@ impl Config {
             test_root: None,
             tool_path: None,
             share_hardware: true,
+            share_removals: true,
+            bind_port: None,
         }
     }
 

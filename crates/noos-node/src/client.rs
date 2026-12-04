@@ -288,6 +288,14 @@ impl Client {
         }
     }
 
+    /// Remove `node` from this node's network (`noos remove`), for good.
+    pub async fn remove(&mut self, node: NodeId) -> Result<()> {
+        let _ = node;
+        Err(Error::Io(io::Error::other(
+            "noos remove is not implemented yet",
+        )))
+    }
+
     /// Ask the local node for its network (`noos net`).
     ///
     /// [`Network::network`](crate::Network::network) is `None` when this node is in no network.
