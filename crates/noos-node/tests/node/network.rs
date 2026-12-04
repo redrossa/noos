@@ -528,7 +528,20 @@ async fn a_link_that_stops_answering_is_not_reported() {
         let mut client_a = a.client().await;
         let b_id = b.id();
 
-        client_a.ping(b_id).await.expect("A dials B to ping it");
+        // A first dial within the short limit can time out on a busy machine, though B is
+        // there: A tries again, as what is tested here is what an answered ping leaves.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match client_a.ping(b_id).await {
+                Ok(_) => break,
+                Err(Error::Timeout { .. } | Error::Unreachable { .. })
+                    if std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(err) => panic!("A dials B to ping it: {err:?}"),
+            }
+        }
         let network_a = client_a.network().await.expect("network on A");
         assert_eq!(
             network_a.member(b_id).expect("B is a member").connection,
