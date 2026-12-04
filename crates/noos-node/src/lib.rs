@@ -331,6 +331,7 @@ mod protocol;
 mod remote;
 mod removals;
 mod resources;
+mod usage;
 #[cfg(windows)]
 mod win;
 

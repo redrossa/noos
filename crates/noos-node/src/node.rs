@@ -28,11 +28,14 @@ use crate::{
     lock::NodeLock,
     network_store::NetworkStore,
     network_store::Removal,
-    probe::{Os, Probe},
-    protocol::{Failure, PROTOCOL_VERSION, Reply, ReportedHardware, ReportedMember, Request},
+    probe::{Meter, Os, Probe},
+    protocol::{
+        Failure, PROTOCOL_VERSION, Reply, ReportedHardware, ReportedMember, ReportedUsage, Request,
+    },
     remote::{self, JoinBudget, JoinHandler},
     removals::{REMOVALS_ALPN, RemovalsHandler},
     resources::{HardwareStore, RESOURCES_ALPN, ResourcesHandler},
+    usage::{USAGE_ALPN, UsageHandler, UsageStore},
 };
 
 /// How long an invite waits for this node to learn its home relay before it is issued
@@ -130,6 +133,9 @@ pub struct Node {
     /// The task that gives this node's removals to every member, for as long as this node
     /// runs, or `None` for a node that does not share removals.
     removing: Option<JoinHandle<()>>,
+    /// The task that measures this node's usage and gives it to every member, for as long as
+    /// this node runs, or `None` for a node that does not share usage.
+    measuring: Option<JoinHandle<()>>,
 }
 
 /// A task stopped when this is dropped, so a start that fails partway leaves no reading of
@@ -194,6 +200,10 @@ impl Node {
             config.tool_path.clone(),
         );
         let hardware = Arc::new(HardwareStore::open(config.resources_path()));
+        // Its usage is measured against the CPU times it has as it starts, so they are read
+        // now, before anything answers: the first measurement is 10 seconds from here.
+        let meter = config.share_usage.then(|| Meter::start(probe.clone()));
+        let usage = Arc::new(UsageStore::default());
         let probing = {
             let hardware = Arc::clone(&hardware);
             AbortOnDrop(tokio::spawn(async move {
@@ -257,6 +267,16 @@ impl Node {
         if config.share_removals {
             router = router.accept(REMOVALS_ALPN, removals.clone());
         }
+        // A node on noos 0.1.11 or earlier has no usage protocol, so one that stands in for it in
+        // a test neither offers it nor dials it.
+        let usage_handler = meter.map(|meter| {
+            let handler =
+                UsageHandler::new(Arc::clone(&network), Arc::clone(&usage), endpoint.clone());
+            (handler, meter)
+        });
+        if let Some((handler, _)) = &usage_handler {
+            router = router.accept(USAGE_ALPN, handler.clone());
+        }
         let router = router.spawn();
 
         // A machine usually reads in milliseconds, so the start waits a moment for it before
@@ -277,6 +297,7 @@ impl Node {
             invites: Arc::clone(&invites),
             store: network,
             hardware: Arc::clone(&hardware),
+            usage,
             // What this node holds to its members, shared by every task that answers a request or
             // speaks the member protocol: a ping one client asked for is what puts a link in the
             // next `noos net`.
@@ -304,6 +325,7 @@ impl Node {
         let removing = config
             .share_removals
             .then(|| tokio::spawn(removals.share()));
+        let measuring = usage_handler.map(|(handler, meter)| tokio::spawn(handler.share(meter)));
 
         Ok(Node {
             config,
@@ -319,6 +341,7 @@ impl Node {
             probing,
             sharing,
             removing,
+            measuring,
         })
     }
 
@@ -397,6 +420,9 @@ impl Node {
         if let Some(removing) = &self.removing {
             removing.abort();
         }
+        if let Some(measuring) = &self.measuring {
+            measuring.abort();
+        }
 
         // Every connection from a command closes with the task answering it, which ends on
         // the flag above. A Windows pipe is there until its last handle closes, and the next
@@ -449,6 +475,8 @@ struct LocalRequests {
     store: Arc<NetworkStore>,
     /// This node's hardware and what each member gave it.
     hardware: Arc<HardwareStore>,
+    /// This node's usage and what each member last gave it.
+    usage: Arc<UsageStore>,
     connections: Connections,
     member: remote::MemberHandler,
     /// What removes a member, and tells the others.
@@ -682,6 +710,26 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::Usage => {
+                // Like the resources, straight from what this node holds: nothing is dialled.
+                let members = requests
+                    .usage
+                    .report(&requests.store)
+                    .into_iter()
+                    .map(|(node, usage)| ReportedUsage {
+                        node: *EndpointId::from(node).as_bytes(),
+                        usage,
+                    })
+                    .collect();
+                let reply = Reply::Usage {
+                    usage: requests.usage.own(),
+                    members,
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
             Request::Remove { node } => {
                 let reply = match remove(&requests, node) {
                     Ok(()) => Reply::Removed,
@@ -740,6 +788,7 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
     requests.connections.forget_all();
     // What the members gave was theirs to give as members of the network this node left.
     requests.hardware.forget_all();
+    requests.usage.forget_all();
 
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! The CLI side: requests to the local node over its local socket.
 
 use std::{
+    collections::HashMap,
     io,
     path::{Path, PathBuf},
 };
@@ -367,7 +368,9 @@ impl Client {
     ///
     /// Answered from what the node has, without dialling anybody: its own hardware, read when
     /// it started, and for each member the hardware that member last gave it, or `None` for a
-    /// member that has given none since it last joined.
+    /// member that has given none since it last joined. With each, the usage the node last
+    /// measured, or the member last gave it in the last 30 seconds; unknown otherwise, and on a
+    /// node from before usage was measured.
     ///
     /// Fails with [`crate::Error::NodeOutdated`] for a node that runs a version of noos
     /// from before this request, which could not read it.
@@ -397,24 +400,55 @@ impl Client {
             }
         };
 
+        // A node from before usage was measured knows none, which is what an unknown one is.
+        let (usage, mut usages) = if self.protocol < USAGE_PROTOCOL {
+            (Usage::default(), HashMap::new())
+        } else {
+            self.usage().await?
+        };
+
         let members = members
             .into_iter()
             .map(|member| {
-                let id = EndpointId::from_bytes(&member.node).map_err(invalid_answer)?;
+                let node =
+                    NodeId::from(EndpointId::from_bytes(&member.node).map_err(invalid_answer)?);
 
                 Ok(MemberHardware {
-                    node: NodeId::from(id),
+                    node,
                     hardware: member.hardware,
-                    usage: Usage::default(),
+                    usage: usages.remove(&node).unwrap_or_default(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
 
         Ok(Resources {
             hardware,
-            usage: Usage::default(),
+            usage,
             members,
         })
+    }
+
+    /// Ask the local node for its usage and each member's, by node ID.
+    async fn usage(&mut self) -> Result<(Usage, HashMap<NodeId, Usage>)> {
+        let (usage, members) =
+            match request(&mut self.stream, &self.socket_path, Request::Usage).await? {
+                Reply::Usage { usage, members } => (usage, members),
+                reply => {
+                    return Err(invalid_answer_str(format!(
+                        "the node answered Usage with {reply:?}"
+                    )));
+                }
+            };
+
+        let members = members
+            .into_iter()
+            .map(|member| {
+                let id = EndpointId::from_bytes(&member.node).map_err(invalid_answer)?;
+                Ok((NodeId::from(id), member.usage))
+            })
+            .collect::<Result<_>>()?;
+
+        Ok((usage, members))
     }
 
     /// Ask the local node to ping another node (`noos ping`).
@@ -492,6 +526,9 @@ const RESOURCES_PROTOCOL: u32 = 6;
 
 /// The first protocol version a node answers [`Request::Remove`] in.
 const REMOVE_PROTOCOL: u32 = 7;
+
+/// The first protocol version a node answers [`Request::Usage`] in.
+const USAGE_PROTOCOL: u32 = 8;
 
 /// One request and its answer, on a connection to a local node.
 async fn request(stream: &mut ClientStream, socket: &Path, request: Request) -> Result<Reply> {

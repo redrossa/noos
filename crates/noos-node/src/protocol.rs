@@ -14,7 +14,7 @@
 //!
 //! [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`],
 //! [`Request::Network`], [`Request::Join`], [`Request::Ping`], [`Request::Leave`],
-//! [`Request::Resources`] and [`Request::Remove`] exist today.
+//! [`Request::Resources`], [`Request::Remove`] and [`Request::Usage`] exist today.
 //!
 //! [`frame`]: crate::frame
 
@@ -23,7 +23,7 @@ use std::time::Duration;
 use iroh::EndpointAddr;
 use serde::{Deserialize, Serialize};
 
-use crate::{Hardware, Invite, NetworkId, Route};
+use crate::{Hardware, Invite, NetworkId, Route, Usage};
 
 /// The protocol version a node reports in its [`Reply::Hello`].
 ///
@@ -35,7 +35,10 @@ use crate::{Hardware, Invite, NetworkId, Route};
 ///
 /// # Versions
 ///
-/// - **7**, today: [`Request::Remove`], [`Reply::Removed`], [`Failure::RemoveSelf`] and
+/// - **8**, today: [`Request::Usage`] and [`Reply::Usage`] were added, each as the last
+///   variant, so nothing older moved. [`Reply::Resources`] keeps its shape, so a command on an
+///   older noos still reads it.
+/// - **7**: [`Request::Remove`], [`Reply::Removed`], [`Failure::RemoveSelf`] and
 ///   [`Failure::Removed`] were added, each as the last variant, so nothing older moved.
 /// - **6**: [`Request::Resources`] and [`Reply::Resources`] were added, each as the
 ///   last variant, so nothing older moved.
@@ -54,7 +57,7 @@ use crate::{Hardware, Invite, NetworkId, Route};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 7;
+pub(crate) const PROTOCOL_VERSION: u32 = 8;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -116,6 +119,10 @@ pub(crate) enum Request {
         /// The member to remove, as the 32 bytes of its node ID.
         node: [u8; 32],
     },
+    /// How busy is this node, and how busy did each member last say it was?
+    ///
+    /// Read-only, like [`Request::Resources`]: nothing is dialled to answer it.
+    Usage,
 }
 
 /// A reply from [`Node`](crate::Node) to [`Client`](crate::Client).
@@ -187,6 +194,22 @@ pub(crate) enum Reply {
     },
     /// A [`Request::Remove`] is done: this node no longer takes that member.
     Removed,
+    /// This node's usage, and each member's as it last gave it.
+    Usage {
+        /// This node's own, as it last measured it.
+        usage: Usage,
+        /// Every other member, sorted by node ID.
+        members: Vec<ReportedUsage>,
+    },
+}
+
+/// One member in a [`Reply::Usage`].
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ReportedUsage {
+    /// The member, as the 32 bytes of its node ID.
+    pub(crate) node: [u8; 32],
+    /// What it gave this node in the last 30 seconds, or an unknown usage.
+    pub(crate) usage: Usage,
 }
 
 /// One member in a [`Reply::Resources`].
