@@ -2234,3 +2234,94 @@ fn dry_run_prints_the_plan_and_changes_nothing() {
         assert!(world.stub_runs().is_empty(), "no noos was run");
     }
 }
+
+// --- The tests' own programs ---------------------------------------------------------------------
+
+/// The `.exe` files in `dir` and its subfolders.
+fn exes_in(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).expect("read a folder") {
+        let path = entry.expect("a folder entry").path();
+        if path.is_dir() {
+            found.extend(exes_in(&path));
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The hashes of the programs cargo built for the workspace: the `.exe` files in the folder it
+/// built noos.exe into.
+fn cargo_built() -> Vec<String> {
+    exes_in(real_exe().parent().expect("cargo's output folder"))
+        .iter()
+        .map(|exe| sha256_hex(&fs::read(exe).expect("read a cargo-built program")))
+        .collect()
+}
+
+/// Antivirus may remove a new program that isn't signed, so the cases run and write no
+/// program but those cargo built, and copies of them: no stub is compiled while they run.
+#[test]
+fn cases_write_no_programs_but_copies_of_cargo_built_ones() {
+    let built = cargo_built();
+    let is_built =
+        |exe: &Path| built.contains(&sha256_hex(&fs::read(exe).expect("read a program")));
+    for version in [OLD, NEW] {
+        let stub = stub_exe(version);
+        assert!(
+            is_built(&stub),
+            "stub {version} is cargo-built: {}",
+            stub.display()
+        );
+    }
+
+    // An upgrade over a running old stub, which makes the fixtures the cases share: zips of
+    // both noos.exe cargo built and a stub.
+    let mut world = World::new();
+    world.place_old(&stub_exe(OLD));
+    world.set_state("running");
+    zip_of(&real_exe());
+    world.archive(&zip_of(&stub_exe(NEW)));
+    let run = world.run(Shell::Desktop);
+    assert_eq!(run.code, Some(0), "the upgrade succeeds: {run:?}");
+    assert_eq!(version_of(&world.exe()), format!("noos {NEW}"));
+
+    // The programs in the fixtures, in their zips, and in the case's folder.
+    let unzipped = tempfile::tempdir().expect("a temp folder");
+    for (index, zip) in fs::read_dir(fixtures())
+        .expect("read the fixtures")
+        .map(|entry| entry.expect("a fixture").path().join(ZIP))
+        .filter(|zip| zip.is_file())
+        .enumerate()
+    {
+        let into = unzipped.path().join(index.to_string());
+        fs::create_dir_all(&into).expect("create a folder to unzip into");
+        let status = Command::new("tar")
+            .arg("-xf")
+            .arg(&zip)
+            .arg("-C")
+            .arg(&into)
+            .status()
+            .expect("run tar");
+        assert!(status.success(), "tar unzipped {}", zip.display());
+    }
+    let written: Vec<_> = [fixtures().as_path(), unzipped.path(), world.root()]
+        .into_iter()
+        .flat_map(exes_in)
+        .collect();
+    assert!(
+        written.len() >= 3,
+        "found the zipped and installed programs: {written:?}"
+    );
+    for exe in &written {
+        assert!(
+            is_built(exe),
+            "{} is a copy of a cargo-built program",
+            exe.display()
+        );
+    }
+}
