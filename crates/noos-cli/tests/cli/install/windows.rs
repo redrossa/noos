@@ -7,7 +7,7 @@ use std::{
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::{Condvar, Mutex},
+    sync::{Condvar, Mutex, OnceLock},
 };
 
 use noos_node::{Config, NetworkMode, NodeId};
@@ -261,6 +261,11 @@ fn real_exe() -> PathBuf {
 /// `exe`, made with Windows' own tar, which writes zips. Its `.sha256` is beside it.
 fn zip_of(exe: &Path) -> PathBuf {
     let bytes = fs::read(exe).expect("read noos.exe");
+    assert!(
+        is_cargo_built(&bytes),
+        "{} is a copy of a cargo-built program",
+        exe.display()
+    );
     let folder = fixture(&format!("zip-{}", short_hash(&bytes)), |dir| {
         let staging = dir.join("staging");
         fs::create_dir_all(staging.join(FOLDER)).expect("create the zip's folder");
@@ -699,6 +704,18 @@ impl Drop for World {
         let _ = shutdown_node(&self.config());
         let key = self.registry.replace("HKCU:", "HKCU");
         let _ = Command::new("reg").args(["delete", &key, "/f"]).output();
+        // Every program the case left in its folder, such as the noos.exe it installed or put
+        // in a zip, is a copy of one cargo built. Not while a failed case unwinds, which this
+        // would abort.
+        if !std::thread::panicking() {
+            for exe in exes_in(self.root()) {
+                assert!(
+                    is_cargo_built(&fs::read(&exe).expect("read a program")),
+                    "{} is a copy of a cargo-built program",
+                    exe.display()
+                );
+            }
+        }
     }
 }
 
@@ -2146,22 +2163,27 @@ fn exes_in(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The hashes of the programs cargo built for the workspace: the `.exe` files in the folder it
-/// built noos.exe into.
-fn cargo_built() -> Vec<String> {
-    exes_in(real_exe().parent().expect("cargo's output folder"))
-        .iter()
-        .map(|exe| sha256_hex(&fs::read(exe).expect("read a cargo-built program")))
-        .collect()
+/// Whether `bytes` are those of a program cargo built for the workspace: an `.exe` file in the
+/// folder it built noos.exe into.
+fn is_cargo_built(bytes: &[u8]) -> bool {
+    static BUILT: OnceLock<Vec<String>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            exes_in(real_exe().parent().expect("cargo's output folder"))
+                .iter()
+                .map(|exe| sha256_hex(&fs::read(exe).expect("read a cargo-built program")))
+                .collect()
+        })
+        .contains(&sha256_hex(bytes))
 }
 
 /// Antivirus may remove a new program that isn't signed, so the cases run and write no
 /// program but those cargo built, and copies of them: no stub is compiled while they run.
+/// Every case checks its own folder as it ends, and `zip_of` checks what it zips; this case
+/// checks the stubs, the zip fixtures' contents, and an upgrade.
 #[test]
 fn cases_write_no_programs_but_copies_of_cargo_built_ones() {
-    let built = cargo_built();
-    let is_built =
-        |exe: &Path| built.contains(&sha256_hex(&fs::read(exe).expect("read a program")));
+    let is_built = |exe: &Path| is_cargo_built(&fs::read(exe).expect("read a program"));
     for version in [OLD, NEW] {
         let stub = stub_exe(version);
         assert!(
