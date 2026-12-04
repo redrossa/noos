@@ -1,28 +1,31 @@
-# The install::windows tests pass on a Windows PC whose antivirus removes new unsigned
-# programs, as McAfee does: their stub noos.exe is now built by cargo, not compiled while they
-# run. The last test checks that every program they run or write is a copy of one cargo built.
+# The stub noos.exe the install::windows tests install is now built by cargo, beside noos,
+# rather than compiled with PowerShell's Add-Type while they run, which antivirus may quarantine.
+# The stubs are plain Rust, so this runs anywhere: cargo builds them for the tests, and the
+# tests that check them pass. On Windows, `cargo test -p noos-cli --test cli install::windows`
+# runs the installer cases on them, and their last case checks every program they write is a
+# copy of one cargo built.
 #
-# Record on Windows, in PowerShell, from the repo root:
-#   vhs demos/windows-stub.tape
+# Record from the repo root:
+#   mise x -- vhs demos/windows-stub.tape
 
 Output demos/windows-stub.gif
 
-Set Shell "pwsh"
-Set FontSize 16
-Set Width 1400
-Set Height 720
+Set Shell "bash"
+Set FontSize 18
+Set Width 1200
+Set Height 560
+Set TypingSpeed 35ms
 # Each command waits for the prompt that follows it.
-Set WaitPattern />\s*$/
-Set TypingSpeed 30ms
+Set WaitPattern /\$\s*$/
 
 # The tests built first, so the recording shows them run rather than compile.
 Hide
-Type `function prompt { "> " }; cargo test -p noos-cli --test cli --no-run 2>$null; Clear-Host` Enter
+Type `cargo test --locked -p noos-cli --test cli --no-run 2>/dev/null; PS1='$ ' && clear` Enter
 Wait@1200s
-Sleep 2s
+Sleep 1s
 Show
 
-Type `cargo test -p noos-cli --test cli install::windows -- --quiet` Sleep 300ms Enter
-Wait@1800s Sleep 3s
-Type `cargo test -p noos-cli --test cli install::windows::cases_write_no_programs_but_copies_of_cargo_built_ones` Sleep 300ms Enter
-Wait@600s Sleep 4s
+Type "cargo test -q -p noos-cli --test cli install::installer_stub 2>/dev/null" Sleep 300ms Enter
+Wait@600s Sleep 3s
+Type "ls target/debug | grep '^noos'" Sleep 300ms Enter Sleep 2s
+Type "target/debug/noos-test-stub-old --version; target/debug/noos-test-stub-new --version" Sleep 300ms Enter Sleep 4s
