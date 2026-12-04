@@ -192,7 +192,9 @@ impl UsageHandler {
     /// every member, for as long as this node runs: see [when it
     /// happens](self#when-it-happens).
     pub(crate) async fn share(self, mut meter: Meter) {
-        let mut ticks = tokio::time::interval_at(Instant::now() + EVERY, EVERY);
+        // From when the meter started, which is as the node started: 10 seconds of CPU time
+        // is what the first measurement covers, however long the start took.
+        let mut ticks = tokio::time::interval_at(meter.since() + EVERY, EVERY);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut giving: JoinSet<()> = JoinSet::new();
 

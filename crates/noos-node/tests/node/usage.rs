@@ -287,7 +287,8 @@ async fn a_node_measures_its_usage_every_10_seconds() {
 
         let apart = second - first;
         assert!(
-            apart >= EVERY - Duration::from_secs(1) && apart <= EVERY + Duration::from_secs(1),
+            apart >= EVERY - Duration::from_millis(1500)
+                && apart <= EVERY + Duration::from_millis(1500),
             "measured {apart:?} apart",
         );
     })

@@ -627,8 +627,9 @@ impl Probe {
 #[derive(Debug)]
 pub(crate) struct Meter {
     probe: Probe,
-    /// The CPU times of the last measurement, and when it was, or `None` when they could not
-    /// be read.
+    /// When the last measurement was, or when this meter started.
+    since: Instant,
+    /// The CPU times as of [`since`](Self::since), or `None` when they could not be read.
     last: Option<(Instant, CpuTimes)>,
 }
 
@@ -641,7 +642,17 @@ impl Meter {
     /// A meter for the machine `probe` reads, starting `at`.
     pub(crate) fn start_at(probe: Probe, at: Instant) -> Meter {
         let last = probe.cpu_times().map(|times| (at, times));
-        Meter { probe, last }
+        Meter {
+            probe,
+            since: at,
+            last,
+        }
+    }
+
+    /// When the last measurement was, or when this meter started: what the next one measures
+    /// how busy the machine was since.
+    pub(crate) fn since(&self) -> Instant {
+        self.since
     }
 
     /// Measure the machine now.
@@ -659,6 +670,7 @@ impl Meter {
             _ => None,
         };
         self.last = now.map(|times| (at, times));
+        self.since = at;
 
         let (free, gpus) = tokio::join!(self.probe.free(), self.probe.gpu_free());
         Usage { busy, free, gpus }
