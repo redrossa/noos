@@ -24,7 +24,11 @@
 //! Elsewhere, the script refuses to run, which a case checks with PowerShell 7 where it is
 //! installed, as it is on CI's Linux and macOS runners.
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+};
 
 /// The release asset the installer downloads, on x64 and ARM64 alike.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -197,6 +201,122 @@ mod elsewhere {
 
         assert!(!install.exists(), "no install folder was created");
     }
+}
+
+// --- The stub noos the Windows cases install ------------------------------------------------------
+
+/// A stub noos the Windows cases install, `noos-test-stub-old` or `noos-test-stub-new`. Cargo
+/// builds them, as it builds noos, so the cases write no program of their own while they run,
+/// which antivirus may remove. They are plain Rust, so they are checked on every platform.
+fn stub(name: &str) -> PathBuf {
+    let built = match name {
+        "noos-test-stub-old" => option_env!("CARGO_BIN_EXE_noos-test-stub-old"),
+        "noos-test-stub-new" => option_env!("CARGO_BIN_EXE_noos-test-stub-new"),
+        _ => panic!("no stub {name}"),
+    };
+    PathBuf::from(built.unwrap_or_else(|| panic!("cargo built no {name} for the tests")))
+}
+
+/// Runs a stub with one argument and `envs`.
+fn run_stub(name: &str, arg: &str, envs: &[(&str, &std::path::Path)]) -> Output {
+    let exe = stub(name);
+    assert!(exe.is_file(), "cargo built {}", exe.display());
+    Command::new(&exe)
+        .arg(arg)
+        .env_remove("STUB_NOOS_FAIL")
+        .env_remove("STUB_NOOS_LOG")
+        .env_remove("STUB_NOOS_STATE")
+        .envs(envs.iter().copied())
+        .output()
+        .expect("run a stub")
+}
+
+#[test]
+fn installer_stubs_are_cargo_built_with_their_versions() {
+    for (name, version) in [
+        ("noos-test-stub-old", "0.0.1"),
+        ("noos-test-stub-new", "9.8.7"),
+    ] {
+        let output = run_stub(name, "--version", &[]);
+        assert_eq!(output.status.code(), Some(0), "{name} --version exits 0");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("noos {version}\n")
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    }
+}
+
+#[test]
+fn installer_stub_keeps_its_state_logs_and_fails_as_told() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    let state = dir.path().join("state");
+    let log = dir.path().join("log");
+    let home = dir.path().join("home");
+    let envs = [
+        ("STUB_NOOS_STATE", state.as_path()),
+        ("STUB_NOOS_LOG", log.as_path()),
+        ("NOOS_HOME", home.as_path()),
+    ];
+    let old = "noos-test-stub-old";
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+
+    let output = run_stub(old, "status", &envs);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(text(&output.stdout), "not running\n");
+    assert_eq!(text(&output.stderr), "stub noos 0.0.1 status on stderr\n");
+
+    let output = run_stub("noos-test-stub-new", "start", &envs);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(text(&output.stdout), "stub noos 9.8.7 start on stdout\n");
+    assert_eq!(text(&output.stderr), "stub noos 9.8.7 start on stderr\n");
+    assert_eq!(fs::read_to_string(&state).unwrap(), "running");
+    assert_eq!(text(&run_stub(old, "status", &envs).stdout), "running\n");
+
+    let failing = [
+        &envs[..],
+        &[("STUB_NOOS_FAIL", "9.8.7:start 0.0.1:stop".as_ref())],
+    ]
+    .concat();
+    let output = run_stub(old, "stop", &failing);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a stop it is told to fail exits 1"
+    );
+    assert_eq!(fs::read_to_string(&state).unwrap(), "running");
+
+    let output = run_stub(old, "stop", &envs);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&state).unwrap(), "not running");
+
+    assert_eq!(run_stub(old, "other", &envs).status.code(), Some(2));
+
+    let runs: Vec<String> = fs::read_to_string(&log)
+        .expect("the stub logged its runs")
+        .lines()
+        .map(|line| {
+            let mut fields = line.splitn(3, ' ');
+            let (version, command) = (fields.next().unwrap(), fields.next().unwrap());
+            let rest = fields.next().unwrap();
+            assert!(
+                rest.ends_with(&format!(" {}", home.display())),
+                "the log line ends with NOOS_HOME: {line}"
+            );
+            format!("{version} {command}")
+        })
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            "0.0.1 status",
+            "9.8.7 start",
+            "0.0.1 status",
+            "0.0.1 stop",
+            "0.0.1 stop",
+            "0.0.1 other",
+        ]
+    );
 }
 
 #[cfg(unix)]
