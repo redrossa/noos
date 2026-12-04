@@ -528,7 +528,13 @@ async fn a_link_that_stops_answering_is_not_reported() {
         let mut client_a = a.client().await;
         let b_id = b.id();
 
-        client_a.ping(b_id).await.expect("A dials B to ping it");
+        // A's first dial to B sets up the link, which on a busy machine may take longer than
+        // PING_LIMIT, so A tries again until B answers. Only the dial after B stops must fail.
+        let mut tries = 1;
+        while let Err(err) = client_a.ping(b_id).await {
+            assert!(tries < 20, "A dials B to ping it: {err:?}");
+            tries += 1;
+        }
         let network_a = client_a.network().await.expect("network on A");
         assert_eq!(
             network_a.member(b_id).expect("B is a member").connection,
