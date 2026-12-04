@@ -41,25 +41,35 @@ struct Kind {
     fixed_port: bool,
     /// Standing in for a node on noos 0.1.9: no removals protocol.
     old: bool,
+    /// Waiting the default 5 seconds for a member it tells something, not
+    /// [`TRIO_ANNOUNCE_LIMIT`]: for the member whose announcement of a join a test can't do
+    /// without, so that a busy machine doesn't lose it.
+    patient: bool,
 }
 
 const NEW: Kind = Kind {
     fixed_port: false,
     old: false,
+    patient: false,
 };
 const FIXED: Kind = Kind {
     fixed_port: true,
     old: false,
+    patient: false,
 };
 const OLD: Kind = Kind {
     fixed_port: false,
     old: true,
+    patient: false,
 };
 
-/// A node of `kind` that waits [`TRIO_ANNOUNCE_LIMIT`] for a member it tells something.
+/// A node of `kind` that waits [`TRIO_ANNOUNCE_LIMIT`] for a member it tells something, unless
+/// it is patient.
 async fn spawn(kind: Kind) -> TestNode {
     spawn_changing_config(|config: &mut Config| {
-        config.announce_timeout = TRIO_ANNOUNCE_LIMIT;
+        if !kind.patient {
+            config.announce_timeout = TRIO_ANNOUNCE_LIMIT;
+        }
         if kind.fixed_port {
             config.bind_port = Some(free_port());
         }
@@ -359,11 +369,27 @@ async fn a_member_that_let_a_removed_node_join_removes_it_once_it_hears() {
 #[tokio::test(flavor = "multi_thread")]
 async fn removals_made_at_once_hold_at_each_member_as_heard_first() {
     bounded(async {
-        let mut nodes = network_of(&[NEW, NEW, FIXED, FIXED]).await;
-        let d = nodes.pop().expect("D");
-        let c = nodes.pop().expect("C");
-        let b = nodes.pop().expect("B");
-        let a = nodes.pop().expect("A");
+        // The members that pass removals to each other have to list each other: A and B, A and
+        // C, B and D, and C and D. Joins link a node and its inviter both ways, and only three
+        // joins link four nodes, so one link comes from an announcement: A invites B and C, D
+        // joins through C, and C tells B of D. B takes that from C once A has told it of C. A
+        // and C wait long enough for B to take what they tell it.
+        let a = spawn(Kind {
+            patient: true,
+            ..NEW
+        })
+        .await;
+        let b = spawn(NEW).await;
+        let c = spawn(Kind {
+            patient: true,
+            ..FIXED
+        })
+        .await;
+        let d = spawn(FIXED).await;
+        join(&b, &a).await;
+        join(&c, &a).await;
+        join(&d, &c).await;
+        until_lists(&b, "B hears of D from C", &[c.id(), d.id()], &[]).await;
 
         let d_offline = d.stop().await;
         remove(&a, b.id()).await;
@@ -426,15 +452,23 @@ async fn a_member_on_0_1_9_keeps_a_removed_node() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removal_beats_an_old_members_record() {
     bounded(async {
-        let mut nodes = network_of(&[NEW, NEW, OLD]).await;
-        let old = nodes.pop().expect("the old member");
-        let b = nodes.pop().expect("B");
-        let a = nodes.pop().expect("A");
+        // E learns of the removal only from A, so A has to list E, which only the old member's
+        // announcement of E's join tells it: the old member waits long enough for A to take it.
+        let a = spawn(NEW).await;
+        let b = spawn(NEW).await;
+        let old = spawn(Kind {
+            patient: true,
+            ..OLD
+        })
+        .await;
+        join(&b, &a).await;
+        join(&old, &a).await;
 
         remove(&a, b.id()).await;
 
         let e = spawn(NEW).await;
         join(&e, &old).await;
+        until_lists(&a, "A hears of E from the old member", &[e.id()], &[]).await;
         until_lists(
             &e,
             "E learns of the removal, though the old member handed it B",
