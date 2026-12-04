@@ -1,4 +1,5 @@
-//! Reading the machine a node runs on: what [`Hardware`] it has.
+//! Reading the machine a node runs on: what [`Hardware`] it has, and, with a [`Meter`], how
+//! much of it is in use ([`Usage`]).
 //!
 //! A node reads its machine once, as it starts, and this is how. Where a value comes from:
 //!
@@ -16,7 +17,7 @@
 //! threads (see [`Cgroups`]), and its cores are only those of the CPUs it may run on.
 //!
 //! On Windows a node reads nothing yet: its os is `windows`, and every other value is one
-//! the machine cannot report. Not even its arch, because an x64 build also runs, emulated,
+//! the machine cannot report, its usage included. Not even its arch, because an x64 build also runs, emulated,
 //! on an ARM64 PC, so the build's own architecture is not the machine's.
 //!
 //! Every tool is the one found first on the search path when the [`Probe`] is made, which
@@ -26,7 +27,7 @@
 //! prints something this cannot read is a value the machine cannot report.
 //!
 //! With a test root ([`Config::test_root`](crate::Config::test_root)), every file under
-//! `/proc` and `/sys` named above is read at the same path inside it, and a Linux mount
+//! `/proc` and `/sys` named above or by [`Meter`] is read at the same path inside it, and a Linux mount
 //! path is checked for being a directory there too. `df` is still asked about the mount
 //! path itself, never the one inside the root. The CPUs this process may run on are the
 //! one thing read from the real `/proc` regardless, because they are this process's own.

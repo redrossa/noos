@@ -21,7 +21,7 @@ pub const ENV_NETWORK: &str = "NOOS_NETWORK";
 
 /// Environment variable naming a directory a node reads its system files inside, for tests.
 ///
-/// With it set, a node that reads its hardware reads `/proc/cpuinfo` as
+/// With it set, a node that reads its hardware or measures its usage reads `/proc/cpuinfo` as
 /// `$NOOS_TEST_ROOT/proc/cpuinfo`, and so on for every file under `/proc` and `/sys` it
 /// reads, so a test can give a node the machine it wants. It exists only for tests.
 pub const ENV_TEST_ROOT: &str = "NOOS_TEST_ROOT";

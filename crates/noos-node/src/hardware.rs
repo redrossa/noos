@@ -70,8 +70,7 @@ pub enum GpuMemory {
     Unknown,
 }
 
-/// How much of a machine is in use: what a node measures every 10 seconds
-/// ([`probe::Meter`](crate::probe)).
+/// How much of a machine is in use: what a node measures every 10 seconds.
 ///
 /// A value that could not be measured is `None`, and so is every value before a node's first
 /// measurement and every value of a member not heard from lately. [`Usage::default`] is a
