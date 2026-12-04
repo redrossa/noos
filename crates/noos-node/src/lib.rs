@@ -313,6 +313,7 @@ mod node_id;
 mod probe;
 mod protocol;
 mod remote;
+mod removals;
 mod resources;
 #[cfg(windows)]
 mod win;

@@ -27,9 +27,11 @@ use crate::{
     local::{self, Listener, ServerStream},
     lock::NodeLock,
     network_store::NetworkStore,
+    network_store::Removal,
     probe::{Os, Probe},
     protocol::{Failure, PROTOCOL_VERSION, Reply, ReportedHardware, ReportedMember, Request},
     remote::{self, JoinBudget, JoinHandler},
+    removals::{REMOVALS_ALPN, RemovalsHandler},
     resources::{HardwareStore, RESOURCES_ALPN, ResourcesHandler},
 };
 
@@ -125,6 +127,9 @@ pub struct Node {
     /// The task that exchanges hardware with every member, for as long as this node runs,
     /// or `None` for a node that does not share hardware.
     sharing: Option<JoinHandle<()>>,
+    /// The task that gives this node's removals to every member, for as long as this node
+    /// runs, or `None` for a node that does not share removals.
+    removing: Option<JoinHandle<()>>,
 }
 
 /// A task stopped when this is dropped, so a start that fails partway leaves no reading of
@@ -223,6 +228,16 @@ impl Node {
             )
         });
 
+        // Removals are this node's own as soon as it makes or learns one, whether or not it
+        // gives them on: a node on noos 0.1.9, which a test stands in for by not sharing them,
+        // neither offers nor dials their protocol.
+        let removals = RemovalsHandler::new(
+            Arc::clone(&network),
+            Arc::clone(&hardware),
+            connections.clone(),
+            endpoint.clone(),
+        );
+
         let mut router = Router::builder(endpoint.clone())
             .accept(
                 remote::JOIN_ALPN,
@@ -238,6 +253,9 @@ impl Node {
             .accept(remote::MEMBER_ALPN, member.clone());
         if let Some(resources) = &resources {
             router = router.accept(RESOURCES_ALPN, resources.clone());
+        }
+        if config.share_removals {
+            router = router.accept(REMOVALS_ALPN, removals.clone());
         }
         let router = router.spawn();
 
@@ -264,6 +282,7 @@ impl Node {
             // next `noos net`.
             connections,
             member: member.clone(),
+            removals: removals.clone(),
             network: config.network,
             join_limit: config.join_limit,
             ping_limit: config.ping_limit,
@@ -282,6 +301,9 @@ impl Node {
             tokio::spawn(async move { member.sync_with_members(within).await })
         };
         let sharing = resources.map(|resources| tokio::spawn(resources.share()));
+        let removing = config
+            .share_removals
+            .then(|| tokio::spawn(removals.share()));
 
         Ok(Node {
             config,
@@ -296,6 +318,7 @@ impl Node {
             start_up,
             probing,
             sharing,
+            removing,
         })
     }
 
@@ -371,6 +394,9 @@ impl Node {
         if let Some(sharing) = &self.sharing {
             sharing.abort();
         }
+        if let Some(removing) = &self.removing {
+            removing.abort();
+        }
 
         // Every connection from a command closes with the task answering it, which ends on
         // the flag above. A Windows pipe is there until its last handle closes, and the next
@@ -425,6 +451,8 @@ struct LocalRequests {
     hardware: Arc<HardwareStore>,
     connections: Connections,
     member: remote::MemberHandler,
+    /// What removes a member, and tells the others.
+    removals: RemovalsHandler,
     /// How this node reaches other nodes, which decides what its own address can advertise.
     network: NetworkMode,
     join_limit: Duration,
@@ -654,6 +682,16 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::Remove { node } => {
+                let reply = match remove(&requests, node) {
+                    Ok(()) => Reply::Removed,
+                    Err(failure) => Reply::Failed(failure),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
             Request::Leave => {
                 let reply = match leave(&requests).await {
                     Ok(()) => Reply::Left,
@@ -706,6 +744,24 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Remove `node` from this node's network: refused in no network, for this node itself, and for
+/// a node this node doesn't list, in that order. The other members are told afterwards, in the
+/// background: see [`removals`](crate::removals).
+fn remove(requests: &LocalRequests, node: [u8; 32]) -> Result<(), Failure> {
+    let target = EndpointId::from_bytes(&node)
+        .map(NodeId::from)
+        .map_err(|err| Failure::Io {
+            message: format!("that is not a node id: {err}"),
+        })?;
+
+    match requests.removals.remove(target).map_err(io_failure)? {
+        Removal::Removed => Ok(()),
+        Removal::NotInNetwork => Err(Failure::NotInNetwork),
+        Removal::Itself => Err(Failure::RemoveSelf),
+        Removal::NotMember => Err(Failure::NotMember { node }),
+    }
+}
+
 /// A failure with no shape of its own, as the message it would print.
 fn io_failure(err: Error) -> Failure {
     Failure::Io {
@@ -751,6 +807,21 @@ async fn bind_endpoint(config: &Config, secret_key: SecretKey) -> Result<Endpoin
         NetworkMode::LocalOnly => {
             Endpoint::builder(presets::Minimal).portmapper_config(PortmapperConfig::Disabled)
         }
+    };
+
+    // A port of its own, on IPv4 only, so that a node a test restarts comes back on the
+    // addresses its members hold for it.
+    let builder = match config.bind_port {
+        None => builder,
+        Some(port) => builder
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::UNSPECIFIED, port))
+            .map_err(|err| {
+                Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("port {port} cannot be bound: {err}"),
+                ))
+            })?,
     };
 
     builder

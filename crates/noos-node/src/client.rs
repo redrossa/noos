@@ -289,11 +289,33 @@ impl Client {
     }
 
     /// Remove `node` from this node's network (`noos remove`), for good.
+    ///
+    /// The node stops taking `node` as a member before it answers: it no longer lists it, nor
+    /// its hardware, and refuses it as it refuses a node that was never a member, including
+    /// its join. It tells the other members afterwards, and they learn of it from any member
+    /// that knows of it. `node` itself isn't told.
+    ///
+    /// Fails, changing nothing, with [`Error::NotInNetwork`] when this node is in no network,
+    /// [`Error::RemoveSelf`] when `node` is this node, and [`Error::NotMember`] when this node
+    /// doesn't list `node`, in that order. A node on an older noos answers
+    /// [`Error::NodeOutdated`].
     pub async fn remove(&mut self, node: NodeId) -> Result<()> {
-        let _ = node;
-        Err(Error::Io(io::Error::other(
-            "noos remove is not implemented yet",
-        )))
+        if self.protocol < REMOVE_PROTOCOL {
+            return Err(Error::NodeOutdated {
+                protocol: self.protocol,
+            });
+        }
+
+        let asked = Request::Remove {
+            node: *EndpointId::from(node).as_bytes(),
+        };
+        match request(&mut self.stream, &self.socket_path, asked).await? {
+            Reply::Removed => Ok(()),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered Remove with {reply:?}"
+            ))),
+        }
     }
 
     /// Ask the local node for its network (`noos net`).
@@ -463,6 +485,9 @@ pub const RESOURCES_REQUEST_TIMEOUT: Duration =
 /// The first protocol version a node answers [`Request::Resources`] in.
 const RESOURCES_PROTOCOL: u32 = 6;
 
+/// The first protocol version a node answers [`Request::Remove`] in.
+const REMOVE_PROTOCOL: u32 = 7;
+
 /// One request and its answer, on a connection to a local node.
 async fn request(stream: &mut ClientStream, socket: &Path, request: Request) -> Result<Reply> {
     request_within(stream, socket, request, LOCAL_REQUEST_TIMEOUT).await
@@ -510,6 +535,10 @@ fn failure_error(failure: Failure) -> Result<Error> {
             node: node_id(&node, "NotMember")?,
         },
         Failure::NotInNetwork => Error::NotInNetwork,
+        Failure::RemoveSelf => Error::RemoveSelf,
+        Failure::Removed { node } => Error::Removed {
+            node: node_id(&node, "Removed")?,
+        },
         Failure::Timeout { after } => Error::Timeout { after },
         Failure::Io { message } => Error::Io(io::Error::other(message)),
     })

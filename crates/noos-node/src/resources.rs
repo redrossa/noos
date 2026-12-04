@@ -260,6 +260,15 @@ impl HardwareStore {
         }
     }
 
+    /// Forget everything `node` gave: what a node does once `node` is removed from its network.
+    pub(crate) fn forget(&self, node: NodeId) {
+        let mut kept = self.lock();
+        kept.exchanged.retain(|(member, _)| *member != node);
+        if kept.received.remove(&node).is_some() {
+            self.save(&kept);
+        }
+    }
+
     /// Forget every member's hardware, and every exchange: what leaving does.
     pub(crate) fn forget_all(&self) {
         let mut kept = self.lock();

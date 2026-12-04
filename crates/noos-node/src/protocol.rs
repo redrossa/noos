@@ -13,8 +13,8 @@
 //! way to say which thing went wrong.
 //!
 //! [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`],
-//! [`Request::Network`], [`Request::Join`], [`Request::Ping`], [`Request::Leave`] and
-//! [`Request::Resources`] exist today.
+//! [`Request::Network`], [`Request::Join`], [`Request::Ping`], [`Request::Leave`],
+//! [`Request::Resources`] and [`Request::Remove`] exist today.
 //!
 //! [`frame`]: crate::frame
 
@@ -35,7 +35,9 @@ use crate::{Hardware, Invite, NetworkId, Route};
 ///
 /// # Versions
 ///
-/// - **6**, today: [`Request::Resources`] and [`Reply::Resources`] were added, each as the
+/// - **7**, today: [`Request::Remove`], [`Reply::Removed`], [`Failure::RemoveSelf`] and
+///   [`Failure::Removed`] were added, each as the last variant, so nothing older moved.
+/// - **6**: [`Request::Resources`] and [`Reply::Resources`] were added, each as the
 ///   last variant, so nothing older moved.
 /// - **5**: [`Request::Leave`], [`Reply::Left`] and [`Failure::NotInNetwork`] were
 ///   added, each as the last variant, so nothing older moved.
@@ -52,7 +54,7 @@ use crate::{Hardware, Invite, NetworkId, Route};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 6;
+pub(crate) const PROTOCOL_VERSION: u32 = 7;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -104,6 +106,16 @@ pub(crate) enum Request {
     ///
     /// Read-only, like [`Request::Network`]: nothing is dialled to answer it.
     Resources,
+    /// Remove a member from this node's network, for good.
+    ///
+    /// Refused with [`Failure::NotInNetwork`] in no network, [`Failure::RemoveSelf`] for this
+    /// node itself, and [`Failure::NotMember`] for a node this node doesn't list, in that order.
+    /// Answered once this node has stopped taking that member: the other members learn of it
+    /// afterwards, from this node or from any member that knows of it.
+    Remove {
+        /// The member to remove, as the 32 bytes of its node ID.
+        node: [u8; 32],
+    },
 }
 
 /// A reply from [`Node`](crate::Node) to [`Client`](crate::Client).
@@ -173,6 +185,8 @@ pub(crate) enum Reply {
         /// Every other member, sorted by node ID.
         members: Vec<ReportedHardware>,
     },
+    /// A [`Request::Remove`] is done: this node no longer takes that member.
+    Removed,
 }
 
 /// One member in a [`Reply::Resources`].
@@ -263,6 +277,13 @@ pub(crate) enum Failure {
     /// This node is in no network, which is what answers a [`Request::Leave`] then: there is
     /// nothing to leave, and nothing was changed.
     NotInNetwork,
+    /// A [`Request::Remove`] named this node itself, which leaves rather than being removed.
+    RemoveSelf,
+    /// The inviter refused a join because this node was removed from its network.
+    Removed {
+        /// The inviter.
+        node: [u8; 32],
+    },
 }
 
 #[cfg(test)]
