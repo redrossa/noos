@@ -60,8 +60,10 @@
 //! `noos resources` prints one block per node: this node first, as its full ID and ` (self)`,
 //! then every member by node ID, with an empty line between blocks. Each block lists the
 //! node's system, CPU, memory, disks and GPUs, one labelled line each, and a member whose
-//! hardware this node has not received is the one line `unknown`. Like `noos net`, it reports
-//! a node that is already running and starts none.
+//! hardware this node has not received is the one line `unknown`. A `busy` line after the CPU
+//! and a `free` line after the memory, and each `nvidia-smi` GPU's free memory, say how much of
+//! it is in use, as the node last measured it or the member last gave it. Like `noos net`, it
+//! reports a node that is already running and starts none.
 //!
 //! Naming follows one rule: a subcommand is short (`noos net`), while what it reports
 //! is a *network*, spelled out in prose and in `noos_node`'s API
@@ -789,8 +791,12 @@ pub fn format_size(bytes: u64) -> String {
     format!("{}.{} {name}", tenths / 10, tenths % 10)
 }
 
-/// The lines of one block after its first: system, CPU, memory, then each disk and GPU.
-fn write_hardware(out: &mut dyn Write, hardware: &Hardware, _usage: &Usage) -> io::Result<()> {
+/// The lines of one block after its first: system, CPU and how busy it is, memory and how much
+/// is free, then each disk and GPU.
+///
+/// A GPU `nvidia-smi` lists, which on Linux is every one, ends with its free memory. A Mac's
+/// GPUs come from `system_profiler`, which says nothing of what is free, so their lines don't.
+fn write_hardware(out: &mut dyn Write, hardware: &Hardware, usage: &Usage) -> io::Result<()> {
     let line = |out: &mut dyn Write, label: &str, value: &str| {
         writeln!(out, "  {label:RESOURCE_LABEL$}{value}")
     };
@@ -806,9 +812,15 @@ fn write_hardware(out: &mut dyn Write, hardware: &Hardware, _usage: &Usage) -> i
         None => "unknown".to_owned(),
     };
     line(out, "cpu", &cpu)?;
+    let busy = usage
+        .busy
+        .map_or("unknown".to_owned(), |busy| format!("{busy}%"));
+    line(out, "busy", &busy)?;
 
     let memory = hardware.memory.map_or("unknown".to_owned(), format_size);
     line(out, "memory", &memory)?;
+    let free = usage.free.map_or("unknown".to_owned(), format_size);
+    line(out, "free", &free)?;
 
     for disk in &hardware.disks {
         line(
@@ -818,13 +830,20 @@ fn write_hardware(out: &mut dyn Write, hardware: &Hardware, _usage: &Usage) -> i
         )?;
     }
 
-    for gpu in &hardware.gpus {
+    let from_nvidia_smi = hardware.os == "linux";
+    for (at, gpu) in hardware.gpus.iter().enumerate() {
         let memory = match gpu.memory {
             GpuMemory::Bytes(bytes) => format_size(bytes),
             GpuMemory::Shared => "shared memory".to_owned(),
             GpuMemory::Unknown => "unknown".to_owned(),
         };
-        line(out, "gpu", &format!("{}, {memory}", gpu.name))?;
+        let mut shown = format!("{}, {memory}", gpu.name);
+        if from_nvidia_smi {
+            let free = usage.gpus.get(at).copied().flatten();
+            let free = free.map_or("unknown".to_owned(), format_size);
+            shown.push_str(&format!(", {free} free"));
+        }
+        line(out, "gpu", &shown)?;
     }
 
     Ok(())
