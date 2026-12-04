@@ -22,8 +22,8 @@ enum Answer {
 ///
 /// A code is single-use, so each run needs one of its own from `inviter`, which is why this
 /// is built per run rather than a table. A node that was just started is in no network, so
-/// `noos leave` has nothing to leave, and says so. `noos start` is here because starting the
-/// node is all it does, the same way.
+/// `noos leave` has nothing to leave, and `noos remove` nothing to remove from, and each says
+/// so. `noos start` is here because starting the node is all it does, the same way.
 fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, Answer)> {
     vec![
         ("start", vec![], Answer::Silent),
@@ -32,6 +32,11 @@ fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, Answer)> 
         (
             "leave",
             vec![],
+            Answer::Fails("noos: this node is not in a network\n"),
+        ),
+        (
+            "remove",
+            vec![STRANGER_HEX.to_string()],
             Answer::Fails("noos: this node is not in a network\n"),
         ),
     ]

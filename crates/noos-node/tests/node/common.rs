@@ -237,6 +237,28 @@ impl StoppedNode {
         let StoppedNode { config, _dir } = self;
         TestNode::spawn_in(config, _dir).await
     }
+
+    /// Start it again on the port it was on, for a node started with
+    /// [`Config::bind_port`](noos_node::Config::bind_port).
+    ///
+    /// The node that stopped may still be letting go of its socket for a moment, so a port
+    /// still in use is tried again until [`SETTLE_TIMEOUT`] runs out.
+    pub async fn start_on_its_port(self) -> TestNode {
+        let StoppedNode { config, _dir } = self;
+        let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+
+        loop {
+            match Node::spawn(config.clone()).await {
+                Ok(node) => {
+                    return TestNode { config, node, _dir };
+                }
+                Err(noos_node::Error::Endpoint { .. }) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(err) => panic!("start the node again on its port: {err}"),
+            }
+        }
+    }
 }
 
 /// A data directory whose record already names `members`, so the node started in it is

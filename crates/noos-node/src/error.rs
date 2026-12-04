@@ -125,10 +125,20 @@ pub enum Error {
         /// The network this node is already in.
         network: NetworkId,
     },
-    /// `leave` was refused: this node is not in a network, so there is nothing to
-    /// leave.
+    /// `leave` or `remove` was refused: this node is not in a network, so there is nothing to
+    /// leave or remove from.
     #[error("this node is not in a network")]
     NotInNetwork,
+    /// `remove` was asked to remove this node itself, which is what `leave` is for.
+    #[error("this node can't remove itself; run noos leave")]
+    RemoveSelf,
+    /// `join` was refused by the inviter because this node was removed from the inviter's
+    /// network: a removal is permanent for a node ID.
+    #[error("node {} refused this node: it was removed from that network", .node.fmt_short())]
+    Removed {
+        /// The inviter, which knows of the removal.
+        node: NodeId,
+    },
     /// Another node already owns this data directory: it holds `<data_dir>/node.lock`,
     /// so a second node there would share one secret key and one socket.
     ///

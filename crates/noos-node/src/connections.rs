@@ -178,6 +178,15 @@ impl Connections {
         self.hang_up(node, None);
     }
 
+    /// Drop this node's record of `node`, closing the connection it stood for with `code` and
+    /// `reason`: what a node does to a member it no longer takes, so the member's next use of
+    /// that connection fails with the reason a stranger gets.
+    pub(crate) fn refuse(&self, node: NodeId, code: VarInt, reason: &[u8]) {
+        if let Some(held) = self.take(node, None) {
+            held.connection.close(code, reason);
+        }
+    }
+
     /// Drop every entry, hanging up on each connection: what a node that left its network
     /// does, because none of them is a member's any more.
     pub(crate) fn forget_all(&self) {

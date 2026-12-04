@@ -631,7 +631,8 @@ fn help_lists_it_between_ping_and_start() {
         .map(|(name, _)| name)
         .collect();
     let at = |name: &str| names.iter().position(|n| n == name).expect(name);
-    assert_eq!(at("resources"), at("ping") + 1, "{help}");
+    // `remove` comes between them in the alphabet.
+    assert!(at("resources") > at("ping"), "{help}");
     assert_eq!(at("start"), at("resources") + 1, "{help}");
     assert!(
         help.lines()

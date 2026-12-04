@@ -188,6 +188,24 @@ pub const SPECS: &[Spec] = &[
         needs_member: true,
     },
     Spec {
+        name: "remove",
+        about: "Remove a member from this network",
+        long_about: "The member can never join this network again. Nothing is printed when it \
+                     works: the other members learn of it from any member that knows of it.",
+        positionals: &[(
+            "<NODE_ID>",
+            "Full ID of the member to remove, as `noos net` prints it",
+        )],
+        options: &[],
+        // Like `noos ping`: the sample only has to parse, and running it well needs a member of
+        // a network this node is in, which `needs_network`, `needs_member` and `live_args` give it.
+        sample_args: &[STRANGER_HEX],
+        needs_invite: false,
+        needs_node: false,
+        needs_network: true,
+        needs_member: true,
+    },
+    Spec {
         name: "resources",
         about: "Show the hardware of every node in this network",
         long_about: "Lists this node and every member, each with its system, CPU, memory, disks \
