@@ -68,6 +68,7 @@ const TOOLS: &[&str] = &[
     "system_profiler",
     "mount",
     "df",
+    "vm_stat",
 ];
 
 /// The operating systems a node reads hardware on.
@@ -314,6 +315,15 @@ impl Probe {
     /// The smallest CPU quota of `cgroups` and the cgroups above them, in whole CPUs rounded
     /// up, or `None` when none sets one that can be read.
     fn cpu_quota(&self, cgroups: &Cgroups) -> Option<u64> {
+        self.quotas(cgroups)
+            .iter()
+            .map(|quota| quota.quota.div_ceil(quota.period))
+            .min()
+    }
+
+    /// Every CPU quota that can be read of `cgroups` and the cgroups above them: cgroup v2's,
+    /// from the node's own cgroup up, then cgroup v1's.
+    fn quotas(&self, cgroups: &Cgroups) -> Vec<Quota> {
         let v2 = up_to_root(V2_ROOT, cgroups.unified.as_deref())
             .into_iter()
             .filter_map(|dir| {
@@ -323,17 +333,128 @@ impl Probe {
                 if fields.next().is_some() {
                     return None;
                 }
-                whole_cpus(quota.parse().ok()?, period.parse().ok()?)
+                Quota::new(dir, false, quota.parse().ok()?, period.parse().ok()?)
             });
         let v1 = up_to_root(V1_CPU_ROOT, cgroups.cpu.as_deref())
             .into_iter()
             .filter_map(|dir| {
                 let quota = self.file(&format!("{dir}/cpu.cfs_quota_us"))?;
                 let period = self.file(&format!("{dir}/cpu.cfs_period_us"))?;
-                whole_cpus(quota.trim().parse().ok()?, period.trim().parse().ok()?)
+                Quota::new(
+                    dir,
+                    true,
+                    quota.trim().parse().ok()?,
+                    period.trim().parse().ok()?,
+                )
             });
 
-        v2.chain(v1).min()
+        v2.chain(v1).collect()
+    }
+
+    /// The CPU time this node has used and had so far, as [`busy`] compares two of them, or
+    /// `None` when it can't be read.
+    fn cpu_times(&self) -> Option<CpuTimes> {
+        match self.os {
+            Os::Linux => self.linux_cpu_times(),
+            Os::Macos => macos_cpu_times(),
+            Os::Windows => None,
+        }
+    }
+
+    /// Under a CPU quota, the usage of the cgroup that sets the smallest one, which is the
+    /// quota the node runs up against; otherwise the ticks of each CPU in its affinity.
+    fn linux_cpu_times(&self) -> Option<CpuTimes> {
+        let cgroups = self.cgroups();
+        let smallest = self.quotas(&cgroups).into_iter().reduce(|smallest, quota| {
+            let (a, b) = (&smallest, &quota);
+            let below = u128::from(b.quota) * u128::from(a.period)
+                < u128::from(a.quota) * u128::from(b.period);
+            if below { quota } else { smallest }
+        });
+
+        if let Some(quota) = smallest {
+            let used_ns = if quota.v1 {
+                let text = self.file(&format!("{}/cpuacct.usage", quota.dir))?;
+                text.trim().parse::<u64>().ok()?
+            } else {
+                let text = self.file(&format!("{}/cpu.stat", quota.dir))?;
+                let usec = text.lines().find_map(|line| {
+                    let (key, value) = line.split_once(' ')?;
+                    (key == "usage_usec").then(|| value.trim().parse::<u64>().ok())?
+                })?;
+                usec.checked_mul(1000)?
+            };
+            return Some(CpuTimes::Cgroup {
+                used_ns,
+                quota: quota.quota,
+                period: quota.period,
+            });
+        }
+
+        let affinity = self.affinity.as_ref()?;
+        let all = proc_stat_ticks(&self.file("/proc/stat")?)?;
+        let mine: BTreeMap<u32, Ticks> = affinity
+            .iter()
+            .filter_map(|cpu| all.get(cpu).map(|ticks| (*cpu, *ticks)))
+            .collect();
+
+        (!mine.is_empty()).then_some(CpuTimes::Cpus(mine))
+    }
+
+    /// The memory available to new work, in bytes: on Linux, `MemAvailable` or what the
+    /// tightest cgroup memory limit leaves, whichever is smaller.
+    async fn free(&self) -> Option<u64> {
+        match self.os {
+            Os::Linux => self.linux_free(),
+            Os::Macos => {
+                let printed = self.run_within("vm_stat", &[], USAGE_TOOL_LIMIT).await?;
+                vm_stat_free(&printed)
+            }
+            Os::Windows => None,
+        }
+    }
+
+    fn linux_free(&self) -> Option<u64> {
+        let available = meminfo_bytes(&self.file("/proc/meminfo")?, "MemAvailable")?;
+        let cgroups = self.cgroups();
+        let left = |dir: &str, limit: &str, usage: &str| {
+            let limit = trimmed(self.file(&format!("{dir}/{limit}"))?)?;
+            let usage = trimmed(self.file(&format!("{dir}/{usage}"))?)?;
+            Some(
+                limit
+                    .parse::<u64>()
+                    .ok()?
+                    .saturating_sub(usage.parse().ok()?),
+            )
+        };
+
+        let v2 = up_to_root(V2_ROOT, cgroups.unified.as_deref())
+            .into_iter()
+            .filter_map(|dir| left(&dir, "memory.max", "memory.current"));
+        let v1 = up_to_root(V1_MEMORY_ROOT, cgroups.memory.as_deref())
+            .into_iter()
+            .filter_map(|dir| left(&dir, "memory.limit_in_bytes", "memory.usage_in_bytes"));
+
+        Some(v2.chain(v1).fold(available, u64::min))
+    }
+
+    /// The free memory of each GPU `nvidia-smi` lists, on Linux; none elsewhere.
+    async fn gpu_free(&self) -> Vec<Option<u64>> {
+        if self.os != Os::Linux {
+            return Vec::new();
+        }
+        let printed = self
+            .run_within(
+                "nvidia-smi",
+                &[
+                    "--query-gpu=name,memory.total,memory.free",
+                    "--format=csv,noheader,nounits",
+                ],
+                USAGE_TOOL_LIMIT,
+            )
+            .await;
+
+        printed.as_deref().map(nvidia_free).unwrap_or_default()
     }
 
     async fn linux_gpus(&self) -> Vec<Gpu> {
@@ -431,17 +552,35 @@ impl Probe {
 
     /// Run the tool `name` with `args`, and what it printed when it succeeded.
     async fn run(&self, name: &str, args: &[&str]) -> Option<String> {
-        self.run_all(name, &[args.to_vec()]).await.pop().flatten()
+        self.run_within(name, args, TOOL_LIMIT).await
+    }
+
+    /// [`run`](Self::run), allowing it `limit`.
+    async fn run_within(&self, name: &str, args: &[&str], limit: Duration) -> Option<String> {
+        self.run_all_within(name, &[args.to_vec()], limit)
+            .await
+            .pop()
+            .flatten()
     }
 
     /// Run the tool `name` once with each of `calls`, all at once, and what each printed
     /// when it succeeded, in the same order. All of them share one [`TOOL_LIMIT`].
     async fn run_all(&self, name: &str, calls: &[Vec<&str>]) -> Vec<Option<String>> {
+        self.run_all_within(name, calls, TOOL_LIMIT).await
+    }
+
+    /// [`run_all`](Self::run_all), allowing them `limit`.
+    async fn run_all_within(
+        &self,
+        name: &str,
+        calls: &[Vec<&str>],
+        limit: Duration,
+    ) -> Vec<Option<String>> {
         let Some(program) = self.tools.get(name) else {
             return vec![None; calls.len()];
         };
 
-        let deadline = Instant::now() + TOOL_LIMIT;
+        let deadline = Instant::now() + limit;
         // Every child starts before any is waited on, so they run side by side.
         let children: Vec<_> = calls.iter().map(|args| spawn(program, args)).collect();
 
@@ -466,10 +605,30 @@ impl Probe {
     }
 }
 
-/// What measures a machine's [`Usage`], every 10 seconds for as long as a node runs.
+/// What measures a machine's [`Usage`], which a node does every 10 seconds.
+///
+/// How busy a machine is, is a share of the CPU time that passed between two measurements,
+/// so a meter keeps the CPU times of the last one, starting with those of when it was made.
+///
+/// | Value    | Linux                                                       | macOS                       |
+/// |----------|-------------------------------------------------------------|-----------------------------|
+/// | busy     | `/proc/stat` for the CPUs in the affinity, or under a CPU   | `host_statistics`' CPU load |
+/// |          | quota the cgroup's `cpu.stat` or `cpuacct.usage`            | ticks                       |
+/// | free     | `MemAvailable` in `/proc/meminfo`, less under each cgroup   | `vm_stat`                   |
+/// |          | memory limit what its usage leaves                          |                             |
+/// | GPU free | `nvidia-smi`                                                | none                        |
+///
+/// On Linux, a CPU's used ticks are `user`, `nice`, `system`, `irq`, `softirq` and `steal`,
+/// and its idle ones `idle` and `iowait`: waiting on a disk leaves the CPU free for other
+/// work, while time stolen by the hypervisor is time the node could not have. `guest` and
+/// `guest_nice` are already counted in `user` and `nice`. A share is rounded to the nearest
+/// whole percent, a half up.
 #[derive(Debug)]
 pub(crate) struct Meter {
     probe: Probe,
+    /// The CPU times of the last measurement, and when it was, or `None` when they could not
+    /// be read.
+    last: Option<(Instant, CpuTimes)>,
 }
 
 impl Meter {
@@ -479,8 +638,9 @@ impl Meter {
     }
 
     /// A meter for the machine `probe` reads, starting `at`.
-    pub(crate) fn start_at(probe: Probe, _at: Instant) -> Meter {
-        Meter { probe }
+    pub(crate) fn start_at(probe: Probe, at: Instant) -> Meter {
+        let last = probe.cpu_times().map(|times| (at, times));
+        Meter { probe, last }
     }
 
     /// Measure the machine now.
@@ -488,10 +648,204 @@ impl Meter {
         self.measure_at(Instant::now()).await
     }
 
-    /// Measure the machine, as of `at`.
-    pub(crate) async fn measure_at(&mut self, _at: Instant) -> Usage {
-        let _ = &self.probe;
-        Usage::default()
+    /// Measure the machine, as of `at`: busy over the time since the last measurement.
+    pub(crate) async fn measure_at(&mut self, at: Instant) -> Usage {
+        let now = self.probe.cpu_times();
+        let busy = match (&self.last, &now) {
+            (Some((then, before)), Some(after)) => {
+                busy(before, after, at.saturating_duration_since(*then))
+            }
+            _ => None,
+        };
+        self.last = now.map(|times| (at, times));
+
+        let (free, gpus) = tokio::join!(self.probe.free(), self.probe.gpu_free());
+        Usage { busy, free, gpus }
+    }
+}
+
+/// How long a tool run to measure usage may take: well inside the 10 seconds between two
+/// measurements.
+const USAGE_TOOL_LIMIT: Duration = Duration::from_secs(5);
+
+/// A CPU's used and total ticks.
+type Ticks = (u64, u64);
+
+/// The CPU time a machine has used and had, as of one measurement.
+#[derive(Debug, Clone)]
+enum CpuTimes {
+    /// The ticks of each CPU the node may run on, from `/proc/stat`.
+    Cpus(BTreeMap<u32, Ticks>),
+    /// The CPU time used by the cgroup that sets the smallest quota, in nanoseconds, and that
+    /// quota, as CPU time per period.
+    Cgroup {
+        used_ns: u64,
+        quota: u64,
+        period: u64,
+    },
+    /// The host's ticks as macOS counts them, which wrap: user, system, idle and nice.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Host([u32; 4]),
+}
+
+/// The share of CPU time used between `before` and `after`, `elapsed` apart, as a whole
+/// percent, or `None` when they can't be compared or no time passed.
+fn busy(before: &CpuTimes, after: &CpuTimes, elapsed: Duration) -> Option<u8> {
+    match (before, after) {
+        (CpuTimes::Cpus(before), CpuTimes::Cpus(after)) => {
+            let (mut used, mut total) = (0u128, 0u128);
+            for (cpu, (used_after, total_after)) in after {
+                let Some((used_before, total_before)) = before.get(cpu) else {
+                    continue;
+                };
+                // A CPU whose ticks went back, as one taken offline and back may, is skipped.
+                let (Some(more_used), Some(more_total)) = (
+                    used_after.checked_sub(*used_before),
+                    total_after.checked_sub(*total_before),
+                ) else {
+                    continue;
+                };
+                used += u128::from(more_used);
+                total += u128::from(more_total);
+            }
+            percent(used, total)
+        }
+        (
+            CpuTimes::Cgroup {
+                used_ns: before, ..
+            },
+            CpuTimes::Cgroup {
+                used_ns: after,
+                quota,
+                period,
+            },
+        ) => {
+            // Used over what the quota gives in `elapsed`: elapsed * quota / period.
+            let used = u128::from(after.checked_sub(*before)?);
+            percent(
+                used * u128::from(*period),
+                elapsed.as_nanos() * u128::from(*quota),
+            )
+        }
+        (CpuTimes::Host(before), CpuTimes::Host(after)) => {
+            let more: Vec<u128> = after
+                .iter()
+                .zip(before)
+                .map(|(after, before)| u128::from(after.wrapping_sub(*before)))
+                .collect();
+            let (user, system, idle, nice) = (more[0], more[1], more[2], more[3]);
+            percent(user + system + nice, user + system + idle + nice)
+        }
+        _ => None,
+    }
+}
+
+/// `part` of `whole` as a whole percent, a half rounded up, and at most 100; `None` for
+/// nothing of nothing.
+fn percent(part: u128, whole: u128) -> Option<u8> {
+    if whole == 0 {
+        return None;
+    }
+    let rounded = (part.saturating_mul(200).saturating_add(whole)) / whole.saturating_mul(2);
+    u8::try_from(rounded.min(100)).ok()
+}
+
+/// The used and total ticks of each CPU in a `/proc/stat`, by its number, or `None` when a
+/// CPU's line can't be read.
+fn proc_stat_ticks(text: &str) -> Option<BTreeMap<u32, Ticks>> {
+    let mut cpus = BTreeMap::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(number) = fields.next().and_then(|name| name.strip_prefix("cpu")) else {
+            continue;
+        };
+        // `cpu` alone is every CPU's ticks summed.
+        if number.is_empty() {
+            continue;
+        }
+        let cpu: u32 = number.parse().ok()?;
+        let ticks: Vec<u64> = fields
+            .map(|field| field.parse().ok())
+            .collect::<Option<_>>()?;
+        if ticks.len() < 4 {
+            return None;
+        }
+        let tick = |at: usize| ticks.get(at).copied().unwrap_or(0);
+        // user, nice, system, irq, softirq and steal; then idle and iowait.
+        let used = [0, 1, 2, 5, 6, 7]
+            .into_iter()
+            .fold(0u64, |sum, at| sum.saturating_add(tick(at)));
+        let idle = tick(3).saturating_add(tick(4));
+        cpus.insert(cpu, (used, used.saturating_add(idle)));
+    }
+
+    Some(cpus)
+}
+
+/// The host's CPU ticks, on macOS.
+#[cfg(target_os = "macos")]
+fn macos_cpu_times() -> Option<CpuTimes> {
+    use std::sync::OnceLock;
+
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics(host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
+    }
+    /// `HOST_CPU_LOAD_INFO`, whose answer is `CPU_STATE_MAX` (4) tick counts.
+    const HOST_CPU_LOAD_INFO: i32 = 3;
+    const CPU_STATE_MAX: u32 = 4;
+
+    // Each call to `mach_host_self` takes another reference to the port, so it is asked once.
+    static HOST: OnceLock<u32> = OnceLock::new();
+    // SAFETY: it takes nothing, and returns the host's port.
+    let host = *HOST.get_or_init(|| unsafe { mach_host_self() });
+
+    let mut ticks = [0u32; CPU_STATE_MAX as usize];
+    let mut count = CPU_STATE_MAX;
+    // SAFETY: `ticks` holds `count` integers, which is what this flavor writes.
+    let status = unsafe {
+        host_statistics(
+            host,
+            HOST_CPU_LOAD_INFO,
+            ticks.as_mut_ptr().cast(),
+            &mut count,
+        )
+    };
+
+    (status == 0 && count == CPU_STATE_MAX).then_some(CpuTimes::Host(ticks))
+}
+
+/// Off macOS, a probe of a Mac can't read its CPU ticks: they are only the host's own.
+#[cfg(not(target_os = "macos"))]
+fn macos_cpu_times() -> Option<CpuTimes> {
+    None
+}
+
+/// One CPU quota of a cgroup: `quota` of CPU time per `period`.
+#[derive(Debug)]
+struct Quota {
+    /// The cgroup's directory.
+    dir: String,
+    /// Whether it is a cgroup v1 one.
+    v1: bool,
+    quota: u64,
+    period: u64,
+}
+
+impl Quota {
+    /// A quota as a cgroup sets it, or `None` when it sets none (a negative one, as cgroup
+    /// v1's `-1`) or can't be one.
+    fn new(dir: String, v1: bool, quota: i64, period: i64) -> Option<Quota> {
+        let (quota, period) = (u64::try_from(quota).ok()?, u64::try_from(period).ok()?);
+        if quota == 0 || period == 0 {
+            return None;
+        }
+        Some(Quota {
+            dir,
+            v1,
+            quota,
+            period,
+        })
     }
 }
 
@@ -672,22 +1026,59 @@ fn up_to_root(root: &str, path: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// A CPU quota of `quota` per `period` as whole CPUs, rounded up, or `None` when it sets no
-/// quota (a negative one, as cgroup v1's `-1`) or can't be one.
-fn whole_cpus(quota: i64, period: i64) -> Option<u64> {
-    let (quota, period) = (u64::try_from(quota).ok()?, u64::try_from(period).ok()?);
-    if quota == 0 || period == 0 {
-        return None;
-    }
-    Some(quota.div_ceil(period))
-}
-
 /// `MemTotal` from a `/proc/meminfo`, in bytes.
 fn meminfo_total(text: &str) -> Option<u64> {
-    let value = first_value(text, "MemTotal")?;
+    meminfo_bytes(text, "MemTotal")
+}
+
+/// The value of `key` in a `/proc/meminfo`, in bytes.
+fn meminfo_bytes(text: &str, key: &str) -> Option<u64> {
+    let value = first_value(text, key)?;
     let kib = value.strip_suffix("kB").unwrap_or(&value).trim();
 
     kib.parse::<u64>().ok()?.checked_mul(1024)
+}
+
+/// The free, inactive and speculative pages in what `vm_stat` prints, in bytes.
+fn vm_stat_free(text: &str) -> Option<u64> {
+    let size: u64 = text
+        .split_once("page size of ")?
+        .1
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let pages = |key: &str| -> Option<u64> {
+        first_value(text, key)?
+            .strip_suffix('.')?
+            .trim()
+            .parse()
+            .ok()
+    };
+
+    pages("Pages free")?
+        .checked_add(pages("Pages inactive")?)?
+        .checked_add(pages("Pages speculative")?)?
+        .checked_mul(size)
+}
+
+/// The free memory of each GPU in what `nvidia-smi
+/// --query-gpu=name,memory.total,memory.free` prints as CSV, in MiB: the same GPUs as
+/// [`nvidia_gpus`] reads from its query without `memory.free`.
+fn nvidia_free(text: &str) -> Vec<Option<u64>> {
+    text.lines()
+        .filter_map(|line| {
+            let (rest, free) = line.rsplit_once(',')?;
+            let (name, _total) = rest.rsplit_once(',')?;
+            trimmed(name.to_owned())?;
+            Some(
+                free.trim()
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|mib| mib.checked_mul(1 << 20)),
+            )
+        })
+        .collect()
 }
 
 /// The mounts of block devices in a `/proc/self/mountinfo`, as their `major:minor` and
