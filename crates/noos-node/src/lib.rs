@@ -272,6 +272,20 @@
 //! not speak the protocol, refuses the dial, and is reported with no hardware; nothing else
 //! between the two changes.
 //!
+//! # Usage
+//!
+//! How much of its machine is in use, a node measures every 10 seconds, starting 10 seconds
+//! after it starts: how busy its CPUs were since the last measurement, how much memory is free
+//! for new work, and how much memory each `nvidia-smi` GPU has free ([`Usage`]). Until the
+//! first measurement, none of it is known. Right after each one, the node gives it to every
+//! member on a fourth iroh protocol, `noos/usage/1`, and [`Client::resources`] reports, beside
+//! each member's hardware, the usage it gave in the last 30 seconds, or none.
+//!
+//! Like hardware, a member's usage comes only from that member, and a node gives its own only
+//! to members of its network. It is kept in memory only. A node on noos 0.1.11 or earlier does
+//! not speak the protocol, refuses the dial, and is reported with its usage unknown; nothing
+//! else between the two changes.
+//!
 //! # State
 //!
 //! A node keeps its state in [`Config::data_dir`], which [`Node::spawn`] creates with
@@ -331,6 +345,7 @@ mod protocol;
 mod remote;
 mod removals;
 mod resources;
+mod usage;
 #[cfg(windows)]
 mod win;
 
@@ -343,7 +358,7 @@ pub use config::{
     DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, ENV_TEST_ROOT, NETWORK_LOCAL, NetworkMode, Platform,
 };
 pub use error::{Error, Result};
-pub use hardware::{Cpu, Disk, Gpu, GpuMemory, Hardware, MemberHardware, Resources};
+pub use hardware::{Cpu, Disk, Gpu, GpuMemory, Hardware, MemberHardware, Resources, Usage};
 pub use invite::Invite;
 pub use network::{Member, Network, Pong, Route};
 pub use network_id::NetworkId;

@@ -60,8 +60,10 @@
 //! `noos resources` prints one block per node: this node first, as its full ID and ` (self)`,
 //! then every member by node ID, with an empty line between blocks. Each block lists the
 //! node's system, CPU, memory, disks and GPUs, one labelled line each, and a member whose
-//! hardware this node has not received is the one line `unknown`. Like `noos net`, it reports
-//! a node that is already running and starts none.
+//! hardware this node has not received is the one line `unknown`. A `busy` line after the CPU
+//! and a `free` line after the memory, and each `nvidia-smi` GPU's free memory, say how much of
+//! it is in use, as the node last measured it or the member last gave it. Like `noos net`, it
+//! reports a node that is already running and starts none.
 //!
 //! Naming follows one rule: a subcommand is short (`noos net`), while what it reports
 //! is a *network*, spelled out in prose and in `noos_node`'s API
@@ -76,7 +78,7 @@ use std::{
 use clap::{Args, Parser, Subcommand};
 use noos_node::{
     Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, GpuMemory, Hardware, Invite, Node,
-    NodeId, Route,
+    NodeId, Route, Usage,
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -629,7 +631,7 @@ impl Handler for App {
         })?;
 
         writeln!(out, "{this_node} (self)")?;
-        write_hardware(out, &resources.hardware)?;
+        write_hardware(out, &resources.hardware, &resources.usage)?;
 
         let mut members = resources.members;
         members.sort_by_key(|member| member.node);
@@ -637,7 +639,7 @@ impl Handler for App {
             writeln!(out)?;
             writeln!(out, "{}", member.node)?;
             match &member.hardware {
-                Some(hardware) => write_hardware(out, hardware)?,
+                Some(hardware) => write_hardware(out, hardware, &member.usage)?,
                 None => writeln!(out, "  unknown")?,
             }
         }
@@ -789,8 +791,12 @@ pub fn format_size(bytes: u64) -> String {
     format!("{}.{} {name}", tenths / 10, tenths % 10)
 }
 
-/// The lines of one block after its first: system, CPU, memory, then each disk and GPU.
-fn write_hardware(out: &mut dyn Write, hardware: &Hardware) -> io::Result<()> {
+/// The lines of one block after its first: system, CPU and how busy it is, memory and how much
+/// is free, then each disk and GPU.
+///
+/// A GPU `nvidia-smi` lists, which on Linux is every one, ends with its free memory. A Mac's
+/// GPUs come from `system_profiler`, which says nothing of what is free, so their lines don't.
+fn write_hardware(out: &mut dyn Write, hardware: &Hardware, usage: &Usage) -> io::Result<()> {
     let line = |out: &mut dyn Write, label: &str, value: &str| {
         writeln!(out, "  {label:RESOURCE_LABEL$}{value}")
     };
@@ -806,9 +812,15 @@ fn write_hardware(out: &mut dyn Write, hardware: &Hardware) -> io::Result<()> {
         None => "unknown".to_owned(),
     };
     line(out, "cpu", &cpu)?;
+    let busy = usage
+        .busy
+        .map_or("unknown".to_owned(), |busy| format!("{busy}%"));
+    line(out, "busy", &busy)?;
 
     let memory = hardware.memory.map_or("unknown".to_owned(), format_size);
     line(out, "memory", &memory)?;
+    let free = usage.free.map_or("unknown".to_owned(), format_size);
+    line(out, "free", &free)?;
 
     for disk in &hardware.disks {
         line(
@@ -818,13 +830,20 @@ fn write_hardware(out: &mut dyn Write, hardware: &Hardware) -> io::Result<()> {
         )?;
     }
 
-    for gpu in &hardware.gpus {
+    let from_nvidia_smi = hardware.os == "linux";
+    for (at, gpu) in hardware.gpus.iter().enumerate() {
         let memory = match gpu.memory {
             GpuMemory::Bytes(bytes) => format_size(bytes),
             GpuMemory::Shared => "shared memory".to_owned(),
             GpuMemory::Unknown => "unknown".to_owned(),
         };
-        line(out, "gpu", &format!("{}, {memory}", gpu.name))?;
+        let mut shown = format!("{}, {memory}", gpu.name);
+        if from_nvidia_smi {
+            let free = usage.gpus.get(at).copied().flatten();
+            let free = free.map_or("unknown".to_owned(), format_size);
+            shown.push_str(&format!(", {free} free"));
+        }
+        line(out, "gpu", &shown)?;
     }
 
     Ok(())
@@ -935,5 +954,179 @@ fn honour_ctrl_c() {
     // SAFETY: no handler, FALSE: clears this process's flag to ignore Ctrl+C.
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use noos_node::{Cpu, Disk, Gpu};
+
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    /// The lines [`write_hardware`] prints for `hardware` and `usage`.
+    fn block(hardware: &Hardware, usage: &Usage) -> String {
+        let mut out = Vec::new();
+        write_hardware(&mut out, hardware, usage).expect("write to memory");
+        String::from_utf8(out).expect("UTF-8")
+    }
+
+    fn linux() -> Hardware {
+        Hardware {
+            os: "linux".to_owned(),
+            arch: Some("x86_64".to_owned()),
+            cpu: Some(Cpu {
+                model: "Intel(R) Core(TM) i7-8850H CPU @ 2.60GHz".to_owned(),
+                cores: Some(6),
+                threads: 12,
+            }),
+            memory: Some(32 * GIB),
+            disks: vec![Disk {
+                path: "/".to_owned(),
+                size: 512 * GIB,
+            }],
+            gpus: vec![
+                Gpu {
+                    name: "NVIDIA GeForce RTX 4090".to_owned(),
+                    memory: GpuMemory::Bytes(24 * GIB),
+                },
+                Gpu {
+                    name: "Tesla T4".to_owned(),
+                    memory: GpuMemory::Unknown,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn busy_follows_cpu_and_free_follows_memory() {
+        let usage = Usage {
+            busy: Some(7),
+            free: Some(45 * GIB / 2),
+            gpus: vec![Some(22 * GIB), Some(GIB / 2)],
+        };
+
+        assert_eq!(
+            block(&linux(), &usage),
+            "  system  linux x86_64\n\
+             \x20 cpu     Intel(R) Core(TM) i7-8850H CPU @ 2.60GHz, 6 cores, 12 threads\n\
+             \x20 busy    7%\n\
+             \x20 memory  32.0 GiB\n\
+             \x20 free    22.5 GiB\n\
+             \x20 disk    512.0 GiB at /\n\
+             \x20 gpu     NVIDIA GeForce RTX 4090, 24.0 GiB, 22.0 GiB free\n\
+             \x20 gpu     Tesla T4, unknown, 512.0 MiB free\n",
+        );
+    }
+
+    #[test]
+    fn busy_is_a_whole_percent_from_0_to_100() {
+        for (busy, shown) in [(0, "0%"), (100, "100%")] {
+            let usage = Usage {
+                busy: Some(busy),
+                ..Usage::default()
+            };
+            let lines = block(&linux(), &usage);
+            assert!(lines.contains(&format!("\n  busy    {shown}\n")), "{lines}");
+        }
+    }
+
+    #[test]
+    fn usage_that_is_not_known_shows_unknown() {
+        let mut hardware = linux();
+        hardware.cpu = None;
+        hardware.memory = None;
+
+        assert_eq!(
+            block(&hardware, &Usage::default()),
+            "  system  linux x86_64\n\
+             \x20 cpu     unknown\n\
+             \x20 busy    unknown\n\
+             \x20 memory  unknown\n\
+             \x20 free    unknown\n\
+             \x20 disk    512.0 GiB at /\n\
+             \x20 gpu     NVIDIA GeForce RTX 4090, 24.0 GiB, unknown free\n\
+             \x20 gpu     Tesla T4, unknown, unknown free\n",
+        );
+    }
+
+    /// A GPU the usage has no entry for, as when `nvidia-smi` listed fewer, is unknown.
+    #[test]
+    fn a_gpu_missing_from_the_usage_shows_unknown_free() {
+        let usage = Usage {
+            busy: Some(1),
+            free: Some(GIB),
+            gpus: vec![Some(GIB)],
+        };
+
+        let lines = block(&linux(), &usage);
+
+        assert!(
+            lines.ends_with(
+                "  gpu     NVIDIA GeForce RTX 4090, 24.0 GiB, 1.0 GiB free\n\
+                 \x20 gpu     Tesla T4, unknown, unknown free\n"
+            ),
+            "{lines}",
+        );
+    }
+
+    /// A Mac's GPUs come from `system_profiler`, not `nvidia-smi`: their lines are unchanged.
+    #[test]
+    fn gpu_lines_off_linux_are_unchanged() {
+        let hardware = Hardware {
+            os: "macos".to_owned(),
+            arch: Some("aarch64".to_owned()),
+            cpu: None,
+            memory: Some(16 * GIB),
+            disks: Vec::new(),
+            gpus: vec![
+                Gpu {
+                    name: "Apple M2 Pro".to_owned(),
+                    memory: GpuMemory::Shared,
+                },
+                Gpu {
+                    name: "Radeon Pro 560X".to_owned(),
+                    memory: GpuMemory::Bytes(4 * GIB),
+                },
+            ],
+        };
+        let usage = Usage {
+            busy: Some(42),
+            free: Some(8 * GIB),
+            gpus: Vec::new(),
+        };
+
+        assert_eq!(
+            block(&hardware, &usage),
+            "  system  macos aarch64\n\
+             \x20 cpu     unknown\n\
+             \x20 busy    42%\n\
+             \x20 memory  16.0 GiB\n\
+             \x20 free    8.0 GiB\n\
+             \x20 gpu     Apple M2 Pro, shared memory\n\
+             \x20 gpu     Radeon Pro 560X, 4.0 GiB\n",
+        );
+    }
+
+    #[test]
+    fn a_windows_node_shows_busy_and_free_unknown() {
+        let hardware = Hardware {
+            os: "windows".to_owned(),
+            arch: None,
+            cpu: None,
+            memory: None,
+            disks: Vec::new(),
+            gpus: Vec::new(),
+        };
+
+        assert_eq!(
+            block(&hardware, &Usage::default()),
+            "  system  windows unknown\n\
+             \x20 cpu     unknown\n\
+             \x20 busy    unknown\n\
+             \x20 memory  unknown\n\
+             \x20 free    unknown\n",
+        );
     }
 }

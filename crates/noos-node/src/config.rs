@@ -21,7 +21,7 @@ pub const ENV_NETWORK: &str = "NOOS_NETWORK";
 
 /// Environment variable naming a directory a node reads its system files inside, for tests.
 ///
-/// With it set, a node that reads its hardware reads `/proc/cpuinfo` as
+/// With it set, a node that reads its hardware or measures its usage reads `/proc/cpuinfo` as
 /// `$NOOS_TEST_ROOT/proc/cpuinfo`, and so on for every file under `/proc` and `/sys` it
 /// reads, so a test can give a node the machine it wants. It exists only for tests.
 pub const ENV_TEST_ROOT: &str = "NOOS_TEST_ROOT";
@@ -345,6 +345,12 @@ pub struct Config {
     /// 0.1.9: one that neither answers nor dials that protocol, so it never learns of a
     /// removal, and is otherwise the same on the wire.
     pub share_removals: bool,
+    /// Whether this node shares its usage with its members, on `noos/usage/1`.
+    ///
+    /// `true` unless a test turns it off, which makes the node stand in for a node on noos
+    /// 0.1.11 or earlier: one that neither answers nor dials that protocol, and is otherwise
+    /// the same on the wire.
+    pub share_usage: bool,
     /// The UDP port this node's endpoint binds, on IPv4 only.
     ///
     /// `None` unless a test sets one, which lets the system pick a port, on IPv4 and IPv6. A
@@ -387,6 +393,7 @@ impl Config {
             tool_path: None,
             share_hardware: true,
             share_removals: true,
+            share_usage: true,
             bind_port: None,
         }
     }

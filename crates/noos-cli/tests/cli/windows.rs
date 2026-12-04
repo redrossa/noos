@@ -441,7 +441,28 @@ fn resources_on_windows_shows_the_system_and_unknown_hardware() {
         .assert()
         .success()
         .stdout(format!(
-            "{id} (self)\n  system  windows unknown\n  cpu     unknown\n  memory  unknown\n"
+            "{id} (self)\n  system  windows unknown\n  cpu     unknown\n  busy    unknown\n\
+             \x20 memory  unknown\n  free    unknown\n"
+        ))
+        .stderr("");
+}
+
+/// Nor does it measure its usage: once it has measured, 10 seconds after it starts, busy and
+/// free are still unknown.
+#[test]
+fn resources_on_windows_shows_busy_and_free_unknown_once_measured() {
+    let mut run = noos();
+    run.arg("start").assert().success();
+    let id = node_id(run.config());
+    std::thread::sleep(Duration::from_secs(12));
+
+    run.reset_args()
+        .arg("resources")
+        .assert()
+        .success()
+        .stdout(format!(
+            "{id} (self)\n  system  windows unknown\n  cpu     unknown\n  busy    unknown\n\
+             \x20 memory  unknown\n  free    unknown\n"
         ))
         .stderr("");
 }

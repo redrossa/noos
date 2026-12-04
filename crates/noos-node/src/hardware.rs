@@ -70,11 +70,30 @@ pub enum GpuMemory {
     Unknown,
 }
 
+/// How much of a machine is in use: what a node measures every 10 seconds.
+///
+/// A value that could not be measured is `None`, and so is every value before a node's first
+/// measurement and every value of a member not heard from lately. [`Usage::default`] is a
+/// usage nothing of which is known.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// The share of the node's CPU time that was used over the last 10 seconds, in whole
+    /// percent from 0 to 100.
+    pub busy: Option<u8>,
+    /// The memory available to new work, in bytes.
+    pub free: Option<u64>,
+    /// The free memory of each GPU `nvidia-smi` lists, in bytes, in its order: the same GPUs,
+    /// in the same order, as a Linux node's [`Hardware::gpus`]. Empty off Linux.
+    pub gpus: Vec<Option<u64>>,
+}
+
 /// What a node reports for `noos resources`: its own hardware, and each member's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resources {
     /// This node's hardware, as it read it when it started.
     pub hardware: Hardware,
+    /// This node's usage, as it last measured it.
+    pub usage: Usage,
     /// Every other member of this node's network, sorted by node ID. Empty in no network.
     pub members: Vec<MemberHardware>,
 }
@@ -87,4 +106,7 @@ pub struct MemberHardware {
     /// The hardware the member last gave this node, or `None` when it has given none since
     /// it last joined.
     pub hardware: Option<Hardware>,
+    /// The usage the member last gave this node, unknown when that was more than 30 seconds
+    /// ago, or never.
+    pub usage: Usage,
 }
