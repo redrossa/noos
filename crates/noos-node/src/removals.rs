@@ -408,3 +408,115 @@ fn refused(connection: &Connection) -> bool {
             if close.error_code == CLOSE_NOT_MEMBER
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use iroh::{
+        endpoint::{PortmapperConfig, presets},
+        protocol::Router,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::membership::Entry;
+
+    /// An endpoint on this machine only, as a node in local-only mode binds.
+    async fn endpoint() -> Endpoint {
+        Endpoint::builder(presets::Minimal)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .bind()
+            .await
+            .expect("bind an endpoint")
+    }
+
+    /// A member that, once it has the dialler's set, makes the dialler remove `grow` before it
+    /// answers with that same set: the dialler's set grows while the exchange is in flight.
+    #[derive(Debug, Clone)]
+    struct GrowsTheDiallersSet {
+        dialler: RemovalsHandler,
+        grow: NodeId,
+    }
+
+    impl ProtocolHandler for GrowsTheDiallersSet {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let (mut send, mut recv) = connection.accept_bi().await?;
+            let Some(RemovalsMessage::Removals { network, removed }) = frame::recv(&mut recv)
+                .await
+                .map_err(AcceptError::from_err)?
+            else {
+                return Ok(());
+            };
+
+            self.dialler
+                .remove(self.grow)
+                .map_err(AcceptError::from_err)?;
+
+            frame::send(&mut send, &RemovalsMessage::Removals { network, removed })
+                .await
+                .map_err(AcceptError::from_err)?;
+            send.finish()?;
+            let _ = connection.closed().await;
+
+            Ok(())
+        }
+    }
+
+    /// A set that grows during an exchange is not counted as given: the member is recorded with
+    /// the set it holds, so the next round dials it again with the grown one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_set_that_grows_during_an_exchange_is_given_again() {
+        let dir = TempDir::new().expect("a temp dir");
+        let this = endpoint().await;
+        let member = endpoint().await;
+        let other = NodeId::from(iroh::SecretKey::from_bytes(&[3; 32]).public());
+
+        let store = Arc::new(
+            NetworkStore::open(dir.path().join("network.json"), NodeId::from(this.id()))
+                .expect("open a record"),
+        );
+        let network = NetworkId::generate();
+        let entries = [
+            Entry::joined(member.addr(), 1, NodeId::from(this.id())),
+            Entry::joined(EndpointAddr::new(other.into()), 2, NodeId::from(this.id())),
+        ];
+        store
+            .record_join(network, 2, &entries)
+            .expect("a network with two members");
+
+        let handler = RemovalsHandler::new(
+            Arc::clone(&store),
+            Arc::new(HardwareStore::open(dir.path().join("resources.json"))),
+            Connections::new(Duration::from_secs(30)),
+            this.clone(),
+        );
+        let router = Router::builder(member.clone())
+            .accept(
+                REMOVALS_ALPN,
+                GrowsTheDiallersSet {
+                    dialler: handler.clone(),
+                    grow: other,
+                },
+            )
+            .spawn();
+
+        assert!(
+            handler.exchange(member.addr()).await,
+            "the exchange is over"
+        );
+
+        let member_id = NodeId::from(member.id());
+        assert_eq!(
+            store.removals(),
+            Some((network, vec![other])),
+            "the set grew during the exchange",
+        );
+        assert_eq!(
+            handler.lock().sets.get(&member_id),
+            Some(&(network, 0)),
+            "the member holds the empty set it was given, so it is dialled again",
+        );
+
+        let _ = router.shutdown().await;
+        this.close().await;
+    }
+}
