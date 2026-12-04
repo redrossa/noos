@@ -526,4 +526,58 @@ mod tests {
         let _ = router.shutdown().await;
         this.close().await;
     }
+
+    /// Removing a member forgets the hardware it gave, in memory and in `resources.json`, at
+    /// once: before the resources loop would prune it for no longer being a member.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_a_member_forgets_its_hardware() {
+        let dir = TempDir::new().expect("a temp dir");
+        let this = endpoint().await;
+        let this_id = NodeId::from(this.id());
+        let gone = NodeId::from(iroh::SecretKey::from_bytes(&[4; 32]).public());
+        let kept = NodeId::from(iroh::SecretKey::from_bytes(&[5; 32]).public());
+
+        let store = Arc::new(
+            NetworkStore::open(dir.path().join("network.json"), this_id).expect("open a record"),
+        );
+        let network = NetworkId::generate();
+        let entries = [
+            Entry::joined(EndpointAddr::new(gone.into()), 1, this_id),
+            Entry::joined(EndpointAddr::new(kept.into()), 1, this_id),
+        ];
+        store
+            .record_join(network, 1, &entries)
+            .expect("a network with two members");
+
+        let resources = dir.path().join("resources.json");
+        let hardware = Arc::new(HardwareStore::open(resources.clone()));
+        for member in [gone, kept] {
+            hardware.receive(
+                member,
+                crate::membership::Change {
+                    stamp: 1,
+                    by: this_id,
+                    status: crate::membership::Status::Joined,
+                },
+                crate::resources::tests::bare_hardware(),
+            );
+        }
+
+        let handler = RemovalsHandler::new(
+            Arc::clone(&store),
+            Arc::clone(&hardware),
+            Connections::new(Duration::from_secs(30)),
+            this.clone(),
+        );
+        assert_eq!(handler.remove(gone).expect("remove"), Removal::Removed);
+
+        assert_eq!(hardware.kept(), [kept]);
+        assert_eq!(
+            HardwareStore::open(resources).kept(),
+            [kept],
+            "resources.json no longer holds the removed member",
+        );
+
+        this.close().await;
+    }
 }
