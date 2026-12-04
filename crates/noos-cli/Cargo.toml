@@ -15,6 +15,25 @@ path = "src/lib.rs"
 name = "noos"
 path = "src/main.rs"
 
+# Stub noos programs for the tests of install.ps1, one per version they install. Only the tests
+# build them: they turn on the `test-stub` feature through the dev-dependency on noos-cli
+# itself, so no release has them.
+[[bin]]
+name = "noos-test-stub-old"
+path = "tests/stub/old.rs"
+test = false
+required-features = ["test-stub"]
+
+[[bin]]
+name = "noos-test-stub-new"
+path = "tests/stub/new.rs"
+test = false
+required-features = ["test-stub"]
+
+[features]
+# Only for the tests: builds the stub noos programs above.
+test-stub = []
+
 [dependencies]
 clap.workspace = true
 noos-node.workspace = true
@@ -26,6 +45,8 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+# Itself, with the test stubs on, so the tests build them.
+noos-cli = { path = ".", features = ["test-stub"] }
 # Only to build invite tickets as test input: `noos join` takes an invite, and a failure
 # test needs one whose inviter it can name exactly.
 iroh.workspace = true
@@ -38,3 +59,7 @@ tempfile.workspace = true
 [target.'cfg(windows)'.dev-dependencies]
 sha2.workspace = true
 windows-sys.workspace = true
+
+# The release archives dist makes hold noos alone, not the test stubs above.
+[package.metadata.dist.binaries]
+"*" = ["noos"]

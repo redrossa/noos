@@ -16,10 +16,11 @@
 //!
 //! No release has the Windows zip yet, so the zips here are made by the tests, with
 //! `NOOS_TEST_ARCHIVE` or as fake downloads. They hold either the noos.exe cargo built, for the
-//! cases that run a real node, or a stub noos.exe: a small console program, compiled here with
-//! Windows PowerShell's `Add-Type`, that prints its version, keeps its node's state in a file,
-//! logs every run, and fails the commands it is told to. The stub is how a case gets a noos whose
-//! `stop` or `start` fails, or an old and a new noos with different versions.
+//! cases that run a real node, or a stub noos.exe: a small console program, also built by cargo,
+//! from `tests/stub`, that prints its version, keeps its node's state in a file, logs every run,
+//! and fails the commands it is told to. The stub is how a case gets a noos whose `stop` or
+//! `start` fails, or an old and a new noos with different versions. The cases write no program
+//! but copies of those cargo built: antivirus may remove a new program that isn't signed.
 //!
 //! Elsewhere, the script refuses to run, which a case checks with PowerShell 7 where it is
 //! installed, as it is on CI's Linux and macOS runners.
