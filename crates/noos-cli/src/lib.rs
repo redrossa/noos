@@ -232,10 +232,21 @@ pub struct ForwardTarget {
 impl FromStr for ForwardTarget {
     type Err = String;
 
+    /// The node ID in full, as 64 lowercase hex characters, the way `noos net` prints it: not a
+    /// prefix, and not the other forms an ID can be written in.
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let (node, name) = input
-            .split_once(':')
-            .ok_or_else(|| "expected <NODE_ID>:<NAME>".to_owned())?;
+        let expected = || {
+            "expected <NODE_ID>:<NAME>, with the node's full ID as `noos net` prints it".to_owned()
+        };
+        let (node, name) = input.split_once(':').ok_or_else(expected)?;
+        let printed = node.len() == 64
+            && node
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !printed {
+            return Err(expected());
+        }
+
         Ok(ForwardTarget {
             node: node.parse().map_err(|err: NodeError| err.to_string())?,
             name: name.parse().map_err(|err: NodeError| err.to_string())?,

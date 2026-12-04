@@ -22,7 +22,21 @@ impl SocketName {
 impl FromStr for SocketName {
     type Err = Error;
 
+    /// 1 to [`MAX_LEN`](Self::MAX_LEN) lowercase ASCII letters, digits and `-`, starting with a
+    /// letter; anything else is [`Error::InvalidSocketName`].
     fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let bytes = input.as_bytes();
+        let valid = (1..=Self::MAX_LEN).contains(&bytes.len())
+            && bytes[0].is_ascii_lowercase()
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+
+        if !valid {
+            return Err(Error::InvalidSocketName {
+                input: input.to_owned(),
+            });
+        }
         Ok(SocketName(input.to_owned()))
     }
 }
