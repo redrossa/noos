@@ -343,11 +343,13 @@ mod tests {
             absolute_path(Path::new("a/./b/../c/")).unwrap(),
             cwd.join("a/c")
         );
+        // A root as this platform writes one: `/` on Unix, the current drive's on Windows.
+        let root = std::path::absolute("/").expect("the root, absolute");
         assert_eq!(
             absolute_path(Path::new("/x/../../y")).unwrap(),
-            Path::new("/y")
+            root.join("y")
         );
-        assert_eq!(absolute_path(Path::new("/")).unwrap(), Path::new("/"));
+        assert_eq!(absolute_path(Path::new("/")).unwrap(), root);
     }
 
     /// What is exposed is kept, in name order, and read back as it was.
@@ -358,9 +360,10 @@ mod tests {
         let file = dir.path().join("exposed.json");
         let store = ExposedStore::open(file.clone(), &data_dir).unwrap();
 
-        store.expose(name("web"), Path::new("/w.sock")).unwrap();
-        store.expose(name("db"), Path::new("/d.sock")).unwrap();
-        store.expose(name("web"), Path::new("/w2.sock")).unwrap();
+        let sockets = dir.path().join("sockets");
+        store.expose(name("web"), &sockets.join("w.sock")).unwrap();
+        store.expose(name("db"), &sockets.join("d.sock")).unwrap();
+        store.expose(name("web"), &sockets.join("w2.sock")).unwrap();
 
         let reopened = ExposedStore::open(file, &data_dir).unwrap();
         let listed: Vec<(String, PathBuf)> = reopened
@@ -371,8 +374,8 @@ mod tests {
         assert_eq!(
             listed,
             [
-                ("db".to_owned(), PathBuf::from("/d.sock")),
-                ("web".to_owned(), PathBuf::from("/w2.sock")),
+                ("db".to_owned(), sockets.join("d.sock")),
+                ("web".to_owned(), sockets.join("w2.sock")),
             ],
         );
     }
