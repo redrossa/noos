@@ -22,7 +22,7 @@ use tokio::{
 use crate::{
     Config, Error, Invite, NetworkMode, NodeId, Result, SocketName,
     connections::Connections,
-    forward::{self, FORWARD_ALPN, ForwardHandler},
+    forward::{FORWARD_ALPN, ForwardHandler},
     frame, fs,
     invite::InviteSlot,
     local::{self, Listener, ServerStream},
@@ -949,7 +949,7 @@ async fn forward_to(
                 },
             })?;
         if frame::send(stream, &Reply::Forwarding).await.is_ok() {
-            forward::join_streams(stream, socket).await;
+            crate::forward::join_streams(stream, socket).await;
         }
         return Ok(());
     }
@@ -960,7 +960,7 @@ async fn forward_to(
         .member_addr(target)
         .ok_or(Failure::NotMember { node })?;
 
-    let (connection, send, recv) = forward::open(
+    let (connection, send, recv) = crate::forward::open(
         &requests.endpoint,
         &requests.member,
         &member,
@@ -970,7 +970,7 @@ async fn forward_to(
     )
     .await?;
     if frame::send(stream, &Reply::Forwarding).await.is_ok() {
-        forward::carry(&connection, stream, send, recv).await;
+        crate::forward::carry(&connection, stream, send, recv).await;
     }
     connection.close(0u32.into(), b"done");
 
