@@ -147,12 +147,21 @@ fn echoes(stream: &mut UnixStream, bytes: &[u8]) {
 }
 
 /// Everything `stream` has to read until it is closed, which must come within [`WAIT`].
+///
+/// A connection closed with bytes this end wrote still unread reads as reset rather than ended,
+/// which is a close all the same.
 fn read_to_close(stream: &mut UnixStream) -> Vec<u8> {
     let mut bytes = Vec::new();
-    stream
-        .read_to_end(&mut bytes)
-        .expect("the connection is closed, not left hanging");
-    bytes
+    let mut chunk = [0; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return bytes,
+            Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => (),
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => return bytes,
+            Err(err) => panic!("the connection is closed, not left hanging: {err}"),
+        }
+    }
 }
 
 /// Stop a running `noos forward` with `signal`, and expect it to exit 0 having printed nothing.

@@ -554,6 +554,56 @@ impl App {
     }
 }
 
+#[cfg(unix)]
+impl App {
+    /// `noos forward`: serve the socket `args` names at its path, until Ctrl+C or SIGTERM.
+    ///
+    /// It fails before it creates anything, in this order: something is at the path; this node
+    /// is in no network; the node named isn't a member. The last two are only about another
+    /// node: a node forwards its own sockets whether or not it is in a network.
+    ///
+    /// Each connection to the path then gets a connection of its own to this node, which joins
+    /// it to the socket (see [`noos_node::Client::forward`]). One that can't be joined is closed
+    /// without any bytes, and its reason is printed on stderr, and the rest carry on. A node that
+    /// stops closes the connections through it, and those made while none runs are refused the
+    /// same way, `the node is not running`, until one runs again: `noos forward` doesn't start
+    /// it again itself.
+    fn serve_forward(&mut self, args: &ForwardArgs) -> io::Result<()> {
+        let config = self.ensure_node()?;
+        let path = noos_node::absolute_path(&args.path)?;
+        let ForwardTarget { node, name } = args.target.clone();
+
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(io::Error::other(format!(
+                "{} already exists",
+                path.display()
+            )));
+        }
+
+        self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+            if node != client.node_id() {
+                let network = client.network().await.map_err(node_error)?;
+                if network.network.is_none() {
+                    return Err(io::Error::other("this node is not in a network"));
+                }
+                if !network.is_member(node) {
+                    return Err(io::Error::other(format!(
+                        "{node} is not a member of this network"
+                    )));
+                }
+            }
+            drop(client);
+
+            let listener = PrivateListener::bind(&path)?;
+            serve_connections(&listener, &config, node, &name).await?;
+            listener.remove();
+
+            Ok(())
+        })
+    }
+}
+
 impl Handler for App {
     /// Offer a Unix socket to the members of this network under a name, and print nothing.
     ///
@@ -605,8 +655,18 @@ impl Handler for App {
         Ok(())
     }
 
-    fn forward(&mut self, _args: &ForwardArgs, _out: &mut dyn Write) -> io::Result<()> {
-        Err(io::Error::other("not implemented yet"))
+    /// Serve a member's exposed socket at a local path until Ctrl+C or SIGTERM, printing nothing
+    /// while it works: see [`App::serve_forward`]. Windows has no Unix sockets to serve, so
+    /// there this refuses before it starts anything.
+    fn forward(&mut self, args: &ForwardArgs, _out: &mut dyn Write) -> io::Result<()> {
+        #[cfg(unix)]
+        return self.serve_forward(args);
+
+        #[cfg(windows)]
+        {
+            let _ = args;
+            Err(no_unix_sockets())
+        }
     }
 
     /// Stop offering a socket, and print nothing. Connections already open through it stay open.
@@ -872,7 +932,131 @@ fn remove_error(err: NodeError, node: NodeId) -> io::Error {
     }
 }
 
-/// What `noos expose`, `noos forward` and `noos unexpose` refuse with on Windows, which has no
+/// The socket `noos forward` serves, which only the user running it can connect to.
+#[cfg(unix)]
+struct PrivateListener {
+    listener: tokio::net::UnixListener,
+    path: std::path::PathBuf,
+    /// Which file it is, so that only this socket is removed, not whatever replaced it.
+    file: (u64, u64),
+}
+
+#[cfg(unix)]
+impl PrivateListener {
+    /// Bind a socket at `path` with mode `0600` from the moment it exists: under a umask that
+    /// leaves the user alone, so nobody else can connect to it before its mode is set.
+    fn bind(path: &std::path::Path) -> io::Result<Self> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // SAFETY: umask only swaps this process's mask, and nothing else in this process creates
+        // files while it is swapped: the command's one thread is here.
+        let previous = unsafe { libc::umask(0o177) };
+        let bound = tokio::net::UnixListener::bind(path);
+        // SAFETY: as above, putting the mask back.
+        unsafe { libc::umask(previous) };
+        let listener = bound?;
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let meta = std::fs::symlink_metadata(path)?;
+
+        Ok(Self {
+            listener,
+            path: path.to_owned(),
+            file: (meta.dev(), meta.ino()),
+        })
+    }
+
+    /// Remove the socket, if it is still the one this bound.
+    fn remove(self) {
+        use std::os::unix::fs::MetadataExt;
+
+        let ours = std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.file);
+        if ours {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Accept connections on `listener` until Ctrl+C or SIGTERM, joining each to the socket `node`
+/// exposes as `name`, through the node in `config`; then close them all.
+#[cfg(unix)]
+async fn serve_connections(
+    listener: &PrivateListener,
+    config: &Config,
+    node: NodeId,
+    name: &SocketName,
+) -> io::Result<()> {
+    let mut interrupt = catch_signal(SignalKind::interrupt())?;
+    let mut terminate = catch_signal(SignalKind::terminate())?;
+    let mut connections = tokio::task::JoinSet::new();
+
+    loop {
+        tokio::select! {
+            _ = interrupt.recv() => break,
+            _ = terminate.recv() => break,
+            accepted = listener.listener.accept() => match accepted {
+                Ok((local, _)) => {
+                    connections.spawn(join_connection(local, config.clone(), node, name.clone()));
+                }
+                // Out of file descriptors, say: the connection is gone, and the next may work.
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            },
+            Some(_) = connections.join_next(), if !connections.is_empty() => (),
+        }
+    }
+
+    // Dropping each task closes both ends of its connection.
+    connections.shutdown().await;
+    Ok(())
+}
+
+/// Join `local` to the socket `node` exposes as `name`, and carry its bytes until either end
+/// closes; or close it without any, and say why on stderr.
+#[cfg(unix)]
+async fn join_connection(
+    local: tokio::net::UnixStream,
+    config: Config,
+    node: NodeId,
+    name: SocketName,
+) {
+    let joined = async {
+        let client = Client::connect(&config).await?;
+        client.forward(node, &name).await
+    };
+
+    match joined.await {
+        Ok(remote) => noos_node::join_streams(local, remote).await,
+        Err(err) => {
+            drop(local);
+            eprintln!("noos: {}", forward_error(err, node, &name));
+        }
+    }
+}
+
+/// Why a connection through `noos forward` couldn't be joined, in a person's words.
+#[cfg(unix)]
+fn forward_error(err: NodeError, node: NodeId, name: &SocketName) -> io::Error {
+    match err {
+        NodeError::NotInNetwork => io::Error::other("this node is not in a network"),
+        // This node doesn't list it, or it doesn't list this node.
+        NodeError::NotMember { .. } | NodeError::Rejected { .. } => {
+            io::Error::other(format!("{node} is not a member of this network"))
+        }
+        NodeError::Unreachable { .. } | NodeError::Timeout { .. } => {
+            io::Error::other(format!("could not reach {node}"))
+        }
+        NodeError::DoesNotExpose { .. } => {
+            io::Error::other(format!("{node} does not expose {name}"))
+        }
+        NodeError::CouldNotConnect { .. } => {
+            io::Error::other(format!("{node} could not connect to {name}"))
+        }
+        err => node_error(err),
+    }
+}
+
+/// What `noos expose` and `noos forward` refuse with on Windows, which has no
 /// Unix sockets for them to offer or serve.
 fn no_unix_sockets() -> io::Error {
     io::Error::other("Unix sockets are not supported on Windows")
