@@ -286,6 +286,18 @@
 //! not speak the protocol, refuses the dial, and is reported with its usage unknown; nothing
 //! else between the two changes.
 //!
+//! # Sockets
+//!
+//! A node can offer a Unix socket on its machine, such as an agent runtime's, to the members of
+//! its network under a name ([`Client::expose`]), and a member can reach it as if it were local
+//! ([`Client::forward`]): each connection a program makes on the member's machine is joined to a
+//! new connection the exposing node makes to its socket, over a fifth iroh protocol,
+//! `noos/forward/1`. The node connects only to the paths it was given, as the user it runs as,
+//! only for members of its network, and never into its own data folder, whose socket controls
+//! it. The names are kept in [`Config::exposed_path`], whatever the node's network does. A node on
+//! noos 0.1.12 or earlier doesn't speak the protocol and is reported as exposing nothing. The
+//! `forward` and `sockets` modules say how.
+//!
 //! # State
 //!
 //! A node keeps its state in [`Config::data_dir`], which [`Node::spawn`] creates with

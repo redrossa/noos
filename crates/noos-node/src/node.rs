@@ -914,7 +914,7 @@ fn unexpose(requests: &LocalRequests, name: &str) -> Result<(), Failure> {
 
 /// Join `stream` to a new connection to the socket `node` exposes as `name`, answering
 /// [`Reply::Forwarding`] first, and carry the bytes until either end closes. The failure, without
-/// having answered, when it can't: see [`forward`].
+/// having answered, when it can't: see [`crate::forward`].
 ///
 /// This node's own socket is connected to here; another node's is reached through
 /// `noos/forward/1`, and only for a member of this node's network.

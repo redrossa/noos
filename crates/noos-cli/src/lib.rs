@@ -65,6 +65,14 @@
 //! it is in use, as the node last measured it or the member last gave it. Like `noos net`, it
 //! reports a node that is already running and starts none.
 //!
+//! `noos expose <NAME> <PATH>` offers a Unix socket on this machine to the members of this
+//! node's network, `noos unexpose <NAME>` stops offering it, and `noos exposed` lists what is
+//! offered; the first two print nothing when they work. `noos forward <NODE_ID>:<NAME> <PATH>`
+//! serves a member's exposed socket, or this node's own, at a local path, until Ctrl+C or SIGTERM:
+//! it prints nothing while it works, and one line on stderr for each connection it couldn't join.
+//! All four start the node like `noos invite`. Windows has no Unix sockets, so there `noos expose`
+//! and `noos forward` refuse to run.
+//!
 //! Naming follows one rule: a subcommand is short (`noos net`), while what it reports
 //! is a *network*, spelled out in prose and in `noos_node`'s API
 //! ([`noos_node::Network`]).
@@ -656,7 +664,7 @@ impl Handler for App {
     }
 
     /// Serve a member's exposed socket at a local path until Ctrl+C or SIGTERM, printing nothing
-    /// while it works: see [`App::serve_forward`]. Windows has no Unix sockets to serve, so
+    /// while it works: see `App::serve_forward`. Windows has no Unix sockets to serve, so
     /// there this refuses before it starts anything.
     fn forward(&mut self, args: &ForwardArgs, _out: &mut dyn Write) -> io::Result<()> {
         #[cfg(unix)]
