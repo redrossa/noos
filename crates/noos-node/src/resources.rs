@@ -227,7 +227,7 @@ impl HardwareStore {
     }
 
     /// Keep `hardware`, which `node` gave while a member by `join`.
-    fn receive(&self, node: NodeId, join: Change, hardware: Hardware) {
+    pub(crate) fn receive(&self, node: NodeId, join: Change, hardware: Hardware) {
         let mut kept = self.lock();
         let received = Received { join, hardware };
         if kept.received.get(&node) == Some(&received) {
@@ -258,6 +258,21 @@ impl HardwareStore {
         if kept.received.len() != before {
             self.save(&kept);
         }
+    }
+
+    /// Forget everything `node` gave: what a node does once `node` is removed from its network.
+    pub(crate) fn forget(&self, node: NodeId) {
+        let mut kept = self.lock();
+        kept.exchanged.retain(|(member, _)| *member != node);
+        if kept.received.remove(&node).is_some() {
+            self.save(&kept);
+        }
+    }
+
+    /// The members whose hardware is kept, in node ID order.
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> Vec<NodeId> {
+        self.lock().received.keys().copied().collect()
     }
 
     /// Forget every member's hardware, and every exchange: what leaving does.
@@ -556,4 +571,57 @@ fn write_file(path: &Path, received: &BTreeMap<NodeId, Received>) -> Result<()> 
 /// The file a half-finished write leaves behind.
 fn temp_path(path: &Path) -> PathBuf {
     path.with_extension("json.tmp")
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// A machine that could say only its operating system.
+    pub(crate) fn bare_hardware() -> Hardware {
+        Hardware {
+            os: "linux".to_owned(),
+            arch: None,
+            cpu: None,
+            memory: None,
+            disks: Vec::new(),
+            gpus: Vec::new(),
+        }
+    }
+
+    fn node(seed: u8) -> NodeId {
+        NodeId::from(iroh::SecretKey::from_bytes(&[seed; 32]).public())
+    }
+
+    fn joined(by: NodeId) -> Change {
+        Change {
+            stamp: 1,
+            by,
+            status: Status::Joined,
+        }
+    }
+
+    /// Forgetting a member drops its hardware from memory and from the file, and keeps every
+    /// other member's.
+    #[test]
+    fn forgetting_a_member_drops_its_hardware_from_the_file() {
+        let dir = TempDir::new().expect("a temp dir");
+        let path = dir.path().join("resources.json");
+        let (this, gone, kept) = (node(1), node(2), node(3));
+        let store = HardwareStore::open(path.clone());
+        store.receive(gone, joined(this), bare_hardware());
+        store.receive(kept, joined(this), bare_hardware());
+        assert_eq!(HardwareStore::open(path.clone()).kept().len(), 2);
+
+        store.forget(gone);
+
+        assert_eq!(store.kept(), [kept]);
+        assert_eq!(
+            HardwareStore::open(path).kept(),
+            [kept],
+            "the file no longer holds the forgotten member",
+        );
+    }
 }

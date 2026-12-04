@@ -270,6 +270,13 @@ const BAD_CODE_REASON: &str = "invalid or expired code";
 /// What a join is refused for when the offer names a node other than the one dialling.
 const NOT_THE_DIALLER_REASON: &str = "the offer does not name the node that is dialling";
 
+/// What a join is refused for when the joiner was removed from this node's network.
+///
+/// The words are what a joiner tells apart from every other refusal, because the join protocol
+/// has one refusal and an older joiner has to be able to read it: the joiner reports this one
+/// as removed, and an older joiner as any other refusal.
+const REMOVED_REASON: &str = "this node was removed from that network";
+
 /// A message on `noos/member/2`.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum MemberMessage {
@@ -580,6 +587,14 @@ impl JoinHandler {
             };
         }
 
+        // Removed for good, whatever code it holds, and the code is left for a node that may
+        // use it: refusing a removed node changes nothing here.
+        if self.store.is_removed(dialler) {
+            return JoinMessage::Rejected {
+                reason: REMOVED_REASON.to_string(),
+            };
+        }
+
         if !self.invites.redeem(&secret) {
             return JoinMessage::Rejected {
                 reason: BAD_CODE_REASON.to_string(),
@@ -588,6 +603,12 @@ impl JoinHandler {
 
         let admitted = match self.store.accept_join(joiner, joiner_counter) {
             Ok(accepted) => accepted,
+            // Removed between the check above and the record.
+            Err(Error::Removed { .. }) => {
+                return JoinMessage::Rejected {
+                    reason: REMOVED_REASON.to_string(),
+                };
+            }
             // Nothing was saved, so nothing is claimed: a node that cannot write its
             // record refuses the join rather than admitting a member it would forget at
             // the next restart.
@@ -862,6 +883,9 @@ async fn offer_on(
                 }),
                 Err(err) => Err(io_failure_from(err)),
             }
+        }
+        Some(JoinMessage::Rejected { reason }) if reason == REMOVED_REASON => {
+            Err(Failure::Removed { node: inviter_id })
         }
         Some(JoinMessage::Rejected { reason }) => Err(Failure::Rejected {
             node: inviter_id,
@@ -1426,6 +1450,13 @@ impl MemberHandler {
                     // The member finished its side of the stream.
                     break;
                 };
+
+                // A member removed since the connection was made is a member no more: it is hung up
+                // on with the reason a stranger gets, before anything it sent is acted on.
+                if self.store.is_removed(remote) {
+                    connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+                    return Ok(());
+                }
 
                 // Whatever arrives is a use of this connection, which is what moves its idle window
                 // on: a member this node is still hearing from is a member this node keeps.

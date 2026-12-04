@@ -25,7 +25,8 @@
 //!       "addr": { "stamp": 4, "addrs": [{ "Ip": "10.0.0.2:44300" }] },
 //!       "change": { "status": "joined", "stamp": 4, "by": "5f0c…91aa" }
 //!     }
-//!   ]
+//!   ],
+//!   "removed": ["9a1b…77c0"]
 //! }
 //! ```
 //!
@@ -43,9 +44,26 @@
 //!   [`NetworkMode::LocalOnly`](crate::NetworkMode::LocalOnly) a member is only
 //!   dialable on an address a member was told about.
 //!
+//! - **`removed`** holds every node removed from the network that this node knows of, and is
+//!   left out when there is none: see [removals](#removals).
+//!
 //! A node that has never been in a network writes no file at all, so the file's absence
 //! means **no network and a counter of 0**. Mode `0600`, like the secret key: the record
 //! names who this node trusts.
+//!
+//! # Removals
+//!
+//! A removal is permanent for a node ID, so it is not a change with a stamp that a later join
+//! could beat: it is a set of node IDs beside the entries, and a node in it is not a member,
+//! whatever its entry says. The set only grows, so two sets merge by union, in any order.
+//!
+//! The entries are left as they are. That is what lets a removal beat a member on noos 0.1.9,
+//! which doesn't know of removals: its record still lists the removed node as joined, and a
+//! sync with it merges that entry as before, while the removal keeps the node out.
+//!
+//! The field was added to version 2 rather than making a version 3: an older build ignores a
+//! field it doesn't know, so a record with removals is still one it reads, and it then holds
+//! no removals, as a node on that build should.
 //!
 //! # Writing it
 //!
@@ -75,7 +93,8 @@ use crate::{
 /// The record shape this build reads and writes.
 ///
 /// Bump it when [`StoredRecord`] changes shape, so an older or newer file is refused by
-/// name rather than misread.
+/// name rather than misread. A field an older build can ignore, like `removed`, is not a new
+/// shape.
 const RECORD_VERSION: u32 = 2;
 
 /// The node's network record, in memory and on disk.
@@ -114,7 +133,8 @@ impl Drop for JoinInFlight<'_> {
     }
 }
 
-/// The in-memory record: the counter, which network, and every other node it has had.
+/// The in-memory record: the counter, which network, every other node it has had, and the
+/// nodes removed from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NetworkState {
     /// This node's counter. It only goes up, and it is never below a stamp in `entries`.
@@ -123,6 +143,8 @@ pub(crate) struct NetworkState {
     network: Option<NetworkId>,
     /// Every other node of the network, members and removal markers, sorted by node ID.
     entries: Vec<Entry>,
+    /// Every node removed from the network that this node knows of: see [removals](self#removals).
+    removed: BTreeSet<NodeId>,
 }
 
 impl NetworkState {
@@ -132,6 +154,7 @@ impl NetworkState {
             counter: 0,
             network: None,
             entries: Vec::new(),
+            removed: BTreeSet::new(),
         }
     }
 
@@ -170,9 +193,12 @@ impl NetworkState {
         self.absorb(&others);
     }
 
-    /// The entries that are members rather than removal markers.
+    /// The entries that are members: neither removal markers nor nodes removed from the
+    /// network.
     fn members(&self) -> impl Iterator<Item = &Entry> {
-        self.entries.iter().filter(|entry| entry.is_member())
+        self.entries
+            .iter()
+            .filter(|entry| entry.is_member() && !self.removed.contains(&entry.node))
     }
 
     /// The entry for `node`, if it is a member.
@@ -203,6 +229,20 @@ pub(crate) enum Greeting {
     Joining,
 }
 
+/// What asking to remove a node came to: see [`NetworkStore::remove`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Removal {
+    /// The node is removed from this node's network from now on.
+    Removed,
+    /// This node is in no network, so there is nobody to remove.
+    NotInNetwork,
+    /// The node is this node, which leaves rather than being removed.
+    Itself,
+    /// This node doesn't list the node as a member: it never was one, it left, or it was
+    /// removed already.
+    NotMember,
+}
+
 /// What admitting a joiner produced: what the joiner is answered with, and who to tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Admitted {
@@ -231,6 +271,11 @@ struct StoredRecord {
     network: Option<String>,
     /// One entry per other node, members and removal markers.
     nodes: Vec<StoredEntry>,
+    /// The nodes removed from the network, as hex. Left out when there are none, so a record
+    /// with none is the record an older build wrote, and an older build reads one with some by
+    /// ignoring them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed: Vec<EndpointId>,
 }
 
 /// One [`Entry`] as the file holds it.
@@ -394,6 +439,11 @@ impl NetworkStore {
         let by = self.this_node;
 
         self.update(|state| {
+            // Removed for good: no code makes it a member again.
+            if state.removed.contains(&node) {
+                return Err(Error::Removed { node: by });
+            }
+
             let network = state.network.unwrap_or_else(NetworkId::generate);
             state.network = Some(network);
 
@@ -702,12 +752,80 @@ impl NetworkStore {
         })
     }
 
-    /// Forget the network: its ID and every entry, removal markers included. The counter is
-    /// kept, so a later join is stamped above the leave the members hold for this node.
+    /// Whether `node` was removed from this node's network.
+    pub(crate) fn is_removed(&self, node: NodeId) -> bool {
+        self.lock().removed.contains(&node)
+    }
+
+    /// Remove `node` from this node's network, for good, and save it: what `noos remove` does.
+    ///
+    /// Refused, changing nothing, in this order: this node is in no network; `node` is this
+    /// node; `node` is not a member, which a node removed already is not.
+    pub(crate) fn remove(&self, node: NodeId) -> Result<Removal> {
+        let this_node = self.this_node;
+
+        self.update(|state| {
+            if state.network.is_none() {
+                return Ok(Removal::NotInNetwork);
+            }
+            if node == this_node {
+                return Ok(Removal::Itself);
+            }
+            if state.member(node).is_none() {
+                return Ok(Removal::NotMember);
+            }
+
+            state.removed.insert(node);
+            Ok(Removal::Removed)
+        })
+    }
+
+    /// The network this node is in and every node removed from it that this node knows of:
+    /// what it gives a member. `None` in no network.
+    pub(crate) fn removals(&self) -> Option<(NetworkId, Vec<NodeId>)> {
+        let state = self.lock();
+        let network = state.network?;
+
+        Some((network, state.removed.iter().copied().collect()))
+    }
+
+    /// Keep the removals `from` gave for `network`, save them, and report the ones this node
+    /// did not know of.
+    ///
+    /// Taken only from a member: a node this node is in another network from, doesn't list, or
+    /// removed, gives nothing, and `None` says so. A removal of this node itself is not kept,
+    /// because a record holds the other nodes.
+    pub(crate) fn learn_removals(
+        &self,
+        network: NetworkId,
+        from: NodeId,
+        removed: &[NodeId],
+    ) -> Result<Option<Vec<NodeId>>> {
+        let this_node = self.this_node;
+
+        self.update(|state| {
+            if state.network != Some(network) || state.member(from).is_none() {
+                return Ok(None);
+            }
+
+            let mut learned = Vec::new();
+            for node in removed {
+                if *node != this_node && state.removed.insert(*node) {
+                    learned.push(*node);
+                }
+            }
+            Ok(Some(learned))
+        })
+    }
+
+    /// Forget the network: its ID, every entry, removal markers included, and every removal.
+    /// The counter is kept, so a later join is stamped above the leave the members hold for
+    /// this node.
     pub(crate) fn forget_network(&self) -> Result<()> {
         self.update(|state| {
             state.network = None;
             state.entries.clear();
+            state.removed.clear();
             Ok(())
         })
     }
@@ -872,6 +990,7 @@ fn from_stored(stored: StoredRecord) -> Result<NetworkState> {
         counter: stored.counter,
         network,
         entries: Vec::new(),
+        removed: stored.removed.into_iter().map(NodeId::from).collect(),
     };
     // Through the merge, which sorts the entries, keeps one per node, and moves the counter.
     state.absorb(&entries);
@@ -904,6 +1023,7 @@ fn to_stored(state: &NetworkState) -> StoredRecord {
                 },
             })
             .collect(),
+        removed: state.removed.iter().map(|node| (*node).into()).collect(),
     }
 }
 
@@ -2311,5 +2431,194 @@ mod tests {
             store.members_to_sync().is_empty(),
             "no network, with entries"
         );
+    }
+
+    /// Removing a member keeps its entry and stops it being a member by every way the store
+    /// answers that, on disk too.
+    #[test]
+    fn a_removed_member_is_not_a_member() {
+        let dir = Dir::new();
+        let store = dir.open();
+        fill(&store);
+        let entries = store.lock().entries.clone();
+
+        assert_eq!(store.remove(node(1)).expect("save"), Removal::Removed);
+
+        for store in [store, dir.open()] {
+            assert!(store.is_removed(node(1)));
+            assert!(!store.is_member(node(1)));
+            assert_eq!(store.member_addr(node(1)), None);
+            assert_eq!(store.membership(node(1)), None);
+            assert_eq!(store.members_to_sync(), [addr(node(2), 44301)]);
+            let listed: Vec<NodeId> = store.network().members.iter().map(|m| m.node).collect();
+            assert_eq!(listed, [node(2)]);
+            assert_eq!(
+                store.lock().entries,
+                entries,
+                "the entries are kept as they were"
+            );
+            assert_eq!(store.removals(), Some((network_id(7), vec![node(1)])));
+        }
+    }
+
+    /// A removed node's hello is refused like a stranger's.
+    #[test]
+    fn a_removed_members_hello_is_refused() {
+        let dir = Dir::new();
+        let store = dir.open();
+        fill(&store);
+        store.remove(node(1)).expect("save");
+
+        assert_eq!(
+            store.greet(network_id(7), node(1), 0).expect("answer"),
+            Greeting::NotMember
+        );
+    }
+
+    /// What `remove` refuses, in order, changing nothing.
+    #[test]
+    fn remove_refuses_no_network_itself_and_non_members() {
+        let dir = Dir::new();
+        let store = dir.open();
+        assert_eq!(store.remove(me()).expect("nothing"), Removal::NotInNetwork);
+        assert_eq!(
+            store.remove(node(1)).expect("nothing"),
+            Removal::NotInNetwork
+        );
+        assert!(!dir.path().exists(), "nothing written");
+
+        fill(&store);
+        store.record_left(node(2), 5).expect("a leave");
+        let before = store.lock().clone();
+
+        assert_eq!(store.remove(me()).expect("nothing"), Removal::Itself);
+        assert_eq!(store.remove(node(9)).expect("nothing"), Removal::NotMember);
+        assert_eq!(store.remove(node(2)).expect("nothing"), Removal::NotMember);
+        assert_eq!(*store.lock(), before);
+
+        store.remove(node(1)).expect("save");
+        assert_eq!(store.remove(node(1)).expect("nothing"), Removal::NotMember);
+    }
+
+    /// A removed node is not admitted again, whatever code it holds, and nothing changes.
+    #[test]
+    fn a_removed_node_is_not_admitted() {
+        let dir = Dir::new();
+        let store = dir.open();
+        fill(&store);
+        store.remove(node(1)).expect("save");
+        let before = store.lock().clone();
+
+        let err = store
+            .accept_join(addr(node(1), 45000), 99)
+            .expect_err("removed for good");
+
+        assert!(
+            matches!(err, Error::Removed { node } if node == me()),
+            "{err:?}"
+        );
+        assert_eq!(*store.lock(), before);
+    }
+
+    /// A join stamped above everything, from a member that admitted the node before it heard of
+    /// the removal, doesn't make it a member again.
+    #[test]
+    fn a_later_join_does_not_undo_a_removal() {
+        let dir = Dir::new();
+        let store = dir.open();
+        fill(&store);
+        store.remove(node(1)).expect("save");
+
+        let mut rejoined = joined(node(1), 45000, 50);
+        rejoined.change.by = node(2);
+        store.merge(&[rejoined]).expect("hear of the join");
+
+        assert!(!store.is_member(node(1)), "{:?}", store.network());
+    }
+
+    /// Removals are taken from members only, kept once learned, and reported as what was new.
+    #[test]
+    fn removals_are_learned_from_members_only() {
+        let dir = Dir::new();
+        let store = dir.open();
+        fill(&store);
+
+        assert_eq!(
+            store
+                .learn_removals(network_id(8), node(1), &[node(2)])
+                .expect("nothing"),
+            None,
+            "another network",
+        );
+        assert_eq!(
+            store
+                .learn_removals(network_id(7), node(9), &[node(2)])
+                .expect("nothing"),
+            None,
+            "a stranger",
+        );
+        assert!(store.is_member(node(2)));
+
+        assert_eq!(
+            store
+                .learn_removals(network_id(7), node(1), &[node(2), node(5), me()])
+                .expect("save"),
+            Some(vec![node(2), node(5)]),
+            "this node's own removal is not kept",
+        );
+        assert!(!store.is_member(node(2)));
+        assert!(!store.is_removed(me()));
+
+        assert_eq!(
+            store
+                .learn_removals(network_id(7), node(1), &[node(2)])
+                .expect("nothing"),
+            Some(vec![]),
+            "nothing new",
+        );
+
+        // A member removed here gives nothing any more.
+        assert_eq!(
+            store
+                .learn_removals(network_id(7), node(2), &[node(1)])
+                .expect("nothing"),
+            None,
+        );
+        assert!(store.is_member(node(1)));
+        assert_eq!(dir.open().removals(), store.removals(), "kept on disk");
+    }
+
+    /// The record names removals only when there are some, as hex node IDs, and is still
+    /// version 2.
+    #[test]
+    fn the_record_lists_removals_only_when_there_are_some() {
+        let dir = Dir::new();
+        let store = dir.open();
+        fill(&store);
+        let value: serde_json::Value = serde_json::from_str(&dir.text()).expect("JSON");
+        assert!(value.get("removed").is_none(), "{value}");
+
+        store.remove(node(1)).expect("save");
+        let value: serde_json::Value = serde_json::from_str(&dir.text()).expect("JSON");
+        assert_eq!(value["version"].as_u64(), Some(2));
+        assert_eq!(
+            value["removed"],
+            serde_json::json!([node(1).to_string()]),
+            "{value}"
+        );
+    }
+
+    /// Leaving forgets the removals with the rest of the network.
+    #[test]
+    fn forgetting_the_network_forgets_its_removals() {
+        let dir = Dir::new();
+        let store = dir.open();
+        fill(&store);
+        store.remove(node(1)).expect("save");
+
+        store.forget_network().expect("save");
+
+        assert_eq!(store.removals(), None);
+        assert!(!dir.open().is_removed(node(1)));
     }
 }

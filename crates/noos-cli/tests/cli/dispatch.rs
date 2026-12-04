@@ -7,7 +7,7 @@ use std::io::{self, Write};
 
 use clap::Parser;
 use clap::error::ErrorKind;
-use noos_cli::{Cli, Handler, JoinArgs, PingArgs, StartArgs, run};
+use noos_cli::{Cli, Handler, JoinArgs, PingArgs, RemoveArgs, StartArgs, run};
 
 use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_with_addr};
 
@@ -19,6 +19,7 @@ enum Call {
     Leave,
     Net,
     Ping(PingArgs),
+    Remove(RemoveArgs),
     Resources,
     Start(StartArgs),
     Status,
@@ -33,6 +34,7 @@ impl Call {
             Call::Leave => "leave",
             Call::Net => "net",
             Call::Ping(_) => "ping",
+            Call::Remove(_) => "remove",
             Call::Resources => "resources",
             Call::Start(_) => "start",
             Call::Status => "status",
@@ -70,6 +72,11 @@ impl Handler for Recorder {
 
     fn ping(&mut self, args: &PingArgs, _out: &mut dyn Write) -> io::Result<()> {
         self.calls.push(Call::Ping(args.clone()));
+        Ok(())
+    }
+
+    fn remove(&mut self, args: &RemoveArgs, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Remove(args.clone()));
         Ok(())
     }
 
@@ -116,6 +123,12 @@ fn ping(node_id: &str) -> Call {
     })
 }
 
+fn remove(node_id: &str) -> Call {
+    Call::Remove(RemoveArgs {
+        node_id: node_id.parse().expect("a node id"),
+    })
+}
+
 #[test]
 fn every_command_runs_its_own_handler() {
     let cases = [
@@ -124,6 +137,7 @@ fn every_command_runs_its_own_handler() {
         (&["leave"], Call::Leave),
         (&["net"], Call::Net),
         (&["ping", STRANGER_HEX], ping(STRANGER_HEX)),
+        (&["remove", STRANGER_HEX], remove(STRANGER_HEX)),
         (&["resources"], Call::Resources),
         (&["start"], Call::Start(StartArgs { foreground: false })),
         (&["status"], Call::Status),
@@ -253,4 +267,29 @@ fn ping_refuses_a_value_that_is_not_a_node_id() {
     for tokens in TRICKY_VALUES {
         assert_value_refused("ping", tokens);
     }
+}
+
+#[test]
+fn remove_receives_the_node_id_it_was_given() {
+    for id in sample_ids() {
+        let calls = calls_for(&["remove", &id]);
+        assert_eq!(calls, [remove(&id)], "`noos remove {id}`");
+
+        let Call::Remove(args) = &calls[0] else {
+            panic!("remove should reach the remove handler: {calls:?}");
+        };
+        assert_eq!(args.node_id.to_string(), id, "the node ID, round-tripped");
+    }
+}
+
+/// `noos remove` takes a full node ID, as `noos net` prints it, the way `noos ping` does: anything
+/// else, a prefix of a real ID included, is a usage error before a handler or a node is involved.
+#[test]
+fn remove_refuses_a_value_that_is_not_a_node_id() {
+    for tokens in TRICKY_VALUES {
+        assert_value_refused("remove", tokens);
+    }
+
+    let prefix = &STRANGER_HEX[..16];
+    assert_value_refused("remove", &[prefix]);
 }

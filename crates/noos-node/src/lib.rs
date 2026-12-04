@@ -235,6 +235,22 @@
 //! highest stamp is the one that counts. A node moves its counter past every stamp it
 //! hears about, so a change made after hearing of another is stamped above it.
 //!
+//! # Removing
+//!
+//! [`Client::remove`] removes another member for good: a lost or stolen device. The node
+//! stops listing it, in its network and its resources, forgets the hardware it gave, hangs up
+//! on it, and refuses it as it refuses a node that was never a member, a join included,
+//! whatever code it holds. The removed node isn't told.
+//!
+//! A removal can't be a leave with a stamp, because a later join would beat it. So a node keeps
+//! its removals as a set of node IDs beside its entries, which only grows, and a node in it is
+//! not a member whatever its entry says. Members give each other their sets on an iroh protocol
+//! of its own, `noos/removals/1`, and take one only from a member they haven't removed: as a node
+//! starts, as a member joins, and straight after a set grows, so a removal reaches every member
+//! that can be reached from one that knows of it. A node on noos 0.1.9 doesn't speak it, and
+//! keeps the removed node as a member; its record, merged as before, can't bring that node back
+//! to a node that knows of the removal.
+//!
 //! # Hardware
 //!
 //! A node reads the hardware of the machine it runs on once, as it starts: its system, CPU,
@@ -277,9 +293,9 @@
 //! had: its node ID, the addresses it was last reachable on (which is what makes a member
 //! dialable again after a restart with no lookup service to ask), and its latest join or
 //! leave with its stamp. A node that left stays there as a removal marker and is never
-//! reported as a member. The counter is kept even with no network, so a node that left
-//! and is invited again stamps above its own leave. JSON with a `version` (2), mode
-//! `0600`.
+//! reported as a member. Beside the entries are the nodes removed from the network. The
+//! counter is kept even with no network, so a node that left and is invited again stamps
+//! above its own leave. JSON with a `version` (2), mode `0600`.
 //!
 //! [`Node::spawn`] reads it once and the node keeps the record in memory behind a lock,
 //! so a request never opens the file; every change is written back by syncing a temp file
@@ -313,6 +329,7 @@ mod node_id;
 mod probe;
 mod protocol;
 mod remote;
+mod removals;
 mod resources;
 #[cfg(windows)]
 mod win;
