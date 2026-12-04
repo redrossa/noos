@@ -4,8 +4,8 @@
 //! [`run`] with parsed arguments, an in-memory output stream, and a fake handler.
 //!
 //! Commands that need a local node go through [`noos_node::Client`], and [`App`] runs
-//! them on a small tokio runtime while [`Handler`] stays synchronous. `invite`, `join`
-//! and `leave` start the node in the background first if none is running, silently, the
+//! them on a small tokio runtime while [`Handler`] stays synchronous. `invite`, `join`,
+//! `leave` and `remove` start the node in the background first if none is running, silently, the
 //! same way `noos start` does; `net` and `ping` only ever talk to a node that is already
 //! there. A node in the background is `noos start --foreground` with no terminal, so the
 //! two are one node run two ways.
@@ -37,6 +37,13 @@
 //! was in a network, even if no other member could be told, because telling them is best
 //! effort and they learn it when they next reach this node. A node in no network has nothing
 //! to leave, so it says `noos: this node is not in a network` on stderr and exits 1.
+//!
+//! `noos remove <NODE_ID>` is the same again: nothing printed when it works, and the member is
+//! gone from this node's `noos net` and `noos resources` once it has exited. The other members
+//! learn of it afterwards, from this node or from any member that knows of it, and a removed
+//! node can never join that network again. What it refuses it says on stderr with exit 1: no
+//! network, this node's own ID, and a node this node doesn't list, in that order. Like `noos
+//! ping`, it takes a full node ID, so anything else is clap's usage error.
 //!
 //! `noos net` prints a node's network as rows: which network it is in, this node's own ID, and
 //! every member it lists with the link this node currently holds to it — `direct` or `relayed`, or
@@ -587,9 +594,23 @@ impl Handler for App {
     }
 
     /// Remove a member from this node's network for good, and print nothing.
+    ///
+    /// Like `noos leave`, what changed lives in the node, and `noos net` is where it is read.
+    /// The node stops taking the member before it answers, and tells the other members after,
+    /// so the command does not wait for them. This starts a node when none is running, like
+    /// `noos invite`.
     fn remove(&mut self, args: &RemoveArgs, _out: &mut dyn Write) -> io::Result<()> {
-        let _ = args;
-        Err(io::Error::other("noos remove is not implemented yet"))
+        let config = self.ensure_node()?;
+        let node = args.node_id;
+
+        self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            client
+                .remove(node)
+                .await
+                .map_err(|err| remove_error(err, node))
+        })
     }
 
     /// Print the hardware of this node and of every member it lists, one block each.
@@ -669,6 +690,7 @@ fn join_error(err: NodeError) -> io::Error {
         NodeError::AlreadyInNetwork { .. } => {
             io::Error::other("this node is already in a network; run noos leave first")
         }
+        NodeError::Removed { .. } => io::Error::other("this node was removed from that network"),
         NodeError::Rejected { .. } => io::Error::other("the invite code is invalid or expired"),
         NodeError::Unreachable { .. } => io::Error::other("could not reach the inviting node"),
         err => node_error(err),
@@ -683,6 +705,19 @@ fn join_error(err: NodeError) -> io::Error {
 fn leave_error(err: NodeError) -> io::Error {
     match err {
         NodeError::NotInNetwork => io::Error::other("this node is not in a network"),
+        err => node_error(err),
+    }
+}
+
+/// The `noos remove` failures a person can act on, said in their words: there is no network, the
+/// node named is this one, or it is not a member. Anything else keeps the node's own words.
+fn remove_error(err: NodeError, node: NodeId) -> io::Error {
+    match err {
+        NodeError::NotInNetwork => io::Error::other("this node is not in a network"),
+        NodeError::RemoveSelf => io::Error::other("this node can't remove itself; run noos leave"),
+        NodeError::NotMember { .. } => {
+            io::Error::other(format!("{node} is not a member of this network"))
+        }
         err => node_error(err),
     }
 }
