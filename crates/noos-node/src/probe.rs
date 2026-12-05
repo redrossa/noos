@@ -797,6 +797,8 @@ fn proc_stat_ticks(text: &str) -> Option<BTreeMap<u32, Ticks>> {
 
 /// The host's CPU ticks, on macOS.
 #[cfg(target_os = "macos")]
+// Mach's `host_statistics`, which std doesn't wrap.
+#[allow(unsafe_code)]
 fn macos_cpu_times() -> Option<CpuTimes> {
     use std::sync::OnceLock;
 

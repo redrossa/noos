@@ -40,6 +40,32 @@ jobs:
           docker run --rm -v "$PWD":/repo:ro alpine:3.24
           sh -c 'apk add --no-cache xz >/dev/null && sh /repo/scripts/test-install.sh'
 
+  # Clippy where "Lint and test" doesn't reach: code built only for macOS or Windows, such as
+  # their API calls and most of noos's `unsafe` code, is linted on its own platform.
+  clippy:
+    name: Clippy (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos
+            os: macos-latest
+          - platform: windows
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Only Rust: the other tools in mise.toml aren't needed, and some don't run on Windows.
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
   # This commit's own Linux release archives, built the way dist builds a release's, on a
   # runner of each platform. The image jobs build the container image from them.
   linux-build:

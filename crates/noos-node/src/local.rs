@@ -91,6 +91,9 @@ mod unix {
 }
 
 #[cfg(windows)]
+// Named pipes created with the node's own security attributes, through Windows' pipe
+// functions, which tokio doesn't wrap.
+#[allow(unsafe_code)]
 mod windows {
     use std::{
         io,

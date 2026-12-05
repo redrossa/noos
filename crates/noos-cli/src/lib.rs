@@ -1261,6 +1261,8 @@ struct PrivateListener {
 impl PrivateListener {
     /// Bind a socket at `path` with mode `0600` from the moment it exists: under a umask that
     /// leaves the user alone, so nobody else can connect to it before its mode is set.
+    // `umask`, which std doesn't wrap.
+    #[allow(unsafe_code)]
     fn bind(path: &std::path::Path) -> io::Result<Self> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -1642,6 +1644,8 @@ fn catch_signal(kind: SignalKind) -> io::Result<tokio::signal::unix::Signal> {
 /// whatever reads this command's output, a pipe in a script say, so `noos start | more` would
 /// never end. They stop being inheritable first; the node gets its log and nothing else.
 #[cfg(windows)]
+// Windows' `GetStdHandle` and `SetHandleInformation`, which std doesn't wrap.
+#[allow(unsafe_code)]
 fn spawn_detached(command: &mut ProcessCommand) -> io::Result<std::process::Child> {
     use windows_sys::Win32::{
         Foundation::{ERROR_ACCESS_DENIED, HANDLE_FLAG_INHERIT, SetHandleInformation},
@@ -1679,6 +1683,8 @@ fn spawn_detached(command: &mut ProcessCommand) -> io::Result<std::process::Chil
 /// Ignoring Ctrl+C is inherited on Windows, and a process started in a new process group
 /// begins ignoring it, so a node in the foreground has to say it wants it.
 #[cfg(windows)]
+// Windows' `SetConsoleCtrlHandler`, which std and tokio don't wrap.
+#[allow(unsafe_code)]
 fn honour_ctrl_c() {
     // SAFETY: no handler, FALSE: clears this process's flag to ignore Ctrl+C.
     unsafe {

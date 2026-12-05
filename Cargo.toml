@@ -11,6 +11,15 @@ rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/redrossa/noos"
 
+# Lints for every noos crate, each of which takes them with `[lints] workspace = true`.
+[workspace.lints.rust]
+# `unsafe` only where noos calls the operating system, each place allowing it explicitly.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# Every `unsafe` block and `unsafe impl` says why it's sound, in a `// SAFETY:` comment.
+undocumented_unsafe_blocks = "deny"
+
 [workspace.dependencies]
 assert_cmd = "2.2.2"
 clap = { version = "4.6.10", features = ["derive"] }

@@ -377,6 +377,8 @@ mod services;
 mod sockets;
 mod usage;
 #[cfg(windows)]
+// Windows' security functions, for private files and pipes, which std doesn't wrap.
+#[allow(unsafe_code)]
 mod win;
 
 pub use client::{

@@ -56,4 +56,7 @@ mod stop;
 // `noos expose` and `noos forward` with TCP addresses, on every platform.
 mod tcp;
 #[cfg(windows)]
+// Win32 calls that check what only Windows has, such as pipes, windows and short paths,
+// which std doesn't wrap.
+#[allow(unsafe_code)]
 mod windows;

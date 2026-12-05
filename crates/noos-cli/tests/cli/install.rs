@@ -324,4 +324,6 @@ fn installer_stub_keeps_its_state_logs_and_fails_as_told() {
 mod unix;
 
 #[cfg(windows)]
+// Windows' `GetLongPathNameW` and `GetShortPathNameW`, which std doesn't wrap.
+#[allow(unsafe_code)]
 mod windows;

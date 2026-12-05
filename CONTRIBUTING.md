@@ -304,6 +304,14 @@ sh scripts/test-checks.sh			# tests checks.sh against stubs
 sh scripts/test-gate-inputs.sh		# tests the Gate workflow's inputs
 ```
 
+Clippy also runs in CI on macOS and Windows, as `Clippy (macos)` and
+`Clippy (windows)`, since code built only there isn't linted on Linux. Its
+lints are set once in `Cargo.toml`'s `[workspace.lints]`. `unsafe` code is
+denied except where noos calls an operating system API that std and tokio
+don't wrap: that function or module allows it with `#[allow(unsafe_code)]`,
+with a comment naming the API, and every `unsafe` block has a `// SAFETY:`
+comment explaining why it's sound.
+
 Run them all with `sh scripts/checks.sh`, which runs every check even after a
 failure and ends with `checks: <N> passed, <M> failed`. To keep parallel runs
 apart and build output out of the checkout, run them in a container instead:
