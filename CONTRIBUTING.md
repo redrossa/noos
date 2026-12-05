@@ -47,11 +47,26 @@ Before pushing, run the [checks](#checks).
 4. Mark the PR ready for review once every criterion maps to a passing test.
 5. Squash merge the PR. This closes the issue.
 
+## Ideas
+
+Ideas that aren't ready to be issues are
+[discussions in the Ideas category](https://github.com/redrossa/noos/discussions/categories/ideas).
+[Uses of noos](https://github.com/redrossa/noos/discussions/89) is their
+overview: what noos is for today, what's coming, and every idea. Discuss
+ideas there, not in issues.
+
+1. Before requesting a feature, check the Ideas discussions.
+2. A feature request built from an idea names its discussion in the
+   **Discussion** field, as `#<number>`. The issue must still stand on its
+   own: implementers and reviewers may never read the discussion.
+3. When the PR closing that issue merges, close the discussion as resolved,
+   with a comment linking the PR, and update the overview to match.
+
 ## Feature requests
 
 Use the feature request issue template. The aim is to describe what changes
 can the user observe. No implementation details should be in the body. It has
-two parts:
+two parts, and an optional **Discussion** field (see [Ideas](#ideas)):
 
 - **User story:** one sentence in the form `As a [user persona], I want
   [goal], so that [reason].`

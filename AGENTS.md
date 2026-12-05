@@ -15,6 +15,9 @@
   `.workspace = true`
 - ALWAYS pin shared dependencies in `[workspace.dependencies]`, each crate
   refers to them with `dep.workspace = true`
+- ALWAYS check the Ideas discussions before proposing a feature, and name the
+  matching one in the issue's Discussion field, as in
+  [CONTRIBUTING.md](CONTRIBUTING.md#ideas)
 - ALWAYS write failing tests and interfaces first before passing
   implementations in small iterative steps
 

@@ -22,6 +22,12 @@ On Windows, in PowerShell:
 irm https://raw.githubusercontent.com/redrossa/noos/main/install.ps1 | iex
 ```
 
+## Ideas
+
+See what noos is for today and where it's heading in
+[Uses of noos](https://github.com/redrossa/noos/discussions/89), and share
+ideas in [Ideas](https://github.com/redrossa/noos/discussions/categories/ideas).
+
 ## Developing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
