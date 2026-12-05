@@ -367,6 +367,13 @@ pub struct Config {
     /// 0.1.12 or earlier: one that doesn't answer that protocol, and is otherwise the same on
     /// the wire.
     pub share_sockets: bool,
+    /// Whether this node answers members that run commands on it, on `noos/run/1`.
+    ///
+    /// `true` unless a test turns it off, which makes the node stand in for a node on noos 0.1.15
+    /// or earlier: one that doesn't answer that protocol, and is otherwise the same on the wire.
+    /// Unlike the other `share_` settings, it leaves [`post_quantum`](Self::post_quantum) on,
+    /// since 0.1.15 already agrees its keys with X25519MLKEM768.
+    pub share_runs: bool,
     /// The UDP port this node's endpoint binds, on IPv4 only.
     ///
     /// `None` unless a test sets one, which lets the system pick a port, on IPv4 and IPv6. A
@@ -424,6 +431,7 @@ impl Config {
             share_removals: true,
             share_usage: true,
             share_sockets: true,
+            share_runs: true,
             bind_port: None,
             post_quantum: true,
             key_exchange_log: None,
@@ -536,6 +544,23 @@ impl Config {
     /// Its absence means nothing is exposed.
     pub fn exposed_path(&self) -> PathBuf {
         self.data_dir.join("exposed.json")
+    }
+
+    /// Path of the members this node lets run commands on it, `<data_dir>/accept-runs.json`.
+    ///
+    /// Each node ID `noos accept-runs add` gave, until `noos accept-runs remove` takes it out or
+    /// that member leaves or is removed from the network. JSON, mode `0600`. Its absence means no
+    /// member may run commands on this node.
+    pub fn accept_runs_path(&self) -> PathBuf {
+        self.data_dir.join("accept-runs.json")
+    }
+
+    /// Path of the record of the commands members ran on this node, `<data_dir>/runs.log`.
+    ///
+    /// One line for each run this node refused, started, or saw end. Appended to, never shortened
+    /// or deleted, and readable and writable only by the user the node runs as.
+    pub fn runs_log_path(&self) -> PathBuf {
+        self.data_dir.join("runs.log")
     }
 
     /// Create the data directory if it is not there, with mode `0700`.

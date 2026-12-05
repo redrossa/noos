@@ -418,7 +418,7 @@ fn help_lists_remove_in_alphabetical_order() {
 
     assert!(
         help.lines()
-            .any(|line| line == "  remove     Remove a member from this network"),
+            .any(|line| line == "  remove       Remove a member from this network"),
         "`noos --help` should list `remove` aligned with the other commands:\n{help}",
     );
 

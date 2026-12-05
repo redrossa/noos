@@ -15,6 +15,8 @@ enum Answer {
     /// Exit 1, nothing on stdout, and exactly this on stderr: the answer of the node it
     /// started, which says nothing about starting it.
     Fails(&'static str),
+    /// The same with another exit code: `noos run`'s own failures exit 255.
+    FailsWith(i32, &'static str),
 }
 
 /// The commands that need a node: name, the arguments they are run with, and what they
@@ -44,6 +46,16 @@ fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, Answer)> 
             Answer::Fails("noos: this node is not in a network\n"),
         ),
         ("exposed", vec![], Answer::Silent),
+        ("accept-runs", vec![], Answer::Silent),
+        (
+            "run",
+            vec![
+                STRANGER_HEX.to_string(),
+                "--".to_owned(),
+                "uname".to_owned(),
+            ],
+            Answer::FailsWith(255, "noos: this node is not in a network\n"),
+        ),
         (
             "unexpose",
             vec!["web".to_owned()],
@@ -102,8 +114,12 @@ fn every_command_that_needs_a_node_starts_one_silently() {
                     "`noos {name}` said something about starting a node: {stderr}",
                 );
             }
-            Answer::Fails(expected) => {
-                assert_eq!(output.status.code(), Some(1), "`noos {name}`: {stderr}");
+            Answer::Fails(expected) | Answer::FailsWith(_, expected) => {
+                let code = match answer {
+                    Answer::FailsWith(code, _) => code,
+                    _ => 1,
+                };
+                assert_eq!(output.status.code(), Some(code), "`noos {name}`: {stderr}");
                 assert_eq!(
                     stderr, expected,
                     "`noos {name}` said only its node's answer, nothing about starting it",

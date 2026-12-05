@@ -241,6 +241,26 @@ pub enum Error {
         /// The name asked for.
         name: crate::SocketName,
     },
+    /// A run was refused by the member it was for: it doesn't allow this node to run commands on
+    /// it, doesn't count this node as a member, or runs a noos from before `noos run`.
+    #[error("{node} does not accept noos run from this node")]
+    DoesNotAcceptRuns {
+        /// The member that refused.
+        node: NodeId,
+    },
+    /// The member a run was for allows it, and couldn't start the command: there is no such
+    /// program there, say.
+    #[error("{node} could not start the command")]
+    CouldNotStart {
+        /// The member that was asked.
+        node: NodeId,
+    },
+    /// `accept-runs remove` was refused: this node doesn't allow that node to run commands on it.
+    #[error("{node} is not allowed to run commands on this node")]
+    NotAllowedToRun {
+        /// The node named.
+        node: NodeId,
+    },
     /// Reading or writing files and sockets failed.
     ///
     /// This is also what a [`Config::network_path`](crate::Config::network_path) this

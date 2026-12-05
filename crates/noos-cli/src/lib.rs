@@ -86,6 +86,7 @@
 //! ([`noos_node::Network`]).
 
 use std::{
+    ffi::OsString,
     io::{self, Write},
     path::PathBuf,
     process::{Command as ProcessCommand, Stdio},
@@ -151,6 +152,13 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Choose which members may run commands on this node.
+    ///
+    /// With no command, prints the members allowed to, one per line. No member may run commands
+    /// on this node until it is added, and a member that leaves or is removed from the network is
+    /// dropped.
+    #[command(disable_help_subcommand = true)]
+    AcceptRuns(AcceptRunsArgs),
     /// Offer a local socket to the members of this network.
     ///
     /// They reach it with `noos forward`. Exposing a name again replaces its path, and the
@@ -199,6 +207,12 @@ pub enum Command {
     /// A member whose hardware this node hasn't received shows unknown. It never starts a
     /// node.
     Resources,
+    /// Run a command on a member.
+    ///
+    /// Starts it there with exactly these arguments and no shell, as the user the member's node
+    /// runs as, in that user's home directory. Its output, input and exit code are this
+    /// command's. The member must allow this node first, with `noos accept-runs add`.
+    Run(RunArgs),
     /// Start this node in the background.
     ///
     /// Nothing happens if it is already running. With `--foreground` it runs in this
@@ -285,6 +299,109 @@ pub fn is_usage_error(err: &io::Error) -> bool {
         .is_some_and(|inner| inner.downcast_ref::<UsageError>().is_some())
 }
 
+/// What `noos run` exits with for a failure of its own, rather than of the command it ran, usage
+/// errors included: a code a command rarely exits with, so the two are hard to mistake.
+pub const RUN_FAILURE: u8 = 255;
+
+/// The exit code of a command `noos run` ran, other than 0, which `noos run` exits with and
+/// prints nothing about.
+#[derive(Debug)]
+pub struct CommandExit(pub i32);
+
+impl std::fmt::Display for CommandExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the command exited with {}", self.0)
+    }
+}
+
+impl std::error::Error for CommandExit {}
+
+/// A failure of `noos run` itself, printed as `noos: <message>` and exiting [`RUN_FAILURE`].
+#[derive(Debug)]
+pub struct RunFailure(pub String);
+
+impl std::fmt::Display for RunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RunFailure {}
+
+/// The exit code of the command `noos run` ran, when `err` carries one.
+pub fn command_exit(err: &io::Error) -> Option<i32> {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<CommandExit>())
+        .map(|exit| exit.0)
+}
+
+/// Whether `err` is a [`RunFailure`], which exits [`RUN_FAILURE`].
+pub fn is_run_failure(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<RunFailure>().is_some())
+}
+
+/// The exit code of a usage error clap found in `args`, the program's arguments with the program
+/// first: [`RUN_FAILURE`] for `noos run`, and clap's own otherwise.
+pub fn usage_exit_code(args: &[OsString], clap_code: i32) -> i32 {
+    if args.get(1).is_some_and(|command| command == "run") {
+        i32::from(RUN_FAILURE)
+    } else {
+        clap_code
+    }
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct AcceptRunsArgs {
+    #[command(subcommand)]
+    pub action: Option<AcceptRunsAction>,
+}
+
+/// What `noos accept-runs` changes, if anything.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum AcceptRunsAction {
+    /// Allow a member to run commands on this node
+    Add(AcceptRunsNode),
+    /// Stop allowing a member to run commands on this node
+    Remove(AcceptRunsNode),
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct AcceptRunsNode {
+    /// Full ID of the member, as `noos net` prints it
+    #[arg(value_name = "NODE_ID", value_parser = parse_full_node_id)]
+    pub node_id: NodeId,
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct RunArgs {
+    /// Full ID of the member, as `noos net` prints it
+    #[arg(value_name = "NODE_ID", value_parser = parse_full_node_id)]
+    pub node_id: NodeId,
+    /// The command to run there, and its arguments
+    #[arg(
+        value_name = "COMMAND",
+        last = true,
+        required = true,
+        num_args = 1..,
+        value_parser = clap::value_parser!(OsString)
+    )]
+    pub command: Vec<OsString>,
+}
+
+/// A node ID in full, as 64 lowercase hex characters, the way `noos net` prints it: not a prefix,
+/// and not the other forms an ID can be written in.
+pub fn parse_full_node_id(input: &str) -> Result<NodeId, String> {
+    let printed = input.len() == 64
+        && input
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !printed {
+        return Err("expected the node's full ID, as `noos net` prints it".to_owned());
+    }
+    input.parse().map_err(|err: NodeError| err.to_string())
+}
+
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct UnexposeArgs {
     /// Name of the socket to stop offering
@@ -353,6 +470,7 @@ pub struct StartArgs {
 ///
 /// `out` is stdout: what a command prints that the user is meant to read or copy.
 pub trait Handler {
+    fn accept_runs(&mut self, args: &AcceptRunsArgs, out: &mut dyn Write) -> io::Result<()>;
     fn expose(&mut self, args: &ExposeArgs, out: &mut dyn Write) -> io::Result<()>;
     fn exposed(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn forward(&mut self, args: &ForwardArgs, out: &mut dyn Write) -> io::Result<()>;
@@ -363,6 +481,7 @@ pub trait Handler {
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()>;
     fn remove(&mut self, args: &RemoveArgs, out: &mut dyn Write) -> io::Result<()>;
     fn resources(&mut self, out: &mut dyn Write) -> io::Result<()>;
+    fn run(&mut self, args: &RunArgs, out: &mut dyn Write) -> io::Result<()>;
     fn start(&mut self, args: &StartArgs, out: &mut dyn Write) -> io::Result<()>;
     fn status(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn stop(&mut self, out: &mut dyn Write) -> io::Result<()>;
@@ -372,6 +491,7 @@ pub trait Handler {
 /// Sends a parsed command to its handler.
 pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Result<()> {
     match cli.command {
+        Command::AcceptRuns(args) => handler.accept_runs(&args, out),
         Command::Expose(args) => handler.expose(&args, out),
         Command::Exposed => handler.exposed(out),
         Command::Forward(args) => handler.forward(&args, out),
@@ -382,6 +502,7 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
         Command::Ping(args) => handler.ping(&args, out),
         Command::Remove(args) => handler.remove(&args, out),
         Command::Resources => handler.resources(out),
+        Command::Run(args) => handler.run(&args, out),
         Command::Start(args) => handler.start(&args, out),
         Command::Status => handler.status(out),
         Command::Stop => handler.stop(out),
@@ -698,6 +819,14 @@ impl App {
 }
 
 impl Handler for App {
+    fn accept_runs(&mut self, _args: &AcceptRunsArgs, _out: &mut dyn Write) -> io::Result<()> {
+        Err(io::Error::other("noos accept-runs is not implemented yet"))
+    }
+
+    fn run(&mut self, _args: &RunArgs, _out: &mut dyn Write) -> io::Result<()> {
+        Err(io::Error::other("noos run is not implemented yet"))
+    }
+
     /// Offer a Unix socket or a TCP address to the members of this network under a name, and
     /// print nothing.
     ///

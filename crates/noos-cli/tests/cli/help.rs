@@ -142,6 +142,18 @@ fn command_help_shows_description_usage_and_arguments() {
             "arguments of `noos {}`",
             spec.name
         );
+
+        let expected: Vec<_> = spec
+            .subcommands
+            .iter()
+            .map(|(name, description)| (name.to_string(), description.to_string()))
+            .collect();
+        assert_eq!(
+            help_section(&help, "Commands:"),
+            expected,
+            "commands of `noos {}`",
+            spec.name
+        );
     }
 }
 
@@ -157,20 +169,23 @@ fn help_subcommand_matches_help_flag() {
     }
 }
 
-/// The commands that offer and serve sockets read as the issue gives them in `noos --help`,
-/// aligned with the other commands, and in alphabetical order with them.
+/// The commands that offer and serve sockets, and those that run commands on members, read as
+/// their issues give them in `noos --help`, aligned with the other commands, and in alphabetical
+/// order with them. `accept-runs` is the longest name, so the column is the one it sets.
 #[test]
 fn top_level_help_lists_the_socket_commands_aligned() {
     let help = stdout_of(&["--help"]);
     let lines: Vec<&str> = help.lines().collect();
 
     for line in [
-        "  expose     Offer a local socket to the members of this network",
-        "  exposed    List the sockets this node offers",
-        "  forward    Serve a member's exposed socket at a local path",
-        "  unexpose   Stop offering a socket",
+        "  accept-runs  Choose which members may run commands on this node",
+        "  expose       Offer a local socket to the members of this network",
+        "  exposed      List the sockets this node offers",
+        "  forward      Serve a member's exposed socket at a local path",
+        "  run          Run a command on a member",
+        "  unexpose     Stop offering a socket",
         // An existing command, to show the column is the one they all share.
-        "  resources  Show the hardware of every node in this network",
+        "  resources    Show the hardware of every node in this network",
     ] {
         assert!(
             lines.contains(&line),

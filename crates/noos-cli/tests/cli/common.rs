@@ -102,6 +102,16 @@ pub struct Spec {
     /// Whether the command exits by itself. `noos forward` runs until a signal stops it, and
     /// `forward.rs` starts it, uses it, and stops it.
     pub exits: bool,
+    /// The usage line `noos <command> --help` prints, when it isn't the command's name followed by
+    /// its options and positionals: `noos run` takes its command after `--`, and `noos
+    /// accept-runs` takes commands of its own.
+    pub usage: Option<&'static str>,
+    /// The commands this command takes, as `(name, description)`, as `noos <command> --help`
+    /// lists them under `Commands:`.
+    pub subcommands: &'static [(&'static str, &'static str)],
+    /// Whether running this command well needs a member that lets this node run commands on it:
+    /// `noos run`. [`live_args`] names the inviter, which the test lets this node run on.
+    pub needs_runs: bool,
 }
 
 /// A well-formed invite code, for the tests that need clap to *accept* one.
@@ -124,6 +134,33 @@ pub const OTHER_HEX: &str = "1992d53c02cdc04566e5c0edb1ce83305cd550297953a047a44
 /// Every user-facing command. `registry_matches_specs` keeps this in sync with the real
 /// CLI, so a new command can't be added without tests noticing.
 pub const SPECS: &[Spec] = &[
+    Spec {
+        name: "accept-runs",
+        about: "Choose which members may run commands on this node",
+        long_about: "With no command, prints the members allowed to, one per line. No member may \
+                     run commands on this node until it is added, and a member that leaves or is \
+                     removed from the network is dropped.",
+        positionals: &[],
+        options: &[],
+        // The list, which is empty on a node nobody was added to.
+        sample_args: &[],
+        needs_invite: false,
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
+        usage: Some("Usage: noos accept-runs [COMMAND]"),
+        subcommands: &[
+            ("add", "Allow a member to run commands on this node"),
+            (
+                "remove",
+                "Stop allowing a member to run commands on this node",
+            ),
+        ],
+        needs_runs: false,
+    },
     Spec {
         name: "expose",
         about: "Offer a local socket to the members of this network",
@@ -149,6 +186,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: true,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "exposed",
@@ -164,6 +204,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "forward",
@@ -194,6 +237,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: true,
         exits: false,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "invite",
@@ -210,6 +256,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "join",
@@ -229,6 +278,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "leave",
@@ -246,6 +298,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "net",
@@ -261,6 +316,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "ping",
@@ -284,6 +342,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "remove",
@@ -305,6 +366,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "resources",
@@ -323,6 +387,41 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
+    },
+    Spec {
+        name: "run",
+        about: "Run a command on a member",
+        long_about: "Starts it there with exactly these arguments and no shell, as the user the \
+                     member's node runs as, in that user's home directory. Its output, input and \
+                     exit code are this command's. The member must allow this node first, with \
+                     `noos accept-runs add`.",
+        positionals: &[
+            (
+                "<NODE_ID>",
+                "Full ID of the member, as `noos net` prints it",
+            ),
+            (
+                "<COMMAND>...",
+                "The command to run there, and its arguments",
+            ),
+        ],
+        options: &[],
+        // [`STRANGER_HEX`] and a command: they only have to parse. Running it well needs a member
+        // that lets this node run commands on it, which `needs_runs` and `live_args` give it.
+        sample_args: &[STRANGER_HEX, "--", "noos-test-run"],
+        needs_invite: false,
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
+        usage: Some("Usage: noos run <NODE_ID> -- <COMMAND>..."),
+        subcommands: &[],
+        needs_runs: true,
     },
     Spec {
         name: "start",
@@ -342,6 +441,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "status",
@@ -359,6 +461,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "stop",
@@ -376,6 +481,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "unexpose",
@@ -392,12 +500,18 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: true,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
 ];
 
 impl Spec {
     /// The usage line clap prints for this command.
     pub fn usage(&self) -> String {
+        if let Some(usage) = self.usage {
+            return usage.to_owned();
+        }
         let mut usage = format!("Usage: noos {}", self.name);
         if !self.options.is_empty() {
             usage.push_str(" [OPTIONS]");
@@ -408,6 +522,33 @@ impl Spec {
         }
         usage
     }
+
+    /// What a usage error of this command exits with: 2, as clap's do, except for `noos run`,
+    /// whose own failures all exit 255 so they can't be mistaken for the command's exit code.
+    pub fn usage_error_code(&self) -> i32 {
+        if self.name == "run" { 255 } else { 2 }
+    }
+
+    /// This command's sample arguments with `extra` added where clap reads them as this command's:
+    /// last, or before `--` for a command that takes everything after it as its own.
+    pub fn args_with(&self, extra: &'static str) -> Vec<&'static str> {
+        let mut args = vec![self.name];
+        let at = self
+            .sample_args
+            .iter()
+            .position(|arg| *arg == "--")
+            .unwrap_or(self.sample_args.len());
+        args.extend(&self.sample_args[..at]);
+        args.push(extra);
+        args.extend(&self.sample_args[at..]);
+        args
+    }
+}
+
+/// The path of `noos-test-run`, the command the tests of `noos run` run on a member: see
+/// `tests/stub/run.rs`. Cargo builds it for the tests, as it builds `noos`.
+pub fn test_run_program() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_noos-test-run"))
 }
 
 /// The `noos` binary built by cargo, ready to run as a subprocess in its own
@@ -1017,6 +1158,16 @@ pub fn live_args(spec: &Spec, inviter: &Inviter) -> Vec<String> {
         return vec![inviter.invite().to_string()];
     }
 
+    if spec.needs_runs {
+        return vec![
+            inviter.id().to_string(),
+            "--".to_owned(),
+            test_run_program().display().to_string(),
+            "exit".to_owned(),
+            "0".to_owned(),
+        ];
+    }
+
     if spec.needs_member {
         return vec![inviter.id().to_string()];
     }
@@ -1144,6 +1295,19 @@ impl LocalNode {
                 .await
                 .expect("connect to the node");
             client.unexpose(&name).await.expect("unexpose a socket");
+        });
+    }
+
+    /// Let `node` run commands on this node, the way `noos accept-runs add` would ask.
+    pub fn accept_runs(&self, node: NodeId) {
+        self.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the node");
+            client
+                .accept_runs_add(node)
+                .await
+                .expect("let a member run commands");
         });
     }
 

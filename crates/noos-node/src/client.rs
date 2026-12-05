@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     Config, Error, Exposed, Invite, Member, MemberHardware, Network, NetworkId, NodeId, Pong,
-    Resources, Result, SocketName, TcpAddress, Usage, absolute_path, frame,
+    Resources, Result, RunInput, RunOutput, SocketName, TcpAddress, Usage, absolute_path, frame,
     local::{self, ClientStream},
     probe::PROBE_LIMIT,
     protocol::{Failure, Reply, Request},
@@ -670,6 +670,35 @@ impl Client {
                 "the node answered Forward with {reply:?}"
             ))),
         }
+    }
+
+    /// Run `command`, the program and its arguments as bytes, on the member `node` (`noos run`),
+    /// and return the two halves of the run: one to send the command its standard input, one to
+    /// read what it does.
+    ///
+    /// Fails with [`Error::NotInNetwork`] in no network, [`Error::NotMember`] for a node this node
+    /// doesn't list, [`Error::Unreachable`] for a member that can't be reached,
+    /// [`Error::DoesNotAcceptRuns`] for a member that doesn't let this node run commands on it, and
+    /// [`Error::CouldNotStart`] when the member couldn't start the command.
+    pub async fn run(self, _node: NodeId, _command: Vec<Vec<u8>>) -> Result<(RunInput, RunOutput)> {
+        Err(crate::run::not_yet())
+    }
+
+    /// The members this node lets run commands on it (`noos accept-runs`), ordered by node ID.
+    pub async fn accept_runs(&mut self) -> Result<Vec<NodeId>> {
+        Err(crate::run::not_yet())
+    }
+
+    /// Let the member `node` run commands on this node (`noos accept-runs add`). Fails with
+    /// [`Error::NotMember`] for a node this node doesn't list.
+    pub async fn accept_runs_add(&mut self, _node: NodeId) -> Result<()> {
+        Err(crate::run::not_yet())
+    }
+
+    /// Stop letting `node` run commands on this node (`noos accept-runs remove`). Fails with
+    /// [`Error::NotAllowedToRun`] for a node that isn't allowed to.
+    pub async fn accept_runs_remove(&mut self, _node: NodeId) -> Result<()> {
+        Err(crate::run::not_yet())
     }
 
     /// Fail with [`Error::NodeOutdated`] unless the node speaks `protocol` or later.
