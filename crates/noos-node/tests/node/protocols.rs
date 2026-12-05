@@ -2115,7 +2115,15 @@ async fn a_stranger_cannot_run_a_command() {
             .dial(node.addr(), RUN_ALPN)
             .await
             .expect("a node offers the run protocol to anyone who asks");
-        let _streams = start_run(&connection, network, some_command()).await;
+        // The node closes on a stranger before reading anything, so the stream may already be
+        // refused by the time it is opened.
+        if let Ok((mut send, _recv)) = connection.open_bi().await {
+            let start = RunWire::Start {
+                network: *network.as_bytes(),
+                command: some_command(),
+            };
+            write_frame(&mut send, &start).await.ok();
+        }
 
         let reason = refusal(&connection).await;
         assert!(reason.contains("not a member"), "{reason:?}");
