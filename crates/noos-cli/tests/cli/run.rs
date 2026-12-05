@@ -568,6 +568,87 @@ fn a_signal_stops_the_command_and_exits_128_plus_its_number() {
     }
 }
 
+/// A signal stops `noos run` even while it has more stdin to send than the command takes: a
+/// command that never reads its stdin, fed far more than any buffer on the way holds.
+#[cfg(unix)]
+#[test]
+fn a_signal_stops_a_run_whose_stdin_is_not_read() {
+    use std::io::{BufRead, BufReader};
+
+    let mut pair = Pair::start();
+    let file = pair.there_home.path().join("pid");
+    let file_arg = file.display().to_string();
+    let mut child = pair
+        .run_command(&["pid", &file_arg, "out", "waiting", "sleep", "60"])
+        .std_command()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start noos run");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    std::thread::spawn(move || {
+        let chunk = vec![0u8; 1 << 20];
+        // Until `noos run` is gone and its stdin with it.
+        for _ in 0..512 {
+            if stdin.write_all(&chunk).is_err() {
+                return;
+            }
+        }
+    });
+    let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("read a line");
+    assert_eq!(line, "waiting\n");
+    let pid = pid_in(&file);
+    // Long enough for every buffer between here and the command to fill.
+    std::thread::sleep(Duration::from_secs(2));
+
+    crate::common::signal(child.id(), "TERM");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll noos run") {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("noos run was still running 10 seconds after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(143));
+    ended(&pair);
+    assert!(!alive(&pid), "the command stopped");
+}
+
+/// A member that can't write its `runs.log` doesn't start the command at all, and says it couldn't
+/// start it.
+#[test]
+fn a_member_that_cannot_write_its_runs_log_does_not_start_the_command() {
+    let mut pair = Pair::start();
+    // Something that can't be opened to append to, by anyone.
+    std::fs::create_dir(pair.there.config().runs_log_path()).expect("a folder at runs.log");
+    let pid_file = pair.there_home.path().join("pid");
+    let pid = pid_file.display().to_string();
+
+    let output = pair
+        .run_command(&["pid", &pid])
+        .output()
+        .expect("run noos run");
+
+    assert_run_failure(
+        &output,
+        &format!(
+            "{} could not start {}",
+            pair.there_id,
+            test_run_program().display()
+        ),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!pid_file.exists(), "the command never ran");
+}
+
 /// When the connection to the member is lost, `noos run` says so and exits 255, and the member's
 /// command is stopped.
 #[test]
