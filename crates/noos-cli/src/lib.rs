@@ -152,9 +152,9 @@ pub enum Command {
     Exposed,
     /// Serve a member's exposed socket at a local path.
     ///
-    /// Runs until Ctrl+C or SIGTERM, then removes the socket it made. Each connection to it is
-    /// joined to a new connection to the socket the member exposes. The member may be this
-    /// node.
+    /// Runs until Ctrl+C or SIGTERM, then removes the socket it made or stops listening. Each
+    /// connection to it is joined to a new connection to the socket the member exposes. The
+    /// member may be this node.
     Forward(ForwardArgs),
     /// Print a one-time code another node can use to join this node's network.
     ///
@@ -211,7 +211,7 @@ pub enum Command {
 pub struct ExposeArgs {
     /// Name to offer the socket under: lowercase letters, digits and -
     pub name: SocketName,
-    /// Path of the Unix socket to offer
+    /// Path of the Unix socket to offer, or tcp:<HOST>:<PORT>
     #[arg(value_name = "PATH", value_parser = parse_address)]
     pub address: Address,
 }
@@ -221,18 +221,48 @@ pub struct ForwardArgs {
     /// Full ID of the member, as `noos net` prints it, and the name it exposes
     #[arg(value_name = "NODE_ID:NAME")]
     pub target: ForwardTarget,
-    /// Path to create the local socket at
+    /// Path to create the local socket at, or tcp:<HOST>:<PORT> to listen on
     #[arg(value_name = "PATH", value_parser = parse_address)]
     pub address: Address,
 }
 
 /// What `noos expose` and `noos forward` take as `<PATH>`: a Unix socket's path, or a TCP address
 /// written `tcp:<HOST>:<PORT>`.
+///
+/// Text starting with `tcp:` is a TCP address or nothing: one not of that form is refused, rather
+/// than taken for a path.
 pub fn parse_address(input: &str) -> Result<Address, String> {
     if input.starts_with("tcp:") {
-        return Err("TCP addresses are not supported yet".to_owned());
+        return input
+            .parse()
+            .map(Address::Tcp)
+            .map_err(|err: NodeError| err.to_string());
     }
     Ok(Address::Unix(PathBuf::from(input)))
+}
+
+/// A usage error a handler found, rather than clap: printed as `noos: <message>`, like any other
+/// failure, and exiting 2 rather than 1.
+#[derive(Debug)]
+pub struct UsageError(pub String);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+/// `message` as a [`UsageError`].
+fn usage_error(message: &str) -> io::Error {
+    io::Error::other(UsageError(message.to_owned()))
+}
+
+/// Whether `err` is a [`UsageError`], which exits 2.
+pub fn is_usage_error(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<UsageError>().is_some())
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -574,36 +604,45 @@ impl App {
     }
 }
 
-#[cfg(unix)]
 impl App {
-    /// `noos forward`: serve the socket `args` names at its path, until Ctrl+C or SIGTERM.
+    /// `noos forward`: serve the socket `args` names at its path, or listen on its TCP address,
+    /// until Ctrl+C or SIGTERM.
     ///
-    /// It fails before it creates anything, in this order: something is at the path; this node
-    /// is in no network; the node named isn't a member. The last two are only about another
-    /// node: a node forwards its own sockets whether or not it is in a network.
+    /// It fails before it creates anything, in this order: something is at the path, or it can't
+    /// listen on the TCP address; this node is in no network; the node named isn't a member. The
+    /// last two are only about another node: a node forwards its own sockets whether or not it is
+    /// in a network. A TCP address is listened on first, since that is the only way to find out
+    /// it can be, and let go again when a later check fails.
     ///
-    /// Each connection to the path then gets a connection of its own to this node, which joins
-    /// it to the socket (see [`noos_node::Client::forward`]). One that can't be joined is closed
-    /// without any bytes, and its reason is printed on stderr, and the rest carry on. A node that
-    /// stops closes the connections through it, and those made while none runs are refused the
-    /// same way, `the node is not running`, until one runs again: `noos forward` doesn't start
-    /// it again itself.
+    /// Each connection to it then gets a connection of its own to this node, which joins it to the
+    /// socket (see [`noos_node::Client::forward`]). One that can't be joined is closed without any
+    /// bytes, and its reason is printed on stderr, and the rest carry on. A node that stops closes
+    /// the connections through it, and those made while none runs are refused the same way, `the
+    /// node is not running`, until one runs again: `noos forward` doesn't start it again itself.
     fn serve_forward(&mut self, args: &ForwardArgs) -> io::Result<()> {
         let config = self.ensure_node()?;
-        let Address::Unix(path) = &args.address else {
-            return Err(io::Error::other("not yet"));
-        };
-        let path = noos_node::absolute_path(path)?;
         let ForwardTarget { node, name } = args.target.clone();
 
-        if std::fs::symlink_metadata(&path).is_ok() {
-            return Err(io::Error::other(format!(
-                "{} already exists",
-                path.display()
-            )));
-        }
+        let path = match &args.address {
+            Address::Unix(path) => {
+                let path = noos_node::absolute_path(path)?;
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    return Err(io::Error::other(format!(
+                        "{} already exists",
+                        path.display()
+                    )));
+                }
+                Some(path)
+            }
+            Address::Tcp(_) => None,
+        };
 
         self.runtime.block_on(async {
+            let tcp = match &args.address {
+                Address::Tcp(address) => Some(bind_tcp(address).await?),
+                Address::Unix(_) => None,
+            };
+
             let mut client = Client::connect(&config).await.map_err(node_error)?;
             if node != client.node_id() {
                 let network = client.network().await.map_err(node_error)?;
@@ -620,15 +659,18 @@ impl App {
 
             // Caught before the socket exists, so a signal sent as soon as it appears is a stop
             // like any other, rather than the end of a process that leaves its socket behind.
-            let signals = Signals {
-                interrupt: catch_signal(SignalKind::interrupt())?,
-                terminate: catch_signal(SignalKind::terminate())?,
-            };
+            let signals = Signals::catch()?;
 
-            let listener = PrivateListener::bind(&path)?;
-            // Removed however serving ends.
+            let listener = match (tcp, path) {
+                (Some(listeners), _) => LocalListener::Tcp(listeners),
+                #[cfg(unix)]
+                (None, Some(path)) => LocalListener::Unix(PrivateListener::bind(&path)?),
+                // Windows has no Unix sockets, and `forward` refuses a path there.
+                _ => return Err(no_unix_sockets()),
+            };
+            // Removed, or let go, however serving ends.
             let served = serve_connections(&listener, signals, &config, node, &name).await;
-            listener.remove();
+            listener.close();
 
             served
         })
@@ -636,13 +678,15 @@ impl App {
 }
 
 impl Handler for App {
-    /// Offer a Unix socket to the members of this network under a name, and print nothing.
+    /// Offer a Unix socket or a TCP address to the members of this network under a name, and
+    /// print nothing.
     ///
-    /// The path is made absolute here, against the directory this command runs in, because the
-    /// node runs somewhere else. Windows has no Unix sockets to offer, so there this refuses
-    /// before it starts anything.
+    /// A path is made absolute here, against the directory this command runs in, because the
+    /// node runs somewhere else. Windows has no Unix sockets to offer, so there a path is refused
+    /// before anything starts. A TCP address is kept as it was given, and nothing need listen
+    /// there yet.
     fn expose(&mut self, args: &ExposeArgs, _out: &mut dyn Write) -> io::Result<()> {
-        if cfg!(windows) {
+        if cfg!(windows) && matches!(args.address, Address::Unix(_)) {
             return Err(no_unix_sockets());
         }
         let config = self.ensure_node()?;
@@ -650,10 +694,11 @@ impl Handler for App {
         self.runtime.block_on(async {
             let mut client = Client::connect(&config).await.map_err(node_error)?;
 
-            client
-                .expose(&args.name, &unix_path(&args.address)?)
-                .await
-                .map_err(sockets_error)
+            match &args.address {
+                Address::Unix(path) => client.expose(&args.name, path).await,
+                Address::Tcp(address) => client.expose_tcp(&args.name, address).await,
+            }
+            .map_err(sockets_error)
         })
     }
 
@@ -681,17 +726,19 @@ impl Handler for App {
         Ok(())
     }
 
-    /// Serve a member's exposed socket at a local path until Ctrl+C or SIGTERM, printing nothing
-    /// while it works: see `App::serve_forward`. Windows has no Unix sockets to serve, so
-    /// there this refuses before it starts anything.
+    /// Serve a member's exposed socket at a local path, or on a TCP address, until Ctrl+C or
+    /// SIGTERM, printing nothing while it works: see `App::serve_forward`.
+    ///
+    /// Before anything else, a TCP address must be a loopback one, since only programs on this
+    /// machine are meant to reach it; anything else is a usage error. Windows has no Unix sockets
+    /// to serve, so there a path is refused before anything starts.
     fn forward(&mut self, args: &ForwardArgs, _out: &mut dyn Write) -> io::Result<()> {
-        #[cfg(unix)]
-        return self.serve_forward(args);
-
-        #[cfg(windows)]
-        {
-            let _ = args;
-            Err(no_unix_sockets())
+        match &args.address {
+            Address::Tcp(address) if !address.is_loopback() => Err(usage_error(
+                "noos forward listens only on 127.0.0.1, [::1] or localhost",
+            )),
+            Address::Unix(_) if cfg!(windows) => Err(no_unix_sockets()),
+            _ => self.serve_forward(args),
         }
     }
 
@@ -958,11 +1005,157 @@ fn remove_error(err: NodeError, node: NodeId) -> io::Error {
     }
 }
 
-/// The signals that stop `noos forward`: Ctrl+C and SIGTERM.
+/// The signals that stop `noos forward`: Ctrl+C and SIGTERM on Unix; on Windows, which has no
+/// SIGTERM, Ctrl+C, Ctrl+Break and its console closing, as for a node in the foreground.
 #[cfg(unix)]
 struct Signals {
     interrupt: tokio::signal::unix::Signal,
     terminate: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Signals {
+    fn catch() -> io::Result<Self> {
+        Ok(Self {
+            interrupt: catch_signal(SignalKind::interrupt())?,
+            terminate: catch_signal(SignalKind::terminate())?,
+        })
+    }
+
+    /// Wait for the first of them.
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => (),
+            _ = self.terminate.recv() => (),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Signals {
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+    ctrl_break: Option<tokio::signal::windows::CtrlBreak>,
+    ctrl_close: Option<tokio::signal::windows::CtrlClose>,
+}
+
+#[cfg(windows)]
+impl Signals {
+    fn catch() -> io::Result<Self> {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+
+        honour_ctrl_c();
+        // A process with no console gets none of these, so one that cannot be listened for is
+        // one that never comes.
+        Ok(Self {
+            ctrl_c: ctrl_c().ok(),
+            ctrl_break: ctrl_break().ok(),
+            ctrl_close: ctrl_close().ok(),
+        })
+    }
+
+    /// Wait for the first of them.
+    async fn recv(&mut self) {
+        let ctrl_c = async {
+            match &mut self.ctrl_c {
+                Some(events) => drop(events.recv().await),
+                None => std::future::pending().await,
+            }
+        };
+        let ctrl_break = async {
+            match &mut self.ctrl_break {
+                Some(events) => drop(events.recv().await),
+                None => std::future::pending().await,
+            }
+        };
+        let ctrl_close = async {
+            match &mut self.ctrl_close {
+                Some(events) => drop(events.recv().await),
+                None => std::future::pending().await,
+            }
+        };
+
+        tokio::select! {
+            () = ctrl_c => (),
+            () = ctrl_break => (),
+            () = ctrl_close => (),
+        }
+    }
+}
+
+/// A connection a program made to `noos forward`, on its socket or its TCP address.
+trait LocalStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> LocalStream for T {}
+
+/// Where `noos forward` accepts connections.
+enum LocalListener {
+    /// A socket at a path.
+    #[cfg(unix)]
+    Unix(PrivateListener),
+    /// A TCP address: one listener for each address its host stands for.
+    Tcp(Vec<tokio::net::TcpListener>),
+}
+
+impl LocalListener {
+    /// The next connection.
+    async fn accept(&self) -> io::Result<Box<dyn LocalStream>> {
+        match self {
+            #[cfg(unix)]
+            LocalListener::Unix(listener) => {
+                let (stream, _) = listener.listener.accept().await?;
+                Ok(Box::new(stream))
+            }
+            LocalListener::Tcp(listeners) => {
+                let second = async {
+                    match listeners.get(1) {
+                        Some(listener) => listener.accept().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let (stream, _) = tokio::select! {
+                    accepted = listeners[0].accept() => accepted?,
+                    accepted = second => accepted?,
+                };
+                // Small writes, such as a request line, go out as they are written.
+                let _ = stream.set_nodelay(true);
+                Ok(Box::new(stream))
+            }
+        }
+    }
+
+    /// Remove the socket, or stop listening.
+    fn close(self) {
+        match self {
+            #[cfg(unix)]
+            LocalListener::Unix(listener) => listener.remove(),
+            LocalListener::Tcp(listeners) => drop(listeners),
+        }
+    }
+}
+
+/// Listen on `address`, on each address its host stands for: `localhost` is 127.0.0.1 and `::1`.
+///
+/// A machine with no IPv6 can't listen on `::1`, and there `localhost` is 127.0.0.1 alone; any
+/// other failure, such as a port in use on either, fails it all.
+async fn bind_tcp(address: &TcpAddress) -> io::Result<Vec<tokio::net::TcpListener>> {
+    let could_not_listen = || io::Error::other(format!("could not listen on {address}"));
+    let mut listeners = Vec::new();
+
+    for (at, addr) in address.socket_addrs().into_iter().enumerate() {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => listeners.push(listener),
+            Err(err)
+                if address.is_localhost()
+                    && at > 0
+                    && !matches!(
+                        err.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                    ) => {}
+            Err(_) => return Err(could_not_listen()),
+        }
+    }
+
+    Ok(listeners)
 }
 
 /// The socket `noos forward` serves, which only the user running it can connect to.
@@ -1025,26 +1218,20 @@ impl PrivateListener {
 
 /// Accept connections on `listener` until one of `signals`, joining each to the socket `node`
 /// exposes as `name`, through the node in `config`; then close them all.
-#[cfg(unix)]
 async fn serve_connections(
-    listener: &PrivateListener,
-    signals: Signals,
+    listener: &LocalListener,
+    mut signals: Signals,
     config: &Config,
     node: NodeId,
     name: &SocketName,
 ) -> io::Result<()> {
-    let Signals {
-        mut interrupt,
-        mut terminate,
-    } = signals;
     let mut connections = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
-            _ = interrupt.recv() => break,
-            _ = terminate.recv() => break,
-            accepted = listener.listener.accept() => match accepted {
-                Ok((local, _)) => {
+            () = signals.recv() => break,
+            accepted = listener.accept() => match accepted {
+                Ok(local) => {
                     connections.spawn(join_connection(local, config.clone(), node, name.clone()));
                 }
                 // Out of file descriptors, say: the connection is gone, and the next may work.
@@ -1061,9 +1248,8 @@ async fn serve_connections(
 
 /// Join `local` to the socket `node` exposes as `name`, and carry its bytes until either end
 /// closes; or close it without any, and say why on stderr.
-#[cfg(unix)]
 async fn join_connection(
-    local: tokio::net::UnixStream,
+    local: Box<dyn LocalStream>,
     config: Config,
     node: NodeId,
     name: SocketName,
@@ -1083,7 +1269,6 @@ async fn join_connection(
 }
 
 /// Why a connection through `noos forward` couldn't be joined, in a person's words.
-#[cfg(unix)]
 fn forward_error(err: NodeError, node: NodeId, name: &SocketName) -> io::Error {
     match err {
         NodeError::NotInNetwork => io::Error::other("this node is not in a network"),
@@ -1101,14 +1286,6 @@ fn forward_error(err: NodeError, node: NodeId, name: &SocketName) -> io::Error {
             io::Error::other(format!("{node} could not connect to {name}"))
         }
         err => node_error(err),
-    }
-}
-
-/// Only for now.
-fn unix_path(address: &Address) -> io::Result<PathBuf> {
-    match address {
-        Address::Unix(path) => Ok(path.clone()),
-        Address::Tcp(_) => Err(io::Error::other("not yet")),
     }
 }
 
