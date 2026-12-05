@@ -894,7 +894,7 @@ impl App {
 
             // Read in a task of their own, since a read that is cut short loses what it had read.
             let (events_sent, mut events) = tokio::sync::mpsc::channel(16);
-            tokio::spawn(async move {
+            let reading = tokio::spawn(async move {
                 loop {
                     let event = output.next().await;
                     let last = !matches!(event, Ok(RunEvent::Stdout(_) | RunEvent::Stderr(_)));
@@ -903,8 +903,21 @@ impl App {
                     }
                 }
             });
-            let mut stdin = read_stdin();
-            let mut stdin_open = true;
+            // Sent from a task of its own too: a command that doesn't read its stdin makes sending
+            // wait, and the signals and the command's output mustn't.
+            let feeding = tokio::spawn(async move {
+                let mut stdin = read_stdin();
+                while let Some(bytes) = stdin.recv().await {
+                    if input.stdin(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = input.end_stdin().await;
+                // Kept until the run is over: both halves gone is a run stopped.
+                std::future::pending::<()>().await;
+            });
+            // However this ends, the halves go with their tasks, which hangs up on the node.
+            let _stop = AbortOnDrop([reading, feeding]);
 
             loop {
                 tokio::select! {
@@ -926,16 +939,20 @@ impl App {
                             ))));
                         }
                     },
-                    chunk = stdin.recv(), if stdin_open => match chunk {
-                        Some(bytes) => stdin_open = input.stdin(&bytes).await.is_ok(),
-                        None => {
-                            let _ = input.end_stdin().await;
-                            stdin_open = false;
-                        }
-                    },
                 }
             }
         })
+    }
+}
+
+/// Tasks stopped when this is dropped.
+struct AbortOnDrop<const N: usize>([tokio::task::JoinHandle<()>; N]);
+
+impl<const N: usize> Drop for AbortOnDrop<N> {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
     }
 }
 

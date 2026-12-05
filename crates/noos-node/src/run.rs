@@ -45,6 +45,16 @@
 //! up on its node, which closes the connection. And it is what happens when the member's node
 //! stops.
 //!
+//! # Carrying stdin
+//!
+//! A command on the member that doesn't read its stdin stops taking it once the pipes and the
+//! connection's window are full. The node that asked for the run must still read every frame
+//! `noos run` sends it, since a `noos run` that hangs up, on Ctrl+C say, is what stops the
+//! command, and a node that stopped reading wouldn't hear it. So `noos run` sends stdin only
+//! against credit: the node grants [`STDIN_CREDIT`] bytes as the run starts, and grants each
+//! byte again once it has passed it on to the member. What a node holds for a run is bounded by
+//! that, and it reads `noos run`'s frames whatever the member does with them.
+//!
 //! # Telling a member that doesn't speak it from one that isn't there
 //!
 //! As for a forward (see [`forward`](crate::forward)): a node first reaches the member on the
@@ -69,7 +79,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
     process::{Child, Command},
-    sync::Mutex,
+    sync::{Mutex, Semaphore, mpsc},
     time::{Instant, timeout, timeout_at},
 };
 
@@ -123,6 +133,10 @@ const STDERR: u8 = 2;
 
 /// How much of a stream is read at once: well within a frame, so a chunk fits one.
 const CHUNK: usize = 32 * 1024;
+
+/// How many bytes of stdin a command may send its node ahead of what the node has passed on to the
+/// member: see [carrying stdin](self#carrying-stdin).
+const STDIN_CREDIT: u32 = 256 * 1024;
 
 /// A message on `noos/run/1`'s first stream.
 #[derive(Debug, Serialize, Deserialize)]
@@ -199,14 +213,18 @@ impl ProtocolHandler for RunHandler {
             return Ok(());
         }
 
+        // A command starts only with its log open to say so: one that can't be written isn't run.
+        let Ok(start_line) = self.log.open_for_start() else {
+            answer(&connection, send, RunMessage::CouldNotStart).await;
+            return Ok(());
+        };
         let Some(child) = start(&command) else {
             answer(&connection, send, RunMessage::CouldNotStart).await;
             return Ok(());
         };
         let mut child = Running::new(child);
-        // A command runs only once its run is written down.
         let run = RunId::generate();
-        if self.log.started(remote, run, &command).is_err() {
+        if start_line.started(remote, run, &command).is_err() {
             child.stop().await;
             answer(&connection, send, RunMessage::CouldNotStart).await;
             return Ok(());
@@ -567,28 +585,50 @@ pub(crate) async fn carry(
         code
     };
 
-    // What the command sends: the stdin of the command on the member, and its end. Ends when the
-    // command hangs up.
+    // What the command sends, read whatever the member does with it: the stdin of the command on
+    // the member, and its end, queued for `feeding`. Ends when the command hangs up. The queue
+    // holds at most the credit the command was given: see [carrying stdin](self#carrying-stdin).
+    let (queued, mut queue) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
     let input = async {
-        let mut sending = true;
         loop {
             match frame::recv(&mut local_read).await {
-                Ok(Some(protocol::RunInput::Stdin(bytes))) if sending => {
-                    sending = send.write_all(&bytes).await.is_ok();
+                Ok(Some(protocol::RunInput::Stdin(bytes))) => {
+                    let _ = queued.send(Some(bytes));
                 }
-                Ok(Some(protocol::RunInput::StdinEnd)) if sending => {
-                    let _ = send.finish();
-                    sending = false;
+                Ok(Some(protocol::RunInput::StdinEnd)) => {
+                    let _ = queued.send(None);
                 }
-                Ok(Some(_)) => (),
                 Ok(None) | Err(_) => return,
             }
         }
     };
 
+    // The queued stdin, passed on to the member, granting the command each byte again once it has
+    // been; then its end. Never ends of itself.
+    let feeding = async {
+        let granted = send_output(&local_write, protocol::RunOutput::StdinCredit(STDIN_CREDIT));
+        if granted.await.is_ok() {
+            while let Some(item) = queue.recv().await {
+                let Some(bytes) = item else {
+                    let _ = send.finish();
+                    break;
+                };
+                if send.write_all(&bytes).await.is_err() {
+                    break;
+                }
+                let credit = protocol::RunOutput::StdinCredit(bytes.len() as u32);
+                if send_output(&local_write, credit).await.is_err() {
+                    break;
+                }
+            }
+        }
+        std::future::pending::<()>().await
+    };
+
     let ended = tokio::select! {
         code = finished => Some(code),
         () = input => None,
+        () = feeding => None,
     };
 
     match ended {
@@ -651,7 +691,14 @@ where
 /// [`Reply::Running`](crate::protocol::Reply::Running): what [`Client::run`](crate::Client::run) returns.
 pub(crate) fn halves(stream: ClientStream) -> (RunInput, RunOutput) {
     let (reader, writer) = tokio::io::split(stream);
-    (RunInput { writer }, RunOutput { reader })
+    let credit = Arc::new(Semaphore::new(0));
+    (
+        RunInput {
+            writer,
+            credit: Arc::clone(&credit),
+        },
+        RunOutput { reader, credit },
+    )
 }
 
 /// What a command run on a member does, as [`RunOutput::next`] reports it.
@@ -674,18 +721,30 @@ pub enum RunEvent {
 #[derive(Debug)]
 pub struct RunInput {
     writer: WriteHalf<ClientStream>,
+    /// The bytes of stdin the node will take now: see [carrying stdin](self#carrying-stdin).
+    credit: Arc<Semaphore>,
 }
 
 /// The half of a run that reports what the command does.
 #[derive(Debug)]
 pub struct RunOutput {
     reader: ReadHalf<ClientStream>,
+    /// What the node grants is added here, for [`RunInput`] to send against.
+    credit: Arc<Semaphore>,
 }
 
 impl RunInput {
-    /// Send `bytes` to the command's standard input.
+    /// Send `bytes` to the command's standard input, waiting while the node holds as much of it as
+    /// it takes ahead of the member: a command that isn't reading its stdin makes this wait. The
+    /// node's grants arrive through [`RunOutput::next`], so something must be reading that.
     pub async fn stdin(&mut self, bytes: &[u8]) -> Result<()> {
         for chunk in bytes.chunks(CHUNK) {
+            let credit = self
+                .credit
+                .acquire_many(chunk.len() as u32)
+                .await
+                .map_err(|_| Error::Io(io::Error::other("the run is over")))?;
+            credit.forget();
             frame::send(&mut self.writer, &protocol::RunInput::Stdin(chunk.to_vec())).await?;
         }
         Ok(())
@@ -701,21 +760,28 @@ impl RunOutput {
     /// What the command did next. After [`RunEvent::Exited`] or [`RunEvent::Lost`], nothing more
     /// comes.
     pub async fn next(&mut self) -> Result<RunEvent> {
-        let output = match frame::recv(&mut self.reader).await {
-            Ok(Some(output)) => output,
-            // The node hung up, or stopped, before the command ended.
-            Ok(None) => return Ok(RunEvent::Lost),
-            Err(Error::Io(err)) if err.kind() != io::ErrorKind::InvalidData => {
-                return Ok(RunEvent::Lost);
-            }
-            Err(err) => return Err(err),
-        };
+        loop {
+            let output = match frame::recv(&mut self.reader).await {
+                Ok(Some(output)) => output,
+                // The node hung up, or stopped, before the command ended.
+                Ok(None) => return Ok(RunEvent::Lost),
+                Err(Error::Io(err)) if err.kind() != io::ErrorKind::InvalidData => {
+                    return Ok(RunEvent::Lost);
+                }
+                Err(err) => return Err(err),
+            };
 
-        Ok(match output {
-            protocol::RunOutput::Stdout(bytes) => RunEvent::Stdout(bytes),
-            protocol::RunOutput::Stderr(bytes) => RunEvent::Stderr(bytes),
-            protocol::RunOutput::Exited(code) => RunEvent::Exited(code),
-            protocol::RunOutput::Lost => RunEvent::Lost,
-        })
+            return Ok(match output {
+                protocol::RunOutput::Stdout(bytes) => RunEvent::Stdout(bytes),
+                protocol::RunOutput::Stderr(bytes) => RunEvent::Stderr(bytes),
+                protocol::RunOutput::Exited(code) => RunEvent::Exited(code),
+                protocol::RunOutput::Lost => RunEvent::Lost,
+                // More stdin the node takes, for [`RunInput::stdin`], and nothing to report.
+                protocol::RunOutput::StdinCredit(bytes) => {
+                    self.credit.add_permits(bytes as usize);
+                    continue;
+                }
+            });
+        }
     }
 }

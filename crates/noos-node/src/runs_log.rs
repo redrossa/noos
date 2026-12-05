@@ -29,10 +29,12 @@
 //!
 //! [`Config::runs_log_path`](crate::Config::runs_log_path), appended to and never shortened or
 //! deleted by noos, and readable and writable only by the user the node runs as: mode `0600`, or
-//! an access list of that user alone on Windows. A command starts only once its line is written,
-//! so a run the node can't record is a run it doesn't make.
+//! an access list of that user alone on Windows. A node opens the log before it starts a command,
+//! and writes its line through that, so a log it can't open is a command it never starts. Should
+//! that one write fail, the command is stopped at once.
 
 use std::{
+    fs::File,
     io::{self, Write},
     path::PathBuf,
     sync::Mutex,
@@ -86,9 +88,13 @@ impl RunsLog {
         self.append(&format!("{node} refused {}", command_json(command)))
     }
 
-    /// `node`'s `command` started as `run`.
-    pub(crate) fn started(&self, node: NodeId, run: RunId, command: &[Vec<u8>]) -> io::Result<()> {
-        self.append(&format!("{node} started {run} {}", command_json(command)))
+    /// The log, open to write a run's start: what a node gets before it starts a command, so a
+    /// log it can't open is a command it doesn't start.
+    pub(crate) fn open_for_start(&self) -> io::Result<StartLine<'_>> {
+        Ok(StartLine {
+            log: self,
+            file: self.open()?,
+        })
     }
 
     /// `node`'s run `run` ended with `code`.
@@ -98,16 +104,39 @@ impl RunsLog {
 
     /// Append `what`, after the time, as one line.
     fn append(&self, what: &str) -> io::Result<()> {
-        let line = format!("{} {what}\n", rfc3339(SystemTime::now()));
-        let _writing = self.writing.lock().expect("runs.log lock");
+        let file = self.open()?;
+        self.write_line(file, what)
+    }
 
-        let mut file = fs::open_private_append(&self.path).map_err(|err| match err {
+    /// The log, open to append to.
+    fn open(&self) -> io::Result<File> {
+        fs::open_private_append(&self.path).map_err(|err| match err {
             crate::Error::Io(err) => err,
             err => io::Error::other(err),
-        })?;
+        })
+    }
+
+    /// Write `what`, after the time, as one line to `file`.
+    fn write_line(&self, mut file: File, what: &str) -> io::Result<()> {
+        let line = format!("{} {what}\n", rfc3339(SystemTime::now()));
+        let _writing = self.writing.lock().expect("runs.log lock");
         // One write, so a line is whole or not there.
         file.write_all(line.as_bytes())?;
         file.flush()
+    }
+}
+
+/// [`RunsLog`], open to write a run's start: see [`RunsLog::open_for_start`].
+pub(crate) struct StartLine<'a> {
+    log: &'a RunsLog,
+    file: File,
+}
+
+impl StartLine<'_> {
+    /// `node`'s `command` started as `run`.
+    pub(crate) fn started(self, node: NodeId, run: RunId, command: &[Vec<u8>]) -> io::Result<()> {
+        let what = format!("{node} started {run} {}", command_json(command));
+        self.log.write_line(self.file, &what)
     }
 }
 

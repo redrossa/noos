@@ -249,6 +249,10 @@ pub(crate) enum RunOutput {
     Exited(i32),
     /// The connection to the member was lost before the command ended.
     Lost,
+    /// The node takes this many more bytes of stdin: what the command sends stdin against, so the
+    /// node holds a bounded amount of it, and keeps reading the command's frames. See
+    /// [`run`](crate::run#carrying-stdin).
+    StdinCredit(u32),
 }
 
 /// A reply from [`Node`](crate::Node) to [`Client`](crate::Client).
