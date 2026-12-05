@@ -70,8 +70,14 @@
 //! offered; the first two print nothing when they work. `noos forward <NODE_ID>:<NAME> <PATH>`
 //! serves a member's exposed socket, or this node's own, at a local path, until Ctrl+C or SIGTERM:
 //! it prints nothing while it works, and one line on stderr for each connection it couldn't join.
-//! All four start the node like `noos invite`. Windows has no Unix sockets, so there `noos expose`
-//! and `noos forward` refuse to run.
+//! All four start the node like `noos invite`.
+//!
+//! Wherever they take a `<PATH>`, `noos expose` and `noos forward` also take a TCP address,
+//! `tcp:<HOST>:<PORT>`; text starting with `tcp:` that isn't one is clap's usage error. `noos
+//! forward` listens on a TCP address only on loopback, `127.0.0.1`, `[::1]` or `localhost`, which
+//! is both of the others, and refuses any other host as a usage error, exit 2, before anything
+//! else. Windows has no Unix sockets, so there both commands refuse a path, and take only TCP
+//! addresses.
 //!
 //! Naming follows one rule: a subcommand is short (`noos net`), while what it reports
 //! is a *network*, spelled out in prose and in `noos_node`'s API

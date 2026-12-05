@@ -288,11 +288,14 @@
 //!
 //! # Sockets
 //!
-//! A node can offer a Unix socket on its machine, such as an agent runtime's, to the members of
-//! its network under a name ([`Client::expose`]), and a member can reach it as if it were local
-//! ([`Client::forward`]): each connection a program makes on the member's machine is joined to a
-//! new connection the exposing node makes to its socket, over a fifth iroh protocol,
-//! `noos/forward/1`. The node connects only to the paths it was given, as the user it runs as,
+//! A node can offer a Unix socket on its machine, such as an agent runtime's, or a TCP address,
+//! such as a model server's, to the members of its network under a name ([`Client::expose`],
+//! [`Client::expose_tcp`]), and a member can reach it as if it were local ([`Client::forward`]):
+//! each connection a program makes on the member's machine is joined to a new connection the
+//! exposing node makes to its socket, over a fifth iroh protocol, `noos/forward/1`, which carries
+//! only the name, so either end may be a Unix socket or a TCP address. Windows has no Unix
+//! sockets, so a node there offers TCP addresses only. The node connects only to the paths and
+//! addresses it was given, as the user it runs as,
 //! only for members of its network, and never into its own data folder, whose socket controls
 //! it. The names are kept in [`Config::exposed_path`], whatever the node's network does. A node on
 //! noos 0.1.12 or earlier doesn't speak the protocol and is reported as exposing nothing. The

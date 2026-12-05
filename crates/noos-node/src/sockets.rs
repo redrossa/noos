@@ -1,18 +1,26 @@
-//! The Unix sockets a node offers its members, by name, and where it keeps those names.
+//! The sockets a node offers its members, Unix sockets and TCP addresses, by name, and where it
+//! keeps those names.
 //!
 //! # The problem
 //!
-//! A program on one device, such as an agent runtime, listens on a Unix socket there, and a
-//! person wants to reach it from another of their devices. Nothing outside that device can
-//! connect to a Unix socket, so the node on it connects for them: `noos expose` gives a socket
-//! a name, and a member's `noos forward` asks this node for that name (see
+//! A program on one device, such as an agent runtime, listens on a Unix socket there, or a model
+//! server on a TCP port, and a person wants to reach it from another of their devices without
+//! publishing it to the internet. Nothing outside that device can connect to a Unix socket, or to
+//! a port that listens on loopback only, so the node on it connects for them: `noos expose` gives
+//! a socket a name, and a member's `noos forward` asks this node for that name (see
 //! [`forward`](crate::forward)).
+//!
+//! A TCP address is written `tcp:<HOST>:<PORT>` ([`TcpAddress`]) and kept as it was given. Its
+//! host `localhost` is 127.0.0.1 and `::1`, tried in that order, without asking the system's
+//! resolver, so what it stands for doesn't depend on a hosts file.
 //!
 //! # What a node connects to
 //!
-//! Only the paths `noos expose` gave it, as the user the node runs as: a member names a socket,
-//! never a path. And never a socket in the node's own data folder, which holds the socket that
-//! controls the node. That is checked twice:
+//! Only the paths and TCP addresses `noos expose` gave it, as the user the node runs as: a member
+//! names a socket, never a path or an address. Nothing need listen at a TCP address when it is
+//! exposed; one that nothing accepts on is found out when a member asks for it. And never a socket
+//! in the node's own data folder, which holds the socket that controls the node. That is checked
+//! twice:
 //!
 //! - when a name is exposed, on the path's absolute form without following symbolic links, so
 //!   `noos expose` refuses it there and then;
@@ -22,7 +30,7 @@
 //!
 //! # What is kept
 //!
-//! Each name with its path, in [`Config::exposed_path`](crate::Config::exposed_path), so the
+//! Each name with its path or address, in [`Config::exposed_path`](crate::Config::exposed_path), so the
 //! names survive a restart. Leaving or joining a network doesn't change them: they belong to the
 //! device, not to the network. Written the way the network record is: a private temp file,
 //! synced, renamed over the old one.
