@@ -773,3 +773,44 @@ fn a_forward_whose_node_stops_keeps_running() {
 
     stop(running, "TERM");
 }
+
+/// A signal sent the moment the socket appears is a stop like any other: exit 0, and the socket
+/// removed. Tried several times, because what it guards against is a moment.
+#[test]
+fn a_signal_as_soon_as_the_socket_appears_still_removes_it() {
+    let sockets = sockets();
+    let exposed = sockets.path().join("web.sock");
+    let _server = Server::echo(&exposed);
+    let mut run = Noos::new();
+    run.args(["expose", "web"]).arg(&exposed).assert().success();
+    let this = node_id(run.config());
+    let local = sockets.path().join("local.sock");
+
+    for signal in ["TERM", "INT", "TERM", "INT", "TERM", "INT"] {
+        let mut running = run
+            .reset_args()
+            .args(["forward", &format!("{this}:web")])
+            .arg(&local)
+            .spawn();
+        // Polled as fast as it goes, so the signal follows the socket as closely as it can.
+        let deadline = std::time::Instant::now() + WAIT;
+        while !is_socket(&local) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "`noos forward` served no socket"
+            );
+            std::thread::yield_now();
+        }
+        running.signal(signal);
+
+        let status = running.wait();
+        assert!(
+            status.success(),
+            "SIG{signal}: `noos forward` exited with {status}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&local).is_err(),
+            "SIG{signal} removed the socket"
+        );
+    }
+}

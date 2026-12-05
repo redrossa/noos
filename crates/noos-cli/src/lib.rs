@@ -603,11 +603,19 @@ impl App {
             }
             drop(client);
 
+            // Caught before the socket exists, so a signal sent as soon as it appears is a stop
+            // like any other, rather than the end of a process that leaves its socket behind.
+            let signals = Signals {
+                interrupt: catch_signal(SignalKind::interrupt())?,
+                terminate: catch_signal(SignalKind::terminate())?,
+            };
+
             let listener = PrivateListener::bind(&path)?;
-            serve_connections(&listener, &config, node, &name).await?;
+            // Removed however serving ends.
+            let served = serve_connections(&listener, signals, &config, node, &name).await;
             listener.remove();
 
-            Ok(())
+            served
         })
     }
 }
@@ -940,6 +948,13 @@ fn remove_error(err: NodeError, node: NodeId) -> io::Error {
     }
 }
 
+/// The signals that stop `noos forward`: Ctrl+C and SIGTERM.
+#[cfg(unix)]
+struct Signals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+
 /// The socket `noos forward` serves, which only the user running it can connect to.
 #[cfg(unix)]
 struct PrivateListener {
@@ -964,14 +979,26 @@ impl PrivateListener {
         unsafe { libc::umask(previous) };
         let listener = bound?;
 
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        let meta = std::fs::symlink_metadata(path)?;
-
-        Ok(Self {
+        // The file this just bound, which nothing else can have replaced yet: if it can't be
+        // read, it is removed by its path.
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                let _ = std::fs::remove_file(path);
+                return Err(err);
+            }
+        };
+        let bound = Self {
             listener,
             path: path.to_owned(),
             file: (meta.dev(), meta.ino()),
-        })
+        };
+
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            bound.remove();
+            return Err(err);
+        }
+        Ok(bound)
     }
 
     /// Remove the socket, if it is still the one this bound.
@@ -986,17 +1013,20 @@ impl PrivateListener {
     }
 }
 
-/// Accept connections on `listener` until Ctrl+C or SIGTERM, joining each to the socket `node`
+/// Accept connections on `listener` until one of `signals`, joining each to the socket `node`
 /// exposes as `name`, through the node in `config`; then close them all.
 #[cfg(unix)]
 async fn serve_connections(
     listener: &PrivateListener,
+    signals: Signals,
     config: &Config,
     node: NodeId,
     name: &SocketName,
 ) -> io::Result<()> {
-    let mut interrupt = catch_signal(SignalKind::interrupt())?;
-    let mut terminate = catch_signal(SignalKind::terminate())?;
+    let Signals {
+        mut interrupt,
+        mut terminate,
+    } = signals;
     let mut connections = tokio::task::JoinSet::new();
 
     loop {
