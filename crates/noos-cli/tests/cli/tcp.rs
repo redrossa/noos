@@ -14,7 +14,7 @@ use std::{
     net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
         mpsc,
     },
     thread,
@@ -35,11 +35,22 @@ const WAIT: Duration = Duration::from_secs(10);
 const NOT_LOOPBACK: &str = "noos: noos forward listens only on 127.0.0.1, [::1] or localhost\n";
 
 /// A port nothing listens on right now, on 127.0.0.1 and, where this machine has it, on `::1`.
+///
+/// Taken from below the ports a system hands out for outgoing connections, which start at 32768
+/// on Linux and 49152 on macOS and Windows: a port a test lets go of and binds again a moment
+/// later could otherwise be the source port of some connection by then. Each call in this process
+/// takes the next one, so tests running side by side don't pick the same.
 fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    const FIRST: u16 = 20_000;
+    const COUNT: u16 = 12_000;
+
+    let start = std::process::id() as u16 % COUNT;
     loop {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
-        let port = listener.local_addr().expect("its address").port();
-        if !has_ipv6() || TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok() {
+        let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst)) % COUNT;
+        let free = TcpListener::bind(v4(port)).is_ok()
+            && (!has_ipv6() || TcpListener::bind(v6(port)).is_ok());
+        if free {
             return port;
         }
     }
@@ -82,7 +93,21 @@ impl Server {
     }
 
     fn serve(addr: SocketAddr, echo: bool) -> Self {
-        let listener = TcpListener::bind(addr).unwrap_or_else(|err| panic!("bind {addr}: {err}"));
+        // A port `free_port` just let go of may still be held for a moment by a process another
+        // test is starting, which on Unix holds a copy of every socket until it runs its program.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let listener = loop {
+            match TcpListener::bind(addr) {
+                Ok(listener) => break listener,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AddrInUse
+                        && std::time::Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("bind {addr}: {err}"),
+            }
+        };
         listener
             .set_nonblocking(true)
             .expect("a listener that can be stopped");

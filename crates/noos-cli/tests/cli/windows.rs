@@ -576,10 +576,12 @@ fn ctrl_c_stops_a_tcp_forward() {
     let mut run = Noos::in_dir(&dir);
     run.arg("exposed").assert().success();
     let this = node_id(run.config());
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-        listener.local_addr().expect("its address").port()
-    };
+    // A free port below the ones Windows hands out for outgoing connections, from 49152 up, so
+    // no connection takes it between here and `noos forward` listening on it.
+    let port = (20_000..32_000)
+        .map(|port| port + (std::process::id() % 1000) as u16)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port");
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     run.reset_args().args([
         "forward",
