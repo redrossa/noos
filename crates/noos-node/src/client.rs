@@ -684,21 +684,65 @@ impl Client {
         Err(crate::run::not_yet())
     }
 
-    /// The members this node lets run commands on it (`noos accept-runs`), ordered by node ID.
+    /// The members this node lets run commands on it (`noos accept-runs`), ordered as their IDs
+    /// are written.
+    ///
+    /// A node on an older noos answers [`Error::NodeOutdated`].
     pub async fn accept_runs(&mut self) -> Result<Vec<NodeId>> {
-        Err(crate::run::not_yet())
+        self.speaks(RUNS_PROTOCOL)?;
+
+        let nodes = match request(&mut self.stream, &self.socket_path, Request::AcceptRuns).await? {
+            Reply::AcceptedRuns { nodes } => nodes,
+            reply => {
+                return Err(invalid_answer_str(format!(
+                    "the node answered AcceptRuns with {reply:?}"
+                )));
+            }
+        };
+
+        nodes
+            .iter()
+            .map(|node| node_id(node, "AcceptedRuns"))
+            .collect()
     }
 
-    /// Let the member `node` run commands on this node (`noos accept-runs add`). Fails with
-    /// [`Error::NotMember`] for a node this node doesn't list.
-    pub async fn accept_runs_add(&mut self, _node: NodeId) -> Result<()> {
-        Err(crate::run::not_yet())
+    /// Let the member `node` run commands on this node (`noos accept-runs add`), as it may have
+    /// already. Fails with [`Error::NotMember`], changing nothing, for a node that isn't a member
+    /// of this node's network: in no network, none is.
+    ///
+    /// A node on an older noos answers [`Error::NodeOutdated`].
+    pub async fn accept_runs_add(&mut self, node: NodeId) -> Result<()> {
+        self.speaks(RUNS_PROTOCOL)?;
+
+        let asked = Request::AcceptRunsAdd {
+            node: *EndpointId::from(node).as_bytes(),
+        };
+        match request(&mut self.stream, &self.socket_path, asked).await? {
+            Reply::AcceptRunsChanged => Ok(()),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered AcceptRunsAdd with {reply:?}"
+            ))),
+        }
     }
 
     /// Stop letting `node` run commands on this node (`noos accept-runs remove`). Fails with
-    /// [`Error::NotAllowedToRun`] for a node that isn't allowed to.
-    pub async fn accept_runs_remove(&mut self, _node: NodeId) -> Result<()> {
-        Err(crate::run::not_yet())
+    /// [`Error::NotAllowedToRun`], changing nothing, for a node that isn't allowed to.
+    ///
+    /// A node on an older noos answers [`Error::NodeOutdated`].
+    pub async fn accept_runs_remove(&mut self, node: NodeId) -> Result<()> {
+        self.speaks(RUNS_PROTOCOL)?;
+
+        let asked = Request::AcceptRunsRemove {
+            node: *EndpointId::from(node).as_bytes(),
+        };
+        match request(&mut self.stream, &self.socket_path, asked).await? {
+            Reply::AcceptRunsChanged => Ok(()),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered AcceptRunsRemove with {reply:?}"
+            ))),
+        }
     }
 
     /// Fail with [`Error::NodeOutdated`] unless the node speaks `protocol` or later.
@@ -721,6 +765,10 @@ const TCP_PROTOCOL: u32 = 10;
 
 /// The first protocol version a node answers [`Request::PingWithKeyExchange`] in.
 const KEY_EXCHANGE_PROTOCOL: u32 = 11;
+
+/// The first protocol version a node answers [`Request::AcceptRuns`], [`Request::AcceptRunsAdd`],
+/// [`Request::AcceptRunsRemove`] and [`Request::Run`] in.
+const RUNS_PROTOCOL: u32 = 12;
 
 /// How long a [`Client::resources`] request is allowed for: a node that just started may
 /// still be reading its machine, which takes at most 20 seconds, before it can answer.
@@ -801,6 +849,15 @@ fn failure_error(failure: Failure) -> Result<Error> {
         Failure::CouldNotConnect { node, name } => Error::CouldNotConnect {
             node: node_id(&node, "CouldNotConnect")?,
             name: socket_name(&name)?,
+        },
+        Failure::DoesNotAcceptRuns { node } => Error::DoesNotAcceptRuns {
+            node: node_id(&node, "DoesNotAcceptRuns")?,
+        },
+        Failure::CouldNotStart { node } => Error::CouldNotStart {
+            node: node_id(&node, "CouldNotStart")?,
+        },
+        Failure::NotAllowedToRun { node } => Error::NotAllowedToRun {
+            node: node_id(&node, "NotAllowedToRun")?,
         },
         Failure::Io { message } => Error::Io(io::Error::other(message)),
     })

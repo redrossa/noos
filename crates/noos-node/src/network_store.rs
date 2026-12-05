@@ -65,6 +65,13 @@
 //! field it doesn't know, so a record with removals is still one it reads, and it then holds
 //! no removals, as a node on that build should.
 //!
+//! # Who else hears of a change
+//!
+//! Some things a node keeps belong to the members of its network and go with them, such as the
+//! members it lets run commands on it: see [`accept_runs`](crate::accept_runs). Whoever keeps one
+//! registers with [`NetworkStore::on_members_changed`], and hears the members there are after
+//! every change, under the record's lock, so no change to the members is missed in between.
+//!
 //! # Writing it
 //!
 //! A change is written to `<network.json>.tmp`, synced, then renamed over the record, and
@@ -77,9 +84,10 @@
 
 use std::{
     collections::BTreeSet,
+    fmt,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, OnceLock},
 };
 
 use iroh::{EndpointAddr, EndpointId, TransportAddr};
@@ -116,6 +124,17 @@ pub(crate) struct NetworkStore {
     /// Whether a join this node made is in flight: see [`start_join`](Self::start_join).
     /// Only ever locked while `state` is.
     joining: Mutex<bool>,
+    /// Who hears the members after every change: see [`on_members_changed`](Self::on_members_changed).
+    members_changed: OnceLock<MembersChanged>,
+}
+
+/// What [`NetworkStore::on_members_changed`] calls.
+struct MembersChanged(Box<dyn Fn(&BTreeSet<NodeId>) + Send + Sync>);
+
+impl fmt::Debug for MembersChanged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MembersChanged")
+    }
 }
 
 /// A join this node has started, from [`NetworkStore::start_join`]. Dropping it ends the
@@ -204,6 +223,14 @@ impl NetworkState {
     /// The entry for `node`, if it is a member.
     fn member(&self, node: NodeId) -> Option<&Entry> {
         self.members().find(|entry| entry.node == node)
+    }
+
+    /// Every member's node ID: none in no network.
+    fn member_ids(&self) -> BTreeSet<NodeId> {
+        if self.network.is_none() {
+            return BTreeSet::new();
+        }
+        self.members().map(|entry| entry.node).collect()
     }
 }
 
@@ -333,7 +360,34 @@ impl NetworkStore {
             state: Mutex::new(state),
             advertised: Mutex::new(None),
             joining: Mutex::new(false),
+            members_changed: OnceLock::new(),
         })
+    }
+
+    /// Call `hear` with the members there are after every change to the record, under the
+    /// record's lock: what keeps something that belongs to the members, such as who may run
+    /// commands on this node, from outliving a member's leave or removal. Only the first call
+    /// registers anything.
+    ///
+    /// `hear` must not call back into this store, and may take a lock of its own, which is then
+    /// always taken after the record's: see [`with_members`](Self::with_members).
+    pub(crate) fn on_members_changed(
+        &self,
+        hear: impl Fn(&BTreeSet<NodeId>) + Send + Sync + 'static,
+    ) {
+        let _ = self.members_changed.set(MembersChanged(Box::new(hear)));
+    }
+
+    /// The members of this node's network now: none in no network.
+    pub(crate) fn member_ids(&self) -> BTreeSet<NodeId> {
+        self.lock().member_ids()
+    }
+
+    /// Run `act` with the members there are, holding the record's lock for as long as it runs, so
+    /// the members can't change in between: what adding something only a member may have does.
+    pub(crate) fn with_members<T>(&self, act: impl FnOnce(&BTreeSet<NodeId>) -> T) -> T {
+        let state = self.lock();
+        act(&state.member_ids())
     }
 
     /// What this node's network is, as `noos net` reports it.
@@ -860,6 +914,10 @@ impl NetworkStore {
         if candidate != *state {
             write_record(&self.path, &candidate)?;
             *state = candidate;
+
+            if let Some(hear) = self.members_changed.get() {
+                (hear.0)(&state.member_ids());
+            }
         }
 
         Ok(done)

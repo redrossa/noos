@@ -819,8 +819,32 @@ impl App {
 }
 
 impl Handler for App {
-    fn accept_runs(&mut self, _args: &AcceptRunsArgs, _out: &mut dyn Write) -> io::Result<()> {
-        Err(io::Error::other("noos accept-runs is not implemented yet"))
+    /// Print the members allowed to run commands on this node, one per line, ordered as their IDs
+    /// are written; or allow one, or stop allowing one, and print nothing. This starts a node when
+    /// none is running, like `noos invite`.
+    fn accept_runs(&mut self, args: &AcceptRunsArgs, out: &mut dyn Write) -> io::Result<()> {
+        let config = self.ensure_node()?;
+
+        let listed = self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            match &args.action {
+                None => client.accept_runs().await.map(Some),
+                Some(AcceptRunsAction::Add(member)) => {
+                    client.accept_runs_add(member.node_id).await.map(|()| None)
+                }
+                Some(AcceptRunsAction::Remove(member)) => client
+                    .accept_runs_remove(member.node_id)
+                    .await
+                    .map(|()| None),
+            }
+            .map_err(accept_runs_error)
+        })?;
+
+        for node in listed.into_iter().flatten() {
+            writeln!(out, "{node}")?;
+        }
+        Ok(())
     }
 
     fn run(&mut self, _args: &RunArgs, _out: &mut dyn Write) -> io::Result<()> {
@@ -1461,6 +1485,20 @@ fn sockets_error(err: NodeError) -> io::Error {
             path.display()
         )),
         NodeError::NotExposed { name } => io::Error::other(format!("{name} is not exposed")),
+        err => node_error(err),
+    }
+}
+
+/// The `noos accept-runs` failures a person can act on, said in their words: the node to add isn't
+/// a member, or the node to remove isn't allowed. Anything else keeps the node's own words.
+fn accept_runs_error(err: NodeError) -> io::Error {
+    match err {
+        NodeError::NotMember { node } => {
+            io::Error::other(format!("{node} is not a member of this network"))
+        }
+        NodeError::NotAllowedToRun { node } => io::Error::other(format!(
+            "{node} is not allowed to run commands on this node"
+        )),
         err => node_error(err),
     }
 }

@@ -339,6 +339,7 @@
 //!
 //! [iroh]: https://docs.rs/iroh
 
+mod accept_runs;
 mod client;
 mod config;
 mod connections;
