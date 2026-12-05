@@ -1,4 +1,5 @@
 [tools]
+cargo-deny = "0.22.3"
 cargo-dist = "0.34.0"
 "conda:ffmpeg" = "9.1.0"
 lefthook = "2.2.3"
