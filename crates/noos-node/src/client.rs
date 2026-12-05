@@ -8,10 +8,11 @@ use std::{
 
 use crate::{
     Config, Error, Exposed, Invite, Member, MemberHardware, Network, NetworkId, NodeId, Pong,
-    Resources, Result, SocketName, Usage, absolute_path, frame,
+    Resources, Result, SocketName, TcpAddress, Usage, absolute_path, frame,
     local::{self, ClientStream},
     probe::PROBE_LIMIT,
     protocol::{Failure, Reply, Request},
+    sockets::address_from_text,
 };
 use iroh::EndpointId;
 use tokio::time::{Duration, timeout};
@@ -552,15 +553,20 @@ impl Client {
     /// (`noos expose`), replacing what `name` had. Nothing need listen there yet.
     ///
     /// A node on an older noos answers [`Error::NodeOutdated`].
-    pub async fn expose_tcp(
-        &mut self,
-        name: &SocketName,
-        address: &crate::TcpAddress,
-    ) -> Result<()> {
-        let _ = (name, address);
-        Err(Error::NodeOutdated {
-            protocol: self.protocol,
-        })
+    pub async fn expose_tcp(&mut self, name: &SocketName, address: &TcpAddress) -> Result<()> {
+        self.speaks(TCP_PROTOCOL)?;
+
+        let asked = Request::ExposeTcp {
+            name: name.to_string(),
+            address: address.to_string(),
+        };
+        match request(&mut self.stream, &self.socket_path, asked).await? {
+            Reply::Exposed => Ok(()),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered ExposeTcp with {reply:?}"
+            ))),
+        }
     }
 
     /// Stop offering `name` (`noos unexpose`). Connections already open through it stay open.
@@ -600,10 +606,10 @@ impl Client {
                 let name = socket.name.parse().map_err(|err: Error| {
                     invalid_answer_str(format!("the node reported a bad name: {err}"))
                 })?;
-                Ok(Exposed {
-                    name,
-                    address: crate::Address::Unix(PathBuf::from(socket.path)),
-                })
+                let address = address_from_text(&socket.path).map_err(|err| {
+                    invalid_answer_str(format!("the node reported a bad address: {err}"))
+                })?;
+                Ok(Exposed { name, address })
             })
             .collect()
     }
@@ -624,7 +630,6 @@ impl Client {
     /// says why.
     ///
     /// [`Config::ping_limit`]: crate::Config::ping_limit
-    #[cfg(unix)]
     pub async fn forward(mut self, node: NodeId, name: &SocketName) -> Result<ClientStream> {
         self.speaks(SOCKETS_PROTOCOL)?;
 
@@ -662,6 +667,9 @@ impl Client {
 /// The first protocol version a node answers [`Request::Expose`], [`Request::Unexpose`],
 /// [`Request::Exposed`] and [`Request::Forward`] in.
 const SOCKETS_PROTOCOL: u32 = 9;
+
+/// The first protocol version a node answers [`Request::ExposeTcp`] in.
+const TCP_PROTOCOL: u32 = 10;
 
 /// How long a [`Client::resources`] request is allowed for: a node that just started may
 /// still be reading its machine, which takes at most 20 seconds, before it can answer.

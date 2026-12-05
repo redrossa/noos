@@ -31,12 +31,19 @@ use std::{
     collections::BTreeMap,
     fmt, io,
     io::Write,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     str::FromStr,
     sync::{Mutex, MutexGuard},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    time::timeout,
+};
 
 use crate::{Error, Result, fs};
 
@@ -84,26 +91,98 @@ impl fmt::Display for SocketName {
 }
 
 /// A TCP address as `noos expose` and `noos forward` take it: `tcp:<HOST>:<PORT>`.
+///
+/// `<HOST>` is an IPv4 address, an IPv6 address in brackets such as `[::1]`, or `localhost`, and
+/// `<PORT>` is 1 to 65535, without leading zeros. It is shown as it was given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TcpAddress {
     /// The address as it was given, `tcp:` included.
     text: String,
+    host: TcpHost,
+    port: u16,
+}
+
+/// A [`TcpAddress`]'s host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TcpHost {
+    V4(Ipv4Addr),
+    V6(Ipv6Addr),
+    /// `localhost`, which is 127.0.0.1 and `::1`.
+    Localhost,
 }
 
 impl FromStr for TcpAddress {
     type Err = Error;
 
+    /// Anything not of the form `tcp:<HOST>:<PORT>` is [`Error::InvalidTcpAddress`].
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        Err(Error::InvalidTcpAddress {
+        let invalid = || Error::InvalidTcpAddress {
             input: input.to_owned(),
+        };
+        let rest = input.strip_prefix("tcp:").ok_or_else(invalid)?;
+
+        let (host, port) = match rest.strip_prefix('[') {
+            Some(bracketed) => {
+                let (inside, after) = bracketed.split_once(']').ok_or_else(invalid)?;
+                let port = after.strip_prefix(':').ok_or_else(invalid)?;
+                (TcpHost::V6(inside.parse().map_err(|_| invalid())?), port)
+            }
+            None => {
+                let (host, port) = rest.split_once(':').ok_or_else(invalid)?;
+                let host = if host == "localhost" {
+                    TcpHost::Localhost
+                } else {
+                    TcpHost::V4(host.parse().map_err(|_| invalid())?)
+                };
+                (host, port)
+            }
+        };
+
+        // Digits only, so no sign, and no leading zero, so no 0 either.
+        let digits = !port.is_empty()
+            && port.len() <= 5
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && !port.starts_with('0');
+        let port: u16 = match digits {
+            true => port.parse().map_err(|_| invalid())?,
+            false => return Err(invalid()),
+        };
+
+        Ok(TcpAddress {
+            text: input.to_owned(),
+            host,
+            port,
         })
     }
 }
 
 impl TcpAddress {
-    /// Whether its host is `127.0.0.1`, `::1` or `localhost`.
+    /// Whether its host is a loopback address a program on this machine connects to: `127.0.0.1`,
+    /// `::1` however it is written, or `localhost`.
     pub fn is_loopback(&self) -> bool {
-        false
+        match self.host {
+            TcpHost::V4(ip) => ip == Ipv4Addr::LOCALHOST,
+            TcpHost::V6(ip) => ip == Ipv6Addr::LOCALHOST,
+            TcpHost::Localhost => true,
+        }
+    }
+
+    /// The socket addresses it stands for, in the order to try them: `localhost` is 127.0.0.1,
+    /// then `::1`, without asking the system's resolver.
+    pub fn socket_addrs(&self) -> Vec<SocketAddr> {
+        match self.host {
+            TcpHost::V4(ip) => vec![SocketAddr::from((ip, self.port))],
+            TcpHost::V6(ip) => vec![SocketAddr::from((ip, self.port))],
+            TcpHost::Localhost => vec![
+                SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, self.port)),
+            ],
+        }
+    }
+
+    /// Whether its host is `localhost`, which stands for more than one address.
+    pub fn is_localhost(&self) -> bool {
+        self.host == TcpHost::Localhost
     }
 }
 
@@ -172,16 +251,37 @@ struct StoredFile {
 }
 
 /// One name as the file holds it.
+///
+/// `path` is a Unix socket's absolute path, or a TCP address as it was given, `tcp:` included: an
+/// absolute path never starts with `tcp:`, so the two can't be confused, and a node on noos 0.1.13
+/// or earlier, which knows only paths, still reads the file, and just can't connect to a TCP
+/// address it takes for a path.
 #[derive(Serialize, Deserialize)]
 struct StoredSocket {
     name: String,
     path: PathBuf,
 }
 
+/// The text an address is kept and reported as: see [`StoredSocket`].
+pub(crate) fn address_text(address: &Address) -> String {
+    match address {
+        Address::Unix(path) => path.to_string_lossy().into_owned(),
+        Address::Tcp(tcp) => tcp.to_string(),
+    }
+}
+
+/// The address `text` stands for, kept or reported as [`address_text`] gives it.
+pub(crate) fn address_from_text(text: &str) -> Result<Address> {
+    if text.starts_with("tcp:") {
+        return text.parse().map(Address::Tcp);
+    }
+    Ok(Address::Unix(PathBuf::from(text)))
+}
+
 /// What [`ExposedStore::expose`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Exposing {
-    /// The name now has the path.
+    /// The name now has the address.
     Exposed,
     /// The path is inside the data folder, so nothing changed. Carries the path, absolute.
     InsideDataDir(PathBuf),
@@ -189,14 +289,21 @@ pub(crate) enum Exposing {
 
 /// Why a node won't join a connection to the socket a name stands for.
 #[derive(Debug, PartialEq, Eq)]
-// Windows has no Unix sockets, so a node there connects to none.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum Refusal {
     /// It doesn't expose that name.
     NotExposed,
     /// It does, and nothing accepted the connection, or the path leads into its data folder.
     CouldNotConnect,
 }
+
+/// A connection to an exposed socket, a Unix socket's or a TCP address's.
+pub(crate) trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
+
+/// How long a node tries to connect to an exposed TCP address, all its addresses together, before
+/// it gives up: well within the time a member allows it to answer.
+const TCP_CONNECT_LIMIT: Duration = Duration::from_secs(5);
 
 /// The names this node offers its sockets under, in memory and in its data folder.
 #[derive(Debug)]
@@ -205,7 +312,7 @@ pub(crate) struct ExposedStore {
     path: PathBuf,
     /// The data folder, absolute, as [`absolute_path`] gives it.
     data_dir: PathBuf,
-    names: Mutex<BTreeMap<SocketName, PathBuf>>,
+    names: Mutex<BTreeMap<SocketName, Address>>,
 }
 
 impl ExposedStore {
@@ -225,21 +332,32 @@ impl ExposedStore {
         })
     }
 
-    /// Offer the socket at `path`, absolute, as `name`, replacing the path `name` had, unless
-    /// `path` is inside the data folder.
+    /// Offer the socket at `path`, absolute, as `name`, replacing what `name` had, unless `path`
+    /// is inside the data folder.
     pub(crate) fn expose(&self, name: SocketName, path: &Path) -> Result<Exposing> {
         let path = absolute_path(path)?;
         if path.starts_with(&self.data_dir) {
             return Ok(Exposing::InsideDataDir(path));
         }
 
+        self.put(name, Address::Unix(path))?;
+        Ok(Exposing::Exposed)
+    }
+
+    /// Offer the TCP address `address` as `name`, replacing what `name` had. Nothing need listen
+    /// there yet.
+    pub(crate) fn expose_tcp(&self, name: SocketName, address: TcpAddress) -> Result<()> {
+        self.put(name, Address::Tcp(address))
+    }
+
+    fn put(&self, name: SocketName, address: Address) -> Result<()> {
         let mut names = self.lock();
         let mut changed = names.clone();
-        changed.insert(name, path);
+        changed.insert(name, address);
         write_file(&self.path, &changed)?;
         *names = changed;
 
-        Ok(Exposing::Exposed)
+        Ok(())
     }
 
     /// Stop offering `name`. `false` when it wasn't offered.
@@ -257,44 +375,79 @@ impl ExposedStore {
         Ok(true)
     }
 
-    /// Every name with its path, ordered by name.
+    /// Every name with its address, ordered by name.
     pub(crate) fn list(&self) -> Vec<Exposed> {
         self.lock()
             .iter()
-            .map(|(name, path)| Exposed {
+            .map(|(name, address)| Exposed {
                 name: name.clone(),
-                address: Address::Unix(path.clone()),
+                address: address.clone(),
             })
             .collect()
     }
 
     /// Connect to the socket `name` stands for, as [the module](self) says: only to a name
     /// this node exposes, and never into its data folder.
-    #[cfg(unix)]
-    pub(crate) async fn connect(&self, name: &str) -> Result<tokio::net::UnixStream, Refusal> {
+    pub(crate) async fn connect(&self, name: &str) -> Result<Box<dyn Duplex>, Refusal> {
         let name: SocketName = name.parse().map_err(|_| Refusal::NotExposed)?;
-        let path = self.lock().get(&name).cloned().ok_or(Refusal::NotExposed)?;
+        let address = self.lock().get(&name).cloned().ok_or(Refusal::NotExposed)?;
 
+        match address {
+            Address::Unix(path) => self.connect_unix(&path).await,
+            Address::Tcp(tcp) => connect_tcp(&tcp)
+                .await
+                .map(|stream| Box::new(stream) as Box<dyn Duplex>)
+                .ok_or(Refusal::CouldNotConnect),
+        }
+    }
+
+    /// Connect to the Unix socket at `path`, unless it leads into the data folder.
+    #[cfg(unix)]
+    async fn connect_unix(&self, path: &Path) -> Result<Box<dyn Duplex>, Refusal> {
         // Where the links lead now, which is also what is connected to: a link changed after
         // this can't lead the connection anywhere else.
-        let real = std::fs::canonicalize(&path).map_err(|_| Refusal::CouldNotConnect)?;
+        let real = std::fs::canonicalize(path).map_err(|_| Refusal::CouldNotConnect)?;
         let real_dir = std::fs::canonicalize(&self.data_dir).unwrap_or(self.data_dir.clone());
         if real.starts_with(&real_dir) || real.starts_with(&self.data_dir) {
             return Err(Refusal::CouldNotConnect);
         }
 
-        tokio::net::UnixStream::connect(&real)
-            .await
-            .map_err(|_| Refusal::CouldNotConnect)
+        match tokio::net::UnixStream::connect(&real).await {
+            Ok(stream) => Ok(Box::new(stream)),
+            Err(_) => Err(Refusal::CouldNotConnect),
+        }
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<SocketName, PathBuf>> {
+    /// Windows has no Unix sockets, so a path, which only a file copied from elsewhere could hold
+    /// there, is never connected to.
+    #[cfg(not(unix))]
+    async fn connect_unix(&self, _path: &Path) -> Result<Box<dyn Duplex>, Refusal> {
+        Err(Refusal::CouldNotConnect)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<SocketName, Address>> {
         self.names.lock().expect("exposed names lock")
     }
 }
 
+/// A connection to `address`: to the first of its socket addresses that accepts one, within
+/// [`TCP_CONNECT_LIMIT`]. `None` when none does.
+async fn connect_tcp(address: &TcpAddress) -> Option<TcpStream> {
+    let attempts = async {
+        for addr in address.socket_addrs() {
+            if let Ok(stream) = TcpStream::connect(addr).await {
+                // Small writes, such as a request line, go out as they are written.
+                let _ = stream.set_nodelay(true);
+                return Some(stream);
+            }
+        }
+        None
+    };
+    timeout(TCP_CONNECT_LIMIT, attempts).await.ok().flatten()
+}
+
 /// The names kept at `path`: none when there is no file.
-fn read_file(path: &Path) -> Result<BTreeMap<SocketName, PathBuf>> {
+fn read_file(path: &Path) -> Result<BTreeMap<SocketName, Address>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
@@ -324,14 +477,19 @@ fn read_file(path: &Path) -> Result<BTreeMap<SocketName, PathBuf>> {
                 .name
                 .parse()
                 .map_err(|err: Error| unreadable(err.to_string()))?;
-            Ok((name, socket.path))
+            let address = match socket.path.to_str() {
+                Some(text) => address_from_text(text),
+                None => Ok(Address::Unix(socket.path)),
+            }
+            .map_err(|err| unreadable(err.to_string()))?;
+            Ok((name, address))
         })
         .collect()
 }
 
 /// Save `names` to `path`: a private temp file, synced, renamed over the old one. No names is
 /// no file at all.
-fn write_file(path: &Path, names: &BTreeMap<SocketName, PathBuf>) -> Result<()> {
+fn write_file(path: &Path, names: &BTreeMap<SocketName, Address>) -> Result<()> {
     if names.is_empty() {
         fs::remove_if_present(path)?;
     } else {
@@ -339,9 +497,12 @@ fn write_file(path: &Path, names: &BTreeMap<SocketName, PathBuf>) -> Result<()> 
             version: FILE_VERSION,
             exposed: names
                 .iter()
-                .map(|(name, path)| StoredSocket {
+                .map(|(name, address)| StoredSocket {
                     name: name.to_string(),
-                    path: path.clone(),
+                    path: match address {
+                        Address::Unix(path) => path.clone(),
+                        Address::Tcp(_) => PathBuf::from(address_text(address)),
+                    },
                 })
                 .collect(),
         };
@@ -412,20 +573,48 @@ mod tests {
         store.expose(name("web"), &sockets.join("w.sock")).unwrap();
         store.expose(name("db"), &sockets.join("d.sock")).unwrap();
         store.expose(name("web"), &sockets.join("w2.sock")).unwrap();
+        let model: TcpAddress = "tcp:[::1]:11434".parse().unwrap();
+        store.expose_tcp(name("model"), model.clone()).unwrap();
 
         let reopened = ExposedStore::open(file, &data_dir).unwrap();
-        let listed: Vec<(String, PathBuf)> = reopened
+        let listed: Vec<(String, Address)> = reopened
             .list()
             .into_iter()
-            .map(|socket| (socket.name.to_string(), socket.address.to_string().into()))
+            .map(|socket| (socket.name.to_string(), socket.address))
             .collect();
         assert_eq!(
             listed,
             [
-                ("db".to_owned(), sockets.join("d.sock")),
-                ("web".to_owned(), sockets.join("w2.sock")),
+                ("db".to_owned(), Address::Unix(sockets.join("d.sock"))),
+                ("model".to_owned(), Address::Tcp(model)),
+                ("web".to_owned(), Address::Unix(sockets.join("w2.sock"))),
             ],
         );
+    }
+
+    /// A TCP address keeps the text it was given, and stands for the socket addresses its host
+    /// does: `localhost` for 127.0.0.1 and then `::1`.
+    #[test]
+    fn a_tcp_address_is_read_and_shown_as_given() {
+        let address: TcpAddress = "tcp:[0:0::1]:80".parse().unwrap();
+        assert_eq!(address.to_string(), "tcp:[0:0::1]:80");
+        assert!(address.is_loopback());
+        assert_eq!(address.socket_addrs(), ["[::1]:80".parse().unwrap()]);
+
+        let address: TcpAddress = "tcp:localhost:8080".parse().unwrap();
+        assert!(address.is_loopback());
+        assert_eq!(
+            address.socket_addrs(),
+            [
+                "127.0.0.1:8080".parse().unwrap(),
+                "[::1]:8080".parse().unwrap()
+            ]
+        );
+
+        for other in ["tcp:127.0.0.2:80", "tcp:0.0.0.0:80", "tcp:[::]:80"] {
+            let address: TcpAddress = other.parse().unwrap();
+            assert!(!address.is_loopback(), "{other}");
+        }
     }
 
     /// A file of a version this build doesn't know is refused rather than written over.

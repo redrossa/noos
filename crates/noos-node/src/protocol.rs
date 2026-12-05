@@ -15,7 +15,8 @@
 //! [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`],
 //! [`Request::Network`], [`Request::Join`], [`Request::Ping`], [`Request::Leave`],
 //! [`Request::Resources`], [`Request::Remove`], [`Request::Usage`], [`Request::Expose`],
-//! [`Request::Unexpose`], [`Request::Exposed`] and [`Request::Forward`] exist today.
+//! [`Request::Unexpose`], [`Request::Exposed`], [`Request::Forward`] and [`Request::ExposeTcp`]
+//! exist today.
 //!
 //! [`Request::Forward`] is the one request after which a connection stops carrying frames: once
 //! the node answers [`Reply::Forwarding`], the connection carries the bytes of the socket it was
@@ -40,7 +41,10 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///
 /// # Versions
 ///
-/// - **9**, today: [`Request::Expose`], [`Request::Unexpose`], [`Request::Exposed`] and
+/// - **10**, today: [`Request::ExposeTcp`] was added, after the last variant, so nothing older
+///   moved. A [`ReportedSocket`]'s path may now be a TCP address, `tcp:<HOST>:<PORT>`, which a
+///   command on protocol 9 shows as it would a path.
+/// - **9**: [`Request::Expose`], [`Request::Unexpose`], [`Request::Exposed`] and
 ///   [`Request::Forward`], their replies, and the failures [`Failure::InsideDataDir`],
 ///   [`Failure::NotExposed`], [`Failure::DoesNotExpose`] and [`Failure::CouldNotConnect`] were
 ///   added, each after the last variant, so nothing older moved.
@@ -66,7 +70,7 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 9;
+pub(crate) const PROTOCOL_VERSION: u32 = 10;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -160,6 +164,14 @@ pub(crate) enum Request {
         node: [u8; 32],
         /// The name it exposes.
         name: String,
+    },
+    /// Offer the TCP address `address` to the members of this node's network as `name`,
+    /// replacing what `name` had. Answered with [`Reply::Exposed`].
+    ExposeTcp {
+        /// The name, as [`SocketName`](crate::SocketName) reads it.
+        name: String,
+        /// The address, `tcp:<HOST>:<PORT>`, as [`TcpAddress`](crate::TcpAddress) reads it.
+        address: String,
     },
 }
 
@@ -258,7 +270,8 @@ pub(crate) enum Reply {
 pub(crate) struct ReportedSocket {
     /// The name it is offered under.
     pub(crate) name: String,
-    /// Its path, absolute.
+    /// Its path, absolute, or its TCP address as it was given, `tcp:<HOST>:<PORT>`: an absolute
+    /// path never starts with `tcp:`.
     pub(crate) path: String,
 }
 
