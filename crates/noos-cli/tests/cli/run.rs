@@ -589,6 +589,37 @@ fn a_lost_connection_is_reported_and_stops_the_command() {
     wait_until("the command to stop", || !alive(&_pid));
 }
 
+/// When the member's node stops during a run, it stops the command and logs the run's end: the
+/// `ended` line with the run's ID, and the exit code of a command killed, 137 on Linux and macOS
+/// and 1 on Windows.
+#[test]
+fn a_member_whose_node_stops_logs_the_end_of_its_run() {
+    let mut pair = Pair::start();
+    let (mut running, _pid) = start_waiting(&mut pair);
+
+    pair.there.reset_args().arg("stop").assert().success();
+    assert_eq!(running.wait().code(), Some(RUN_FAILURE));
+
+    let lines = pair.there_log();
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    let started: Vec<&str> = lines[0].splitn(5, ' ').collect();
+    let ended: Vec<&str> = lines[1].split(' ').collect();
+    assert_eq!(started[2], "started", "{}", lines[0]);
+    assert_eq!(
+        ended[1..],
+        [
+            started[1],
+            "ended",
+            started[3],
+            if cfg!(windows) { "1" } else { "137" }
+        ],
+        "{}",
+        lines[1]
+    );
+    #[cfg(unix)]
+    assert!(!alive(&_pid), "the command stopped");
+}
+
 /// When the member loses the connection to the node that ran the command, it stops the command.
 #[test]
 fn the_member_stops_the_command_when_the_connection_is_lost() {
