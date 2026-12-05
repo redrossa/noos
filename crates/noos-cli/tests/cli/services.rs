@@ -109,6 +109,7 @@ fn label(stream: &mut TcpStream) -> String {
             Ok(0) => panic!("the connection closed before a label: {line:?}"),
             Ok(_) if byte[0] == b'\n' => break,
             Ok(_) => line.push(byte[0]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => (),
             Err(err) => panic!("no label within {WAIT:?}: {err}"),
         }
     }
