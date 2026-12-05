@@ -208,7 +208,7 @@ fn forward_name(noos: &mut Noos, name: &str, port: u16) -> (Running, TcpStream) 
 /// Its fields go in the order they stop: this node before its `NOOS_HOME`.
 struct TwoNodes {
     run: Noos,
-    home: TempDir,
+    _home: TempDir,
     inviter: Inviter,
 }
 
@@ -217,7 +217,11 @@ impl TwoNodes {
         let inviter = Inviter::spawn();
         let home = tempfile::tempdir().expect("temp NOOS_HOME");
         let run = joined_node(&home, &inviter);
-        Self { run, home, inviter }
+        Self {
+            run,
+            _home: home,
+            inviter,
+        }
     }
 
     fn this(&self) -> NodeId {
@@ -319,7 +323,8 @@ fn names_are_given_without_their_paths_or_addresses() {
     nodes.inviter.node().expose_tcp("web", &theirs);
     #[cfg(unix)]
     {
-        let path = nodes.home.path().join("their-secret-place.sock");
+        // Nothing need be there: exposing a path only records it.
+        let path = std::env::temp_dir().join("their-secret-place.sock");
         nodes.inviter.node().expose("db", &path);
         addresses.push(path.display().to_string());
     }
