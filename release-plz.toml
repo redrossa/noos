@@ -22,9 +22,14 @@ changelog_update = false
 [[package]]
 name = "noos-cli"
 changelog_update = true
-changelog_include = ["noos-node"]
+changelog_include = ["noos-node", "noos-sys"]
 
 # noos-node shares the workspace version, so noos-cli's tag covers it.
 [[package]]
 name = "noos-node"
+git_tag_enable = false
+
+# So does noos-sys.
+[[package]]
+name = "noos-sys"
 git_tag_enable = false

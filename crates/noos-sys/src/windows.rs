@@ -1,4 +1,5 @@
-//! Windows: keeping a node's files and its pipe to the user who runs it.
+//! Windows: keeping a node's files and its pipe to the user who runs it, and the console
+//! calls a node needs.
 //!
 //! On Unix a mode does this: `0600` for a file, `0700` for the data directory. Windows has no
 //! modes; who may open something is its access list, and a new file takes the list of the
@@ -16,16 +17,18 @@ use std::{
     io,
     os::windows::{
         ffi::OsStrExt,
-        io::{FromRawHandle, RawHandle},
+        io::{AsHandle, AsRawHandle, FromRawHandle, RawHandle},
     },
     path::Path,
     ptr,
 };
 
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        INVALID_HANDLE_VALUE, LocalFree,
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
     },
     Security::{
         Authorization::{
@@ -39,7 +42,13 @@ use windows_sys::Win32::{
         CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_ALWAYS,
     },
-    System::Threading::{GetCurrentProcess, OpenProcessToken},
+    System::{
+        Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            SetConsoleCtrlHandler,
+        },
+        Threading::{GetCurrentProcess, OpenProcessToken},
+    },
 };
 
 /// The user this process runs as, from its access token.
@@ -99,7 +108,7 @@ impl User {
 }
 
 /// A security descriptor that lets in the user this process runs as, and nobody else.
-pub(crate) struct Private {
+pub struct Private {
     descriptor: PSECURITY_DESCRIPTOR,
 }
 
@@ -110,7 +119,7 @@ unsafe impl Sync for Private {}
 
 impl Private {
     /// For one file or pipe.
-    pub(crate) fn object() -> io::Result<Private> {
+    pub fn object() -> io::Result<Private> {
         Self::with(|sid| format!("O:{sid}D:P(A;;FA;;;{sid})"))
     }
 
@@ -140,9 +149,24 @@ impl Private {
         Ok(Private { descriptor })
     }
 
+    /// One instance of the pipe `name`, open to this descriptor's user only and to nobody on
+    /// another PC. `first` asks that it be the pipe's first instance, failing if the name is
+    /// already taken.
+    pub fn pipe_instance(&self, name: &Path, first: bool) -> io::Result<NamedPipeServer> {
+        let mut attributes = self.attributes();
+        let raw: *mut c_void = (&mut attributes as *mut SECURITY_ATTRIBUTES).cast();
+        // SAFETY: the attributes point at this descriptor, which outlives the call.
+        unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(name, raw)
+        }
+    }
+
     /// The attributes a create call takes, pointing at this descriptor: keep `self` alive
     /// for as long as they are used.
-    pub(crate) fn attributes(&self) -> SECURITY_ATTRIBUTES {
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: self.descriptor,
@@ -191,25 +215,25 @@ fn open(path: &Path, access: u32, disposition: u32) -> io::Result<File> {
 
 /// A new file to write, failing if it already exists: what `create_new` and mode `0600` are on
 /// Unix.
-pub(crate) fn create_new(path: &Path) -> io::Result<File> {
+pub fn create_new(path: &Path) -> io::Result<File> {
     open(path, GENERIC_WRITE, CREATE_NEW)
 }
 
 /// The file at `path` to read and write, created private if it is not there.
-pub(crate) fn open_or_create(path: &Path) -> io::Result<File> {
+pub fn open_or_create(path: &Path) -> io::Result<File> {
     open(path, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS)
 }
 
 /// The file at `path` to append to, created private if it is not there: what std's `append`
 /// asks for, every write going to the end.
-pub(crate) fn append(path: &Path) -> io::Result<File> {
+pub fn append(path: &Path) -> io::Result<File> {
     open(path, FILE_GENERIC_WRITE & !FILE_WRITE_DATA, OPEN_ALWAYS)
 }
 
 /// Create the folder at `path`, and its parents, with the folder private to this user and
 /// what is created in it private too. A folder that is already there is left as it is, as
 /// Unix leaves the mode of one.
-pub(crate) fn create_dir(path: &Path) -> io::Result<()> {
+pub fn create_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -232,12 +256,13 @@ pub(crate) fn create_dir(path: &Path) -> io::Result<()> {
     Err(err)
 }
 
-/// Whether the pipe `handle` is connected to is owned by the user this process runs as.
+/// Whether the pipe `pipe` is connected to is owned by the user this process runs as.
 ///
 /// A pipe's name is anyone's to take, so another user could create a node's pipe before the
 /// node does and answer in its place. A node creates its pipe owned by its own user, so a
 /// command checks that before it sends anything, an invite code included.
-pub(crate) fn owned_by_this_user(handle: RawHandle) -> io::Result<bool> {
+pub fn owned_by_this_user(pipe: &impl AsHandle) -> io::Result<bool> {
+    let handle = pipe.as_handle().as_raw_handle();
     let user = User::current()?;
 
     // SAFETY: the owner points into the descriptor Windows allocates, which is freed after
@@ -265,8 +290,94 @@ pub(crate) fn owned_by_this_user(handle: RawHandle) -> io::Result<bool> {
     }
 }
 
-/// The attributes for `ServerOptions::create_with_security_attributes_raw`, which takes them
-/// untyped.
-pub(crate) fn raw(attributes: &mut SECURITY_ATTRIBUTES) -> *mut c_void {
-    (attributes as *mut SECURITY_ATTRIBUTES).cast()
+/// Stop this process's stdin, stdout and stderr being inherited by the processes it starts.
+///
+/// A child on Windows inherits every handle of its parent that may be inherited, these
+/// included. A node started from a command holding them would hold open whatever reads the
+/// command's output, a pipe in a script say, so `noos start | more` would never end.
+pub fn detach_std_handles() {
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: a handle this process holds, or none; one that is not there, or that cannot
+        // be changed, is one nothing can inherit through here anyway.
+        unsafe {
+            let handle = GetStdHandle(which);
+            if !handle.is_null() {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
+/// Let Ctrl+C reach this process's handlers even if whatever started it chose to ignore it.
+///
+/// Ignoring Ctrl+C is inherited on Windows, and a process started in a new process group
+/// begins ignoring it, so a node in the foreground has to say it wants it.
+pub fn honour_ctrl_c() {
+    // SAFETY: no handler, FALSE: clears this process's flag to ignore Ctrl+C.
+    unsafe {
+        SetConsoleCtrlHandler(None, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use super::*;
+
+    #[test]
+    fn a_private_file_is_created_once_and_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+
+        create_new(&path).unwrap().write_all(b"one").unwrap();
+        assert_eq!(
+            create_new(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        append(&path).unwrap().write_all(b" two").unwrap();
+
+        let mut text = String::new();
+        open_or_create(&path)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "one two");
+    }
+
+    #[test]
+    fn a_private_folder_and_its_parents_are_created_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a").join("data");
+
+        create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"x").unwrap();
+        create_dir(&path).unwrap();
+        assert!(
+            path.join("inside").is_file(),
+            "an existing folder is left as it is"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pipe_this_user_made_is_owned_by_this_user() {
+        let name = format!(r"\\.\pipe\noos-sys-test-{}", std::process::id());
+        let private = Private::object().unwrap();
+        let _server = private.pipe_instance(Path::new(&name), true).unwrap();
+        assert!(
+            private.pipe_instance(Path::new(&name), true).is_err(),
+            "a first instance fails when the name is taken"
+        );
+
+        let client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(&name)
+            .unwrap();
+        assert!(owned_by_this_user(&client).unwrap());
+    }
+
+    #[test]
+    fn console_calls_succeed_with_or_without_a_console() {
+        detach_std_handles();
+        honour_ctrl_c();
+    }
 }

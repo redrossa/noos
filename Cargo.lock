@@ -1914,10 +1914,11 @@ dependencies = [
  "assert_cmd",
  "clap",
  "iroh",
- "libc",
  "noos-cli",
  "noos-node",
+ "noos-sys",
  "predicates",
+ "rustix",
  "serde_json",
  "sha2",
  "tempfile",
@@ -1932,6 +1933,7 @@ dependencies = [
  "iroh",
  "iroh-tickets",
  "ml-kem",
+ "noos-sys",
  "noq",
  "postcard",
  "rand",
@@ -1940,6 +1942,15 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "noos-sys"
+version = "0.1.17"
+dependencies = [
+ "tempfile",
  "tokio",
  "windows-sys 0.61.2",
 ]
