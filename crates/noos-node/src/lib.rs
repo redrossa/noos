@@ -301,6 +301,17 @@
 //! noos 0.1.12 or earlier doesn't speak the protocol and is reported as exposing nothing. The
 //! `forward` and `sockets` modules say how.
 //!
+//! # Services
+//!
+//! A node gives the names it exposes, never the paths or addresses behind them, to every member
+//! on a sixth iroh protocol, `noos/services/1`, at once when they change and as it starts, and
+//! keeps the names each member gave it in [`Config::services_path`], so [`Client::services`] can
+//! list every name in the network, and the nodes that expose it, without dialling anyone. That is
+//! what lets `noos forward` go to whichever node exposes a name. As with hardware, a member's
+//! names come only from that member, and a node gives its own only to members of its network. A
+//! node on noos 0.1.15 or earlier doesn't speak the protocol and gives no names. The `services`
+//! module says how.
+//!
 //! # State
 //!
 //! A node keeps its state in [`Config::data_dir`], which [`Node::spawn`] creates with
