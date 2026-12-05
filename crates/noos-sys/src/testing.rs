@@ -281,7 +281,7 @@ pub fn short_path(path: &Path) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     use super::*;
 
@@ -298,7 +298,12 @@ mod tests {
 
     #[test]
     fn a_process_is_waited_for_and_ended() {
-        let mut child = Command::new("cmd").args(["/c", "pause"]).spawn().unwrap();
+        // About 30 seconds of pinging itself, whatever its stdin is.
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
         assert!(!wait_for_exit(child.id(), Duration::from_millis(50)));
         terminate(child.id()).unwrap();
         assert!(wait_for_exit(child.id(), Duration::from_secs(10)));
