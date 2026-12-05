@@ -10,7 +10,7 @@
 //! [`Pong::post_quantum`]: noos_node::Pong::post_quantum
 
 use iroh::SecretKey;
-use noos_node::{Client, Config, NodeId};
+use noos_node::{Client, Config, Error, NodeId, SocketName};
 
 use crate::common::{TestNode, bounded, issue, spawn_changing_config, temp_config};
 
@@ -107,6 +107,34 @@ async fn a_node_keeps_the_node_id_its_key_from_0_1_14_gives() {
 
         assert_eq!(node.id(), expected);
         assert_eq!(node.client().await.node_id(), expected);
+    })
+    .await
+}
+
+/// A node that restarts and forwards straight away to a member on 0.1.12, which offers X25519
+/// alone and has no forward protocol, hears at once that the member doesn't expose the name,
+/// whether or not it has dialled that member again yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_node_hears_at_once_that_a_member_on_0_1_12_does_not_expose() {
+    bounded(async {
+        let old = spawn_changing_config(|config: &mut Config| config.share_sockets = false).await;
+        let new = TestNode::spawn().await;
+        join(&old, &new).await;
+        let new = new.restart().await;
+
+        let asked_at = std::time::Instant::now();
+        let name: SocketName = "web".parse().expect("a name");
+        let refused = new.client().await.forward(old.id(), &name).await;
+
+        match refused {
+            Err(Error::DoesNotExpose { node, .. }) => assert_eq!(node, old.id()),
+            other => panic!("expected DoesNotExpose, got {:?}", other.err()),
+        }
+        assert!(
+            asked_at.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            asked_at.elapsed()
+        );
     })
     .await
 }

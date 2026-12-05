@@ -50,6 +50,7 @@
 //! it with the toolchain it already has.
 
 use std::{
+    collections::HashSet,
     fs::OpenOptions,
     future::Future,
     io::Write,
@@ -57,7 +58,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use iroh::endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId,
+    endpoint::{AfterHandshakeOutcome, ConnectError, Connection, EndpointHooks, Side},
+};
 use ml_kem::{
     Decapsulate, Encapsulate, Kem, KeyExport, MlKem768,
     array::Array,
@@ -111,6 +115,47 @@ pub(crate) fn agreed_with(connection: &Connection) -> Option<NamedGroup> {
 /// Whether `connection` agreed its keys with X25519MLKEM768.
 pub(crate) fn is_post_quantum(connection: &Connection) -> bool {
     agreed_with(connection) == Some(NamedGroup::X25519MLKEM768)
+}
+
+/// The nodes this node has dialled, and finished a handshake with, since it started.
+///
+/// rustls keeps a key exchange hint for each of them: see [a protocol the other node doesn't
+/// speak](self#a-protocol-the-other-node-doesnt-speak).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Dialled(Arc<Mutex<HashSet<EndpointId>>>);
+
+impl Dialled {
+    fn contains(&self, node: EndpointId) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .contains(&node)
+    }
+}
+
+impl EndpointHooks for Dialled {
+    fn after_handshake<'a>(
+        &'a self,
+        connection: &'a Connection,
+    ) -> impl Future<Output = AfterHandshakeOutcome> + Send + 'a {
+        if connection.side() == Side::Client {
+            self.0
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .insert(connection.remote_id());
+        }
+        async { AfterHandshakeOutcome::accept() }
+    }
+}
+
+/// Dial `member` on `alpn`, a protocol a node on an older release may not speak.
+pub(crate) async fn connect(
+    endpoint: &Endpoint,
+    _dialled: &Dialled,
+    member: EndpointAddr,
+    alpn: &[u8],
+) -> Result<Connection, ConnectError> {
+    endpoint.connect(member, alpn).await
 }
 
 /// X25519MLKEM768: ML-KEM-768 and X25519, in that order in each share and in the secret.
@@ -379,6 +424,88 @@ mod tests {
                 NamedGroup::secp384r1,
             ],
         );
+    }
+
+    /// A node that refuses everything but the member protocol, as a node on an older release
+    /// refuses a protocol it doesn't have.
+    #[derive(Debug, Clone)]
+    struct MemberOnly;
+
+    impl iroh::protocol::ProtocolHandler for MemberOnly {
+        async fn accept(&self, _: Connection) -> Result<(), iroh::protocol::AcceptError> {
+            Ok(())
+        }
+    }
+
+    /// An endpoint on this machine offering `provider(post_quantum)`.
+    async fn endpoint(post_quantum: bool, dialled: &Dialled) -> Endpoint {
+        Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .crypto_provider(provider(post_quantum))
+            .hooks(dialled.clone())
+            .bind()
+            .await
+            .expect("bind an endpoint")
+    }
+
+    /// A node's first dial to a node on 0.1.12, which offers X25519 alone and refuses
+    /// `noos/forward/1`, hears the refusal at once rather than waiting out its limit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_dial_to_an_older_node_hears_a_refused_protocol_at_once() {
+        let old = endpoint(false, &Dialled::default()).await;
+        let router = iroh::protocol::Router::builder(old)
+            .accept(crate::remote::MEMBER_ALPN, MemberOnly)
+            .spawn();
+        let dialled = Dialled::default();
+        let new = endpoint(true, &dialled).await;
+
+        let dialled_at = std::time::Instant::now();
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connect(
+                &new,
+                &dialled,
+                router.endpoint().addr(),
+                crate::forward::FORWARD_ALPN,
+            ),
+        )
+        .await
+        .expect("an answer within 5 seconds");
+
+        assert!(refused.is_err(), "the old node doesn't speak the protocol");
+        assert!(
+            dialled_at.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            dialled_at.elapsed()
+        );
+        new.close().await;
+        router.shutdown().await.expect("stop the old node");
+    }
+
+    /// A node on this version still agrees X25519MLKEM768 on such a dial.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_dial_to_a_node_on_this_version_is_post_quantum() {
+        let other = endpoint(true, &Dialled::default()).await;
+        let router = iroh::protocol::Router::builder(other)
+            .accept(crate::remote::MEMBER_ALPN, MemberOnly)
+            .accept(crate::forward::FORWARD_ALPN, MemberOnly)
+            .spawn();
+        let dialled = Dialled::default();
+        let new = endpoint(true, &dialled).await;
+
+        let connection = connect(
+            &new,
+            &dialled,
+            router.endpoint().addr(),
+            crate::forward::FORWARD_ALPN,
+        )
+        .await
+        .expect("the other node speaks the protocol");
+
+        assert!(is_post_quantum(&connection));
+        connection.close(0u32.into(), b"done");
+        new.close().await;
+        router.shutdown().await.expect("stop the other node");
     }
 
     #[test]
