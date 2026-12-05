@@ -51,6 +51,12 @@
 //! member protocol, so one that can't be reached that way is unreachable, one that closes it
 //! because it doesn't list this node refuses, and one that answers it and then refuses
 //! `noos/run/1` doesn't accept runs.
+//!
+//! A member on 0.1.15 agrees its keys with X25519MLKEM768, and refuses the protocol without
+//! saying so (see [`key_exchange`](crate::key_exchange#a-protocol-the-other-node-doesnt-speak)):
+//! the dial just gets no answer. A member that has just answered on the member protocol answers a
+//! dial within moments, so one whose dial on `noos/run/1` gets no answer within
+//! [`RUN_DIAL_LIMIT`] is taken not to accept runs either.
 
 use std::{ffi::OsString, io, process::Stdio, sync::Arc, time::Duration};
 
@@ -81,6 +87,11 @@ use crate::{
 
 /// The ALPN a member runs a command on another node on.
 pub(crate) const RUN_ALPN: &[u8] = b"noos/run/1";
+
+/// How long a dialler waits for a member that just answered on the member protocol to take a dial
+/// on `noos/run/1`, before it takes the member not to speak it: see
+/// [the module](self#telling-a-member-that-doesnt-speak-it-from-one-that-isnt-there).
+const RUN_DIAL_LIMIT: Duration = Duration::from_secs(5);
 
 /// How long an answerer waits for the dialler's `Start`.
 const START_LIMIT: Duration = Duration::from_secs(10);
@@ -201,8 +212,12 @@ impl ProtocolHandler for RunHandler {
             return Ok(());
         }
 
-        let code = serve(&connection, &mut child, send, recv).await;
-        let _ = self.log.ended(remote, run, code);
+        // Written down before the dialler hears of it, so a `noos run` that has exited has its
+        // run's end in the log.
+        serve(&connection, &mut child, send, recv, |code| {
+            let _ = self.log.ended(remote, run, code);
+        })
+        .await;
         Ok(())
     }
 }
@@ -304,16 +319,19 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(-1)
 }
 
-/// Say the command runs, and carry its stdin, stdout and stderr until it ends, then say how it
-/// ended; or stop it, if the connection closes first. Its exit code either way.
+/// Say the command runs, and carry its stdin, stdout and stderr until it ends, then call `ended`
+/// with its exit code and say how it ended; or stop it, if the connection closes first, and call
+/// `ended` once it has.
 async fn serve(
     connection: &Connection,
     child: &mut Running,
     mut send: SendStream,
     mut recv: RecvStream,
-) -> i32 {
+    ended: impl FnOnce(i32),
+) {
     if frame::send(&mut send, &RunMessage::Started).await.is_err() {
-        return child.stop().await;
+        ended(child.stop().await);
+        return;
     }
 
     let stdin = child.0.stdin.take();
@@ -336,14 +354,15 @@ async fn serve(
         );
         status
     };
-    let ended = tokio::select! {
+    let finished = tokio::select! {
         status = finished => status.ok().map(exit_code),
         _ = connection.closed() => None,
     };
     feeding.abort();
 
-    match ended {
+    match finished {
         Some(code) => {
+            ended(code);
             if frame::send(&mut send, &RunMessage::Ended { code })
                 .await
                 .is_ok()
@@ -352,9 +371,8 @@ async fn serve(
                 // The dialler hangs up once it has read everything.
                 let _ = timeout(HANG_UP_WAIT, connection.closed()).await;
             }
-            code
         }
-        None => child.stop().await,
+        None => ended(child.stop().await),
     }
 }
 
@@ -426,16 +444,18 @@ pub(crate) async fn open(
             failure => failure,
         })?;
 
-    // It is there, so a dial it refuses is a protocol it doesn't speak.
-    let connection = match timeout_at(
-        deadline,
+    // It is there, so a dial it refuses, or doesn't answer, is a protocol it doesn't speak.
+    let dial_limit = deadline
+        .saturating_duration_since(Instant::now())
+        .min(RUN_DIAL_LIMIT);
+    let connection = match timeout(
+        dial_limit,
         key_exchange::connect(endpoint, dialled, member.clone(), RUN_ALPN),
     )
     .await
     {
         Ok(Ok(connection)) => connection,
-        Ok(Err(_refused)) => return Err(not_accepted()),
-        Err(_expired) => return Err(unreachable("no connection within the limit")),
+        Ok(Err(_)) | Err(_) => return Err(not_accepted()),
     };
 
     let asked = timeout_at(deadline, async {
