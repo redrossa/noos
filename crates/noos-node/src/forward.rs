@@ -1,4 +1,5 @@
-//! How a member reaches a Unix socket another node exposes, and how the bytes travel.
+//! How a member reaches a socket another node exposes, a Unix socket or a TCP address, and how
+//! the bytes travel.
 //!
 //! # The problem
 //!
@@ -12,7 +13,8 @@
 //!
 //! `noos forward` asks its own node, on the node's local socket, for a connection to
 //! `<NODE_ID>:<NAME>`; that node dials the member on `noos/forward/1`, and the member connects
-//! to the path it exposed as that name. Each connection a program makes is a connection of its
+//! to the path or TCP address it exposed as that name. Which of the two it is, and which of the
+//! two `noos forward` serves, is each end's own business: the protocol carries only the name. Each connection a program makes is a connection of its
 //! own the whole way, so closing or breaking one leaves the others alone.
 //!
 //! # The protocol
@@ -48,10 +50,6 @@
 //! waits, and the side that reads that finish, having passed every byte on, is the one that
 //! closes the connection.
 
-// A Windows node answers the protocol, exposing nothing, and never dials it: its commands don't
-// forward, since there are no Unix sockets to serve there.
-#![cfg_attr(not(unix), allow(dead_code))]
-
 use std::{sync::Arc, time::Duration};
 
 use iroh::{
@@ -70,7 +68,7 @@ use crate::{
     network_store::NetworkStore,
     protocol::Failure,
     remote,
-    sockets::{ExposedStore, Refusal},
+    sockets::{Duplex, ExposedStore, Refusal},
 };
 
 /// The ALPN a member forwards an exposed socket on.
@@ -149,36 +147,24 @@ impl ProtocolHandler for ForwardHandler {
             return Ok(());
         }
 
-        // Windows has no Unix sockets, so there is nothing to expose there.
-        #[cfg(not(unix))]
-        {
-            let _ = (&self.exposed, name, recv);
-            refuse(&connection, send, Refusal::NotExposed).await;
-            Ok(())
-        }
-
-        #[cfg(unix)]
-        {
-            let socket = match self.exposed.connect(&name).await {
-                Ok(socket) => socket,
-                Err(refusal) => {
-                    refuse(&connection, send, refusal).await;
-                    return Ok(());
-                }
-            };
-            self.connected(&connection, socket, send, recv).await;
-            Ok(())
-        }
+        let socket = match self.exposed.connect(&name).await {
+            Ok(socket) => socket,
+            Err(refusal) => {
+                refuse(&connection, send, refusal).await;
+                return Ok(());
+            }
+        };
+        self.connected(&connection, socket, send, recv).await;
+        Ok(())
     }
 }
 
 impl ForwardHandler {
     /// Say the connection is joined to `socket`, and carry its bytes until either end closes.
-    #[cfg(unix)]
     async fn connected(
         &self,
         connection: &Connection,
-        socket: tokio::net::UnixStream,
+        socket: Box<dyn Duplex>,
         mut send: SendStream,
         recv: RecvStream,
     ) {

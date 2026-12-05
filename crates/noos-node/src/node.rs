@@ -768,6 +768,16 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::ExposeTcp { name, address } => {
+                let reply = match expose_tcp(&requests, &name, &address) {
+                    Ok(()) => Reply::Exposed,
+                    Err(failure) => Reply::Failed(failure),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
             Request::Unexpose { name } => {
                 let reply = match unexpose(&requests, &name) {
                     Ok(()) => Reply::Unexposed,
@@ -785,7 +795,7 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     .into_iter()
                     .map(|socket| ReportedSocket {
                         name: socket.name.to_string(),
-                        path: socket.path.to_string_lossy().into_owned(),
+                        path: crate::sockets::address_text(&socket.address),
                     })
                     .collect();
 
@@ -898,6 +908,17 @@ fn expose(requests: &LocalRequests, name: &str, path: &str) -> Result<(), Failur
     }
 }
 
+/// Offer the TCP address `address`, `tcp:<HOST>:<PORT>`, as `name`.
+fn expose_tcp(requests: &LocalRequests, name: &str, address: &str) -> Result<(), Failure> {
+    let name: SocketName = name.parse().map_err(io_failure)?;
+    let address = address.parse().map_err(io_failure)?;
+
+    requests
+        .exposed
+        .expose_tcp(name, address)
+        .map_err(io_failure)
+}
+
 /// Stop offering `name`, refused when it isn't offered.
 fn unexpose(requests: &LocalRequests, name: &str) -> Result<(), Failure> {
     let not_exposed = || Failure::NotExposed {
@@ -918,7 +939,6 @@ fn unexpose(requests: &LocalRequests, name: &str) -> Result<(), Failure> {
 ///
 /// This node's own socket is connected to here; another node's is reached through
 /// `noos/forward/1`, and only for a member of this node's network.
-#[cfg(unix)]
 async fn forward_to(
     stream: &mut ServerStream,
     requests: &LocalRequests,
@@ -975,19 +995,6 @@ async fn forward_to(
     connection.close(0u32.into(), b"done");
 
     Ok(())
-}
-
-/// Windows has no Unix sockets, and no command asks a node there for one.
-#[cfg(not(unix))]
-async fn forward_to(
-    _stream: &mut ServerStream,
-    _requests: &LocalRequests,
-    _node: [u8; 32],
-    _name: &str,
-) -> Result<(), Failure> {
-    Err(Failure::Io {
-        message: "Unix sockets are not supported on Windows".to_owned(),
-    })
 }
 
 /// A failure with no shape of its own, as the message it would print.

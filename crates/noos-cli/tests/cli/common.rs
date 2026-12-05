@@ -95,8 +95,9 @@ pub struct Spec {
     /// Whether the command needs a name exposed to work: `noos unexpose` stops offering one, and
     /// fails for a name that isn't.
     pub needs_exposed: bool,
-    /// Whether the command only works on Unix: `noos expose` and `noos forward` refuse to run on
-    /// Windows, which has no Unix sockets for them to offer or serve.
+    /// Whether the command's sample arguments only work on Unix: `noos expose` and `noos forward`
+    /// take a Unix socket's path there, which they refuse on Windows, where they take only TCP
+    /// addresses.
     pub unix_only: bool,
     /// Whether the command exits by itself. `noos forward` runs until a signal stops it, and
     /// `forward.rs` starts it, uses it, and stops it.
@@ -133,7 +134,10 @@ pub const SPECS: &[Spec] = &[
                 "<NAME>",
                 "Name to offer the socket under: lowercase letters, digits and -",
             ),
-            ("<PATH>", "Path of the Unix socket to offer"),
+            (
+                "<PATH>",
+                "Path of the Unix socket to offer, or tcp:<HOST>:<PORT>",
+            ),
         ],
         options: &[],
         // A relative path, which need not exist: exposing only records it.
@@ -164,15 +168,18 @@ pub const SPECS: &[Spec] = &[
     Spec {
         name: "forward",
         about: "Serve a member's exposed socket at a local path",
-        long_about: "Runs until Ctrl+C or SIGTERM, then removes the socket it made. Each \
-                     connection to it is joined to a new connection to the socket the member \
+        long_about: "Runs until Ctrl+C or SIGTERM, then removes the socket it made or stops \
+                     listening. Each connection to it is joined to a new connection to the socket the member \
                      exposes. The member may be this node.",
         positionals: &[
             (
                 "<NODE_ID:NAME>",
                 "Full ID of the member, as `noos net` prints it, and the name it exposes",
             ),
-            ("<PATH>", "Path to create the local socket at"),
+            (
+                "<PATH>",
+                "Path to create the local socket at, or tcp:<HOST>:<PORT> to listen on",
+            ),
         ],
         options: &[],
         // [`STRANGER_HEX`] and a name: it only has to parse.
@@ -692,9 +699,16 @@ impl Running {
     }
 
     /// Whether it has exited, without waiting.
-    #[cfg(unix)]
     pub fn try_wait(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().expect("poll the noos binary")
+    }
+
+    /// End it now, the way Task Manager would, and wait for it to exit.
+    // Only the Windows tests need it so far: Unix ones send a signal.
+    #[cfg(windows)]
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     /// Wait for it to exit.
@@ -708,7 +722,6 @@ impl Running {
     }
 
     /// The next line on stderr, without its newline.
-    #[cfg(unix)]
     pub fn stderr_line(&mut self) -> String {
         self.stderr.next_line()
     }
@@ -1102,6 +1115,23 @@ impl LocalNode {
         });
     }
 
+    /// Expose the TCP address `address`, `tcp:<HOST>:<PORT>`, as `name`, the way `noos expose`
+    /// would ask.
+    pub fn expose_tcp(&self, name: &str, address: &str) {
+        let name: noos_node::SocketName = name.parse().expect("a valid name");
+        let address: noos_node::TcpAddress = address.parse().expect("a TCP address");
+
+        self.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the node");
+            client
+                .expose_tcp(&name, &address)
+                .await
+                .expect("expose a TCP address");
+        });
+    }
+
     /// Stop exposing `name`, the way `noos unexpose` would ask.
     #[cfg(unix)]
     pub fn unexpose(&self, name: &str) {
@@ -1210,7 +1240,6 @@ impl Inviter {
     }
 
     /// The node itself, for what a test asks of it beyond invites.
-    #[cfg(unix)]
     pub fn node(&self) -> &LocalNode {
         &self.0
     }

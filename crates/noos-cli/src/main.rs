@@ -2,7 +2,7 @@ use std::io;
 use std::process::ExitCode;
 
 use clap::Parser;
-use noos_cli::{App, Cli, run};
+use noos_cli::{App, Cli, is_usage_error, run};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -20,7 +20,12 @@ fn main() -> ExitCode {
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("noos: {err}");
-            ExitCode::FAILURE
+            // A usage error a command found itself, rather than clap, exits as clap's do.
+            if is_usage_error(&err) {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

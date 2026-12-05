@@ -8,8 +8,8 @@ use std::io::{self, Write};
 use clap::Parser;
 use clap::error::ErrorKind;
 use noos_cli::{
-    Cli, ExposeArgs, ForwardArgs, Handler, JoinArgs, PingArgs, RemoveArgs, StartArgs, UnexposeArgs,
-    run,
+    Address, Cli, ExposeArgs, ForwardArgs, Handler, JoinArgs, PingArgs, RemoveArgs, StartArgs,
+    UnexposeArgs, run,
 };
 
 use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_with_addr};
@@ -157,7 +157,7 @@ fn ping(node_id: &str) -> Call {
 fn expose(name: &str, path: &str) -> Call {
     Call::Expose(ExposeArgs {
         name: name.parse().expect("a name"),
-        path: path.into(),
+        address: Address::Unix(path.into()),
     })
 }
 
@@ -167,7 +167,7 @@ fn forward(node_id: &str, name: &str, path: &str) -> Call {
             node: node_id.parse().expect("a node id"),
             name: name.parse().expect("a name"),
         },
-        path: path.into(),
+        address: Address::Unix(path.into()),
     })
 }
 
@@ -481,4 +481,118 @@ fn assert_value_refused_named(command: &str, tokens: &[&str], value: &str) {
         "the complaint should name the value it refused: {err}",
     );
     assert_eq!(err.exit_code(), USAGE_ERROR, "`noos {}`", args.join(" "));
+}
+
+/// TCP addresses `noos expose` and `noos forward` take: `tcp:`, then an IPv4 address, an IPv6
+/// address in brackets, or `localhost`, then `:` and a port from 1 to 65535. Whether `noos forward`
+/// may listen there is its handler's to say, not the parser's.
+const GOOD_TCP: &[&str] = &[
+    "tcp:127.0.0.1:1",
+    "tcp:127.0.0.1:65535",
+    "tcp:10.0.0.5:8080",
+    "tcp:0.0.0.0:80",
+    "tcp:[::1]:11434",
+    "tcp:[fe80::1:2]:80",
+    "tcp:[0:0:0:0:0:0:0:1]:80",
+    "tcp:localhost:11434",
+];
+
+/// Text starting with `tcp:` that isn't of that form: a missing or bad host, a missing port, a
+/// port of 0, above 65535 or with a leading zero or sign, an IPv6 address without brackets, a
+/// hostname other than `localhost`, or anything more.
+const BAD_TCP: &[&str] = &[
+    "tcp:",
+    "tcp::80",
+    "tcp:127.0.0.1",
+    "tcp:127.0.0.1:",
+    "tcp:127.0.0.1:0",
+    "tcp:127.0.0.1:080",
+    "tcp:127.0.0.1:65536",
+    "tcp:127.0.0.1:99999999999",
+    "tcp:127.0.0.1:+80",
+    "tcp:127.0.0.1:-1",
+    "tcp:127.0.0.1:8o",
+    "tcp:127.0.0.1:80:80",
+    "tcp:127.0.0.01:80",
+    "tcp:1.2.3:80",
+    "tcp:256.0.0.1:80",
+    "tcp:::1:80",
+    "tcp:[::1]",
+    "tcp:[::1]80",
+    "tcp:[::1:80",
+    "tcp:[127.0.0.1]:80",
+    "tcp:[fe80::1%1]:80",
+    "tcp:host:80",
+    "tcp:LOCALHOST:80",
+    "tcp:localhost.:80",
+    "tcp: localhost:80",
+    "tcp:localhost :80",
+];
+
+/// The call `noos expose web <address>` should make, with a TCP address.
+fn expose_tcp(address: &str) -> Call {
+    Call::Expose(ExposeArgs {
+        name: "web".parse().expect("a name"),
+        address: Address::Tcp(address.parse().expect("a TCP address")),
+    })
+}
+
+/// `noos expose` takes a TCP address where it takes a path, and keeps it as it was given.
+#[test]
+fn expose_receives_a_tcp_address_as_given() {
+    for address in GOOD_TCP {
+        let calls = calls_for(&["expose", "web", address]);
+        assert_eq!(calls, [expose_tcp(address)], "`noos expose web {address}`");
+
+        let Call::Expose(args) = &calls[0] else {
+            panic!("expose should reach the expose handler: {calls:?}");
+        };
+        assert_eq!(args.address.to_string(), *address, "the address as given");
+    }
+}
+
+/// `noos forward` takes a TCP address where it takes a path, and keeps it as it was given.
+#[test]
+fn forward_receives_a_tcp_address_as_given() {
+    let target = format!("{STRANGER_HEX}:web");
+    for address in GOOD_TCP {
+        let calls = calls_for(&["forward", &target, address]);
+        assert_eq!(
+            calls,
+            [Call::Forward(ForwardArgs {
+                target: target.parse().expect("a target"),
+                address: Address::Tcp(address.parse().expect("a TCP address")),
+            })],
+            "`noos forward {target} {address}`"
+        );
+
+        let Call::Forward(args) = &calls[0] else {
+            panic!("forward should reach the forward handler: {calls:?}");
+        };
+        assert_eq!(args.address.to_string(), *address, "the address as given");
+    }
+}
+
+/// Text starting with `tcp:` that isn't a TCP address of the stated form is a usage error, exit 2,
+/// for both commands, rather than a path.
+#[test]
+fn text_starting_with_tcp_that_is_not_an_address_is_refused() {
+    let target = format!("{STRANGER_HEX}:web");
+    for address in BAD_TCP {
+        assert_value_refused_named("expose", &["web", address], address);
+        assert_value_refused_named("forward", &[&target, address], address);
+    }
+}
+
+/// Text that only looks like the start of a TCP address is still a path.
+#[test]
+fn text_not_starting_with_tcp_is_a_path() {
+    let target = format!("{STRANGER_HEX}:web");
+    for path in ["TCP:127.0.0.1:80", "tcp", "./tcp:127.0.0.1:80", "tcp.sock"] {
+        assert_eq!(calls_for(&["expose", "web", path]), [expose("web", path)]);
+        assert_eq!(
+            calls_for(&["forward", &target, path]),
+            [forward(STRANGER_HEX, "web", path)]
+        );
+    }
 }

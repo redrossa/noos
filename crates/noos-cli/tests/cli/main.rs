@@ -49,5 +49,7 @@ mod smoke;
 mod start;
 mod status;
 mod stop;
+// `noos expose` and `noos forward` with TCP addresses, on every platform.
+mod tcp;
 #[cfg(windows)]
 mod windows;

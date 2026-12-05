@@ -568,6 +568,60 @@ fn ctrl_c_stops_a_foreground_node_within_two_seconds() {
         .stdout("not running\n");
 }
 
+/// Ctrl+C in its console stops a `noos forward` that listens on a TCP address: it stops listening
+/// and exits 0. Windows has no SIGTERM, so Ctrl+C is the one to test here.
+#[test]
+fn ctrl_c_stops_a_tcp_forward() {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+    run.arg("exposed").assert().success();
+    let this = node_id(run.config());
+    // A free port below the ones Windows hands out for outgoing connections, from 49152 up, so
+    // no connection takes it between here and `noos forward` listening on it.
+    let port = (20_000..32_000)
+        .map(|port| port + (std::process::id() % 1000) as u16)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port");
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    run.reset_args().args([
+        "forward",
+        &format!("{this}:web"),
+        &format!("tcp:127.0.0.1:{port}"),
+    ]);
+
+    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone.
+    let mut forward = run
+        .std_command()
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start noos forward");
+    wait_until("`noos forward` to listen", || {
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
+    });
+
+    assert_eq!(run_helper("press-ctrl-c", forward.id()), 0, "press Ctrl+C");
+    let pressed = Instant::now();
+
+    let status = loop {
+        if let Some(status) = forward.try_wait().expect("poll noos forward") {
+            break status;
+        }
+        if pressed.elapsed() > Duration::from_secs(10) {
+            let _ = forward.kill();
+            panic!("noos forward was still running 10 seconds after Ctrl+C");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(0), "it exits 0 on Ctrl+C");
+    assert!(
+        std::net::TcpListener::bind(addr).is_ok(),
+        "it stopped listening"
+    );
+}
+
 #[test]
 fn a_node_ended_with_taskkill_is_not_running_and_starts_again_as_the_same_node() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
