@@ -367,6 +367,14 @@ pub struct Config {
     /// 0.1.12 or earlier: one that doesn't answer that protocol, and is otherwise the same on
     /// the wire.
     pub share_sockets: bool,
+    /// Whether this node gives the names it exposes to its members, and takes theirs, on
+    /// `noos/services/1`.
+    ///
+    /// `true` unless a test turns it off, which makes the node stand in for a node on noos
+    /// 0.1.15 or earlier: one that neither answers nor dials that protocol, and is otherwise the
+    /// same on the wire. Unlike the other `share_` settings, it leaves
+    /// [`post_quantum`](Self::post_quantum) on, as 0.1.15 has it.
+    pub share_services: bool,
     /// Whether this node answers members that run commands on it, on `noos/run/1`.
     ///
     /// `true` unless a test turns it off, which makes the node stand in for a node on noos 0.1.15
@@ -431,6 +439,7 @@ impl Config {
             share_removals: true,
             share_usage: true,
             share_sockets: true,
+            share_services: true,
             share_runs: true,
             bind_port: None,
             post_quantum: true,
@@ -544,6 +553,15 @@ impl Config {
     /// Its absence means nothing is exposed.
     pub fn exposed_path(&self) -> PathBuf {
         self.data_dir.join("exposed.json")
+    }
+
+    /// Path of the names each member last gave this node, `<data_dir>/services.json`.
+    ///
+    /// Kept so a member that cannot be reached is still listed with the names it last gave,
+    /// across restarts of this node. Names only: a member never gives the paths or addresses
+    /// behind them. JSON, mode `0600`. Its absence means no member has given any.
+    pub fn services_path(&self) -> PathBuf {
+        self.data_dir.join("services.json")
     }
 
     /// Path of the members this node lets run commands on it, `<data_dir>/accept-runs.json`.

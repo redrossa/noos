@@ -31,6 +31,7 @@ enum Call {
     Remove(RemoveArgs),
     Resources,
     Run(RunArgs),
+    Services,
     Start(StartArgs),
     Status,
     Stop,
@@ -52,6 +53,7 @@ impl Call {
             Call::Remove(_) => "remove",
             Call::Resources => "resources",
             Call::Run(_) => "run",
+            Call::Services => "services",
             Call::Start(_) => "start",
             Call::Status => "status",
             Call::Stop => "stop",
@@ -127,6 +129,11 @@ impl Handler for Recorder {
         Ok(())
     }
 
+    fn services(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Services);
+        Ok(())
+    }
+
     fn start(&mut self, args: &StartArgs, _out: &mut dyn Write) -> io::Result<()> {
         self.calls.push(Call::Start(args.clone()));
         Ok(())
@@ -180,7 +187,7 @@ fn expose(name: &str, path: &str) -> Call {
 fn forward(node_id: &str, name: &str, path: &str) -> Call {
     Call::Forward(ForwardArgs {
         target: noos_cli::ForwardTarget {
-            node: node_id.parse().expect("a node id"),
+            node: Some(node_id.parse().expect("a node id")),
             name: name.parse().expect("a name"),
         },
         address: Address::Unix(path.into()),
@@ -244,6 +251,7 @@ fn every_command_runs_its_own_handler() {
             &["run", STRANGER_HEX, "--", "uname", "-a"],
             run_call(STRANGER_HEX, &["uname", "-a"]),
         ),
+        (&["services"], Call::Services),
         (&["start"], Call::Start(StartArgs { foreground: false })),
         (&["status"], Call::Status),
         (&["stop"], Call::Stop),
@@ -480,8 +488,8 @@ fn forward_receives_the_node_name_and_path_it_was_given() {
     }
 }
 
-/// A target that isn't a full node ID, as `noos net` prints it, then `:`, then a valid name, is a
-/// usage error, exit 2.
+/// A target with a `:` that isn't a full node ID, as `noos net` prints it, then `:`, then a valid
+/// name, is a usage error, exit 2, and so is one without a `:` that isn't a valid name.
 #[test]
 fn forward_refuses_a_target_that_is_not_a_node_id_and_a_name() {
     let prefix = &STRANGER_HEX[..16];
@@ -494,12 +502,45 @@ fn forward_refuses_a_target_that_is_not_a_node_id_and_a_name() {
         format!("{prefix}:web"),
         format!("{upper}:web"),
         ":web".to_owned(),
-        "web".to_owned(),
         format!("{STRANGER_HEX} :web"),
     ];
 
     for target in &targets {
         assert_value_refused_named("forward", &[target, "web.sock"], target);
+    }
+}
+
+/// `noos forward <NAME> <PATH>`, with no node ID, reaches the forward handler with the name alone.
+#[test]
+fn forward_receives_a_name_without_a_node_id() {
+    for name in GOOD_NAMES {
+        let calls = calls_for(&["forward", name, "web.sock"]);
+        assert_eq!(
+            calls,
+            [Call::Forward(ForwardArgs {
+                target: noos_cli::ForwardTarget {
+                    node: None,
+                    name: name.parse().expect("a name"),
+                },
+                address: Address::Unix("web.sock".into()),
+            })],
+            "`noos forward {name}`"
+        );
+    }
+}
+
+/// A name alone that isn't a valid name is a usage error, exit 2, naming what it refused.
+#[test]
+fn forward_refuses_a_name_alone_that_is_not_valid() {
+    for tokens in BAD_NAMES {
+        let name = value_of(tokens);
+        // Text with a `:` is a node ID and a name, which the test above covers.
+        if name.contains(':') {
+            continue;
+        }
+        let mut args = tokens.to_vec();
+        args.push("web.sock");
+        assert_value_refused_named("forward", &args, &name);
     }
 }
 

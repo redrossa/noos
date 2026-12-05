@@ -213,11 +213,14 @@ pub const SPECS: &[Spec] = &[
         about: "Serve a member's exposed socket at a local path",
         long_about: "Runs until Ctrl+C or SIGTERM, then removes the socket it made or stops \
                      listening. Each connection to it is joined to a new connection to the socket the member \
-                     exposes. The member may be this node.",
+                     exposes. The member may be this node. Without a node ID, each connection goes to a \
+                     node that exposes the name: this node if it does, otherwise the members that do, \
+                     by node ID, trying the next when one can't be reached or doesn't accept it.",
         positionals: &[
             (
-                "<NODE_ID:NAME>",
-                "Full ID of the member, as `noos net` prints it, and the name it exposes",
+                "<[NODE_ID:]NAME>",
+                "Full ID of the member, as `noos net` prints it, and the name it exposes. The ID \
+                 may be left out to use any node that exposes the name",
             ),
             (
                 "<PATH>",
@@ -422,6 +425,27 @@ pub const SPECS: &[Spec] = &[
         usage: Some("Usage: noos run <NODE_ID> -- <COMMAND>..."),
         subcommands: &[],
         needs_runs: true,
+    },
+    Spec {
+        name: "services",
+        about: "List the services the network offers, and which nodes offer them",
+        long_about: "Prints each name exposed anywhere in the network, this node's included, with \
+                     the IDs of the nodes that expose it. A member that can't be reached is listed \
+                     with the names it last gave.",
+        positionals: &[],
+        options: &[],
+        sample_args: &[],
+        needs_invite: false,
+        // It starts a node, like `noos exposed`.
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "start",
@@ -1286,7 +1310,6 @@ impl LocalNode {
     }
 
     /// Stop exposing `name`, the way `noos unexpose` would ask.
-    #[cfg(unix)]
     pub fn unexpose(&self, name: &str) {
         let name: noos_node::SocketName = name.parse().expect("a valid name");
 
@@ -1308,6 +1331,27 @@ impl LocalNode {
                 .accept_runs_add(node)
                 .await
                 .expect("let a member run commands");
+        });
+    }
+
+    /// The names exposed anywhere in this node's network, each with the nodes that expose it, the
+    /// way `noos services` asks for them.
+    pub fn services(&self) -> Vec<noos_node::Service> {
+        self.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the node");
+            client.services().await.expect("list the services")
+        })
+    }
+
+    /// Leave this node's network, the way `noos leave` would ask.
+    pub fn leave(&self) {
+        self.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the node");
+            client.leave().await.expect("leave the network");
         });
     }
 

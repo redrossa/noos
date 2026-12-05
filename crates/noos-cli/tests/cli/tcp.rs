@@ -166,7 +166,7 @@ impl Drop for Server {
 }
 
 /// Connect to `addr`, the way a program on this machine would.
-fn connect(addr: SocketAddr) -> TcpStream {
+pub(crate) fn connect(addr: SocketAddr) -> TcpStream {
     let stream = TcpStream::connect_timeout(&addr, WAIT)
         .unwrap_or_else(|err| panic!("connect {addr}: {err}"));
     stream.set_read_timeout(Some(WAIT)).expect("a read timeout");
@@ -212,7 +212,7 @@ pub(crate) fn echoes(stream: &mut TcpStream, bytes: &[u8]) {
 ///
 /// A connection closed with bytes this end wrote still unread reads as reset or aborted rather
 /// than ended, which is a close all the same.
-fn read_to_close(stream: &mut TcpStream) -> Vec<u8> {
+pub(crate) fn read_to_close(stream: &mut TcpStream) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut chunk = [0; 4096];
     loop {
@@ -284,7 +284,7 @@ fn fails_with(noos: &mut Noos, args: &[&str], code: i32, error: &str) {
 
 /// A connection that can't be joined is closed without any bytes, `noos forward` says why in one
 /// line, and keeps running.
-fn refused(running: &mut Running, mut stream: TcpStream, error: &str) {
+pub(crate) fn refused(running: &mut Running, mut stream: TcpStream, error: &str) {
     assert_eq!(read_to_close(&mut stream), b"", "closed without any bytes");
     assert_eq!(running.stderr_line(), error);
     assert!(running.try_wait().is_none(), "`noos forward` keeps running");

@@ -44,6 +44,8 @@ mod ping;
 // The key exchange of the connections between nodes, and its fallback for a node on 0.1.14.
 mod post_quantum;
 mod remove;
+// `noos services`, and `noos forward` by name alone.
+mod services;
 // The release's Windows zip, and the settings of the workflows that build the release.
 mod release;
 // `noos resources` reports on a node, and its tests give that node a Linux machine.

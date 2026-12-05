@@ -33,14 +33,15 @@ use crate::{
     network_store::Removal,
     probe::{Meter, Os, Probe},
     protocol::{
-        Failure, PROTOCOL_VERSION, Reply, ReportedHardware, ReportedMember, ReportedSocket,
-        ReportedUsage, Request,
+        Failure, PROTOCOL_VERSION, Reply, ReportedHardware, ReportedMember, ReportedService,
+        ReportedSocket, ReportedUsage, Request,
     },
     remote::{self, JoinBudget, JoinHandler},
     removals::{REMOVALS_ALPN, RemovalsHandler},
     resources::{HardwareStore, RESOURCES_ALPN, ResourcesHandler},
     run::{RUN_ALPN, RunHandler},
     runs_log::RunsLog,
+    services::{SERVICES_ALPN, ServicesHandler, ServicesStore},
     sockets::{ExposedStore, Exposing},
     usage::{USAGE_ALPN, UsageHandler, UsageStore},
 };
@@ -143,6 +144,9 @@ pub struct Node {
     /// The task that measures this node's usage and gives it to every member, for as long as
     /// this node runs, or `None` for a node that does not share usage.
     measuring: Option<JoinHandle<()>>,
+    /// The task that gives this node's names to every member, for as long as this node runs, or
+    /// `None` for a node that does not share them.
+    naming: Option<JoinHandle<()>>,
 }
 
 /// A task stopped when this is dropped, so a start that fails partway leaves no reading of
@@ -201,6 +205,11 @@ impl Node {
         // The names this node offers its sockets under, which a node that can't read them
         // doesn't start without, as with its network record.
         let exposed = Arc::new(ExposedStore::open(config.exposed_path(), &config.data_dir)?);
+        // The names each member gave, beside this node's own.
+        let services = Arc::new(ServicesStore::open(
+            config.services_path(),
+            Arc::clone(&exposed),
+        ));
 
         // The members that may run commands on this node, kept in step with the network record
         // from here on, and read like it: a node that can't read them doesn't start.
@@ -304,6 +313,19 @@ impl Node {
                 ),
             );
         }
+        // A node on noos 0.1.15 or earlier has no services protocol, so one that stands in for it
+        // in a test neither offers it nor dials it.
+        let services_handler = config.share_services.then(|| {
+            ServicesHandler::new(
+                Arc::clone(&network),
+                Arc::clone(&services),
+                endpoint.clone(),
+                dialled.clone(),
+            )
+        });
+        if let Some(handler) = &services_handler {
+            router = router.accept(SERVICES_ALPN, handler.clone());
+        }
         // A node on noos 0.1.11 or earlier has no usage protocol, so one that stands in for it in
         // a test neither offers it nor dials it.
         let usage_handler = meter.map(|meter| {
@@ -348,6 +370,7 @@ impl Node {
             removals: removals.clone(),
             exposed,
             accept_runs,
+            services,
             network: config.network,
             join_limit: config.join_limit,
             ping_limit: config.ping_limit,
@@ -370,6 +393,7 @@ impl Node {
             .share_removals
             .then(|| tokio::spawn(removals.share()));
         let measuring = usage_handler.map(|(handler, meter)| tokio::spawn(handler.share(meter)));
+        let naming = services_handler.map(|handler| tokio::spawn(handler.share()));
 
         Ok(Node {
             config,
@@ -386,6 +410,7 @@ impl Node {
             sharing,
             removing,
             measuring,
+            naming,
         })
     }
 
@@ -467,6 +492,9 @@ impl Node {
         if let Some(measuring) = &self.measuring {
             measuring.abort();
         }
+        if let Some(naming) = &self.naming {
+            naming.abort();
+        }
 
         // Every connection from a command closes with the task answering it, which ends on
         // the flag above. A Windows pipe is there until its last handle closes, and the next
@@ -531,6 +559,8 @@ struct LocalRequests {
     exposed: Arc<ExposedStore>,
     /// The members that may run commands on this node.
     accept_runs: Arc<AcceptRuns>,
+    /// The names each member gave, and what tells the sharing that this node's changed.
+    services: Arc<ServicesStore>,
     /// How this node reaches other nodes, which decides what its own address can advertise.
     network: NetworkMode,
     join_limit: Duration,
@@ -849,6 +879,30 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::Services => {
+                // Like the resources, straight from what this node holds: nothing is dialled.
+                let this = NodeId::from(requests.endpoint.id());
+                let services = requests
+                    .services
+                    .report(&requests.store, this)
+                    .into_iter()
+                    .map(|service| ReportedService {
+                        name: service.name.to_string(),
+                        nodes: service
+                            .nodes
+                            .into_iter()
+                            .map(|node| *EndpointId::from(node).as_bytes())
+                            .collect(),
+                    })
+                    .collect();
+
+                if frame::send(&mut stream, &Reply::Services { services })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
             Request::Forward { node, name } => {
                 // Joined, the connection is the socket's until either end closes, and then
                 // there is nothing more to answer on it.
@@ -963,6 +1017,7 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
     // What the members gave was theirs to give as members of the network this node left.
     requests.hardware.forget_all();
     requests.usage.forget_all();
+    requests.services.forget_all();
 
     Ok(())
 }
@@ -994,7 +1049,10 @@ fn expose(requests: &LocalRequests, name: &str, path: &str) -> Result<(), Failur
         .expose(name, Path::new(path))
         .map_err(io_failure)?
     {
-        Exposing::Exposed => Ok(()),
+        Exposing::Exposed => {
+            requests.services.changed();
+            Ok(())
+        }
         Exposing::InsideDataDir(path) => Err(Failure::InsideDataDir {
             path: path.to_string_lossy().into_owned(),
         }),
@@ -1009,7 +1067,9 @@ fn expose_tcp(requests: &LocalRequests, name: &str, address: &str) -> Result<(),
     requests
         .exposed
         .expose_tcp(name, address)
-        .map_err(io_failure)
+        .map_err(io_failure)?;
+    requests.services.changed();
+    Ok(())
 }
 
 /// Stop offering `name`, refused when it isn't offered.
@@ -1020,6 +1080,7 @@ fn unexpose(requests: &LocalRequests, name: &str) -> Result<(), Failure> {
     let name: SocketName = name.parse().map_err(|_| not_exposed())?;
 
     if requests.exposed.unexpose(&name).map_err(io_failure)? {
+        requests.services.changed();
         Ok(())
     } else {
         Err(not_exposed())

@@ -301,10 +301,20 @@
 //! noos 0.1.12 or earlier doesn't speak the protocol and is reported as exposing nothing. The
 //! `forward` and `sockets` modules say how.
 //!
+//! # Services
+//!
+//! A node gives the names it exposes, never the paths or addresses behind them, to every member
+//! on a sixth iroh protocol, `noos/services/1`, at once when they change and as it starts, and
+//! keeps the names each member gave it in [`Config::services_path`], so [`Client::services`] can
+//! list every name in the network, and the nodes that expose it, without dialling anyone. That is
+//! what lets `noos forward` go to whichever node exposes a name. As with hardware, a member's
+//! names come only from that member, and a node gives its own only to members of its network. A
+//! node on noos 0.1.15 or earlier doesn't speak the protocol and gives no names. The `services`
+//! module says how.
 //! # Running commands
 //!
 //! A member can run a command on another node, such as `nvidia-smi` on the device with the GPU
-//! ([`Client::run`]): the node it asks dials the member on a sixth iroh protocol, `noos/run/1`,
+//! ([`Client::run`]): the node it asks dials the member on a seventh iroh protocol, `noos/run/1`,
 //! and the member starts the command, with no shell, as the user its node runs as, in that user's
 //! home directory, with its node's environment. Its stdin, stdout, stderr and exit code travel
 //! over that connection, and a connection that closes before the command ends stops it, so a
@@ -382,6 +392,7 @@ mod removals;
 mod resources;
 mod run;
 mod runs_log;
+mod services;
 mod sockets;
 mod usage;
 #[cfg(windows)]
@@ -405,4 +416,5 @@ pub use network_id::NetworkId;
 pub use node::Node;
 pub use node_id::NodeId;
 pub use run::{RunEvent, RunInput, RunOutput};
+pub use services::Service;
 pub use sockets::{Address, Exposed, SocketName, TcpAddress, absolute_path};
