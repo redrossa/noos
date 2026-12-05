@@ -19,7 +19,7 @@
 //! Containers run with `NOOS_NETWORK=local`, as every other test's nodes do, so no test asks
 //! n0's servers anything: two containers on one Docker network reach each other directly.
 
-use crate::release::{code_lines, repo, repo_file};
+use crate::release::{code_lines, repo_file};
 
 /// Where every release's image is published.
 const IMAGE: &str = "ghcr.io/redrossa/noos";
@@ -229,7 +229,8 @@ mod scripts {
         process::{Command, Output, Stdio},
     };
 
-    use super::{AMD64_ARCHIVE, ARM64_ARCHIVE, IMAGE, repo};
+    use super::{AMD64_ARCHIVE, ARM64_ARCHIVE, IMAGE};
+    use crate::release::repo;
 
     /// `sh scripts/image-tags.sh <IMAGE> <tag>`, with `releases` on stdin.
     fn image_tags(tag: &str, releases: &str) -> Output {
