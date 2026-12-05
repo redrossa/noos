@@ -26,14 +26,15 @@ use crate::common::{
 use crate::tcp::{Server, echoes, forward, free_port, stop_quietly, v4};
 
 /// Every protocol a connection between two nodes carries: joining, membership (which pings
-/// travel on), hardware, usage, removals and forwarded sockets.
-const ALPNS: [&str; 6] = [
+/// travel on), hardware, usage, removals, forwarded sockets and the names of exposed sockets.
+const ALPNS: [&str; 7] = [
     "noos/join/2",
     "noos/member/2",
     "noos/resources/1",
     "noos/usage/1",
     "noos/removals/1",
     "noos/forward/1",
+    "noos/services/1",
 ];
 
 /// How long a test waits for every protocol to have been used: usage is given every 10 seconds,

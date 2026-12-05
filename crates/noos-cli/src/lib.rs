@@ -74,6 +74,15 @@
 //! it prints nothing while it works, and one line on stderr for each connection it couldn't join.
 //! All four start the node like `noos invite`.
 //!
+//! `noos forward <NAME> <PATH>`, with no node ID, serves whichever node exposes the name as each
+//! connection arrives: this node when it does, and otherwise the members that do, by node ID,
+//! passing over one that can't be reached or doesn't accept the connection. One that none takes
+//! is closed without any bytes, and `noos: no node serves <NAME>` printed, and it starts even when
+//! no node exposes the name yet. A name never has a `:`, which is how the two forms are told
+//! apart. `noos services` lists every name exposed in the network, this node's included, with the
+//! IDs of the nodes that expose it, from the names each member last gave this node; like
+//! `noos exposed`, it starts the node.
+//!
 //! Wherever they take a `<PATH>`, `noos expose` and `noos forward` also take a TCP address,
 //! `tcp:<HOST>:<PORT>`; text starting with `tcp:` that isn't one is clap's usage error. `noos
 //! forward` listens on a TCP address only on loopback, `127.0.0.1`, `[::1]` or `localhost`, which
@@ -162,7 +171,9 @@ pub enum Command {
     ///
     /// Runs until Ctrl+C or SIGTERM, then removes the socket it made or stops listening. Each
     /// connection to it is joined to a new connection to the socket the member exposes. The
-    /// member may be this node.
+    /// member may be this node. Without a node ID, each connection goes to a node that exposes
+    /// the name: this node if it does, otherwise the members that do, by node ID, trying the next
+    /// when one can't be reached or doesn't accept it.
     Forward(ForwardArgs),
     /// Print a one-time code another node can use to join this node's network.
     ///
@@ -199,6 +210,12 @@ pub enum Command {
     /// A member whose hardware this node hasn't received shows unknown. It never starts a
     /// node.
     Resources,
+    /// List the services the network offers, and which nodes offer them.
+    ///
+    /// Prints each name exposed anywhere in the network, this node's included, with the IDs of
+    /// the nodes that expose it. A member that can't be reached is listed with the names it last
+    /// gave.
+    Services,
     /// Start this node in the background.
     ///
     /// Nothing happens if it is already running. With `--foreground` it runs in this
@@ -235,8 +252,11 @@ pub struct ExposeArgs {
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct ForwardArgs {
-    /// Full ID of the member, as `noos net` prints it, and the name it exposes
-    #[arg(value_name = "NODE_ID:NAME")]
+    #[arg(
+        value_name = "[NODE_ID:]NAME",
+        help = "Full ID of the member, as `noos net` prints it, and the name it exposes. The ID \
+                may be left out to use any node that exposes the name"
+    )]
     pub target: ForwardTarget,
     #[arg(
         value_name = "PATH",
@@ -292,10 +312,11 @@ pub struct UnexposeArgs {
 }
 
 /// What `noos forward` serves: a node's full ID, as `noos net` prints it, then `:`, then a name
-/// that node exposes.
+/// that node exposes; or the name alone, for any node that exposes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardTarget {
-    pub node: NodeId,
+    /// The node, or `None` for any node that exposes the name.
+    pub node: Option<NodeId>,
     pub name: SocketName,
 }
 
@@ -303,8 +324,15 @@ impl FromStr for ForwardTarget {
     type Err = String;
 
     /// The node ID in full, as 64 lowercase hex characters, the way `noos net` prints it: not a
-    /// prefix, and not the other forms an ID can be written in.
+    /// prefix, and not the other forms an ID can be written in. Text with no `:` is a name alone,
+    /// since a name never has one.
     fn from_str(input: &str) -> Result<Self, Self::Err> {
+        if !input.contains(':') {
+            return Ok(ForwardTarget {
+                node: None,
+                name: input.parse().map_err(|err: NodeError| err.to_string())?,
+            });
+        }
         let expected = || {
             "expected <NODE_ID>:<NAME>, with the node's full ID as `noos net` prints it".to_owned()
         };
@@ -318,7 +346,7 @@ impl FromStr for ForwardTarget {
         }
 
         Ok(ForwardTarget {
-            node: node.parse().map_err(|err: NodeError| err.to_string())?,
+            node: Some(node.parse().map_err(|err: NodeError| err.to_string())?),
             name: name.parse().map_err(|err: NodeError| err.to_string())?,
         })
     }
@@ -363,6 +391,7 @@ pub trait Handler {
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()>;
     fn remove(&mut self, args: &RemoveArgs, out: &mut dyn Write) -> io::Result<()>;
     fn resources(&mut self, out: &mut dyn Write) -> io::Result<()>;
+    fn services(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn start(&mut self, args: &StartArgs, out: &mut dyn Write) -> io::Result<()>;
     fn status(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn stop(&mut self, out: &mut dyn Write) -> io::Result<()>;
@@ -382,6 +411,7 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
         Command::Ping(args) => handler.ping(&args, out),
         Command::Remove(args) => handler.remove(&args, out),
         Command::Resources => handler.resources(out),
+        Command::Services => handler.services(out),
         Command::Start(args) => handler.start(&args, out),
         Command::Status => handler.status(out),
         Command::Stop => handler.stop(out),
@@ -631,8 +661,9 @@ impl App {
     /// It fails before it creates anything, in this order: something is at the path, or it can't
     /// listen on the TCP address; this node is in no network; the node named isn't a member. The
     /// last two are only about another node: a node forwards its own sockets whether or not it is
-    /// in a network. A TCP address is listened on first, since that is the only way to find out
-    /// it can be, and let go again when a later check fails.
+    /// in a network, and a name with no node ID is looked up as each connection arrives, so neither
+    /// is checked for it (see `join_any`). A TCP address is listened on first, since that is the
+    /// only way to find out it can be, and let go again when a later check fails.
     ///
     /// Each connection to it then gets a connection of its own to this node, which joins it to the
     /// socket (see [`noos_node::Client::forward`]). One that can't be joined is closed without any
@@ -664,7 +695,10 @@ impl App {
             };
 
             let mut client = Client::connect(&config).await.map_err(node_error)?;
-            if node != client.node_id() {
+            // A name alone is looked up as each connection arrives, so there is nothing to check.
+            if let Some(node) = node
+                && node != client.node_id()
+            {
                 let network = client.network().await.map_err(node_error)?;
                 if network.network.is_none() {
                     return Err(io::Error::other("this node is not in a network"));
@@ -950,6 +984,35 @@ impl Handler for App {
                 Some(hardware) => write_hardware(out, hardware, &member.usage)?,
                 None => writeln!(out, "  unknown")?,
             }
+        }
+
+        Ok(())
+    }
+
+    /// Print the names exposed anywhere in this node's network, one line each, ordered by name:
+    /// the name, padded to the longest name's length plus two, then the IDs of the nodes that
+    /// expose it, ordered by node ID. Nothing at all when there are none.
+    ///
+    /// Like `noos exposed`, this starts a node when none is running: a node's own names, and the
+    /// names its members last gave it, are kept across restarts, so it has them to list.
+    fn services(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        let config = self.ensure_node()?;
+
+        let services = self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            client.services().await.map_err(node_error)
+        })?;
+
+        let width = services
+            .iter()
+            .map(|service| service.name.as_str().len())
+            .max()
+            .unwrap_or(0)
+            + 2;
+        for service in services {
+            let nodes: Vec<String> = service.nodes.iter().map(NodeId::to_string).collect();
+            writeln!(out, "{:width$}{}", service.name.as_str(), nodes.join(" "))?;
         }
 
         Ok(())
@@ -1244,12 +1307,13 @@ impl PrivateListener {
 }
 
 /// Accept connections on `listener` until one of `signals`, joining each to the socket `node`
-/// exposes as `name`, through the node in `config`; then close them all.
+/// exposes as `name`, or with no `node` to a node that exposes it, through the node in `config`;
+/// then close them all.
 async fn serve_connections(
     listener: &LocalListener,
     mut signals: Signals,
     config: &Config,
-    node: NodeId,
+    node: Option<NodeId>,
     name: &SocketName,
 ) -> io::Result<()> {
     let mut connections = tokio::task::JoinSet::new();
@@ -1258,9 +1322,14 @@ async fn serve_connections(
         tokio::select! {
             () = signals.recv() => break,
             accepted = listener.accept() => match accepted {
-                Ok(local) => {
-                    connections.spawn(join_connection(local, config.clone(), node, name.clone()));
-                }
+                Ok(local) => match node {
+                    Some(node) => {
+                        connections.spawn(join_connection(local, config.clone(), node, name.clone()));
+                    }
+                    None => {
+                        connections.spawn(join_any(local, config.clone(), name.clone()));
+                    }
+                },
                 // Out of file descriptors, say: the connection is gone, and the next may work.
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             },
@@ -1293,6 +1362,54 @@ async fn join_connection(
             eprintln!("noos: {}", forward_error(err, node, &name));
         }
     }
+}
+
+/// Join `local` to the socket a node exposes as `name`, and carry its bytes until either end
+/// closes; or close it without any, and say why on stderr.
+///
+/// The nodes are the ones that expose `name` as this connection arrives: this node first when it
+/// does, then the members that do, by node ID. Each is tried in turn until one accepts the
+/// connection, so one that can't be reached, or doesn't accept it, is passed over. When none does,
+/// or none exposes the name, that is `no node serves <NAME>`.
+async fn join_any(local: Box<dyn LocalStream>, config: Config, name: SocketName) {
+    let nodes = async {
+        let mut client = Client::connect(&config).await?;
+        let this = client.node_id();
+        let services = client.services().await?;
+
+        let mut nodes = services
+            .into_iter()
+            .find(|service| service.name == name)
+            .map(|service| service.nodes)
+            .unwrap_or_default();
+        if let Some(at) = nodes.iter().position(|node| *node == this) {
+            nodes.remove(at);
+            nodes.insert(0, this);
+        }
+        Ok::<_, NodeError>(nodes)
+    };
+    let nodes = match nodes.await {
+        Ok(nodes) => nodes,
+        Err(err) => {
+            drop(local);
+            eprintln!("noos: {}", node_error(err));
+            return;
+        }
+    };
+
+    for node in nodes {
+        let joined = async {
+            let client = Client::connect(&config).await?;
+            client.forward(node, &name).await
+        };
+        if let Ok(remote) = joined.await {
+            noos_node::join_streams(local, remote).await;
+            return;
+        }
+    }
+
+    drop(local);
+    eprintln!("noos: no node serves {name}");
 }
 
 /// Why a connection through `noos forward` couldn't be joined, in a person's words.

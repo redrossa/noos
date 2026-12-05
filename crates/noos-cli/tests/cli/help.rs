@@ -187,3 +187,52 @@ fn top_level_help_lists_the_socket_commands_aligned() {
     sorted.sort();
     assert_eq!(names, sorted, "commands in alphabetical order");
 }
+
+/// `services` reads as the issue gives it in `noos --help`, aligned with the other commands and in
+/// alphabetical order with them.
+#[test]
+fn top_level_help_lists_services_aligned() {
+    let help = stdout_of(&["--help"]);
+    let lines: Vec<&str> = help.lines().collect();
+
+    let services = "  services   List the services the network offers, and which nodes offer them";
+    assert!(
+        lines.contains(&services),
+        "`noos --help` lists {services:?}:\n{help}"
+    );
+
+    let names: Vec<String> = help_section(&help, "Commands:")
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name != "help")
+        .collect();
+    let at = names
+        .iter()
+        .position(|name| name == "services")
+        .expect("services is listed");
+    assert_eq!(
+        (names[at - 1].as_str(), names[at + 1].as_str()),
+        ("resources", "start"),
+        "between resources and start: {names:?}"
+    );
+}
+
+/// `noos forward --help` says that the node ID may be left out to use any node that exposes the
+/// name, and still shows the `<NODE_ID>:<NAME>` form.
+#[test]
+fn forward_help_says_the_node_id_may_be_left_out() {
+    let help = stdout_of(&["forward", "--help"]);
+
+    assert!(
+        help.lines()
+            .any(|line| line == "Usage: noos forward <[NODE_ID:]NAME> <PATH>"),
+        "{help}"
+    );
+    let arguments = help_section(&help, "Arguments:");
+    let (placeholder, description) = &arguments[0];
+    assert_eq!(placeholder, "<[NODE_ID:]NAME>");
+    assert!(
+        description.contains("The ID may be left out to use any node that exposes the name"),
+        "{description}"
+    );
+}
