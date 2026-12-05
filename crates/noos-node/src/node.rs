@@ -25,6 +25,7 @@ use crate::{
     forward::{FORWARD_ALPN, ForwardHandler},
     frame, fs,
     invite::InviteSlot,
+    key_exchange::{self, KeyExchangeLog},
     local::{self, Listener, ServerStream},
     lock::NodeLock,
     network_store::NetworkStore,
@@ -1057,6 +1058,14 @@ async fn bind_endpoint(config: &Config, secret_key: SecretKey) -> Result<Endpoin
                     format!("port {port} cannot be bound: {err}"),
                 ))
             })?,
+    };
+
+    // The key exchange of every connection this node makes or takes, set once here: see
+    // [`key_exchange`].
+    let builder = builder.crypto_provider(key_exchange::provider(config.post_quantum));
+    let builder = match &config.key_exchange_log {
+        None => builder,
+        Some(path) => builder.hooks(KeyExchangeLog::new(path.clone())),
     };
 
     builder

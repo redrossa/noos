@@ -198,6 +198,7 @@ use crate::{
     connections::Connections,
     frame,
     invite::InviteSlot,
+    key_exchange,
     membership::{Addr, Change, Entry, Stamp, Status},
     network_store::{Greeting, NetworkStore},
     protocol::Failure,
@@ -1028,7 +1029,7 @@ impl MemberHandler {
         Ok(Pong {
             rtt,
             route,
-            post_quantum: false,
+            post_quantum: key_exchange::is_post_quantum(&connection),
         })
     }
 

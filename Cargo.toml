@@ -16,6 +16,12 @@ assert_cmd = "2.2.2"
 clap = { version = "4.6.10", features = ["derive"] }
 iroh = "1.5.0"
 iroh-tickets = "1.0.0"
+# The ML-KEM-768 half of the X25519MLKEM768 key exchange, in Rust alone, so every release target
+# builds it with no C toolchain or assembler of its own.
+ml-kem = "0.3.4"
+# Already in the tree through iroh, so pinning it here compiles nothing new. Only for the
+# handshake data a connection reports, which names the key exchange it agreed its keys with.
+noq = { version = "1.5.0", default-features = false, features = ["rustls"] }
 # Already in the tree through tokio, so pinning it here compiles nothing new. Only for the umask
 # `noos forward` creates its socket under, which std doesn't wrap.
 libc = "0.2.191"
@@ -24,6 +30,9 @@ postcard = { version = "1.2.0", features = ["alloc"] }
 predicates = "3.1.4"
 # Already in the tree through iroh, so pinning it here compiles nothing new.
 rand = "0.10.4"
+# Already in the tree through iroh, so pinning it here compiles nothing new. The TLS that
+# encrypts connections, and ring's X25519, the classical half of X25519MLKEM768.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # Already in the tree through iroh. Only the release tests use it, to check the Windows zip's checksum.

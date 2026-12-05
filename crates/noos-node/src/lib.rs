@@ -348,6 +348,7 @@ mod frame;
 mod fs;
 mod hardware;
 mod invite;
+mod key_exchange;
 mod local;
 mod lock;
 mod membership;
