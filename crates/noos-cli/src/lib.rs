@@ -49,8 +49,10 @@
 //! every member it lists with the link this node currently holds to it — `direct` or `relayed`, or
 //! `-` for a member it trusts and holds no connection to. `noos ping` prints one line for one
 //! member: its short ID, how long its answer took in whole milliseconds, and which link the answer
-//! travelled on. A route is only something a live connection can say, so a network fresh from a
-//! join reports `-` for every member, and a `noos ping` is what changes that.
+//! travelled on, then `, post-quantum` when that connection agreed its keys with X25519MLKEM768,
+//! as it does unless the member is on noos 0.1.14 or earlier. A route is only something a live
+//! connection can say, so a network fresh from a join reports `-` for every member, and a
+//! `noos ping` is what changes that.
 //!
 //! Neither of those two starts a node, so with none running each says `noos: the node is not
 //! running` on stderr and exits 1. What is not a node ID is clap's usage error instead, exit 2,
@@ -181,6 +183,10 @@ pub enum Command {
     /// Show this node's network and the members in it.
     Net,
     /// Ping another node in the network and wait for its pong.
+    ///
+    /// Prints the node, the round trip, and whether the pong came direct or relayed.
+    /// `post-quantum` at the end means the connection's keys were agreed with a post-quantum key
+    /// exchange.
     Ping(PingArgs),
     /// Remove a member from this network.
     ///
@@ -881,9 +887,16 @@ impl Handler for App {
             client.ping(node).await.map_err(|err| ping_error(err, node))
         })?;
 
+        // Only a connection agreed with X25519MLKEM768 says so: a member on 0.1.14 or earlier gets
+        // the line it always had.
+        let post_quantum = if pong.post_quantum {
+            ", post-quantum"
+        } else {
+            ""
+        };
         writeln!(
             out,
-            "{}: {}, {}",
+            "{}: {}, {}{post_quantum}",
             node.fmt_short(),
             format_rtt(pong.rtt),
             route_word(pong.route),
