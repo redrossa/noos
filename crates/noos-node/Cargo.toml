@@ -24,6 +24,10 @@ tokio.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 
+# The process group `noos run` stops a member's command with, which std doesn't wrap.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 # Private files and pipes on Windows, which std and tokio do not make.
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

@@ -66,6 +66,33 @@ pub(crate) fn open_log(path: &Path) -> Result<File> {
     crate::win::append(path).map_err(Error::Io)
 }
 
+/// Open the file at `path` to append to, creating it with mode `0600` if it is not there, and
+/// giving it that mode if it has another: for a file only the node's user may read or write, such
+/// as the record of what members ran on the node.
+#[cfg(unix)]
+pub(crate) fn open_private_append(path: &Path) -> Result<File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(Error::Io)?;
+    let mode = file.metadata().map_err(Error::Io)?.permissions().mode();
+    if mode & 0o777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(Error::Io)?;
+    }
+    Ok(file)
+}
+
+/// The same on Windows, where a new file gets an access list that lets in this user only.
+#[cfg(windows)]
+pub(crate) fn open_private_append(path: &Path) -> Result<File> {
+    crate::win::append(path).map_err(Error::Io)
+}
+
 /// Remove `path` if it is there.
 ///
 /// For the files a node leaves behind when it was killed rather than shut down — a

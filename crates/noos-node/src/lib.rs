@@ -364,6 +364,7 @@ mod remote;
 mod removals;
 mod resources;
 mod run;
+mod runs_log;
 mod sockets;
 mod usage;
 #[cfg(windows)]

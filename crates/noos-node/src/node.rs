@@ -39,6 +39,8 @@ use crate::{
     remote::{self, JoinBudget, JoinHandler},
     removals::{REMOVALS_ALPN, RemovalsHandler},
     resources::{HardwareStore, RESOURCES_ALPN, ResourcesHandler},
+    run::{RUN_ALPN, RunHandler},
+    runs_log::RunsLog,
     sockets::{ExposedStore, Exposing},
     usage::{USAGE_ALPN, UsageHandler, UsageStore},
 };
@@ -288,6 +290,18 @@ impl Node {
             router = router.accept(
                 FORWARD_ALPN,
                 ForwardHandler::new(Arc::clone(&network), Arc::clone(&exposed)),
+            );
+        }
+        // A node on noos 0.1.15 or earlier has no run protocol, so one that stands in for it in a
+        // test doesn't offer it.
+        if config.share_runs {
+            router = router.accept(
+                RUN_ALPN,
+                RunHandler::new(
+                    Arc::clone(&network),
+                    Arc::clone(&accept_runs),
+                    Arc::new(RunsLog::new(config.runs_log_path())),
+                ),
             );
         }
         // A node on noos 0.1.11 or earlier has no usage protocol, so one that stands in for it in
@@ -1114,15 +1128,40 @@ fn accept_runs_remove(requests: &LocalRequests, node: [u8; 32]) -> Result<(), Fa
 /// Run `command` on the member `node`, answering [`Reply::Running`] once it runs, and carry the
 /// run until it ends or either end closes. The failure, without having answered, when it can't:
 /// see [`crate::run`].
+///
+/// Refused in no network, and for a node this node doesn't list, before anyone is dialled: this
+/// node itself among them, as it is no member of its own network.
 async fn run_on(
-    _stream: &mut ServerStream,
-    _requests: &LocalRequests,
-    _node: [u8; 32],
-    _command: Vec<Vec<u8>>,
+    stream: &mut ServerStream,
+    requests: &LocalRequests,
+    node: [u8; 32],
+    command: Vec<Vec<u8>>,
 ) -> Result<(), Failure> {
-    Err(Failure::Io {
-        message: "noos run is not implemented yet".to_owned(),
-    })
+    let target = node_from(node)?;
+    let network = requests.store.network_id().ok_or(Failure::NotInNetwork)?;
+    let member = requests
+        .store
+        .member_addr(target)
+        .ok_or(Failure::NotMember { node })?;
+
+    let (connection, send, recv) = crate::run::open(
+        &requests.endpoint,
+        &requests.dialled,
+        &requests.member,
+        &member,
+        network,
+        command,
+        requests.ping_limit,
+    )
+    .await?;
+    if frame::send(stream, &Reply::Running).await.is_ok() {
+        crate::run::carry(stream, connection, send, recv).await;
+    } else {
+        // Whoever asked is gone, which stops the command.
+        connection.close(0u32.into(), b"stopped");
+    }
+
+    Ok(())
 }
 
 /// A failure with no shape of its own, as the message it would print.

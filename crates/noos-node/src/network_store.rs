@@ -128,8 +128,11 @@ pub(crate) struct NetworkStore {
     members_changed: OnceLock<MembersChanged>,
 }
 
+/// Something that hears the members there are: see [`NetworkStore::on_members_changed`].
+type HearMembers = dyn Fn(&BTreeSet<NodeId>) + Send + Sync;
+
 /// What [`NetworkStore::on_members_changed`] calls.
-struct MembersChanged(Box<dyn Fn(&BTreeSet<NodeId>) + Send + Sync>);
+struct MembersChanged(Box<HearMembers>);
 
 impl fmt::Debug for MembersChanged {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

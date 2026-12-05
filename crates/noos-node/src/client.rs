@@ -680,8 +680,38 @@ impl Client {
     /// doesn't list, [`Error::Unreachable`] for a member that can't be reached,
     /// [`Error::DoesNotAcceptRuns`] for a member that doesn't let this node run commands on it, and
     /// [`Error::CouldNotStart`] when the member couldn't start the command.
-    pub async fn run(self, _node: NodeId, _command: Vec<Vec<u8>>) -> Result<(RunInput, RunOutput)> {
-        Err(crate::run::not_yet())
+    ///
+    /// Dropping both halves stops the command. The node allows itself its [`Config::ping_limit`]
+    /// to reach the member and have the command started, and this client allows it
+    /// [`PING_REQUEST_TIMEOUT`], so it is the node that gives up and says why. A node on an older
+    /// noos answers [`Error::NodeOutdated`].
+    ///
+    /// [`Config::ping_limit`]: crate::Config::ping_limit
+    pub async fn run(
+        mut self,
+        node: NodeId,
+        command: Vec<Vec<u8>>,
+    ) -> Result<(RunInput, RunOutput)> {
+        self.speaks(RUNS_PROTOCOL)?;
+
+        let asked = Request::Run {
+            node: *EndpointId::from(node).as_bytes(),
+            command,
+        };
+        match request_within(
+            &mut self.stream,
+            &self.socket_path,
+            asked,
+            PING_REQUEST_TIMEOUT,
+        )
+        .await?
+        {
+            Reply::Running => Ok(crate::run::halves(self.stream)),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered Run with {reply:?}"
+            ))),
+        }
     }
 
     /// The members this node lets run commands on it (`noos accept-runs`), ordered as their IDs
