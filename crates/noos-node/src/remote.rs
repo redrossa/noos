@@ -1025,7 +1025,11 @@ impl MemberHandler {
             .used(node, &connection)
             .ok_or_else(|| io_failure_str("the connection to this member reported no path"))?;
 
-        Ok(Pong { rtt, route })
+        Ok(Pong {
+            rtt,
+            route,
+            post_quantum: false,
+        })
     }
 
     /// Tell one member about a new one's `joiner` entry, finishing once it has acknowledged or

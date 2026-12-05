@@ -26,6 +26,15 @@ pub const ENV_NETWORK: &str = "NOOS_NETWORK";
 /// reads, so a test can give a node the machine it wants. It exists only for tests.
 pub const ENV_TEST_ROOT: &str = "NOOS_TEST_ROOT";
 
+/// Environment variable naming a file a node writes the key exchange of each of its connections
+/// to, for tests.
+///
+/// With it set, a node appends one line to that file for every connection it makes or takes,
+/// once its handshake is done: the connection's ALPN, a space, and the key exchange it agreed its
+/// keys with, such as `noos/member/2 X25519MLKEM768`. It exists only for tests, which check with
+/// it that every connection, whatever it carries, agreed its keys the same way.
+pub const ENV_TEST_KEY_EXCHANGES: &str = "NOOS_TEST_KEY_EXCHANGES";
+
 /// The value of [`ENV_NETWORK`] that means [`NetworkMode::LocalOnly`].
 pub const NETWORK_LOCAL: &str = "local";
 
@@ -365,6 +374,16 @@ pub struct Config {
     /// and starts it again on the same port keeps it reachable by members that did not see it
     /// restart.
     pub bind_port: Option<u16>,
+    /// Whether this node offers X25519MLKEM768, the post-quantum key exchange, on its
+    /// connections, falling back to X25519 with a node that doesn't offer it.
+    ///
+    /// `true` unless a test turns it off, which makes the node stand in for a node on noos
+    /// 0.1.14 or earlier: one that agrees its keys with X25519 alone, and is otherwise the same
+    /// on the wire.
+    pub post_quantum: bool,
+    /// The file this node writes the key exchange of each of its connections to:
+    /// [`ENV_TEST_KEY_EXCHANGES`], for tests. `None` writes nothing.
+    pub key_exchange_log: Option<PathBuf>,
 }
 
 impl Config {
@@ -403,6 +422,8 @@ impl Config {
             share_usage: true,
             share_sockets: true,
             bind_port: None,
+            post_quantum: true,
+            key_exchange_log: None,
         }
     }
 
@@ -414,6 +435,8 @@ impl Config {
     /// - [`ENV_NETWORK`]: `local` for [`NetworkMode::LocalOnly`], unset for
     ///   [`NetworkMode::N0`], anything else is [`Error::InvalidNetworkMode`].
     /// - [`ENV_TEST_ROOT`]: [`Config::test_root`], for tests. Unset (or empty) is `None`.
+    /// - [`ENV_TEST_KEY_EXCHANGES`]: [`Config::key_exchange_log`], for tests. Unset (or empty)
+    ///   is `None`.
     ///
     /// Nothing is created or checked here: it is paths and a mode only, and
     /// [`Node::spawn`](crate::Node::spawn) is what creates the directory.
@@ -452,10 +475,12 @@ impl Config {
         };
 
         let test_root = value(&var, ENV_TEST_ROOT).map(PathBuf::from);
+        let key_exchange_log = value(&var, ENV_TEST_KEY_EXCHANGES).map(PathBuf::from);
 
         Ok(Config {
             network,
             test_root,
+            key_exchange_log,
             ..Config::new_on(platform, data_dir)
         })
     }

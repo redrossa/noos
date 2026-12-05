@@ -39,6 +39,8 @@ mod net;
 #[cfg(unix)]
 mod outdated;
 mod ping;
+// The key exchange of the connections between nodes, and its fallback for a node on 0.1.14.
+mod post_quantum;
 mod remove;
 // The release's Windows zip, and the settings of the workflows that build the release.
 mod release;

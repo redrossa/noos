@@ -92,7 +92,10 @@ fn a_ping_prints_the_node_its_time_and_its_route() {
             && tenths.chars().all(|c| c.is_ascii_digit()),
         "the round trip is milliseconds with one decimal place: {ms:?}"
     );
-    assert_eq!(route, "direct", "local-only mode has no relay to travel on");
+    assert_eq!(
+        route, "direct, post-quantum",
+        "local-only mode has no relay to travel on, and both nodes are on this version",
+    );
     assert!(stdout.ends_with('\n'), "{stdout:?} ends without a newline");
 }
 

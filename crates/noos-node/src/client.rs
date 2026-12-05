@@ -505,7 +505,11 @@ impl Client {
         )
         .await?
         {
-            Reply::Pong { rtt, route } => Ok(Pong { rtt, route }),
+            Reply::Pong { rtt, route } => Ok(Pong {
+                rtt,
+                route,
+                post_quantum: false,
+            }),
             // A timeout here is the node's own allowance for a ping, which is shorter than this
             // client's, so it is what a ping that ran out reports: a member that was reached,
             // and answered nothing.

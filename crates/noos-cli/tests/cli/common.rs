@@ -265,7 +265,9 @@ pub const SPECS: &[Spec] = &[
     Spec {
         name: "ping",
         about: "Ping another node in the network and wait for its pong",
-        long_about: "",
+        long_about: "Prints the node, the round trip, and whether the pong came direct or \
+                     relayed. `post-quantum` at the end means the connection's keys were agreed \
+                     with a post-quantum key exchange.",
         positionals: &[(
             "<NODE_ID>",
             "Full ID of the node to ping, as `noos net` prints it",
@@ -1224,8 +1226,6 @@ impl Inviter {
     }
 
     /// An inviter in a data directory of its own, with `change` made to its config first.
-    // Only the Linux `noos resources` tests and the Unix `noos forward` tests need it so far.
-    #[cfg(unix)]
     pub fn spawn_with(change: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().expect("temp NOOS_HOME for a node");
         let mut config = test_config(dir.path());

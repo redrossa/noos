@@ -18,7 +18,8 @@ fn ping_from(config: &noos_node::Config, member: NodeId) -> Route {
     })
 }
 
-/// `noos ping <member>` exits 0 and prints `<short id>: <time> ms, <route>`.
+/// `noos ping <member>` exits 0 and prints `<short id>: <time> ms, <route>, post-quantum`: the
+/// other node is on this version too.
 fn noos_pings(run: &mut Noos, member: NodeId) {
     let output = run
         .reset_args()
@@ -39,7 +40,7 @@ fn noos_pings(run: &mut Noos, member: NodeId) {
         .strip_prefix(&prefix)
         .unwrap_or_else(|| panic!("{line:?} names {prefix:?}"));
     assert!(
-        rest.ends_with(" ms, direct") || rest.ends_with(" ms, relayed"),
+        rest.ends_with(" ms, direct, post-quantum") || rest.ends_with(" ms, relayed, post-quantum"),
         "{line:?} gives a time and a route",
     );
 }
