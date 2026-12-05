@@ -81,6 +81,19 @@
 //! else. Windows has no Unix sockets, so there both commands refuse a path, and take only TCP
 //! addresses.
 //!
+//! `noos run <NODE_ID> -- <COMMAND> [ARGS...]` runs a command on a member, with no shell in
+//! between, and is that command as far as its caller can tell: the command's stdout and stderr
+//! are written to its own as they arrive, its stdin is sent to the command's, and it exits with
+//! the command's exit code, 128 + `N` for a command ended by signal `N`. On Ctrl+C or SIGTERM it
+//! stops the command and exits 130 or 143; on Windows, Ctrl+C and Ctrl+Break exit 130 and closing
+//! its console 143. Its own failures, usage errors included, print one line and exit 255 rather
+//! than 1 or 2, so they can't be mistaken for the command's exit code.
+//!
+//! A member runs commands only for the nodes its owner allowed with `noos accept-runs add
+//! <NODE_ID>`, and `noos accept-runs remove <NODE_ID>` stops allowing one; both print nothing.
+//! `noos accept-runs` lists the allowed node IDs, one per line. Like `noos invite`, both commands
+//! start the node.
+//!
 //! Naming follows one rule: a subcommand is short (`noos net`), while what it reports
 //! is a *network*, spelled out in prose and in `noos_node`'s API
 //! ([`noos_node::Network`]).

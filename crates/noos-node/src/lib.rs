@@ -301,6 +301,23 @@
 //! noos 0.1.12 or earlier doesn't speak the protocol and is reported as exposing nothing. The
 //! `forward` and `sockets` modules say how.
 //!
+//! # Running commands
+//!
+//! A member can run a command on another node, such as `nvidia-smi` on the device with the GPU
+//! ([`Client::run`]): the node it asks dials the member on a sixth iroh protocol, `noos/run/1`,
+//! and the member starts the command, with no shell, as the user its node runs as, in that user's
+//! home directory, with its node's environment. Its stdin, stdout, stderr and exit code travel
+//! over that connection, and a connection that closes before the command ends stops it, so a
+//! `noos run` stopped with Ctrl+C stops its command too.
+//!
+//! A node runs commands only for members of its network that its owner allowed, by node ID
+//! ([`Client::accept_runs_add`]), and for none until then. The list is kept in
+//! [`Config::accept_runs_path`], and a member is dropped from it as soon as it stops being a
+//! member. Every run a node refuses, starts or sees end is a line in [`Config::runs_log_path`],
+//! which only the node's user can read. A node on noos 0.1.15 or earlier doesn't speak the
+//! protocol, and is reported as not accepting runs. The `run`, `accept_runs` and `runs_log`
+//! modules say how.
+//!
 //! # State
 //!
 //! A node keeps its state in [`Config::data_dir`], which [`Node::spawn`] creates with
