@@ -10,6 +10,8 @@
 
 mod autostart;
 mod common;
+// `cargo deny check`'s settings, and the daily check of main for advisories.
+mod dependencies;
 mod dispatch;
 mod e2e;
 mod errors;

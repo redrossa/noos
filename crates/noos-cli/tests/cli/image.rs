@@ -31,7 +31,7 @@ const AMD64_ARCHIVE: &str = "noos-cli-x86_64-unknown-linux-musl.tar.xz";
 const ARM64_ARCHIVE: &str = "noos-cli-aarch64-unknown-linux-musl.tar.xz";
 
 /// A workflow job's text: its `  <name>:` line and every line up to the next job.
-fn job(workflow: &str, name: &str) -> String {
+pub(crate) fn job(workflow: &str, name: &str) -> String {
     let header = format!("  {name}:");
     let mut lines = workflow.lines().skip_while(|line| *line != header);
     let first = lines
