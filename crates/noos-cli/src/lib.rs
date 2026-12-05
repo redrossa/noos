@@ -662,8 +662,8 @@ impl App {
     /// listen on the TCP address; this node is in no network; the node named isn't a member. The
     /// last two are only about another node: a node forwards its own sockets whether or not it is
     /// in a network, and a name with no node ID is looked up as each connection arrives, so neither
-    /// is checked for it (see `join_any`). A TCP address is listened on first, since that is the only way to find out
-    /// it can be, and let go again when a later check fails.
+    /// is checked for it (see `join_any`). A TCP address is listened on first, since that is the
+    /// only way to find out it can be, and let go again when a later check fails.
     ///
     /// Each connection to it then gets a connection of its own to this node, which joins it to the
     /// socket (see [`noos_node::Client::forward`]). One that can't be joined is closed without any
