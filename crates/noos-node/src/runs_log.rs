@@ -17,6 +17,9 @@
 //!   needn't be UTF-8 on Linux and macOS: each byte that isn't part of UTF-8 is written as U+FFFD.
 //! - The run ID is 16 lowercase hex characters, random, so a run's two lines can be matched up.
 //! - The exit code is what `noos run` exits with: 128 + `N` for a command ended by signal `N`.
+//!   A command the node stops, because its connection closed or the node itself is stopping,
+//!   ends with 137 on Linux and macOS, killed with SIGKILL, and 1 on Windows. Every run that
+//!   started has its end written, however it ended.
 //!
 //! A node that doesn't count the asker as a member refuses it before it reads which command it
 //! wanted, so a stranger leaves no line. A command that couldn't start leaves none either: nothing

@@ -203,7 +203,7 @@ impl ProtocolHandler for RunHandler {
             answer(&connection, send, RunMessage::CouldNotStart).await;
             return Ok(());
         };
-        let mut child = Running(child);
+        let mut child = Running::new(child);
         // A command runs only once its run is written down.
         let run = RunId::generate();
         if self.log.started(remote, run, &command).is_err() {
@@ -211,13 +211,10 @@ impl ProtocolHandler for RunHandler {
             answer(&connection, send, RunMessage::CouldNotStart).await;
             return Ok(());
         }
+        // From here its end is written down however this run ends, a node that stops included.
+        child.record(Arc::clone(&self.log), remote, run);
 
-        // Written down before the dialler hears of it, so a `noos run` that has exited has its
-        // run's end in the log.
-        serve(&connection, &mut child, send, recv, |code| {
-            let _ = self.log.ended(remote, run, code);
-        })
-        .await;
+        serve(&connection, &mut child, send, recv).await;
         Ok(())
     }
 }
@@ -273,36 +270,81 @@ fn os_string(bytes: &[u8]) -> OsString {
 }
 
 /// A command that is running, stopped if this is dropped before it ends: a node that stops stops
-/// the commands it runs.
-struct Running(Child);
+/// the commands it runs. Once its start is in `runs.log`, its end is written there too, once,
+/// however it ends: by itself, stopped, or dropped with the task that ran it.
+struct Running {
+    child: Child,
+    /// Where its end is written, once its start is.
+    record: Option<Record>,
+}
+
+/// Where a run's end goes: the log, the member that asked, and the run.
+struct Record {
+    log: Arc<RunsLog>,
+    node: NodeId,
+    run: RunId,
+}
+
+/// The exit code of a command stopped with [`Running::kill`]: 128 + SIGKILL's 9 on Linux and
+/// macOS, and the 1 that ending a process gives it on Windows.
+const KILLED: i32 = if cfg!(windows) { 1 } else { 137 };
 
 impl Running {
-    /// Stop it, and what it started on Unix, and wait for it to end: its exit code.
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            record: None,
+        }
+    }
+
+    /// Write its end in `log`, as `node`'s run `run`, when it ends.
+    fn record(&mut self, log: Arc<RunsLog>, node: NodeId, run: RunId) {
+        self.record = Some(Record { log, node, run });
+    }
+
+    /// It ended with `code`: write that down, if its start was, and only the first time.
+    fn ended(&mut self, code: i32) {
+        if let Some(Record { log, node, run }) = self.record.take() {
+            let _ = log.ended(node, run, code);
+        }
+    }
+
+    /// Stop it, and what it started on Unix, wait for it to end, and write down its end: its exit
+    /// code.
     async fn stop(&mut self) -> i32 {
         self.kill();
-        match self.0.wait().await {
+        let code = match self.child.wait().await {
             Ok(status) => exit_code(status),
-            Err(_) => -1,
-        }
+            Err(_) => KILLED,
+        };
+        self.ended(code);
+        code
     }
 
     fn kill(&mut self) {
         #[cfg(unix)]
-        if let Some(pid) = self.0.id() {
+        if let Some(pid) = self.child.id() {
             // SAFETY: a signal to the process group this command leads, which it was started in.
             unsafe {
                 libc::killpg(pid as libc::pid_t, libc::SIGKILL);
             }
         }
-        let _ = self.0.start_kill();
+        let _ = self.child.start_kill();
     }
 }
 
 impl Drop for Running {
+    /// Dropped before it ended, as a node that stops drops the runs it serves: stop it, and write
+    /// its end down with the code that stopping it gives, since it can't be waited for here.
     fn drop(&mut self) {
-        if matches!(self.0.try_wait(), Ok(None)) {
-            self.kill();
-        }
+        let code = match self.child.try_wait() {
+            Ok(Some(status)) => exit_code(status),
+            Ok(None) | Err(_) => {
+                self.kill();
+                KILLED
+            }
+        };
+        self.ended(code);
     }
 }
 
@@ -319,24 +361,22 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(-1)
 }
 
-/// Say the command runs, and carry its stdin, stdout and stderr until it ends, then call `ended`
-/// with its exit code and say how it ended; or stop it, if the connection closes first, and call
-/// `ended` once it has.
+/// Say the command runs, and carry its stdin, stdout and stderr until it ends, then write down its
+/// end and say how it ended; or stop it, if the connection closes first.
 async fn serve(
     connection: &Connection,
     child: &mut Running,
     mut send: SendStream,
     mut recv: RecvStream,
-    ended: impl FnOnce(i32),
 ) {
     if frame::send(&mut send, &RunMessage::Started).await.is_err() {
-        ended(child.stop().await);
+        child.stop().await;
         return;
     }
 
-    let stdin = child.0.stdin.take();
-    let stdout = child.0.stdout.take();
-    let stderr = child.0.stderr.take();
+    let stdin = child.child.stdin.take();
+    let stdout = child.child.stdout.take();
+    let stderr = child.child.stderr.take();
 
     // Fed for as long as the dialler sends anything and the command takes it; its end, or the
     // command's, is the end of the command's stdin.
@@ -350,7 +390,7 @@ async fn serve(
         let (_, _, status) = tokio::join!(
             pass_on(connection, STDOUT, stdout),
             pass_on(connection, STDERR, stderr),
-            child.0.wait(),
+            child.child.wait(),
         );
         status
     };
@@ -362,7 +402,9 @@ async fn serve(
 
     match finished {
         Some(code) => {
-            ended(code);
+            // Written down before the dialler hears of it, so a `noos run` that has exited has its
+            // run's end in the log.
+            child.ended(code);
             if frame::send(&mut send, &RunMessage::Ended { code })
                 .await
                 .is_ok()
@@ -372,7 +414,9 @@ async fn serve(
                 let _ = timeout(HANG_UP_WAIT, connection.closed()).await;
             }
         }
-        None => ended(child.stop().await),
+        None => {
+            child.stop().await;
+        }
     }
 }
 
