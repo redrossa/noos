@@ -12,6 +12,7 @@ set -u
 
 checks='cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
+cargo deny check
 rumdl check .
 shellcheck install.sh scripts/*.sh
 dist generate --check
