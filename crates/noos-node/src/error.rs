@@ -191,6 +191,47 @@ pub enum Error {
         /// The protocol version the node said it speaks.
         protocol: u32,
     },
+    /// A string was not a socket name: 1 to 32 lowercase ASCII letters, digits and `-`,
+    /// starting with a letter.
+    #[error(
+        "invalid name {:?}: use 1 to 32 lowercase letters, digits and -, starting with a letter",
+        .input
+    )]
+    InvalidSocketName {
+        /// The rejected string.
+        input: String,
+    },
+    /// `expose` was refused: the path is inside the node's data folder, which holds the
+    /// sockets that control the node.
+    #[error("{} is inside the node's data folder", .path.display())]
+    InsideDataDir {
+        /// The path, absolute.
+        path: PathBuf,
+    },
+    /// `unexpose` was refused: this node doesn't expose that name.
+    #[error("{name} is not exposed")]
+    NotExposed {
+        /// The name asked for.
+        name: crate::SocketName,
+    },
+    /// A forward was refused: the node it was for doesn't expose that name, or doesn't
+    /// speak the protocol at all.
+    #[error("{node} does not expose {name}")]
+    DoesNotExpose {
+        /// The node that was asked.
+        node: NodeId,
+        /// The name asked for.
+        name: crate::SocketName,
+    },
+    /// A forward was refused: the node exposes that name, but couldn't connect to its socket,
+    /// or won't because the socket leads into its data folder.
+    #[error("{node} could not connect to {name}")]
+    CouldNotConnect {
+        /// The node that was asked.
+        node: NodeId,
+        /// The name asked for.
+        name: crate::SocketName,
+    },
     /// Reading or writing files and sockets failed.
     ///
     /// This is also what a [`Config::network_path`](crate::Config::network_path) this

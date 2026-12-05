@@ -7,13 +7,19 @@ use std::io::{self, Write};
 
 use clap::Parser;
 use clap::error::ErrorKind;
-use noos_cli::{Cli, Handler, JoinArgs, PingArgs, RemoveArgs, StartArgs, run};
+use noos_cli::{
+    Cli, ExposeArgs, ForwardArgs, Handler, JoinArgs, PingArgs, RemoveArgs, StartArgs, UnexposeArgs,
+    run,
+};
 
 use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_with_addr};
 
 /// A handler call, with the arguments it received.
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
+    Expose(ExposeArgs),
+    Exposed,
+    Forward(ForwardArgs),
     Invite,
     Join(JoinArgs),
     Leave,
@@ -24,11 +30,15 @@ enum Call {
     Start(StartArgs),
     Status,
     Stop,
+    Unexpose(UnexposeArgs),
 }
 
 impl Call {
     fn command_name(&self) -> &'static str {
         match self {
+            Call::Expose(_) => "expose",
+            Call::Exposed => "exposed",
+            Call::Forward(_) => "forward",
             Call::Invite => "invite",
             Call::Join(_) => "join",
             Call::Leave => "leave",
@@ -39,6 +49,7 @@ impl Call {
             Call::Start(_) => "start",
             Call::Status => "status",
             Call::Stop => "stop",
+            Call::Unexpose(_) => "unexpose",
         }
     }
 }
@@ -50,6 +61,21 @@ struct Recorder {
 }
 
 impl Handler for Recorder {
+    fn expose(&mut self, args: &ExposeArgs, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Expose(args.clone()));
+        Ok(())
+    }
+
+    fn exposed(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Exposed);
+        Ok(())
+    }
+
+    fn forward(&mut self, args: &ForwardArgs, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Forward(args.clone()));
+        Ok(())
+    }
+
     fn invite(&mut self, _out: &mut dyn Write) -> io::Result<()> {
         self.calls.push(Call::Invite);
         Ok(())
@@ -99,6 +125,11 @@ impl Handler for Recorder {
         self.calls.push(Call::Stop);
         Ok(())
     }
+
+    fn unexpose(&mut self, args: &UnexposeArgs, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Unexpose(args.clone()));
+        Ok(())
+    }
 }
 
 /// Parses `noos <args>` and runs it against a fresh recorder.
@@ -123,6 +154,29 @@ fn ping(node_id: &str) -> Call {
     })
 }
 
+fn expose(name: &str, path: &str) -> Call {
+    Call::Expose(ExposeArgs {
+        name: name.parse().expect("a name"),
+        path: path.into(),
+    })
+}
+
+fn forward(node_id: &str, name: &str, path: &str) -> Call {
+    Call::Forward(ForwardArgs {
+        target: noos_cli::ForwardTarget {
+            node: node_id.parse().expect("a node id"),
+            name: name.parse().expect("a name"),
+        },
+        path: path.into(),
+    })
+}
+
+fn unexpose(name: &str) -> Call {
+    Call::Unexpose(UnexposeArgs {
+        name: name.parse().expect("a name"),
+    })
+}
+
 fn remove(node_id: &str) -> Call {
     Call::Remove(RemoveArgs {
         node_id: node_id.parse().expect("a node id"),
@@ -131,8 +185,18 @@ fn remove(node_id: &str) -> Call {
 
 #[test]
 fn every_command_runs_its_own_handler() {
+    let target = format!("{STRANGER_HEX}:web");
     let cases = [
-        (&["invite"][..], Call::Invite),
+        (
+            &["expose", "web", "web.sock"][..],
+            expose("web", "web.sock"),
+        ),
+        (&["exposed"], Call::Exposed),
+        (
+            &["forward", &target, "web.sock"],
+            forward(STRANGER_HEX, "web", "web.sock"),
+        ),
+        (&["invite"], Call::Invite),
         (&["join", SAMPLE_INVITE], join(SAMPLE_INVITE)),
         (&["leave"], Call::Leave),
         (&["net"], Call::Net),
@@ -142,6 +206,7 @@ fn every_command_runs_its_own_handler() {
         (&["start"], Call::Start(StartArgs { foreground: false })),
         (&["status"], Call::Status),
         (&["stop"], Call::Stop),
+        (&["unexpose", "web"], unexpose("web")),
     ];
 
     let covered: Vec<_> = cases.iter().map(|(_, call)| call.command_name()).collect();
@@ -292,4 +357,128 @@ fn remove_refuses_a_value_that_is_not_a_node_id() {
 
     let prefix = &STRANGER_HEX[..16];
     assert_value_refused("remove", &[prefix]);
+}
+
+/// Names a socket may have: 1 to 32 lowercase ASCII letters, digits and `-`, starting with a
+/// letter.
+const GOOD_NAMES: &[&str] = &[
+    "a",
+    "web",
+    "postgres-2",
+    "z-",
+    // 32 characters, the most a name may have.
+    "abcdefghijklmnopqrstuvwxyz012345",
+];
+
+/// Names a socket may not have: empty, too long, not starting with a letter, or with a
+/// character other than a lowercase ASCII letter, a digit or `-`.
+const BAD_NAMES: &[&[&str]] = &[
+    &[""],
+    // 33 characters.
+    &["abcdefghijklmnopqrstuvwxyz0123456"],
+    &["1web"],
+    &["--", "-web"],
+    &["Web"],
+    &["web_1"],
+    &["web.sock"],
+    &["with space"],
+    &["wéb"],
+    &["web:1"],
+];
+
+#[test]
+fn expose_receives_the_name_and_path_it_was_given() {
+    for name in GOOD_NAMES {
+        for path in ["web.sock", "/tmp/web.sock", "../with space/web.sock"] {
+            assert_eq!(
+                calls_for(&["expose", name, path]),
+                [expose(name, path)],
+                "`noos expose {name} {path}`",
+            );
+        }
+    }
+}
+
+/// A name that isn't one is a usage error, exit 2, for every command that takes one, before a
+/// handler or a node is involved.
+#[test]
+fn a_name_that_is_not_valid_is_refused() {
+    for tokens in BAD_NAMES {
+        let name = value_of(tokens);
+        let mut expose_args = tokens.to_vec();
+        expose_args.push("web.sock");
+
+        assert_value_refused_named("expose", &expose_args, &name);
+        assert_value_refused("unexpose", tokens);
+    }
+}
+
+#[test]
+fn unexpose_receives_the_name_it_was_given() {
+    for name in GOOD_NAMES {
+        assert_eq!(
+            calls_for(&["unexpose", name]),
+            [unexpose(name)],
+            "`noos unexpose {name}`"
+        );
+    }
+}
+
+#[test]
+fn forward_receives_the_node_name_and_path_it_was_given() {
+    for id in sample_ids() {
+        for name in GOOD_NAMES {
+            let target = format!("{id}:{name}");
+            let calls = calls_for(&["forward", &target, "web.sock"]);
+            assert_eq!(
+                calls,
+                [forward(&id, name, "web.sock")],
+                "`noos forward {target}`"
+            );
+        }
+    }
+}
+
+/// A target that isn't a full node ID, as `noos net` prints it, then `:`, then a valid name, is a
+/// usage error, exit 2.
+#[test]
+fn forward_refuses_a_target_that_is_not_a_node_id_and_a_name() {
+    let prefix = &STRANGER_HEX[..16];
+    let upper = STRANGER_HEX.to_uppercase();
+    let targets = [
+        STRANGER_HEX.to_owned(),
+        format!("{STRANGER_HEX}:"),
+        format!("{STRANGER_HEX}:Web"),
+        format!("{STRANGER_HEX}:web:1"),
+        format!("{prefix}:web"),
+        format!("{upper}:web"),
+        ":web".to_owned(),
+        "web".to_owned(),
+        format!("{STRANGER_HEX} :web"),
+    ];
+
+    for target in &targets {
+        assert_value_refused_named("forward", &[target, "web.sock"], target);
+    }
+}
+
+/// [`assert_value_refused`] for a value that isn't the last argument.
+fn assert_value_refused_named(command: &str, tokens: &[&str], value: &str) {
+    let args: Vec<_> = std::iter::once(command)
+        .chain(tokens.iter().copied())
+        .collect();
+    let err = Cli::try_parse_from(std::iter::once("noos").chain(args.iter().copied()))
+        .expect_err("a value the command's parser rejects must not parse");
+
+    assert_eq!(
+        err.kind(),
+        ErrorKind::ValueValidation,
+        "`noos {}` should be refused as a bad argument: {err}",
+        args.join(" "),
+    );
+    assert!(
+        err.to_string().contains(value),
+        "the complaint should name the value it refused: {err}",
+    );
+    assert_eq!(err.exit_code(), USAGE_ERROR, "`noos {}`", args.join(" "));
 }

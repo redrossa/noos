@@ -7,6 +7,12 @@ fn every_command_exits_zero() {
     // Every command exits by itself. `noos start --foreground` is the one way to run one that
     // does not, and `foreground.rs` starts it, waits for its socket, and stops it.
     for spec in SPECS {
+        // `noos forward` runs until a signal stops it, and `forward.rs` runs it. `noos expose`
+        // refuses to run on Windows, and with it `noos unexpose` has nothing to stop offering.
+        if !spec.exits || (cfg!(windows) && (spec.unix_only || spec.needs_exposed)) {
+            continue;
+        }
+
         let dir = tempfile::tempdir().expect("temp NOOS_HOME");
         // A world of its own per command. `noos join` needs a code some node will honour; `noos net`
         // and `noos ping` need a node that is already running, since neither starts one; and
@@ -26,6 +32,13 @@ fn every_command_exits_zero() {
                 spec.name,
                 prepared.config().data_dir,
             );
+        }
+
+        if spec.needs_exposed {
+            Noos::in_dir(&dir)
+                .args(["expose", "web", "web.sock"])
+                .assert()
+                .success();
         }
 
         let mut run = Noos::in_dir(&dir);

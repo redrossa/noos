@@ -65,20 +65,30 @@
 //! it is in use, as the node last measured it or the member last gave it. Like `noos net`, it
 //! reports a node that is already running and starts none.
 //!
+//! `noos expose <NAME> <PATH>` offers a Unix socket on this machine to the members of this
+//! node's network, `noos unexpose <NAME>` stops offering it, and `noos exposed` lists what is
+//! offered; the first two print nothing when they work. `noos forward <NODE_ID>:<NAME> <PATH>`
+//! serves a member's exposed socket, or this node's own, at a local path, until Ctrl+C or SIGTERM:
+//! it prints nothing while it works, and one line on stderr for each connection it couldn't join.
+//! All four start the node like `noos invite`. Windows has no Unix sockets, so there `noos expose`
+//! and `noos forward` refuse to run.
+//!
 //! Naming follows one rule: a subcommand is short (`noos net`), while what it reports
 //! is a *network*, spelled out in prose and in `noos_node`'s API
 //! ([`noos_node::Network`]).
 
 use std::{
     io::{self, Write},
+    path::PathBuf,
     process::{Command as ProcessCommand, Stdio},
+    str::FromStr,
     time::{Duration, Instant},
 };
 
 use clap::{Args, Parser, Subcommand};
 use noos_node::{
     Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, GpuMemory, Hardware, Invite, Node,
-    NodeId, Route, Usage,
+    NodeId, Route, SocketName, Usage,
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -132,6 +142,19 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Offer a local socket to the members of this network.
+    ///
+    /// They reach it with `noos forward`. Exposing a name again replaces its path, and the
+    /// names are kept across restarts. Nothing is printed when it works.
+    Expose(ExposeArgs),
+    /// List the sockets this node offers.
+    Exposed,
+    /// Serve a member's exposed socket at a local path.
+    ///
+    /// Runs until Ctrl+C or SIGTERM, then removes the socket it made. Each connection to it is
+    /// joined to a new connection to the socket the member exposes. The member may be this
+    /// node.
+    Forward(ForwardArgs),
     /// Print a one-time code another node can use to join this node's network.
     ///
     /// The code is valid for 10 minutes and works once. Running `noos invite` again
@@ -177,6 +200,66 @@ pub enum Command {
     ///
     /// Waits until the node has exited. Nothing happens if it is not running.
     Stop,
+    /// Stop offering a socket.
+    ///
+    /// Connections already open through it stay open.
+    Unexpose(UnexposeArgs),
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct ExposeArgs {
+    /// Name to offer the socket under: lowercase letters, digits and -
+    pub name: SocketName,
+    /// Path of the Unix socket to offer
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct ForwardArgs {
+    /// Full ID of the member, as `noos net` prints it, and the name it exposes
+    #[arg(value_name = "NODE_ID:NAME")]
+    pub target: ForwardTarget,
+    /// Path to create the local socket at
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct UnexposeArgs {
+    /// Name of the socket to stop offering
+    pub name: SocketName,
+}
+
+/// What `noos forward` serves: a node's full ID, as `noos net` prints it, then `:`, then a name
+/// that node exposes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardTarget {
+    pub node: NodeId,
+    pub name: SocketName,
+}
+
+impl FromStr for ForwardTarget {
+    type Err = String;
+
+    /// The node ID in full, as 64 lowercase hex characters, the way `noos net` prints it: not a
+    /// prefix, and not the other forms an ID can be written in.
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let expected = || {
+            "expected <NODE_ID>:<NAME>, with the node's full ID as `noos net` prints it".to_owned()
+        };
+        let (node, name) = input.split_once(':').ok_or_else(expected)?;
+        let printed = node.len() == 64
+            && node
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !printed {
+            return Err(expected());
+        }
+
+        Ok(ForwardTarget {
+            node: node.parse().map_err(|err: NodeError| err.to_string())?,
+            name: name.parse().map_err(|err: NodeError| err.to_string())?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -208,6 +291,9 @@ pub struct StartArgs {
 ///
 /// `out` is stdout: what a command prints that the user is meant to read or copy.
 pub trait Handler {
+    fn expose(&mut self, args: &ExposeArgs, out: &mut dyn Write) -> io::Result<()>;
+    fn exposed(&mut self, out: &mut dyn Write) -> io::Result<()>;
+    fn forward(&mut self, args: &ForwardArgs, out: &mut dyn Write) -> io::Result<()>;
     fn invite(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn join(&mut self, args: &JoinArgs, out: &mut dyn Write) -> io::Result<()>;
     fn leave(&mut self, out: &mut dyn Write) -> io::Result<()>;
@@ -218,11 +304,15 @@ pub trait Handler {
     fn start(&mut self, args: &StartArgs, out: &mut dyn Write) -> io::Result<()>;
     fn status(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn stop(&mut self, out: &mut dyn Write) -> io::Result<()>;
+    fn unexpose(&mut self, args: &UnexposeArgs, out: &mut dyn Write) -> io::Result<()>;
 }
 
 /// Sends a parsed command to its handler.
 pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Result<()> {
     match cli.command {
+        Command::Expose(args) => handler.expose(&args, out),
+        Command::Exposed => handler.exposed(out),
+        Command::Forward(args) => handler.forward(&args, out),
         Command::Invite => handler.invite(out),
         Command::Join(args) => handler.join(&args, out),
         Command::Leave => handler.leave(out),
@@ -233,6 +323,7 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
         Command::Start(args) => handler.start(&args, out),
         Command::Status => handler.status(out),
         Command::Stop => handler.stop(out),
+        Command::Unexpose(args) => handler.unexpose(&args, out),
     }
 }
 
@@ -471,7 +562,140 @@ impl App {
     }
 }
 
+#[cfg(unix)]
+impl App {
+    /// `noos forward`: serve the socket `args` names at its path, until Ctrl+C or SIGTERM.
+    ///
+    /// It fails before it creates anything, in this order: something is at the path; this node
+    /// is in no network; the node named isn't a member. The last two are only about another
+    /// node: a node forwards its own sockets whether or not it is in a network.
+    ///
+    /// Each connection to the path then gets a connection of its own to this node, which joins
+    /// it to the socket (see [`noos_node::Client::forward`]). One that can't be joined is closed
+    /// without any bytes, and its reason is printed on stderr, and the rest carry on. A node that
+    /// stops closes the connections through it, and those made while none runs are refused the
+    /// same way, `the node is not running`, until one runs again: `noos forward` doesn't start
+    /// it again itself.
+    fn serve_forward(&mut self, args: &ForwardArgs) -> io::Result<()> {
+        let config = self.ensure_node()?;
+        let path = noos_node::absolute_path(&args.path)?;
+        let ForwardTarget { node, name } = args.target.clone();
+
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(io::Error::other(format!(
+                "{} already exists",
+                path.display()
+            )));
+        }
+
+        self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+            if node != client.node_id() {
+                let network = client.network().await.map_err(node_error)?;
+                if network.network.is_none() {
+                    return Err(io::Error::other("this node is not in a network"));
+                }
+                if !network.is_member(node) {
+                    return Err(io::Error::other(format!(
+                        "{node} is not a member of this network"
+                    )));
+                }
+            }
+            drop(client);
+
+            // Caught before the socket exists, so a signal sent as soon as it appears is a stop
+            // like any other, rather than the end of a process that leaves its socket behind.
+            let signals = Signals {
+                interrupt: catch_signal(SignalKind::interrupt())?,
+                terminate: catch_signal(SignalKind::terminate())?,
+            };
+
+            let listener = PrivateListener::bind(&path)?;
+            // Removed however serving ends.
+            let served = serve_connections(&listener, signals, &config, node, &name).await;
+            listener.remove();
+
+            served
+        })
+    }
+}
+
 impl Handler for App {
+    /// Offer a Unix socket to the members of this network under a name, and print nothing.
+    ///
+    /// The path is made absolute here, against the directory this command runs in, because the
+    /// node runs somewhere else. Windows has no Unix sockets to offer, so there this refuses
+    /// before it starts anything.
+    fn expose(&mut self, args: &ExposeArgs, _out: &mut dyn Write) -> io::Result<()> {
+        if cfg!(windows) {
+            return Err(no_unix_sockets());
+        }
+        let config = self.ensure_node()?;
+
+        self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            client
+                .expose(&args.name, &args.path)
+                .await
+                .map_err(sockets_error)
+        })
+    }
+
+    /// Print the sockets this node offers, one line each, ordered by name: the name, padded to
+    /// the longest name's length plus two, then the path. Nothing at all when there are none.
+    fn exposed(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        let config = self.ensure_node()?;
+
+        let sockets = self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            client.exposed().await.map_err(node_error)
+        })?;
+
+        let width = sockets
+            .iter()
+            .map(|socket| socket.name.as_str().len())
+            .max()
+            .unwrap_or(0)
+            + 2;
+        for socket in sockets {
+            writeln!(
+                out,
+                "{:width$}{}",
+                socket.name.as_str(),
+                socket.path.display()
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Serve a member's exposed socket at a local path until Ctrl+C or SIGTERM, printing nothing
+    /// while it works: see `App::serve_forward`. Windows has no Unix sockets to serve, so
+    /// there this refuses before it starts anything.
+    fn forward(&mut self, args: &ForwardArgs, _out: &mut dyn Write) -> io::Result<()> {
+        #[cfg(unix)]
+        return self.serve_forward(args);
+
+        #[cfg(windows)]
+        {
+            let _ = args;
+            Err(no_unix_sockets())
+        }
+    }
+
+    /// Stop offering a socket, and print nothing. Connections already open through it stay open.
+    fn unexpose(&mut self, args: &UnexposeArgs, _out: &mut dyn Write) -> io::Result<()> {
+        let config = self.ensure_node()?;
+
+        self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            client.unexpose(&args.name).await.map_err(sockets_error)
+        })
+    }
+
     /// Print one invite code from this node.
     ///
     /// The code is the whole answer, so it goes to stdout alone and nothing else is said:
@@ -720,6 +944,172 @@ fn remove_error(err: NodeError, node: NodeId) -> io::Error {
         NodeError::NotMember { .. } => {
             io::Error::other(format!("{node} is not a member of this network"))
         }
+        err => node_error(err),
+    }
+}
+
+/// The signals that stop `noos forward`: Ctrl+C and SIGTERM.
+#[cfg(unix)]
+struct Signals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+
+/// The socket `noos forward` serves, which only the user running it can connect to.
+#[cfg(unix)]
+struct PrivateListener {
+    listener: tokio::net::UnixListener,
+    path: std::path::PathBuf,
+    /// Which file it is, so that only this socket is removed, not whatever replaced it.
+    file: (u64, u64),
+}
+
+#[cfg(unix)]
+impl PrivateListener {
+    /// Bind a socket at `path` with mode `0600` from the moment it exists: under a umask that
+    /// leaves the user alone, so nobody else can connect to it before its mode is set.
+    fn bind(path: &std::path::Path) -> io::Result<Self> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // SAFETY: umask only swaps this process's mask, and nothing else in this process creates
+        // files while it is swapped: the command's one thread is here.
+        let previous = unsafe { libc::umask(0o177) };
+        let bound = tokio::net::UnixListener::bind(path);
+        // SAFETY: as above, putting the mask back.
+        unsafe { libc::umask(previous) };
+        let listener = bound?;
+
+        // The file this just bound, which nothing else can have replaced yet: if it can't be
+        // read, it is removed by its path.
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                let _ = std::fs::remove_file(path);
+                return Err(err);
+            }
+        };
+        let bound = Self {
+            listener,
+            path: path.to_owned(),
+            file: (meta.dev(), meta.ino()),
+        };
+
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            bound.remove();
+            return Err(err);
+        }
+        Ok(bound)
+    }
+
+    /// Remove the socket, if it is still the one this bound.
+    fn remove(self) {
+        use std::os::unix::fs::MetadataExt;
+
+        let ours = std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.file);
+        if ours {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Accept connections on `listener` until one of `signals`, joining each to the socket `node`
+/// exposes as `name`, through the node in `config`; then close them all.
+#[cfg(unix)]
+async fn serve_connections(
+    listener: &PrivateListener,
+    signals: Signals,
+    config: &Config,
+    node: NodeId,
+    name: &SocketName,
+) -> io::Result<()> {
+    let Signals {
+        mut interrupt,
+        mut terminate,
+    } = signals;
+    let mut connections = tokio::task::JoinSet::new();
+
+    loop {
+        tokio::select! {
+            _ = interrupt.recv() => break,
+            _ = terminate.recv() => break,
+            accepted = listener.listener.accept() => match accepted {
+                Ok((local, _)) => {
+                    connections.spawn(join_connection(local, config.clone(), node, name.clone()));
+                }
+                // Out of file descriptors, say: the connection is gone, and the next may work.
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            },
+            Some(_) = connections.join_next(), if !connections.is_empty() => (),
+        }
+    }
+
+    // Dropping each task closes both ends of its connection.
+    connections.shutdown().await;
+    Ok(())
+}
+
+/// Join `local` to the socket `node` exposes as `name`, and carry its bytes until either end
+/// closes; or close it without any, and say why on stderr.
+#[cfg(unix)]
+async fn join_connection(
+    local: tokio::net::UnixStream,
+    config: Config,
+    node: NodeId,
+    name: SocketName,
+) {
+    let joined = async {
+        let client = Client::connect(&config).await?;
+        client.forward(node, &name).await
+    };
+
+    match joined.await {
+        Ok(remote) => noos_node::join_streams(local, remote).await,
+        Err(err) => {
+            drop(local);
+            eprintln!("noos: {}", forward_error(err, node, &name));
+        }
+    }
+}
+
+/// Why a connection through `noos forward` couldn't be joined, in a person's words.
+#[cfg(unix)]
+fn forward_error(err: NodeError, node: NodeId, name: &SocketName) -> io::Error {
+    match err {
+        NodeError::NotInNetwork => io::Error::other("this node is not in a network"),
+        // This node doesn't list it, or it doesn't list this node.
+        NodeError::NotMember { .. } | NodeError::Rejected { .. } => {
+            io::Error::other(format!("{node} is not a member of this network"))
+        }
+        NodeError::Unreachable { .. } | NodeError::Timeout { .. } => {
+            io::Error::other(format!("could not reach {node}"))
+        }
+        NodeError::DoesNotExpose { .. } => {
+            io::Error::other(format!("{node} does not expose {name}"))
+        }
+        NodeError::CouldNotConnect { .. } => {
+            io::Error::other(format!("{node} could not connect to {name}"))
+        }
+        err => node_error(err),
+    }
+}
+
+/// What `noos expose` and `noos forward` refuse with on Windows, which has no
+/// Unix sockets for them to offer or serve.
+fn no_unix_sockets() -> io::Error {
+    io::Error::other("Unix sockets are not supported on Windows")
+}
+
+/// The `noos expose` and `noos unexpose` failures a person can act on, said in their words: the
+/// path is inside the data folder, or the name isn't exposed. Anything else keeps the node's own
+/// words.
+fn sockets_error(err: NodeError) -> io::Error {
+    match err {
+        NodeError::InsideDataDir { path } => io::Error::other(format!(
+            "{} is inside the node's data folder",
+            path.display()
+        )),
+        NodeError::NotExposed { name } => io::Error::other(format!("{name} is not exposed")),
         err => node_error(err),
     }
 }

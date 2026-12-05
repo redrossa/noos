@@ -7,8 +7,8 @@ use std::{
 };
 
 use crate::{
-    Config, Error, Invite, Member, MemberHardware, Network, NetworkId, NodeId, Pong, Resources,
-    Result, Usage, frame,
+    Config, Error, Exposed, Invite, Member, MemberHardware, Network, NetworkId, NodeId, Pong,
+    Resources, Result, SocketName, Usage, absolute_path, frame,
     local::{self, ClientStream},
     probe::PROBE_LIMIT,
     protocol::{Failure, Reply, Request},
@@ -516,6 +516,138 @@ impl Client {
     }
 }
 
+impl Client {
+    /// Offer the Unix socket at `path` to the members of this node's network as `name`
+    /// (`noos expose`), replacing the path `name` had.
+    ///
+    /// `path` is made absolute, without `.` or `..` parts, relative to this process's
+    /// directory. It need not exist yet. Fails with [`Error::InsideDataDir`], changing
+    /// nothing, for a path inside the node's data folder, judged without following symbolic
+    /// links. A node on an older noos answers [`Error::NodeOutdated`].
+    pub async fn expose(&mut self, name: &SocketName, path: &Path) -> Result<()> {
+        self.speaks(SOCKETS_PROTOCOL)?;
+
+        let path = absolute_path(path)?;
+        let path = path.to_str().ok_or_else(|| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not valid UTF-8", path.display()),
+            ))
+        })?;
+        let asked = Request::Expose {
+            name: name.to_string(),
+            path: path.to_owned(),
+        };
+
+        match request(&mut self.stream, &self.socket_path, asked).await? {
+            Reply::Exposed => Ok(()),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered Expose with {reply:?}"
+            ))),
+        }
+    }
+
+    /// Stop offering `name` (`noos unexpose`). Connections already open through it stay open.
+    ///
+    /// Fails with [`Error::NotExposed`] when this node doesn't expose `name`.
+    pub async fn unexpose(&mut self, name: &SocketName) -> Result<()> {
+        self.speaks(SOCKETS_PROTOCOL)?;
+
+        let asked = Request::Unexpose {
+            name: name.to_string(),
+        };
+        match request(&mut self.stream, &self.socket_path, asked).await? {
+            Reply::Unexposed => Ok(()),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered Unexpose with {reply:?}"
+            ))),
+        }
+    }
+
+    /// The sockets this node offers (`noos exposed`), ordered by name.
+    pub async fn exposed(&mut self) -> Result<Vec<Exposed>> {
+        self.speaks(SOCKETS_PROTOCOL)?;
+
+        let sockets = match request(&mut self.stream, &self.socket_path, Request::Exposed).await? {
+            Reply::Sockets { sockets } => sockets,
+            reply => {
+                return Err(invalid_answer_str(format!(
+                    "the node answered Exposed with {reply:?}"
+                )));
+            }
+        };
+
+        sockets
+            .into_iter()
+            .map(|socket| {
+                let name = socket.name.parse().map_err(|err: Error| {
+                    invalid_answer_str(format!("the node reported a bad name: {err}"))
+                })?;
+                Ok(Exposed {
+                    name,
+                    path: PathBuf::from(socket.path),
+                })
+            })
+            .collect()
+    }
+
+    /// Join this connection to a new connection to the socket `node` exposes as `name`
+    /// (`noos forward`), and return it: bytes written to it arrive at that socket, and
+    /// bytes that socket writes can be read from it.
+    ///
+    /// `node` may be this node, in a network or not. Fails with [`Error::NotMember`] for a
+    /// node this node doesn't list, or one that doesn't list this node;
+    /// [`Error::Unreachable`] for a member that can't be reached; [`Error::DoesNotExpose`]
+    /// for a name it doesn't expose, including a member on noos 0.1.12 or earlier; and
+    /// [`Error::CouldNotConnect`] when nothing accepts connections at its path, or the path
+    /// leads into its data folder.
+    ///
+    /// The node allows itself its [`Config::ping_limit`] to reach the member and be answered,
+    /// and this client allows it [`PING_REQUEST_TIMEOUT`], so it is the node that gives up and
+    /// says why.
+    ///
+    /// [`Config::ping_limit`]: crate::Config::ping_limit
+    #[cfg(unix)]
+    pub async fn forward(mut self, node: NodeId, name: &SocketName) -> Result<ClientStream> {
+        self.speaks(SOCKETS_PROTOCOL)?;
+
+        let asked = Request::Forward {
+            node: *EndpointId::from(node).as_bytes(),
+            name: name.to_string(),
+        };
+        match request_within(
+            &mut self.stream,
+            &self.socket_path,
+            asked,
+            PING_REQUEST_TIMEOUT,
+        )
+        .await?
+        {
+            Reply::Forwarding => Ok(self.stream),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered Forward with {reply:?}"
+            ))),
+        }
+    }
+
+    /// Fail with [`Error::NodeOutdated`] unless the node speaks `protocol` or later.
+    fn speaks(&self, protocol: u32) -> Result<()> {
+        if self.protocol < protocol {
+            return Err(Error::NodeOutdated {
+                protocol: self.protocol,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The first protocol version a node answers [`Request::Expose`], [`Request::Unexpose`],
+/// [`Request::Exposed`] and [`Request::Forward`] in.
+const SOCKETS_PROTOCOL: u32 = 9;
+
 /// How long a [`Client::resources`] request is allowed for: a node that just started may
 /// still be reading its machine, which takes at most 20 seconds, before it can answer.
 pub const RESOURCES_REQUEST_TIMEOUT: Duration =
@@ -582,6 +714,20 @@ fn failure_error(failure: Failure) -> Result<Error> {
             node: node_id(&node, "Removed")?,
         },
         Failure::Timeout { after } => Error::Timeout { after },
+        Failure::InsideDataDir { path } => Error::InsideDataDir {
+            path: PathBuf::from(path),
+        },
+        Failure::NotExposed { name } => Error::NotExposed {
+            name: socket_name(&name)?,
+        },
+        Failure::DoesNotExpose { node, name } => Error::DoesNotExpose {
+            node: node_id(&node, "DoesNotExpose")?,
+            name: socket_name(&name)?,
+        },
+        Failure::CouldNotConnect { node, name } => Error::CouldNotConnect {
+            node: node_id(&node, "CouldNotConnect")?,
+            name: socket_name(&name)?,
+        },
         Failure::Io { message } => Error::Io(io::Error::other(message)),
     })
 }
@@ -595,6 +741,12 @@ fn node_id(bytes: &[u8; 32], what: &str) -> Result<NodeId> {
                 "the node reported {what} with a bad node id: {err}"
             ))
         })
+}
+
+/// A socket name off the wire.
+fn socket_name(name: &str) -> Result<SocketName> {
+    name.parse()
+        .map_err(|err: Error| invalid_answer_str(format!("the node reported a bad name: {err}")))
 }
 
 /// A node answered with something this client cannot use.

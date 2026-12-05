@@ -1867,6 +1867,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "iroh",
+ "libc",
  "noos-cli",
  "noos-node",
  "predicates",

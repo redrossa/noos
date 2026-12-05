@@ -1177,7 +1177,7 @@ impl MemberHandler {
     /// A fresh connection is used for nothing until the hello and the sync are done (see
     /// [`MemberHandler::hello`]), and `limit` covers those too: a member that took the dial and
     /// never answered the hello is a timeout, like one that never answers a ping.
-    async fn connection(
+    pub(crate) async fn connection(
         &self,
         endpoint: &Endpoint,
         member: &EndpointAddr,

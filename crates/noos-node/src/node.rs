@@ -20,8 +20,9 @@ use tokio::{
 };
 
 use crate::{
-    Config, Error, Invite, NetworkMode, NodeId, Result,
+    Config, Error, Invite, NetworkMode, NodeId, Result, SocketName,
     connections::Connections,
+    forward::{FORWARD_ALPN, ForwardHandler},
     frame, fs,
     invite::InviteSlot,
     local::{self, Listener, ServerStream},
@@ -30,11 +31,13 @@ use crate::{
     network_store::Removal,
     probe::{Meter, Os, Probe},
     protocol::{
-        Failure, PROTOCOL_VERSION, Reply, ReportedHardware, ReportedMember, ReportedUsage, Request,
+        Failure, PROTOCOL_VERSION, Reply, ReportedHardware, ReportedMember, ReportedSocket,
+        ReportedUsage, Request,
     },
     remote::{self, JoinBudget, JoinHandler},
     removals::{REMOVALS_ALPN, RemovalsHandler},
     resources::{HardwareStore, RESOURCES_ALPN, ResourcesHandler},
+    sockets::{ExposedStore, Exposing},
     usage::{USAGE_ALPN, UsageHandler, UsageStore},
 };
 
@@ -191,6 +194,10 @@ impl Node {
             NodeId::from(secret_key.public()),
         )?);
 
+        // The names this node offers its sockets under, which a node that can't read them
+        // doesn't start without, as with its network record.
+        let exposed = Arc::new(ExposedStore::open(config.exposed_path(), &config.data_dir)?);
+
         // What a node reports is the machine it started on, read in the background so a slow
         // tool never holds up the start. Until the reading is done, asking for this node's
         // hardware waits for it.
@@ -267,6 +274,14 @@ impl Node {
         if config.share_removals {
             router = router.accept(REMOVALS_ALPN, removals.clone());
         }
+        // A node on noos 0.1.12 or earlier has no forward protocol, so one that stands in for it
+        // in a test doesn't offer it.
+        if config.share_sockets {
+            router = router.accept(
+                FORWARD_ALPN,
+                ForwardHandler::new(Arc::clone(&network), Arc::clone(&exposed)),
+            );
+        }
         // A node on noos 0.1.11 or earlier has no usage protocol, so one that stands in for it in
         // a test neither offers it nor dials it.
         let usage_handler = meter.map(|meter| {
@@ -304,6 +319,7 @@ impl Node {
             connections,
             member: member.clone(),
             removals: removals.clone(),
+            exposed,
             network: config.network,
             join_limit: config.join_limit,
             ping_limit: config.ping_limit,
@@ -481,6 +497,8 @@ struct LocalRequests {
     member: remote::MemberHandler,
     /// What removes a member, and tells the others.
     removals: RemovalsHandler,
+    /// The sockets this node offers its members, by name.
+    exposed: Arc<ExposedStore>,
     /// How this node reaches other nodes, which decides what its own address can advertise.
     network: NetworkMode,
     join_limit: Duration,
@@ -740,6 +758,59 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::Expose { name, path } => {
+                let reply = match expose(&requests, &name, &path) {
+                    Ok(()) => Reply::Exposed,
+                    Err(failure) => Reply::Failed(failure),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
+            Request::Unexpose { name } => {
+                let reply = match unexpose(&requests, &name) {
+                    Ok(()) => Reply::Unexposed,
+                    Err(failure) => Reply::Failed(failure),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
+            Request::Exposed => {
+                let sockets = requests
+                    .exposed
+                    .list()
+                    .into_iter()
+                    .map(|socket| ReportedSocket {
+                        name: socket.name.to_string(),
+                        path: socket.path.to_string_lossy().into_owned(),
+                    })
+                    .collect();
+
+                if frame::send(&mut stream, &Reply::Sockets { sockets })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Request::Forward { node, name } => {
+                // Joined, the connection is the socket's until either end closes, and then
+                // there is nothing more to answer on it.
+                let refused = match forward_to(&mut stream, &requests, node, &name).await {
+                    Ok(()) => return,
+                    Err(failure) => failure,
+                };
+
+                if frame::send(&mut stream, &Reply::Failed(refused))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
             Request::Leave => {
                 let reply = match leave(&requests).await {
                     Ok(()) => Reply::Left,
@@ -809,6 +880,114 @@ fn remove(requests: &LocalRequests, node: [u8; 32]) -> Result<(), Failure> {
         Removal::Itself => Err(Failure::RemoveSelf),
         Removal::NotMember => Err(Failure::NotMember { node }),
     }
+}
+
+/// Offer the socket at `path` as `name`, unless the path is inside the data folder.
+fn expose(requests: &LocalRequests, name: &str, path: &str) -> Result<(), Failure> {
+    let name: SocketName = name.parse().map_err(io_failure)?;
+
+    match requests
+        .exposed
+        .expose(name, Path::new(path))
+        .map_err(io_failure)?
+    {
+        Exposing::Exposed => Ok(()),
+        Exposing::InsideDataDir(path) => Err(Failure::InsideDataDir {
+            path: path.to_string_lossy().into_owned(),
+        }),
+    }
+}
+
+/// Stop offering `name`, refused when it isn't offered.
+fn unexpose(requests: &LocalRequests, name: &str) -> Result<(), Failure> {
+    let not_exposed = || Failure::NotExposed {
+        name: name.to_owned(),
+    };
+    let name: SocketName = name.parse().map_err(|_| not_exposed())?;
+
+    if requests.exposed.unexpose(&name).map_err(io_failure)? {
+        Ok(())
+    } else {
+        Err(not_exposed())
+    }
+}
+
+/// Join `stream` to a new connection to the socket `node` exposes as `name`, answering
+/// [`Reply::Forwarding`] first, and carry the bytes until either end closes. The failure, without
+/// having answered, when it can't: see [`crate::forward`].
+///
+/// This node's own socket is connected to here; another node's is reached through
+/// `noos/forward/1`, and only for a member of this node's network.
+#[cfg(unix)]
+async fn forward_to(
+    stream: &mut ServerStream,
+    requests: &LocalRequests,
+    node: [u8; 32],
+    name: &str,
+) -> Result<(), Failure> {
+    use crate::sockets::Refusal;
+
+    let target = EndpointId::from_bytes(&node)
+        .map(NodeId::from)
+        .map_err(|err| Failure::Io {
+            message: format!("that is not a node id: {err}"),
+        })?;
+
+    if target == NodeId::from(requests.endpoint.id()) {
+        let socket = requests
+            .exposed
+            .connect(name)
+            .await
+            .map_err(|refusal| match refusal {
+                Refusal::NotExposed => Failure::DoesNotExpose {
+                    node,
+                    name: name.to_owned(),
+                },
+                Refusal::CouldNotConnect => Failure::CouldNotConnect {
+                    node,
+                    name: name.to_owned(),
+                },
+            })?;
+        if frame::send(stream, &Reply::Forwarding).await.is_ok() {
+            crate::forward::join_streams(stream, socket).await;
+        }
+        return Ok(());
+    }
+
+    let network = requests.store.network_id().ok_or(Failure::NotInNetwork)?;
+    let member = requests
+        .store
+        .member_addr(target)
+        .ok_or(Failure::NotMember { node })?;
+
+    let (connection, send, recv) = crate::forward::open(
+        &requests.endpoint,
+        &requests.member,
+        &member,
+        network,
+        name,
+        requests.ping_limit,
+    )
+    .await?;
+    if frame::send(stream, &Reply::Forwarding).await.is_ok() {
+        crate::forward::carry(&connection, stream, send, recv).await;
+    }
+    connection.close(0u32.into(), b"done");
+
+    Ok(())
+}
+
+/// Windows has no Unix sockets, and no command asks a node there for one.
+#[cfg(not(unix))]
+async fn forward_to(
+    _stream: &mut ServerStream,
+    _requests: &LocalRequests,
+    _node: [u8; 32],
+    _name: &str,
+) -> Result<(), Failure> {
+    Err(Failure::Io {
+        message: "Unix sockets are not supported on Windows".to_owned(),
+    })
 }
 
 /// A failure with no shape of its own, as the message it would print.

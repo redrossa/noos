@@ -286,6 +286,18 @@
 //! not speak the protocol, refuses the dial, and is reported with its usage unknown; nothing
 //! else between the two changes.
 //!
+//! # Sockets
+//!
+//! A node can offer a Unix socket on its machine, such as an agent runtime's, to the members of
+//! its network under a name ([`Client::expose`]), and a member can reach it as if it were local
+//! ([`Client::forward`]): each connection a program makes on the member's machine is joined to a
+//! new connection the exposing node makes to its socket, over a fifth iroh protocol,
+//! `noos/forward/1`. The node connects only to the paths it was given, as the user it runs as,
+//! only for members of its network, and never into its own data folder, whose socket controls
+//! it. The names are kept in [`Config::exposed_path`], whatever the node's network does. A node on
+//! noos 0.1.12 or earlier doesn't speak the protocol and is reported as exposing nothing. The
+//! `forward` and `sockets` modules say how.
+//!
 //! # State
 //!
 //! A node keeps its state in [`Config::data_dir`], which [`Node::spawn`] creates with
@@ -328,6 +340,7 @@ mod client;
 mod config;
 mod connections;
 mod error;
+mod forward;
 mod frame;
 mod fs;
 mod hardware;
@@ -345,6 +358,7 @@ mod protocol;
 mod remote;
 mod removals;
 mod resources;
+mod sockets;
 mod usage;
 #[cfg(windows)]
 mod win;
@@ -358,9 +372,11 @@ pub use config::{
     DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, ENV_TEST_ROOT, NETWORK_LOCAL, NetworkMode, Platform,
 };
 pub use error::{Error, Result};
+pub use forward::join_streams;
 pub use hardware::{Cpu, Disk, Gpu, GpuMemory, Hardware, MemberHardware, Resources, Usage};
 pub use invite::Invite;
 pub use network::{Member, Network, Pong, Route};
 pub use network_id::NetworkId;
 pub use node::Node;
 pub use node_id::NodeId;
+pub use sockets::{Exposed, SocketName, absolute_path};
