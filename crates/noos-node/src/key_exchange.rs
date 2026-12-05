@@ -29,6 +29,19 @@
 //! after it, with an X25519 key in its first message as well, so the two agree on X25519 with
 //! no extra round trip, whichever of them dials. Nothing refuses that fallback.
 //!
+//! # A protocol the other node doesn't speak
+//!
+//! A dialler's first message with X25519MLKEM768 is about 1.5 KB, which takes two QUIC packets.
+//! A node that refuses the ALPN of such a message, as a node on 0.1.12 refuses `noos/forward/1`,
+//! sends no close for it (a limit of its QUIC stack, noq 1.5, which only closes a connection that
+//! spans packets once it has validated the dialler's address), so the dialler waits out its limit
+//! rather than hearing the refusal.
+//!
+//! rustls remembers, for each node, the key exchange its last connection to it agreed, and starts
+//! the next one with only that key. For a node on 0.1.14 or earlier that is X25519, so every dial
+//! after the first is the one-packet message it always was, and a refusal arrives straight away.
+//! A node on this version gets X25519MLKEM768 again: it asks for it, one round trip later.
+//!
 //! # Why not aws-lc-rs
 //!
 //! rustls's own X25519MLKEM768 comes with its aws-lc-rs provider, which builds a C library

@@ -380,6 +380,9 @@ pub struct Config {
     /// `true` unless a test turns it off, which makes the node stand in for a node on noos
     /// 0.1.14 or earlier: one that agrees its keys with X25519 alone, and is otherwise the same
     /// on the wire.
+    ///
+    /// Turning off any of the `share_` settings turns this off too: each stands in for a release
+    /// from before X25519MLKEM768.
     pub post_quantum: bool,
     /// The file this node writes the key exchange of each of its connections to:
     /// [`ENV_TEST_KEY_EXCHANGES`], for tests. `None` writes nothing.

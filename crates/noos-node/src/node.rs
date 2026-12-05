@@ -1072,8 +1072,14 @@ async fn bind_endpoint(config: &Config, secret_key: SecretKey) -> Result<Endpoin
     };
 
     // The key exchange of every connection this node makes or takes, set once here: see
-    // [`key_exchange`].
-    let builder = builder.crypto_provider(key_exchange::provider(config.post_quantum));
+    // [`key_exchange`]. A node standing in for a release without one of the protocols is
+    // standing in for one from before 0.1.15, and so without X25519MLKEM768 too.
+    let post_quantum = config.post_quantum
+        && config.share_hardware
+        && config.share_removals
+        && config.share_usage
+        && config.share_sockets;
+    let builder = builder.crypto_provider(key_exchange::provider(post_quantum));
     let builder = match &config.key_exchange_log {
         None => builder,
         Some(path) => builder.hooks(KeyExchangeLog::new(path.clone())),
