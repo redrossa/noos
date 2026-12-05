@@ -15,8 +15,8 @@
 //! [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`],
 //! [`Request::Network`], [`Request::Join`], [`Request::Ping`], [`Request::Leave`],
 //! [`Request::Resources`], [`Request::Remove`], [`Request::Usage`], [`Request::Expose`],
-//! [`Request::Unexpose`], [`Request::Exposed`], [`Request::Forward`], [`Request::ExposeTcp`] and
-//! [`Request::PingWithKeyExchange`] exist today.
+//! [`Request::Unexpose`], [`Request::Exposed`], [`Request::Forward`], [`Request::ExposeTcp`],
+//! [`Request::PingWithKeyExchange`] and [`Request::Services`] exist today.
 //!
 //! [`Request::Forward`] is the one request after which a connection stops carrying frames: once
 //! the node answers [`Reply::Forwarding`], the connection carries the bytes of the socket it was
@@ -41,7 +41,9 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///
 /// # Versions
 ///
-/// - **11**, today: [`Request::PingWithKeyExchange`] and [`Reply::PongWithKeyExchange`] were
+/// - **12**, today: [`Request::Services`] and [`Reply::Services`] were added, each after the last
+///   variant, so nothing older moved.
+/// - **11**: [`Request::PingWithKeyExchange`] and [`Reply::PongWithKeyExchange`] were
 ///   added, each after the last variant, so nothing older moved. A command on protocol 10 still
 ///   asks with [`Request::Ping`] and is answered [`Reply::Pong`], which keeps its shape.
 /// - **10**: [`Request::ExposeTcp`] was added, after the last variant, so nothing older
@@ -73,7 +75,7 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 11;
+pub(crate) const PROTOCOL_VERSION: u32 = 12;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -185,6 +187,10 @@ pub(crate) enum Request {
         /// The node to ping, as the 32 bytes of its node ID.
         node: [u8; 32],
     },
+    /// Which names are exposed in this node's network, and by which nodes?
+    ///
+    /// Read-only, like [`Request::Resources`]: nothing is dialled to answer it.
+    Services,
 }
 
 /// A reply from [`Node`](crate::Node) to [`Client`](crate::Client).
@@ -285,6 +291,21 @@ pub(crate) enum Reply {
         /// Whether that connection agreed its keys with X25519MLKEM768.
         post_quantum: bool,
     },
+    /// The names exposed in this node's network: its own, and each member's as it last gave
+    /// them.
+    Services {
+        /// Ordered by name.
+        services: Vec<ReportedService>,
+    },
+}
+
+/// One name in a [`Reply::Services`].
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ReportedService {
+    /// The name.
+    pub(crate) name: String,
+    /// The nodes that expose it, as the 32 bytes of each node ID, ordered by node ID.
+    pub(crate) nodes: Vec<[u8; 32]>,
 }
 
 /// One socket in a [`Reply::Sockets`].

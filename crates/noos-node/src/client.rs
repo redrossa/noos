@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     Config, Error, Exposed, Invite, Member, MemberHardware, Network, NetworkId, NodeId, Pong,
-    Resources, Result, SocketName, TcpAddress, Usage, absolute_path, frame,
+    Resources, Result, Service, SocketName, TcpAddress, Usage, absolute_path, frame,
     local::{self, ClientStream},
     probe::PROBE_LIMIT,
     protocol::{Failure, Reply, Request},
@@ -675,8 +675,36 @@ impl Client {
     /// The names exposed anywhere in this node's network (`noos services`), ordered by name, each
     /// with the nodes that expose it, ordered by node ID: this node's own, and those each member
     /// last gave it.
-    pub async fn services(&mut self) -> Result<Vec<crate::Service>> {
-        Err(Error::Io(io::Error::other("not implemented yet")))
+    ///
+    /// Answered from what the node has, without dialling anybody. A node on an older noos answers
+    /// [`Error::NodeOutdated`].
+    pub async fn services(&mut self) -> Result<Vec<Service>> {
+        self.speaks(SERVICES_PROTOCOL)?;
+
+        let services = match request(&mut self.stream, &self.socket_path, Request::Services).await?
+        {
+            Reply::Services { services } => services,
+            reply => {
+                return Err(invalid_answer_str(format!(
+                    "the node answered Services with {reply:?}"
+                )));
+            }
+        };
+
+        services
+            .into_iter()
+            .map(|service| {
+                let nodes = service
+                    .nodes
+                    .iter()
+                    .map(|node| node_id(node, "Services"))
+                    .collect::<Result<_>>()?;
+                Ok(Service {
+                    name: socket_name(&service.name)?,
+                    nodes,
+                })
+            })
+            .collect()
     }
 
     /// Fail with [`Error::NodeOutdated`] unless the node speaks `protocol` or later.
@@ -699,6 +727,9 @@ const TCP_PROTOCOL: u32 = 10;
 
 /// The first protocol version a node answers [`Request::PingWithKeyExchange`] in.
 const KEY_EXCHANGE_PROTOCOL: u32 = 11;
+
+/// The first protocol version a node answers [`Request::Services`] in.
+const SERVICES_PROTOCOL: u32 = 12;
 
 /// How long a [`Client::resources`] request is allowed for: a node that just started may
 /// still be reading its machine, which takes at most 20 seconds, before it can answer.
