@@ -23,9 +23,9 @@
 //!   v
 //! Node A  -------------------- iroh: ping --------------------> Node B
 //! Node A  <-------------------- iroh: pong -------------------- Node B
-//!   |  Pong { rtt, route }
+//!   |  Pong { rtt, route, post_quantum }
 //!   v
-//! prints the round-trip time and the link it travelled on
+//! prints the round-trip time, the link it travelled on, and whether its keys are post-quantum
 //! ```
 //!
 //! [`Client`] is the CLI half of that line, [`Node`] the daemon half.

@@ -657,7 +657,13 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
-            Request::Ping { node } => {
+            request @ (Request::Ping { .. } | Request::PingWithKeyExchange { .. }) => {
+                // A command on protocol 10 or earlier asks with `Ping`, and reads only a `Pong`.
+                let (node, with_key_exchange) = match request {
+                    Request::PingWithKeyExchange { node } => (node, true),
+                    Request::Ping { node } => (node, false),
+                    _ => unreachable!("matched above"),
+                };
                 // Who to ping is settled against this node's own network first. A node ID it
                 // does not list is not a member it is failing to reach, it is somebody else's
                 // node, and dialling it to find that out would send traffic to a stranger on the
@@ -697,6 +703,11 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     .await;
 
                 let reply = match pong {
+                    Ok(pong) if with_key_exchange => Reply::PongWithKeyExchange {
+                        rtt: pong.rtt,
+                        route: pong.route,
+                        post_quantum: pong.post_quantum,
+                    },
                     Ok(pong) => Reply::Pong {
                         rtt: pong.rtt,
                         route: pong.route,

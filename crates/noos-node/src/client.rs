@@ -492,9 +492,15 @@ impl Client {
     /// [`crate::Error::Rejected`]: crate::Error::Rejected
     /// [`crate::Error::Timeout`]: crate::Error::Timeout
     /// [`crate::Error::Unreachable`]: crate::Error::Unreachable
+    ///
+    /// A node on local protocol 10 or earlier can't say whether the connection is post-quantum,
+    /// so its pong says it isn't.
     pub async fn ping(&mut self, node: NodeId) -> Result<Pong> {
-        let request = Request::Ping {
-            node: *EndpointId::from(node).as_bytes(),
+        let node = *EndpointId::from(node).as_bytes();
+        let request = if self.protocol < KEY_EXCHANGE_PROTOCOL {
+            Request::Ping { node }
+        } else {
+            Request::PingWithKeyExchange { node }
         };
 
         match request_within(
@@ -509,6 +515,15 @@ impl Client {
                 rtt,
                 route,
                 post_quantum: false,
+            }),
+            Reply::PongWithKeyExchange {
+                rtt,
+                route,
+                post_quantum,
+            } => Ok(Pong {
+                rtt,
+                route,
+                post_quantum,
             }),
             // A timeout here is the node's own allowance for a ping, which is shorter than this
             // client's, so it is what a ping that ran out reports: a member that was reached,
@@ -674,6 +689,9 @@ const SOCKETS_PROTOCOL: u32 = 9;
 
 /// The first protocol version a node answers [`Request::ExposeTcp`] in.
 const TCP_PROTOCOL: u32 = 10;
+
+/// The first protocol version a node answers [`Request::PingWithKeyExchange`] in.
+const KEY_EXCHANGE_PROTOCOL: u32 = 11;
 
 /// How long a [`Client::resources`] request is allowed for: a node that just started may
 /// still be reading its machine, which takes at most 20 seconds, before it can answer.
