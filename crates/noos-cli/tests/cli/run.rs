@@ -400,24 +400,31 @@ fn a_member_that_does_not_allow_this_node_refuses() {
     assert!(!pid_file.exists(), "the command did not run");
 }
 
-/// A member on a release from before `noos run`, such as 0.1.12, doesn't accept it.
+/// A member on a release from before `noos run` doesn't accept it: one such as 0.1.12, which
+/// agrees its keys with X25519 alone, and one such as 0.1.15, which agrees them with
+/// X25519MLKEM768 and doesn't say it refuses the protocol.
 #[test]
 fn a_member_on_an_older_release_does_not_accept_runs() {
-    let inviter = Inviter::spawn_with(|config| config.share_runs = false);
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    let node = LocalNode::in_dir(&home);
-    node.join(&inviter);
+    for post_quantum in [false, true] {
+        let inviter = Inviter::spawn_with(|config| {
+            config.share_runs = false;
+            config.post_quantum = post_quantum;
+        });
+        let home = tempfile::tempdir().expect("temp NOOS_HOME");
+        let node = LocalNode::in_dir(&home);
+        node.join(&inviter);
 
-    let output = Noos::in_dir(&home)
-        .args(["run", &inviter.id().to_string(), "--"])
-        .arg(test_run_program())
-        .output()
-        .expect("run noos run");
+        let output = Noos::in_dir(&home)
+            .args(["run", &inviter.id().to_string(), "--"])
+            .arg(test_run_program())
+            .output()
+            .expect("run noos run");
 
-    assert_run_failure(
-        &output,
-        &format!("{} does not accept noos run from this node", inviter.id()),
-    );
+        assert_run_failure(
+            &output,
+            &format!("{} does not accept noos run from this node", inviter.id()),
+        );
+    }
 }
 
 /// A node accepts runs only from members of its own network: a member this node lists, whose own

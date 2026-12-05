@@ -98,7 +98,7 @@ use clap::{Args, Parser, Subcommand};
 pub use noos_node::{Address, TcpAddress};
 use noos_node::{
     Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, GpuMemory, Hardware, Invite, Node,
-    NodeId, Route, SocketName, Usage,
+    NodeId, Route, RunEvent, SocketName, Usage,
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -818,6 +818,121 @@ impl App {
     }
 }
 
+impl App {
+    /// `noos run`: run `args`' command on the member it names, and return its exit code.
+    ///
+    /// What the command writes to stdout and stderr is written to this command's as it arrives, and
+    /// what this command reads from stdin is sent to the command's, until stdin ends, which ends
+    /// the command's. On Ctrl+C or SIGTERM, or on Windows Ctrl+C, Ctrl+Break or its console
+    /// closing, this command hangs up on its node, which stops the command on the member, and
+    /// returns 130 for Ctrl+C or Ctrl+Break and 143 for the others.
+    ///
+    /// It starts the node when none is running, like `noos invite`.
+    fn run_on_member(&mut self, args: &RunArgs, out: &mut dyn Write) -> io::Result<i32> {
+        let config = self.ensure_node()?;
+        let node = args.node_id;
+        let program = args.command[0].to_string_lossy().into_owned();
+        let command: Vec<Vec<u8>> = args.command.iter().map(|arg| os_bytes(arg)).collect();
+
+        self.runtime.block_on(async {
+            let mut signals = Signals::catch()?;
+
+            let client = Client::connect(&config).await.map_err(node_error)?;
+            let (mut input, mut output) = tokio::select! {
+                started = client.run(node, command) => {
+                    started.map_err(|err| run_error(err, node, &program))?
+                }
+                code = signals.recv() => return Ok(code),
+            };
+
+            // Read in a task of their own, since a read that is cut short loses what it had read.
+            let (events_sent, mut events) = tokio::sync::mpsc::channel(16);
+            tokio::spawn(async move {
+                loop {
+                    let event = output.next().await;
+                    let last = !matches!(event, Ok(RunEvent::Stdout(_) | RunEvent::Stderr(_)));
+                    if events_sent.send(event).await.is_err() || last {
+                        return;
+                    }
+                }
+            });
+            let mut stdin = read_stdin();
+            let mut stdin_open = true;
+
+            loop {
+                tokio::select! {
+                    code = signals.recv() => return Ok(code),
+                    event = events.recv() => match event {
+                        Some(Ok(RunEvent::Stdout(bytes))) => {
+                            out.write_all(&bytes)?;
+                            out.flush()?;
+                        }
+                        Some(Ok(RunEvent::Stderr(bytes))) => {
+                            let mut stderr = io::stderr().lock();
+                            stderr.write_all(&bytes)?;
+                            stderr.flush()?;
+                        }
+                        Some(Ok(RunEvent::Exited(code))) => return Ok(code),
+                        Some(Ok(RunEvent::Lost)) | Some(Err(_)) | None => {
+                            return Err(io::Error::other(RunFailure(format!(
+                                "lost the connection to {node}; the command was stopped"
+                            ))));
+                        }
+                    },
+                    chunk = stdin.recv(), if stdin_open => match chunk {
+                        Some(bytes) => stdin_open = input.stdin(&bytes).await.is_ok(),
+                        None => {
+                            let _ = input.end_stdin().await;
+                            stdin_open = false;
+                        }
+                    },
+                }
+            }
+        })
+    }
+}
+
+/// The bytes of a command's argument as the member gets them: exactly as given on Unix, and as
+/// UTF-8 on Windows.
+fn os_bytes(arg: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        arg.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+/// This process's stdin, read on a thread of its own as it arrives, ending with its end.
+///
+/// A thread rather than a task of the runtime, because a read of a terminal can't be cut short,
+/// and the runtime would wait for it to finish before this command could exit.
+fn read_stdin() -> tokio::sync::mpsc::Receiver<Vec<u8>> {
+    let (chunks, received) = tokio::sync::mpsc::channel(4);
+
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let mut chunk = vec![0; 32 * 1024];
+        loop {
+            match std::io::Read::read(&mut stdin, &mut chunk) {
+                Ok(0) => return,
+                Ok(read) => {
+                    if chunks.blocking_send(chunk[..read].to_vec()).is_err() {
+                        return;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                Err(_) => return,
+            }
+        }
+    });
+
+    received
+}
+
 impl Handler for App {
     /// Print the members allowed to run commands on this node, one per line, ordered as their IDs
     /// are written; or allow one, or stop allowing one, and print nothing. This starts a node when
@@ -847,8 +962,17 @@ impl Handler for App {
         Ok(())
     }
 
-    fn run(&mut self, _args: &RunArgs, _out: &mut dyn Write) -> io::Result<()> {
-        Err(io::Error::other("noos run is not implemented yet"))
+    /// Run a command on a member: see `App::run_on_member`. Exit 0 is `Ok`; any other exit code
+    /// is a [`CommandExit`], which says nothing; and every failure of `noos run` itself, whatever
+    /// it is, is a [`RunFailure`], which exits 255. A stdout that is gone, `noos run | head` say,
+    /// stops the command, and exits as every command does then.
+    fn run(&mut self, args: &RunArgs, out: &mut dyn Write) -> io::Result<()> {
+        match self.run_on_member(args, out) {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(io::Error::other(CommandExit(code))),
+            Err(err) if is_run_failure(&err) || err.kind() == io::ErrorKind::BrokenPipe => Err(err),
+            Err(err) => Err(io::Error::other(RunFailure(err.to_string()))),
+        }
     }
 
     /// Offer a Unix socket or a TCP address to the members of this network under a name, and
@@ -1202,11 +1326,12 @@ impl Signals {
         })
     }
 
-    /// Wait for the first of them.
-    async fn recv(&mut self) {
+    /// Wait for the first of them, and return what a process it ended would exit with: 130 for
+    /// Ctrl+C, SIGINT, and 143 for SIGTERM.
+    async fn recv(&mut self) -> i32 {
         tokio::select! {
-            _ = self.interrupt.recv() => (),
-            _ = self.terminate.recv() => (),
+            _ = self.interrupt.recv() => INTERRUPTED,
+            _ = self.terminate.recv() => TERMINATED,
         }
     }
 }
@@ -1233,8 +1358,9 @@ impl Signals {
         })
     }
 
-    /// Wait for the first of them.
-    async fn recv(&mut self) {
+    /// Wait for the first of them, and return what a process it ended would exit with: 130 for
+    /// Ctrl+C and Ctrl+Break, and 143 for its console closing, as for SIGTERM.
+    async fn recv(&mut self) -> i32 {
         let ctrl_c = async {
             match &mut self.ctrl_c {
                 Some(events) => drop(events.recv().await),
@@ -1255,12 +1381,18 @@ impl Signals {
         };
 
         tokio::select! {
-            () = ctrl_c => (),
-            () = ctrl_break => (),
-            () = ctrl_close => (),
+            () = ctrl_c => INTERRUPTED,
+            () = ctrl_break => INTERRUPTED,
+            () = ctrl_close => TERMINATED,
         }
     }
 }
+
+/// What `noos run` exits with on Ctrl+C: 128 + SIGINT's 2.
+const INTERRUPTED: i32 = 130;
+
+/// What `noos run` exits with on SIGTERM: 128 + its 15.
+const TERMINATED: i32 = 143;
 
 /// A connection a program made to `noos forward`, on its socket or its TCP address.
 trait LocalStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
@@ -1409,7 +1541,7 @@ async fn serve_connections(
 
     loop {
         tokio::select! {
-            () = signals.recv() => break,
+            _ = signals.recv() => break,
             accepted = listener.accept() => match accepted {
                 Ok(local) => {
                     connections.spawn(join_connection(local, config.clone(), node, name.clone()));
@@ -1487,6 +1619,25 @@ fn sockets_error(err: NodeError) -> io::Error {
         NodeError::NotExposed { name } => io::Error::other(format!("{name} is not exposed")),
         err => node_error(err),
     }
+}
+
+/// The `noos run` failures of its own, said in a person's words, each as a [`RunFailure`]: this
+/// node is in no network, the node named isn't a member, can't be reached, doesn't accept runs
+/// from this node, or couldn't start `program`. Anything else keeps the node's own words.
+fn run_error(err: NodeError, node: NodeId, program: &str) -> io::Error {
+    let message = match err {
+        NodeError::NotInNetwork => "this node is not in a network".to_owned(),
+        NodeError::NotMember { .. } => format!("{node} is not a member of this network"),
+        NodeError::Unreachable { .. } | NodeError::Timeout { .. } => {
+            format!("could not reach {node}")
+        }
+        NodeError::Rejected { .. } | NodeError::DoesNotAcceptRuns { .. } => {
+            format!("{node} does not accept noos run from this node")
+        }
+        NodeError::CouldNotStart { .. } => format!("{node} could not start {program}"),
+        err => node_error(err).to_string(),
+    };
+    io::Error::other(RunFailure(message))
 }
 
 /// The `noos accept-runs` failures a person can act on, said in their words: the node to add isn't
