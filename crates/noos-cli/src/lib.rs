@@ -217,8 +217,13 @@ pub enum Command {
 pub struct ExposeArgs {
     /// Name to offer the socket under: lowercase letters, digits and -
     pub name: SocketName,
-    /// Path of the Unix socket to offer, or tcp:<HOST>:<PORT>
-    #[arg(value_name = "PATH", value_parser = parse_address)]
+    // The help is an attribute rather than a doc comment, which rustdoc would read `<HOST>` in as
+    // HTML.
+    #[arg(
+        value_name = "PATH",
+        value_parser = parse_address,
+        help = "Path of the Unix socket to offer, or tcp:<HOST>:<PORT>"
+    )]
     pub address: Address,
 }
 
@@ -227,8 +232,11 @@ pub struct ForwardArgs {
     /// Full ID of the member, as `noos net` prints it, and the name it exposes
     #[arg(value_name = "NODE_ID:NAME")]
     pub target: ForwardTarget,
-    /// Path to create the local socket at, or tcp:<HOST>:<PORT> to listen on
-    #[arg(value_name = "PATH", value_parser = parse_address)]
+    #[arg(
+        value_name = "PATH",
+        value_parser = parse_address,
+        help = "Path to create the local socket at, or tcp:<HOST>:<PORT> to listen on"
+    )]
     pub address: Address,
 }
 
