@@ -757,7 +757,10 @@ mod containers {
 
         for (from, to) in [(&laptop, &desktop_id), (&desktop, &laptop_id)] {
             let pong = docker.noos(from, &["ping", to]);
-            assert!(pong.ends_with(" ms, direct\n"), "a pong: {pong}");
+            assert!(
+                pong.ends_with(" ms, direct, post-quantum\n"),
+                "a pong: {pong}"
+            );
         }
 
         let resources = docker.noos(&laptop, &["resources"]);

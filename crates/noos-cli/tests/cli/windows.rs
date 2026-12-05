@@ -737,7 +737,8 @@ fn a_node_whose_inbound_traffic_is_blocked_still_joins_and_pings() {
     let prefix = format!("{}: ", inviter.id().fmt_short());
     assert!(
         stdout.starts_with(&prefix)
-            && (stdout.ends_with(" ms, direct\n") || stdout.ends_with(" ms, relayed\n")),
+            && (stdout.ends_with(" ms, direct, post-quantum\n")
+                || stdout.ends_with(" ms, relayed, post-quantum\n")),
         "{stdout:?}",
     );
 }
