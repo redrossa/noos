@@ -295,6 +295,7 @@ These must pass before a PR merges. CI runs them on every PR, through
 ```sh
 cargo fmt --check				# checks Rust formatting
 cargo clippy --all-targets --locked -- -D warnings	# lints Rust
+cargo deny check				# checks dependencies' advisories, licenses and sources
 cargo machete crates				# checks for unused dependencies
 rumdl check .					# lints Markdown
 shellcheck install.sh scripts/*.sh		# lints shell scripts
@@ -304,6 +305,13 @@ sh scripts/test-install.sh			# tests install.sh against stubs
 sh scripts/test-checks.sh			# tests checks.sh against stubs
 sh scripts/test-gate-inputs.sh		# tests the Gate workflow's inputs
 ```
+
+`cargo deny check` fails on a dependency with a security advisory, a yanked
+version, a license outside `deny.toml`'s list, or a source other than
+crates.io. Advisories are published without any change to noos, so it can fail
+a PR that didn't touch dependencies, and the Advisories workflow checks `main`
+daily. Update the crate with `cargo update -p <crate>`. Only if noos isn't
+affected, add the advisory's ID to `ignore` in `deny.toml`, with the reason.
 
 `cargo machete crates` fails when a noos crate declares a dependency its code
 doesn't use, and names both. When the dependency is used in a way it can't see,

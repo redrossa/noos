@@ -1,0 +1,26 @@
+name: Advisories
+
+# Security advisories are published without any change to noos: check main for them daily,
+# so a new one fails a run here, which GitHub reports to the maintainer, before any PR.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: Advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Only what the check needs: cargo, for the dependency tree, and cargo-deny.
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust cargo-deny
+
+      - name: Check dependencies for advisories
+        run: cargo deny check advisories
