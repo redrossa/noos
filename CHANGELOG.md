@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.13](https://github.com/redrossa/noos/compare/v0.1.12...v0.1.13) - 2026-12-05
+
+### Added
+
+- expose a unix socket and forward a member's to a local path ([#67](https://github.com/redrossa/noos/pull/67))
+
 ## [0.1.12](https://github.com/redrossa/noos/compare/v0.1.11...v0.1.12) - 2026-12-04
 
 ### Added
