@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Installs the tool versions pinned in mise.toml (rust, rumdl, lefthook).
+      # Installs every tool version pinned in mise.toml, cargo-deny included.
       - uses: jdx/mise-action@v5
 
       - uses: Swatinem/rust-cache@v2
