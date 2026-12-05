@@ -201,6 +201,15 @@ pub enum Error {
         /// The rejected string.
         input: String,
     },
+    /// A string starting with `tcp:` was not a TCP address of the form `tcp:<HOST>:<PORT>`.
+    #[error(
+        "invalid address {:?}: use tcp:<HOST>:<PORT>, with <HOST> an IPv4 address, an IPv6 address in brackets or localhost, and <PORT> 1 to 65535",
+        .input
+    )]
+    InvalidTcpAddress {
+        /// The rejected string.
+        input: String,
+    },
     /// `expose` was refused: the path is inside the node's data folder, which holds the
     /// sockets that control the node.
     #[error("{} is inside the node's data folder", .path.display())]

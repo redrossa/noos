@@ -86,6 +86,7 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
+pub use noos_node::{Address, TcpAddress};
 use noos_node::{
     Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, GpuMemory, Hardware, Invite, Node,
     NodeId, Route, SocketName, Usage,
@@ -211,7 +212,8 @@ pub struct ExposeArgs {
     /// Name to offer the socket under: lowercase letters, digits and -
     pub name: SocketName,
     /// Path of the Unix socket to offer
-    pub path: PathBuf,
+    #[arg(value_name = "PATH", value_parser = parse_address)]
+    pub address: Address,
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -220,7 +222,17 @@ pub struct ForwardArgs {
     #[arg(value_name = "NODE_ID:NAME")]
     pub target: ForwardTarget,
     /// Path to create the local socket at
-    pub path: PathBuf,
+    #[arg(value_name = "PATH", value_parser = parse_address)]
+    pub address: Address,
+}
+
+/// What `noos expose` and `noos forward` take as `<PATH>`: a Unix socket's path, or a TCP address
+/// written `tcp:<HOST>:<PORT>`.
+pub fn parse_address(input: &str) -> Result<Address, String> {
+    if input.starts_with("tcp:") {
+        return Err("TCP addresses are not supported yet".to_owned());
+    }
+    Ok(Address::Unix(PathBuf::from(input)))
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -578,7 +590,10 @@ impl App {
     /// it again itself.
     fn serve_forward(&mut self, args: &ForwardArgs) -> io::Result<()> {
         let config = self.ensure_node()?;
-        let path = noos_node::absolute_path(&args.path)?;
+        let Address::Unix(path) = &args.address else {
+            return Err(io::Error::other("not yet"));
+        };
+        let path = noos_node::absolute_path(path)?;
         let ForwardTarget { node, name } = args.target.clone();
 
         if std::fs::symlink_metadata(&path).is_ok() {
@@ -636,7 +651,7 @@ impl Handler for App {
             let mut client = Client::connect(&config).await.map_err(node_error)?;
 
             client
-                .expose(&args.name, &args.path)
+                .expose(&args.name, &unix_path(&args.address)?)
                 .await
                 .map_err(sockets_error)
         })
@@ -660,12 +675,7 @@ impl Handler for App {
             .unwrap_or(0)
             + 2;
         for socket in sockets {
-            writeln!(
-                out,
-                "{:width$}{}",
-                socket.name.as_str(),
-                socket.path.display()
-            )?;
+            writeln!(out, "{:width$}{}", socket.name.as_str(), socket.address)?;
         }
 
         Ok(())
@@ -1091,6 +1101,14 @@ fn forward_error(err: NodeError, node: NodeId, name: &SocketName) -> io::Error {
             io::Error::other(format!("{node} could not connect to {name}"))
         }
         err => node_error(err),
+    }
+}
+
+/// Only for now.
+fn unix_path(address: &Address) -> io::Result<PathBuf> {
+    match address {
+        Address::Unix(path) => Ok(path.clone()),
+        Address::Tcp(_) => Err(io::Error::other("not yet")),
     }
 }
 

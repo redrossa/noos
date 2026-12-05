@@ -83,13 +83,61 @@ impl fmt::Display for SocketName {
     }
 }
 
-/// One socket a node offers: the name it offers it under, and its path on that node.
+/// A TCP address as `noos expose` and `noos forward` take it: `tcp:<HOST>:<PORT>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcpAddress {
+    /// The address as it was given, `tcp:` included.
+    text: String,
+}
+
+impl FromStr for TcpAddress {
+    type Err = Error;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        Err(Error::InvalidTcpAddress {
+            input: input.to_owned(),
+        })
+    }
+}
+
+impl TcpAddress {
+    /// Whether its host is `127.0.0.1`, `::1` or `localhost`.
+    pub fn is_loopback(&self) -> bool {
+        false
+    }
+}
+
+impl fmt::Display for TcpAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// Where a socket is on this machine: a Unix socket's path, or a TCP address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Address {
+    /// A Unix socket at this path.
+    Unix(PathBuf),
+    /// A TCP address.
+    Tcp(TcpAddress),
+}
+
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Address::Unix(path) => write!(f, "{}", path.display()),
+            Address::Tcp(tcp) => tcp.fmt(f),
+        }
+    }
+}
+
+/// One socket a node offers: the name it offers it under, and where it is on that node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exposed {
     /// The name members ask for.
     pub name: SocketName,
-    /// Where the socket is, absolute.
-    pub path: PathBuf,
+    /// Where the socket is: an absolute path, or a TCP address as it was given.
+    pub address: Address,
 }
 
 /// `path` made absolute, relative to this process's directory, without `.` or `..` parts and
@@ -215,7 +263,7 @@ impl ExposedStore {
             .iter()
             .map(|(name, path)| Exposed {
                 name: name.clone(),
-                path: path.clone(),
+                address: Address::Unix(path.clone()),
             })
             .collect()
     }
@@ -369,7 +417,7 @@ mod tests {
         let listed: Vec<(String, PathBuf)> = reopened
             .list()
             .into_iter()
-            .map(|socket| (socket.name.to_string(), socket.path))
+            .map(|socket| (socket.name.to_string(), socket.address.to_string().into()))
             .collect();
         assert_eq!(
             listed,

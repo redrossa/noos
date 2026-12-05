@@ -785,7 +785,7 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     .into_iter()
                     .map(|socket| ReportedSocket {
                         name: socket.name.to_string(),
-                        path: socket.path.to_string_lossy().into_owned(),
+                        path: socket.address.to_string(),
                     })
                     .collect();
 

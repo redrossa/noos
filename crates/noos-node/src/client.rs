@@ -548,6 +548,21 @@ impl Client {
         }
     }
 
+    /// Offer the TCP address `address` to the members of this node's network as `name`
+    /// (`noos expose`), replacing what `name` had. Nothing need listen there yet.
+    ///
+    /// A node on an older noos answers [`Error::NodeOutdated`].
+    pub async fn expose_tcp(
+        &mut self,
+        name: &SocketName,
+        address: &crate::TcpAddress,
+    ) -> Result<()> {
+        let _ = (name, address);
+        Err(Error::NodeOutdated {
+            protocol: self.protocol,
+        })
+    }
+
     /// Stop offering `name` (`noos unexpose`). Connections already open through it stay open.
     ///
     /// Fails with [`Error::NotExposed`] when this node doesn't expose `name`.
@@ -587,7 +602,7 @@ impl Client {
                 })?;
                 Ok(Exposed {
                     name,
-                    path: PathBuf::from(socket.path),
+                    address: crate::Address::Unix(PathBuf::from(socket.path)),
                 })
             })
             .collect()
