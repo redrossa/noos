@@ -295,6 +295,7 @@ These must pass before a PR merges. CI runs them on every PR, through
 ```sh
 cargo fmt --check				# checks Rust formatting
 cargo clippy --all-targets --locked -- -D warnings	# lints Rust
+cargo machete crates				# checks for unused dependencies
 rumdl check .					# lints Markdown
 shellcheck install.sh scripts/*.sh		# lints shell scripts
 dist generate --check				# checks release.yml is generated
@@ -302,6 +303,16 @@ cargo test --workspace --locked			# runs all tests
 sh scripts/test-install.sh			# tests install.sh against stubs
 sh scripts/test-checks.sh			# tests checks.sh against stubs
 sh scripts/test-gate-inputs.sh		# tests the Gate workflow's inputs
+```
+
+`cargo machete crates` fails when a noos crate declares a dependency its code
+doesn't use, and names both. When the dependency is used in a way it can't see,
+such as only inside a macro, list it in that crate's `Cargo.toml`, with the
+reason beside it:
+
+```toml
+[package.metadata.cargo-machete]
+ignored = ["<crate>"]  # <why the check can't see it used>
 ```
 
 Run them all with `sh scripts/checks.sh`, which runs every check even after a
