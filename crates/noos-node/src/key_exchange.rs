@@ -42,6 +42,13 @@
 //! after the first is the one-packet message it always was, and a refusal arrives straight away.
 //! A node on this version gets X25519MLKEM768 again: it asks for it, one round trip later.
 //!
+//! So before a dial on a protocol an older release may not have ([`connect`]: forwarding,
+//! hardware, usage and removals), a node makes sure rustls has that hint for a member it knows
+//! is on an older release. A forward first reaches the member on the member protocol, which
+//! every release speaks. If that reused a connection the member made, after this node restarted
+//! say, this node has never dialled it, so it dials it on the member protocol and hangs up
+//! straight away. [`Dialled`] keeps track of what this node has learnt.
+//!
 //! # Why not aws-lc-rs
 //!
 //! rustls's own X25519MLKEM768 comes with its aws-lc-rs provider, which builds a C library
@@ -60,7 +67,7 @@ use std::{
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
-    endpoint::{AfterHandshakeOutcome, ConnectError, Connection, EndpointHooks, Side},
+    endpoint::{AfterHandshakeOutcome, ConnectError, Connection, EndpointHooks, Side, VarInt},
 };
 use ml_kem::{
     Decapsulate, Encapsulate, Kem, KeyExport, MlKem768,
@@ -74,6 +81,8 @@ use rustls::{
         ring,
     },
 };
+
+use crate::remote::MEMBER_ALPN;
 
 /// The length of an ML-KEM-768 encapsulation key, the dialler's half of its share.
 const MLKEM768_KEY_LEN: usize = 1184;
@@ -117,19 +126,33 @@ pub(crate) fn is_post_quantum(connection: &Connection) -> bool {
     agreed_with(connection) == Some(NamedGroup::X25519MLKEM768)
 }
 
-/// The nodes this node has dialled, and finished a handshake with, since it started.
+/// What this node has learnt, since it started, about the key exchange of each node it has
+/// had a connection with.
 ///
-/// rustls keeps a key exchange hint for each of them: see [a protocol the other node doesn't
-/// speak](self#a-protocol-the-other-node-doesnt-speak).
+/// See [a protocol the other node doesn't speak](self#a-protocol-the-other-node-doesnt-speak).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Dialled(Arc<Mutex<HashSet<EndpointId>>>);
+pub(crate) struct Dialled(Arc<Mutex<Learnt>>);
+
+#[derive(Debug, Default)]
+struct Learnt {
+    /// The nodes this node dialled and finished a handshake with: rustls holds a key exchange
+    /// hint for each.
+    hinted: HashSet<EndpointId>,
+    /// The nodes whose last connection, either way, agreed something other than
+    /// X25519MLKEM768: nodes on 0.1.14 or earlier.
+    older: HashSet<EndpointId>,
+}
 
 impl Dialled {
-    fn contains(&self, node: EndpointId) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .contains(&node)
+    fn learnt(&self) -> std::sync::MutexGuard<'_, Learnt> {
+        self.0.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Whether a dial to `node` would be the first to a node known to be on an older release:
+    /// one rustls would greet with the two-packet hello.
+    fn first_to_older(&self, node: EndpointId) -> bool {
+        let learnt = self.learnt();
+        learnt.older.contains(&node) && !learnt.hinted.contains(&node)
     }
 }
 
@@ -138,25 +161,44 @@ impl EndpointHooks for Dialled {
         &'a self,
         connection: &'a Connection,
     ) -> impl Future<Output = AfterHandshakeOutcome> + Send + 'a {
+        let node = connection.remote_id();
+        let mut learnt = self.learnt();
         if connection.side() == Side::Client {
-            self.0
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .insert(connection.remote_id());
+            learnt.hinted.insert(node);
         }
+        if is_post_quantum(connection) {
+            learnt.older.remove(&node);
+        } else {
+            learnt.older.insert(node);
+        }
+        drop(learnt);
         async { AfterHandshakeOutcome::accept() }
     }
 }
 
 /// Dial `member` on `alpn`, a protocol a node on an older release may not speak.
+///
+/// A member known to be on an older release, from a connection it made to this node, and not
+/// yet dialled by this node in this run, is first dialled on the member protocol, which every
+/// release speaks, and hung up on straight away. That handshake leaves rustls with the member's
+/// key exchange, X25519, so the dial on `alpn` is the one-packet hello the member can refuse.
+/// See [a protocol the other node doesn't speak](self#a-protocol-the-other-node-doesnt-speak).
 pub(crate) async fn connect(
     endpoint: &Endpoint,
-    _dialled: &Dialled,
+    dialled: &Dialled,
     member: EndpointAddr,
     alpn: &[u8],
 ) -> Result<Connection, ConnectError> {
+    if dialled.first_to_older(member.id)
+        && let Ok(first) = endpoint.connect(member.clone(), MEMBER_ALPN).await
+    {
+        first.close(CLOSE_DONE, b"done");
+    }
     endpoint.connect(member, alpn).await
 }
+
+/// What the first dial in [`connect`] closes with: nothing went wrong.
+const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 
 /// X25519MLKEM768: ML-KEM-768 and X25519, in that order in each share and in the secret.
 pub(crate) static X25519MLKEM768: &dyn SupportedKxGroup = &Hybrid;
@@ -449,23 +491,37 @@ mod tests {
     }
 
     /// A node's first dial to a node on 0.1.12, which offers X25519 alone and refuses
-    /// `noos/forward/1`, hears the refusal at once rather than waiting out its limit.
+    /// `noos/forward/1`, hears the refusal at once rather than waiting out its limit. The old
+    /// node has a connection to it, as it does when it has just restarted and the member reached
+    /// it first, but it has never dialled the old node itself.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_first_dial_to_an_older_node_hears_a_refused_protocol_at_once() {
-        let old = endpoint(false, &Dialled::default()).await;
-        let router = iroh::protocol::Router::builder(old)
+        let old = iroh::protocol::Router::builder(endpoint(false, &Dialled::default()).await)
             .accept(crate::remote::MEMBER_ALPN, MemberOnly)
             .spawn();
         let dialled = Dialled::default();
-        let new = endpoint(true, &dialled).await;
+        let new = iroh::protocol::Router::builder(endpoint(true, &dialled).await)
+            .accept(crate::remote::MEMBER_ALPN, MemberOnly)
+            .spawn();
+
+        let inbound = old
+            .endpoint()
+            .connect(new.endpoint().addr(), crate::remote::MEMBER_ALPN)
+            .await
+            .expect("the old node reaches the new one");
+        let learnt_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !dialled.first_to_older(old.endpoint().id()) {
+            assert!(std::time::Instant::now() < learnt_by, "never learnt");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
 
         let dialled_at = std::time::Instant::now();
         let refused = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             connect(
-                &new,
+                new.endpoint(),
                 &dialled,
-                router.endpoint().addr(),
+                old.endpoint().addr(),
                 crate::forward::FORWARD_ALPN,
             ),
         )
@@ -478,8 +534,9 @@ mod tests {
             "{:?}",
             dialled_at.elapsed()
         );
-        new.close().await;
-        router.shutdown().await.expect("stop the old node");
+        drop(inbound);
+        new.shutdown().await.expect("stop the new node");
+        old.shutdown().await.expect("stop the old node");
     }
 
     /// A node on this version still agrees X25519MLKEM768 on such a dial.
