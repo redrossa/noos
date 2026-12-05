@@ -25,6 +25,7 @@ use crate::{
     forward::{FORWARD_ALPN, ForwardHandler},
     frame, fs,
     invite::InviteSlot,
+    key_exchange::{self, Dialled, KeyExchangeLog},
     local::{self, Listener, ServerStream},
     lock::NodeLock,
     network_store::NetworkStore,
@@ -218,7 +219,7 @@ impl Node {
             }))
         };
 
-        let endpoint = bind_endpoint(&config, secret_key).await?;
+        let (endpoint, dialled) = bind_endpoint(&config, secret_key).await?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let invites = Arc::new(InviteSlot::new(config.invite_ttl));
@@ -242,6 +243,7 @@ impl Node {
                 Arc::clone(&network),
                 Arc::clone(&hardware),
                 endpoint.clone(),
+                dialled.clone(),
             )
         });
 
@@ -253,6 +255,7 @@ impl Node {
             Arc::clone(&hardware),
             connections.clone(),
             endpoint.clone(),
+            dialled.clone(),
         );
 
         let mut router = Router::builder(endpoint.clone())
@@ -285,8 +288,12 @@ impl Node {
         // A node on noos 0.1.11 or earlier has no usage protocol, so one that stands in for it in
         // a test neither offers it nor dials it.
         let usage_handler = meter.map(|meter| {
-            let handler =
-                UsageHandler::new(Arc::clone(&network), Arc::clone(&usage), endpoint.clone());
+            let handler = UsageHandler::new(
+                Arc::clone(&network),
+                Arc::clone(&usage),
+                endpoint.clone(),
+                dialled.clone(),
+            );
             (handler, meter)
         });
         if let Some((handler, _)) = &usage_handler {
@@ -309,6 +316,7 @@ impl Node {
         let (open, closed) = mpsc::channel(1);
         let requests = LocalRequests {
             endpoint: endpoint.clone(),
+            dialled: dialled.clone(),
             invites: Arc::clone(&invites),
             store: network,
             hardware: Arc::clone(&hardware),
@@ -485,6 +493,8 @@ impl Node {
 ///   happens rather than left to whoever sent the request.
 #[derive(Clone)]
 struct LocalRequests {
+    /// The members [`endpoint`](Self::endpoint) has dialled: see [`key_exchange::connect`].
+    dialled: Dialled,
     /// This node, which is what dials members and what a request reports as the node ID.
     endpoint: Endpoint,
     invites: Arc<InviteSlot>,
@@ -656,7 +666,13 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
-            Request::Ping { node } => {
+            request @ (Request::Ping { .. } | Request::PingWithKeyExchange { .. }) => {
+                // A command on protocol 10 or earlier asks with `Ping`, and reads only a `Pong`.
+                let (node, with_key_exchange) = match request {
+                    Request::PingWithKeyExchange { node } => (node, true),
+                    Request::Ping { node } => (node, false),
+                    _ => unreachable!("matched above"),
+                };
                 // Who to ping is settled against this node's own network first. A node ID it
                 // does not list is not a member it is failing to reach, it is somebody else's
                 // node, and dialling it to find that out would send traffic to a stranger on the
@@ -696,6 +712,11 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     .await;
 
                 let reply = match pong {
+                    Ok(pong) if with_key_exchange => Reply::PongWithKeyExchange {
+                        rtt: pong.rtt,
+                        route: pong.route,
+                        post_quantum: pong.post_quantum,
+                    },
                     Ok(pong) => Reply::Pong {
                         rtt: pong.rtt,
                         route: pong.route,
@@ -982,6 +1003,7 @@ async fn forward_to(
 
     let (connection, send, recv) = crate::forward::open(
         &requests.endpoint,
+        &requests.dialled,
         &requests.member,
         &member,
         network,
@@ -1033,7 +1055,7 @@ async fn stopped(stopping: &mut watch::Receiver<bool>) {
 }
 
 /// Bind this node's iroh endpoint with its stored key.
-async fn bind_endpoint(config: &Config, secret_key: SecretKey) -> Result<Endpoint> {
+async fn bind_endpoint(config: &Config, secret_key: SecretKey) -> Result<(Endpoint, Dialled)> {
     let builder = match config.network {
         NetworkMode::N0 => Endpoint::builder(presets::N0),
         // No relays and no address lookup, and no router probing either: a node that
@@ -1059,12 +1081,29 @@ async fn bind_endpoint(config: &Config, secret_key: SecretKey) -> Result<Endpoin
             })?,
     };
 
+    // The key exchange of every connection this node makes or takes, set once here: see
+    // [`key_exchange`]. A node standing in for a release without one of the protocols is
+    // standing in for one from before 0.1.15, and so without X25519MLKEM768 too.
+    let post_quantum = config.post_quantum
+        && config.share_hardware
+        && config.share_removals
+        && config.share_usage
+        && config.share_sockets;
+    let builder = builder.crypto_provider(key_exchange::provider(post_quantum));
+    let dialled = Dialled::default();
+    let builder = builder.hooks(dialled.clone());
+    let builder = match &config.key_exchange_log {
+        None => builder,
+        Some(path) => builder.hooks(KeyExchangeLog::new(path.clone())),
+    };
+
     builder
         .secret_key(secret_key)
         // No ALPNs here: [`Router::spawn`] sets the endpoint's list from the protocols it
         // registers, and naming them in both places is how the two would drift.
         .bind()
         .await
+        .map(|endpoint| (endpoint, dialled))
         .map_err(|source| Error::Endpoint { source })
 }
 

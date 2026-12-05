@@ -198,6 +198,7 @@ use crate::{
     connections::Connections,
     frame,
     invite::InviteSlot,
+    key_exchange,
     membership::{Addr, Change, Entry, Stamp, Status},
     network_store::{Greeting, NetworkStore},
     protocol::Failure,
@@ -1025,7 +1026,11 @@ impl MemberHandler {
             .used(node, &connection)
             .ok_or_else(|| io_failure_str("the connection to this member reported no path"))?;
 
-        Ok(Pong { rtt, route })
+        Ok(Pong {
+            rtt,
+            route,
+            post_quantum: key_exchange::is_post_quantum(&connection),
+        })
     }
 
     /// Tell one member about a new one's `joiner` entry, finishing once it has acknowledged or

@@ -82,6 +82,7 @@ use crate::{
     NetworkId, NodeId, Result,
     connections::Connections,
     frame,
+    key_exchange::{self, Dialled},
     network_store::{NetworkStore, Removal},
     resources::HardwareStore,
 };
@@ -139,6 +140,8 @@ pub(crate) struct RemovalsHandler {
     hardware: Arc<HardwareStore>,
     connections: Connections,
     endpoint: Endpoint,
+    /// The members `endpoint` has dialled: see [`key_exchange::connect`].
+    dialled: Dialled,
     /// Woken whenever this node's set grows, so it gives it on straight away.
     grown: Arc<Notify>,
     given: Arc<Mutex<Given>>,
@@ -150,12 +153,14 @@ impl RemovalsHandler {
         hardware: Arc<HardwareStore>,
         connections: Connections,
         endpoint: Endpoint,
+        dialled: Dialled,
     ) -> Self {
         Self {
             store,
             hardware,
             connections,
             endpoint,
+            dialled,
             grown: Arc::new(Notify::new()),
             given: Arc::new(Mutex::new(Given::default())),
         }
@@ -284,7 +289,9 @@ impl RemovalsHandler {
             return false;
         };
 
-        let Ok(connection) = self.endpoint.connect(member, REMOVALS_ALPN).await else {
+        let Ok(connection) =
+            key_exchange::connect(&self.endpoint, &self.dialled, member, REMOVALS_ALPN).await
+        else {
             return false;
         };
         let offered = removed.len();
@@ -495,6 +502,7 @@ mod tests {
             Arc::new(HardwareStore::open(dir.path().join("resources.json"))),
             Connections::new(Duration::from_secs(30)),
             this.clone(),
+            Dialled::default(),
         );
         let router = Router::builder(member.clone())
             .accept(
@@ -568,6 +576,7 @@ mod tests {
             Arc::clone(&hardware),
             Connections::new(Duration::from_secs(30)),
             this.clone(),
+            Dialled::default(),
         );
         assert_eq!(handler.remove(gone).expect("remove"), Removal::Removed);
 

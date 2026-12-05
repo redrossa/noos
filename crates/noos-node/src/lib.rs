@@ -23,9 +23,9 @@
 //!   v
 //! Node A  -------------------- iroh: ping --------------------> Node B
 //! Node A  <-------------------- iroh: pong -------------------- Node B
-//!   |  Pong { rtt, route }
+//!   |  Pong { rtt, route, post_quantum }
 //!   v
-//! prints the round-trip time and the link it travelled on
+//! prints the round-trip time, the link it travelled on, and whether its keys are post-quantum
 //! ```
 //!
 //! [`Client`] is the CLI half of that line, [`Node`] the daemon half.
@@ -348,6 +348,7 @@ mod frame;
 mod fs;
 mod hardware;
 mod invite;
+mod key_exchange;
 mod local;
 mod lock;
 mod membership;
@@ -372,7 +373,8 @@ pub use client::{
 };
 pub use config::{
     Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_IDLE_LIMIT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT,
-    DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, ENV_TEST_ROOT, NETWORK_LOCAL, NetworkMode, Platform,
+    DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, ENV_TEST_KEY_EXCHANGES, ENV_TEST_ROOT,
+    NETWORK_LOCAL, NetworkMode, Platform,
 };
 pub use error::{Error, Result};
 pub use forward::join_streams;

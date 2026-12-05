@@ -155,6 +155,30 @@ fn dist_builds_the_other_archives_as_before() {
     }
 }
 
+/// The post-quantum key exchange's ML-KEM half is Rust alone, so every release target builds it
+/// with the toolchain it already has: no CMake, NASM or C library of its own, as aws-lc would
+/// need for the musl and Windows targets.
+#[test]
+fn every_release_target_builds_the_key_exchange_from_rust_alone() {
+    let lock = repo_file("Cargo.lock");
+    let packages: Vec<&str> = code_lines(&lock)
+        .into_iter()
+        .filter_map(|line| line.strip_prefix("name = "))
+        .map(|name| name.trim_matches('"'))
+        .collect();
+
+    assert!(
+        packages.contains(&"ml-kem"),
+        "ML-KEM comes from the ml-kem crate"
+    );
+    for package in ["aws-lc-sys", "aws-lc-rs", "cmake"] {
+        assert!(
+            !packages.contains(&package),
+            "{package} would need a C build on every target"
+        );
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     //! `scripts/package-windows.ps1` on this build of noos.exe.

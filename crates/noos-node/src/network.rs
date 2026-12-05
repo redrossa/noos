@@ -103,4 +103,10 @@ pub struct Pong {
     /// An observation rather than a guess about the member: only a dial can tell whether it is
     /// reached directly or through a relay, and a ping is a dial.
     pub route: Route,
+    /// Whether the connection this pong travelled on agreed its keys with X25519MLKEM768, the
+    /// post-quantum key exchange.
+    ///
+    /// `false` for a member on noos 0.1.14 or earlier, which agrees them with X25519 alone, and
+    /// for an answer from a local node too old to say.
+    pub post_quantum: bool,
 }

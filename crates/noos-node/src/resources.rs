@@ -76,6 +76,7 @@ use tokio::{
 
 use crate::{
     Error, Hardware, NetworkId, NodeId, Result, frame, fs,
+    key_exchange::{self, Dialled},
     membership::{Change, Stamp, Status},
     network_store::NetworkStore,
 };
@@ -304,6 +305,8 @@ pub(crate) struct ResourcesHandler {
     network: Arc<NetworkStore>,
     hardware: Arc<HardwareStore>,
     endpoint: Endpoint,
+    /// The members `endpoint` has dialled: see [`key_exchange::connect`].
+    dialled: Dialled,
 }
 
 impl ResourcesHandler {
@@ -311,11 +314,13 @@ impl ResourcesHandler {
         network: Arc<NetworkStore>,
         hardware: Arc<HardwareStore>,
         endpoint: Endpoint,
+        dialled: Dialled,
     ) -> Self {
         Self {
             network,
             hardware,
             endpoint,
+            dialled,
         }
     }
 
@@ -379,7 +384,10 @@ impl ResourcesHandler {
         let node = NodeId::from(member.id);
         let network = self.network.network_id()?;
 
-        let connection = self.endpoint.connect(member, RESOURCES_ALPN).await.ok()?;
+        let connection =
+            key_exchange::connect(&self.endpoint, &self.dialled, member, RESOURCES_ALPN)
+                .await
+                .ok()?;
         let done = self.ask(&connection, node, network, join).await;
         connection.close(CLOSE_DONE, b"done");
 

@@ -60,7 +60,12 @@ use tokio::{
     time::{Instant, MissedTickBehavior, timeout},
 };
 
-use crate::{NetworkId, NodeId, Usage, frame, network_store::NetworkStore, probe::Meter};
+use crate::{
+    NetworkId, NodeId, Usage, frame,
+    key_exchange::{self, Dialled},
+    network_store::NetworkStore,
+    probe::Meter,
+};
 
 /// The ALPN members give each other their usage on.
 pub(crate) const USAGE_ALPN: &[u8] = b"noos/usage/1";
@@ -173,6 +178,8 @@ pub(crate) struct UsageHandler {
     network: Arc<NetworkStore>,
     usage: Arc<UsageStore>,
     endpoint: Endpoint,
+    /// The members `endpoint` has dialled: see [`key_exchange::connect`].
+    dialled: Dialled,
 }
 
 impl UsageHandler {
@@ -180,11 +187,13 @@ impl UsageHandler {
         network: Arc<NetworkStore>,
         usage: Arc<UsageStore>,
         endpoint: Endpoint,
+        dialled: Dialled,
     ) -> Self {
         Self {
             network,
             usage,
             endpoint,
+            dialled,
         }
     }
 
@@ -233,7 +242,9 @@ impl UsageHandler {
 
     /// Dial `member` and give it `usage`. `None` when that did not finish.
     async fn give(&self, member: EndpointAddr, network: NetworkId, usage: Usage) -> Option<()> {
-        let connection = self.endpoint.connect(member, USAGE_ALPN).await.ok()?;
+        let connection = key_exchange::connect(&self.endpoint, &self.dialled, member, USAGE_ALPN)
+            .await
+            .ok()?;
         let given = Self::send(&connection, network, usage).await;
         connection.close(CLOSE_DONE, b"done");
         given

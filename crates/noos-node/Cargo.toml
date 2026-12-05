@@ -10,8 +10,11 @@ repository.workspace = true
 [dependencies]
 iroh.workspace = true
 iroh-tickets.workspace = true
+ml-kem.workspace = true
+noq.workspace = true
 postcard.workspace = true
 rand.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

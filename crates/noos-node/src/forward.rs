@@ -65,6 +65,7 @@ use tokio::{
 
 use crate::{
     NetworkId, NodeId, frame,
+    key_exchange::{self, Dialled},
     network_store::NetworkStore,
     protocol::Failure,
     remote,
@@ -199,6 +200,7 @@ async fn refuse(connection: &Connection, mut send: SendStream, refusal: Refusal)
 /// bounded by `limit`.
 pub(crate) async fn open(
     endpoint: &Endpoint,
+    dialled: &Dialled,
     members: &remote::MemberHandler,
     member: &EndpointAddr,
     network: NetworkId,
@@ -227,12 +229,16 @@ pub(crate) async fn open(
         })?;
 
     // It is there, so a dial it refuses is a protocol it doesn't speak.
-    let connection =
-        match timeout_at(deadline, endpoint.connect(member.clone(), FORWARD_ALPN)).await {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(_refused)) => return Err(does_not_expose()),
-            Err(_expired) => return Err(unreachable("no connection within the limit")),
-        };
+    let connection = match timeout_at(
+        deadline,
+        key_exchange::connect(endpoint, dialled, member.clone(), FORWARD_ALPN),
+    )
+    .await
+    {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(_refused)) => return Err(does_not_expose()),
+        Err(_expired) => return Err(unreachable("no connection within the limit")),
+    };
 
     let asked = timeout_at(deadline, async {
         let (mut send, mut recv) = connection.open_bi().await.ok()?;

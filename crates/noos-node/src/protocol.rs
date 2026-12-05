@@ -15,8 +15,8 @@
 //! [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`],
 //! [`Request::Network`], [`Request::Join`], [`Request::Ping`], [`Request::Leave`],
 //! [`Request::Resources`], [`Request::Remove`], [`Request::Usage`], [`Request::Expose`],
-//! [`Request::Unexpose`], [`Request::Exposed`], [`Request::Forward`] and [`Request::ExposeTcp`]
-//! exist today.
+//! [`Request::Unexpose`], [`Request::Exposed`], [`Request::Forward`], [`Request::ExposeTcp`] and
+//! [`Request::PingWithKeyExchange`] exist today.
 //!
 //! [`Request::Forward`] is the one request after which a connection stops carrying frames: once
 //! the node answers [`Reply::Forwarding`], the connection carries the bytes of the socket it was
@@ -41,7 +41,10 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///
 /// # Versions
 ///
-/// - **10**, today: [`Request::ExposeTcp`] was added, after the last variant, so nothing older
+/// - **11**, today: [`Request::PingWithKeyExchange`] and [`Reply::PongWithKeyExchange`] were
+///   added, each after the last variant, so nothing older moved. A command on protocol 10 still
+///   asks with [`Request::Ping`] and is answered [`Reply::Pong`], which keeps its shape.
+/// - **10**: [`Request::ExposeTcp`] was added, after the last variant, so nothing older
 ///   moved. A [`ReportedSocket`]'s path may now be a TCP address, `tcp:<HOST>:<PORT>`, which a
 ///   command on protocol 9 shows as it would a path.
 /// - **9**: [`Request::Expose`], [`Request::Unexpose`], [`Request::Exposed`] and
@@ -70,7 +73,7 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 10;
+pub(crate) const PROTOCOL_VERSION: u32 = 11;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -173,6 +176,15 @@ pub(crate) enum Request {
         /// The address, `tcp:<HOST>:<PORT>`, as [`TcpAddress`](crate::TcpAddress) reads it.
         address: String,
     },
+    /// [`Request::Ping`], answered with [`Reply::PongWithKeyExchange`], which also says whether
+    /// the connection the ping travelled on is post-quantum.
+    ///
+    /// A request of its own, rather than a field on [`Reply::Pong`], so a command on protocol 10
+    /// or earlier still reads the answer to the request it sends.
+    PingWithKeyExchange {
+        /// The node to ping, as the 32 bytes of its node ID.
+        node: [u8; 32],
+    },
 }
 
 /// A reply from [`Node`](crate::Node) to [`Client`](crate::Client).
@@ -263,6 +275,16 @@ pub(crate) enum Reply {
     /// A [`Request::Forward`] is joined: from here on, the connection carries the socket's
     /// bytes, and no more frames.
     Forwarding,
+    /// A member answered a [`Request::PingWithKeyExchange`]: [`Reply::Pong`], and the key
+    /// exchange of the connection it travelled on.
+    PongWithKeyExchange {
+        /// As in [`Reply::Pong`].
+        rtt: Duration,
+        /// As in [`Reply::Pong`].
+        route: Route,
+        /// Whether that connection agreed its keys with X25519MLKEM768.
+        post_quantum: bool,
+    },
 }
 
 /// One socket in a [`Reply::Sockets`].
@@ -441,5 +463,26 @@ mod tests {
         );
 
         assert_eq!(bytes(&Reply::Shutdown), [1]);
+    }
+
+    /// The ping a command on protocol 10 sends, and the pong it reads, byte for byte: a node on
+    /// this version still answers it as that command expects.
+    #[test]
+    fn the_ping_and_pong_of_protocol_10_keep_their_bytes() {
+        let request = postcard::to_allocvec(&Request::Ping { node: [7; 32] }).expect("encodes");
+        let mut expected = vec![5];
+        expected.extend([7; 32]);
+        assert_eq!(request, expected, "variant 5, then the 32 key bytes");
+
+        let pong = postcard::to_allocvec(&Reply::Pong {
+            rtt: Duration::from_millis(1),
+            route: Route::Relayed,
+        })
+        .expect("encodes");
+        assert_eq!(
+            pong,
+            [5, 0, 0xc0, 0x84, 0x3d, 1],
+            "variant 5, the seconds and nanoseconds, then the route",
+        );
     }
 }

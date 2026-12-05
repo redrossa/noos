@@ -21,6 +21,8 @@ mod connections;
 mod ids;
 mod invite;
 mod join;
+// The key exchange connections agree their keys with, and its fallback for a node on 0.1.14.
+mod key_exchange;
 mod lifecycle;
 mod network;
 mod ping;

@@ -40,7 +40,7 @@ const NOT_LOOPBACK: &str = "noos: noos forward listens only on 127.0.0.1, [::1] 
 /// on Linux and 49152 on macOS and Windows: a port a test lets go of and binds again a moment
 /// later could otherwise be the source port of some connection by then. Each call in this process
 /// takes the next one, so tests running side by side don't pick the same.
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     const FIRST: u16 = 20_000;
     const COUNT: u16 = 12_000;
@@ -62,7 +62,7 @@ fn has_ipv6() -> bool {
     TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
 }
 
-fn v4(port: u16) -> SocketAddr {
+pub(crate) fn v4(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
@@ -74,7 +74,7 @@ fn v6(port: u16) -> SocketAddr {
 ///
 /// It either echoes every connection back, or hands each one to the test, which is how a test
 /// sees what arrived at the exposed end. Dropping it stops it.
-struct Server {
+pub(crate) struct Server {
     accepted: mpsc::Receiver<TcpStream>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -88,7 +88,7 @@ impl Server {
 
     /// A server at `addr` that writes back whatever each connection sends it, until that
     /// connection closes.
-    fn echo(addr: SocketAddr) -> Self {
+    pub(crate) fn echo(addr: SocketAddr) -> Self {
         Self::serve(addr, true)
     }
 
@@ -175,7 +175,7 @@ fn connect(addr: SocketAddr) -> TcpStream {
 
 /// Run `noos forward <node>:<name> <address>`, wait until it accepts connections at `addr`, and
 /// return it with that first connection, which is joined like any other.
-fn forward(
+pub(crate) fn forward(
     run: &mut Noos,
     node: NodeId,
     name: &str,
@@ -199,7 +199,7 @@ fn forward(
 }
 
 /// Send `bytes` on `stream` and read the same bytes back, as an echo server answers them.
-fn echoes(stream: &mut TcpStream, bytes: &[u8]) {
+pub(crate) fn echoes(stream: &mut TcpStream, bytes: &[u8]) {
     stream.write_all(bytes).expect("write to the forward");
     let mut back = vec![0; bytes.len()];
     stream
@@ -442,7 +442,7 @@ fn a_members_tcp_address_is_forwarded_to_a_tcp_address() {
 /// Stop a `noos forward` that is still running, and expect it to have printed and said nothing:
 /// with SIGTERM on Unix, and on Windows, which has no SIGTERM, by ending it (Ctrl+C there is
 /// `windows.rs`'s).
-fn stop_quietly(mut running: Running) {
+pub(crate) fn stop_quietly(mut running: Running) {
     assert!(
         running.try_wait().is_none(),
         "`noos forward` is still running"
