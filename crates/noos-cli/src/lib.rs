@@ -162,7 +162,9 @@ pub enum Command {
     ///
     /// Runs until Ctrl+C or SIGTERM, then removes the socket it made or stops listening. Each
     /// connection to it is joined to a new connection to the socket the member exposes. The
-    /// member may be this node.
+    /// member may be this node. Without a node ID, each connection goes to a node that exposes
+    /// the name: this node if it does, otherwise the members that do, by node ID, trying the next
+    /// when one can't be reached or doesn't accept it.
     Forward(ForwardArgs),
     /// Print a one-time code another node can use to join this node's network.
     ///
@@ -199,6 +201,12 @@ pub enum Command {
     /// A member whose hardware this node hasn't received shows unknown. It never starts a
     /// node.
     Resources,
+    /// List the services the network offers, and which nodes offer them.
+    ///
+    /// Prints each name exposed anywhere in the network, this node's included, with the IDs of
+    /// the nodes that expose it. A member that can't be reached is listed with the names it last
+    /// gave.
+    Services,
     /// Start this node in the background.
     ///
     /// Nothing happens if it is already running. With `--foreground` it runs in this
@@ -235,8 +243,11 @@ pub struct ExposeArgs {
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct ForwardArgs {
-    /// Full ID of the member, as `noos net` prints it, and the name it exposes
-    #[arg(value_name = "NODE_ID:NAME")]
+    #[arg(
+        value_name = "[NODE_ID:]NAME",
+        help = "Full ID of the member, as `noos net` prints it, and the name it exposes. The ID \
+                may be left out to use any node that exposes the name"
+    )]
     pub target: ForwardTarget,
     #[arg(
         value_name = "PATH",
@@ -292,10 +303,11 @@ pub struct UnexposeArgs {
 }
 
 /// What `noos forward` serves: a node's full ID, as `noos net` prints it, then `:`, then a name
-/// that node exposes.
+/// that node exposes; or the name alone, for any node that exposes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardTarget {
-    pub node: NodeId,
+    /// The node, or `None` for any node that exposes the name.
+    pub node: Option<NodeId>,
     pub name: SocketName,
 }
 
@@ -303,8 +315,15 @@ impl FromStr for ForwardTarget {
     type Err = String;
 
     /// The node ID in full, as 64 lowercase hex characters, the way `noos net` prints it: not a
-    /// prefix, and not the other forms an ID can be written in.
+    /// prefix, and not the other forms an ID can be written in. Text with no `:` is a name alone,
+    /// since a name never has one.
     fn from_str(input: &str) -> Result<Self, Self::Err> {
+        if !input.contains(':') {
+            return Ok(ForwardTarget {
+                node: None,
+                name: input.parse().map_err(|err: NodeError| err.to_string())?,
+            });
+        }
         let expected = || {
             "expected <NODE_ID>:<NAME>, with the node's full ID as `noos net` prints it".to_owned()
         };
@@ -318,7 +337,7 @@ impl FromStr for ForwardTarget {
         }
 
         Ok(ForwardTarget {
-            node: node.parse().map_err(|err: NodeError| err.to_string())?,
+            node: Some(node.parse().map_err(|err: NodeError| err.to_string())?),
             name: name.parse().map_err(|err: NodeError| err.to_string())?,
         })
     }
@@ -363,6 +382,7 @@ pub trait Handler {
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()>;
     fn remove(&mut self, args: &RemoveArgs, out: &mut dyn Write) -> io::Result<()>;
     fn resources(&mut self, out: &mut dyn Write) -> io::Result<()>;
+    fn services(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn start(&mut self, args: &StartArgs, out: &mut dyn Write) -> io::Result<()>;
     fn status(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn stop(&mut self, out: &mut dyn Write) -> io::Result<()>;
@@ -382,6 +402,7 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
         Command::Ping(args) => handler.ping(&args, out),
         Command::Remove(args) => handler.remove(&args, out),
         Command::Resources => handler.resources(out),
+        Command::Services => handler.services(out),
         Command::Start(args) => handler.start(&args, out),
         Command::Status => handler.status(out),
         Command::Stop => handler.stop(out),
@@ -642,6 +663,9 @@ impl App {
     fn serve_forward(&mut self, args: &ForwardArgs) -> io::Result<()> {
         let config = self.ensure_node()?;
         let ForwardTarget { node, name } = args.target.clone();
+        let Some(node) = node else {
+            return Err(io::Error::other("not implemented yet"));
+        };
 
         let path = match &args.address {
             Address::Unix(path) => {
@@ -953,6 +977,11 @@ impl Handler for App {
         }
 
         Ok(())
+    }
+
+    /// Print the names exposed anywhere in this node's network.
+    fn services(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+        Err(io::Error::other("not implemented yet"))
     }
 
     /// Start this node in the background unless it is running, and print nothing.

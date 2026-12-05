@@ -362,6 +362,7 @@ mod protocol;
 mod remote;
 mod removals;
 mod resources;
+mod services;
 mod sockets;
 mod usage;
 #[cfg(windows)]
@@ -384,4 +385,5 @@ pub use network::{Member, Network, Pong, Route};
 pub use network_id::NetworkId;
 pub use node::Node;
 pub use node_id::NodeId;
+pub use services::Service;
 pub use sockets::{Address, Exposed, SocketName, TcpAddress, absolute_path};

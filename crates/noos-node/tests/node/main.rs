@@ -28,6 +28,8 @@ mod network;
 mod ping;
 mod protocols;
 mod remove;
+// The names a node gives its members, on noos/services/1.
+mod services;
 // The machines a node reads here have shell scripts for tools, which Windows can't run.
 #[cfg(unix)]
 mod resources;

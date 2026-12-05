@@ -672,6 +672,13 @@ impl Client {
         }
     }
 
+    /// The names exposed anywhere in this node's network (`noos services`), ordered by name, each
+    /// with the nodes that expose it, ordered by node ID: this node's own, and those each member
+    /// last gave it.
+    pub async fn services(&mut self) -> Result<Vec<crate::Service>> {
+        Err(Error::Io(io::Error::other("not implemented yet")))
+    }
+
     /// Fail with [`Error::NodeOutdated`] unless the node speaks `protocol` or later.
     fn speaks(&self, protocol: u32) -> Result<()> {
         if self.protocol < protocol {
