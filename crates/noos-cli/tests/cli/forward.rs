@@ -99,7 +99,9 @@ impl Server {
             .accepted
             .recv_timeout(WAIT)
             .expect("a connection to the exposed socket");
-        stream.set_read_timeout(Some(WAIT)).expect("a read timeout");
+        // macOS refuses a timeout on a socket whose other end has already closed, which is a
+        // socket a read won't wait on anyway.
+        let _ = stream.set_read_timeout(Some(WAIT));
         stream
     }
 }
@@ -132,7 +134,8 @@ fn is_socket(path: &Path) -> bool {
 fn connect(path: &Path) -> UnixStream {
     let stream = UnixStream::connect(path)
         .unwrap_or_else(|err| panic!("connect to {}: {err}", path.display()));
-    stream.set_read_timeout(Some(WAIT)).expect("a read timeout");
+    // A connection the forward refuses may already be closed, which macOS won't set a timeout on.
+    let _ = stream.set_read_timeout(Some(WAIT));
     stream
 }
 
