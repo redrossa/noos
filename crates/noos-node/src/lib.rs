@@ -394,6 +394,7 @@ mod run;
 mod runs_log;
 mod services;
 mod sockets;
+mod text;
 mod usage;
 
 pub use client::{
@@ -416,3 +417,6 @@ pub use node_id::NodeId;
 pub use run::{RunEvent, RunInput, RunOutput};
 pub use services::Service;
 pub use sockets::{Address, Exposed, SocketName, TcpAddress, absolute_path};
+pub use text::{
+    exposed_text, format_rtt, format_size, hardware_lines, ping_line, resources_text, route_word,
+};
