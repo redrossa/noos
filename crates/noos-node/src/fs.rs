@@ -90,7 +90,7 @@ pub(crate) fn open_private_append(path: &Path) -> Result<File> {
 /// The same on Windows, where a new file gets an access list that lets in this user only.
 #[cfg(windows)]
 pub(crate) fn open_private_append(path: &Path) -> Result<File> {
-    crate::win::append(path).map_err(Error::Io)
+    noos_sys::windows::append(path).map_err(Error::Io)
 }
 
 /// Remove `path` if it is there.
