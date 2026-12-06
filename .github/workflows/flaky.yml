@@ -88,8 +88,10 @@ jobs:
         run: cargo test --workspace --locked --no-run
 
       # Every run, even after one fails: a run's output and exit status are kept for the
-      # summary. bash on every platform, Git's on Windows.
+      # summary. In the shell CI runs the tests in, so they see the same environment: bash on
+      # Linux and macOS, PowerShell on Windows.
       - name: Run the suite ${{ needs.inputs.outputs.runs }} times
+        if: runner.os != 'Windows'
         shell: bash
         env:
           RUNS: ${{ needs.inputs.outputs.runs }}
@@ -101,6 +103,24 @@ jobs:
             echo "$status" >"$RUNNER_TEMP/flaky/run-$i.status"
             echo "run $i of $RUNS: exit $status"
           done
+
+      - name: Run the suite ${{ needs.inputs.outputs.runs }} times
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUNS: ${{ needs.inputs.outputs.runs }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP flaky
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          foreach ($i in 1..[int]$env:RUNS) {
+            # cmd's redirection keeps cargo's bytes as they are.
+            cmd /c "cargo test --workspace --locked > ""$dir\run-$i.log"" 2>&1"
+            $status = $LASTEXITCODE
+            [IO.File]::WriteAllText((Join-Path $dir "run-$i.status"), "$status`n")
+            "run $i of $($env:RUNS): exit $status"
+          }
+          # A failed run isn't this step's failure: the summary decides.
+          exit 0
 
       - name: Name the tests that failed
         shell: bash

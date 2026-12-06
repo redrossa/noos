@@ -23,11 +23,12 @@ for status in "$dir"/run-*.status; do
     [ -e "$status" ] || continue
     total=$((total + 1))
     log=${status%.status}.log
-    # The tests libtest marks FAILED in this run, each once, colors removed.
-    failed=$(sed "s/$esc\[[0-9;]*m//g" "$log" | sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' | sort -u)
+    # The tests libtest marks FAILED in this run, each once, colors and carriage returns removed:
+    # PowerShell, which runs the suite on Windows, may end lines with \r\n.
+    failed=$(tr -d '\r' <"$log" | sed "s/$esc\[[0-9;]*m//g" | sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' | sort -u)
     if [ -n "$failed" ]; then
         printf '%s\n' "$failed" >>"$names"
-    elif [ "$(cat "$status")" != 0 ]; then
+    elif [ "$(tr -d '\r' <"$status")" != 0 ]; then
         unnamed=$((unnamed + 1))
     fi
 done

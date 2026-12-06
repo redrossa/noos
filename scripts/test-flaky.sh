@@ -57,7 +57,7 @@ inputs "empty runs" 1 "" "runs is ''; $runs_err" "$sha" ""
 # run DIR N STATUS LOG: one run of the suite, as the workflow saves it.
 run() {
     mkdir -p "$1"
-    printf '%s\n' "$3" >"$1/run-$2.status"
+    printf '%b\n' "$3" >"$1/run-$2.status"
     printf '%b' "$4" >"$1/run-$2.log"
 }
 
@@ -87,6 +87,12 @@ dir=$work/unnamed
 run "$dir" 1 0 "$passing"
 run "$dir" 2 101 'error[E0425]: cannot find value x in this scope\n'
 summary "a run that failed without naming a test" 1 "cargo test failed in 1 of 2 runs without naming a test" "$dir"
+
+# PowerShell, which runs the suite on Windows, may end the status line with \r\n.
+dir=$work/windows
+run "$dir" 1 '0\r' "$passing"
+run "$dir" 2 '101\r' 'test a::two ... FAILED\r\n'
+summary "statuses and lines that end with a carriage return" 1 "a::two failed in 1 of 2 runs" "$dir"
 
 printf '%s checks, %s failed\n' "$total" "$failures"
 [ "$failures" -eq 0 ]
