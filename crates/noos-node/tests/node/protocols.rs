@@ -1308,7 +1308,42 @@ async fn a_member_that_never_answers_costs_only_the_announcement_limit() {
     .await
 }
 
+/// A node that [reached](reach) a member holds a connection to it, so what it tells that member
+/// next goes over that connection, with no dial first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_holds_a_connection_to_a_member_it_reached() {
+    bounded(async {
+        let a = spawn_changing_config(|config| config.announce_timeout = ANNOUNCE_LIMIT).await;
+        let b = TestNode::spawn().await;
+
+        let invite_b = issue(&a).await;
+        b.client().await.join(&invite_b).await.expect("B joins A");
+        reach(&a, b.id()).await;
+
+        let network_a = a.client().await.network().await.expect("network on A");
+        assert_eq!(
+            network_a
+                .member(b.id())
+                .and_then(|member| member.connection),
+            Some(Route::Direct),
+            "A holds a connection to B: {network_a:?}",
+        );
+    })
+    .await
+}
+
 // Helpers.
+
+/// `node` pings `member`, so that it holds a connection to it from then on.
+///
+/// Within [`ANNOUNCE_LIMIT`], a member that has to be dialled first has to finish a handshake, a
+/// hello and a sync, with a record write on each side, before it hears an announcement, which a
+/// busy machine doesn't always do in 200 ms. On a held connection, the announcement and its
+/// answer are all there is to wait for. The ping is bounded by the node's ping limit instead.
+async fn reach(node: &TestNode, member: NodeId) {
+    let _ = (node, member);
+    todo!()
+}
 
 /// A bare iroh endpoint: no data directory, no network record, no local socket. This is
 /// who a node has to decide about: someone with nothing but an identity.
