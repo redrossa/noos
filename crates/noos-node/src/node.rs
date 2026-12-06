@@ -147,6 +147,27 @@ pub struct Node {
     /// The task that gives this node's names to every member, for as long as this node runs, or
     /// `None` for a node that does not share them.
     naming: Option<JoinHandle<()>>,
+    /// The 9P file tree this node serves, on Linux and macOS: see [`crate::tree`]. `None` once
+    /// [`shutdown`](Self::shutdown) has stopped it.
+    #[cfg(unix)]
+    tree: Option<TreeServer>,
+}
+
+/// The task serving a node's file tree, and its socket: dropping it stops the one and removes the
+/// other, so a start that fails after binding it leaves neither behind.
+#[cfg(unix)]
+#[derive(Debug)]
+struct TreeServer {
+    task: JoinHandle<()>,
+    socket: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for TreeServer {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = fs::remove_if_present(&self.socket);
+    }
 }
 
 /// A task stopped when this is dropped, so a start that fails partway leaves no reading of
@@ -353,6 +374,27 @@ impl Node {
         // both its own commands and other nodes. A socket file left by a node that was
         // killed is not a node, nor is any other file there: this one owns the directory
         // now, so binding clears the leftover before a new socket appears.
+        //
+        // The file tree goes just before it, so it is there once the socket answers.
+        #[cfg(unix)]
+        let tree = {
+            let socket = config.tree_path();
+            let listener = crate::ninep::bind(&socket)?;
+            let tree = crate::tree::NetworkTree {
+                this: NodeId::from(endpoint.id()),
+                endpoint: endpoint.clone(),
+                store: Arc::clone(&network),
+                hardware: Arc::clone(&hardware),
+                usage: Arc::clone(&usage),
+                exposed: Arc::clone(&exposed),
+                member: member.clone(),
+                ping_limit: config.ping_limit,
+            };
+            TreeServer {
+                task: crate::ninep::serve(listener, Arc::new(tree)),
+                socket,
+            }
+        };
         let listener = Listener::bind(&config.socket_path)?;
         let (open, closed) = mpsc::channel(1);
         let requests = LocalRequests {
@@ -411,6 +453,8 @@ impl Node {
             removing,
             measuring,
             naming,
+            #[cfg(unix)]
+            tree: Some(tree),
         })
     }
 
@@ -517,6 +561,9 @@ impl Node {
         })
         .await;
 
+        // Like the socket, the tree's goes before the lock does.
+        #[cfg(unix)]
+        drop(self.tree.take());
         local::remove(&self.config.socket_path)?;
         self.lock.release()?;
 

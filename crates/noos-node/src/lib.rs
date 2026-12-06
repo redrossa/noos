@@ -383,6 +383,8 @@ mod membership;
 mod network;
 mod network_id;
 mod network_store;
+#[cfg(unix)]
+mod ninep;
 mod node;
 mod node_id;
 mod probe;
@@ -395,6 +397,8 @@ mod runs_log;
 mod services;
 mod sockets;
 mod text;
+#[cfg(unix)]
+mod tree;
 mod usage;
 
 pub use client::{
