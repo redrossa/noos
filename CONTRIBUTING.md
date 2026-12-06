@@ -312,6 +312,10 @@ a PR that didn't touch dependencies, and the Advisories workflow checks `main`
 daily. Update the crate with `cargo update -p <crate>`. Only if noos isn't
 affected, add the advisory's ID to `ignore` in `deny.toml`, with the reason.
 
+Clippy also runs in CI on macOS and Windows, as `Clippy (macos)` and
+`Clippy (windows)`, because code built only on one platform isn't linted on
+the others. Both must pass, like `Lint and test`.
+
 Run them all with `sh scripts/checks.sh`, which runs every check even after a
 failure and ends with `checks: <N> passed, <M> failed`. To keep parallel runs
 apart and build output out of the checkout, run them in a container instead:
