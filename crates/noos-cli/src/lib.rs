@@ -98,6 +98,13 @@
 //! its console 143. Its own failures, usage errors included, print one line and exit 255 rather
 //! than 1 or 2, so they can't be mistaken for the command's exit code.
 //!
+//! `noos run <NODE_ID> --here -- <COMMAND> [ARGS...]` runs it in a copy of the current folder on
+//! the member instead of its user's home directory, without the paths a `.noosignore` in the
+//! folder matches, and brings the changes it made there back before it exits, Ctrl+C and SIGTERM
+//! included. A path that was changed here too while it ran keeps the version here, and the run's
+//! is written beside it, as `<PATH>.noos-<RUN_ID>`, with `noos: kept your <PATH>; the run's
+//! version is at <PATH>.noos-<RUN_ID>` on stderr for each.
+//!
 //! A member runs commands only for the nodes its owner allowed with `noos accept-runs add
 //! <NODE_ID>`, and `noos accept-runs remove <NODE_ID>` stops allowing one; both print nothing.
 //! `noos accept-runs` lists the allowed node IDs, one per line. Like `noos invite`, both commands
@@ -241,6 +248,8 @@ pub enum Command {
     /// `.noosignore` file in it matches, and what it changes there is changed here too before
     /// this command exits. A path that was changed here as well keeps this version, and the
     /// run's is written beside it, as `<PATH>.noos-<RUN_ID>`.
+    // The usage line its usage errors print too, which clap otherwise gives without the options.
+    #[command(override_usage = "noos run [OPTIONS] <NODE_ID> -- <COMMAND>...")]
     Run(RunArgs),
     /// List the services the network offers, and which nodes offer them.
     ///
