@@ -223,7 +223,7 @@ fn image_ci_builds_both_platforms_from_this_commit_and_tests_them() {
 mod scripts {
     use std::{
         fs,
-        io::Write,
+        io::{self, Write},
         os::unix::fs::PermissionsExt,
         path::Path,
         process::{Command, Output, Stdio},
@@ -233,6 +233,10 @@ mod scripts {
     use crate::release::repo;
 
     /// `sh scripts/image-tags.sh <IMAGE> <tag>`, with `releases` on stdin.
+    ///
+    /// A script that refuses the tag exits without reading stdin, so it may be gone before the
+    /// releases are all written, or before any are. Writing to a pipe nobody reads then fails
+    /// with `BrokenPipe`: that is the script having answered already, and its output says how.
     fn image_tags(tag: &str, releases: &str) -> Output {
         let mut child = Command::new("sh")
             .arg(repo().join("scripts/image-tags.sh"))
@@ -242,12 +246,15 @@ mod scripts {
             .stderr(Stdio::piped())
             .spawn()
             .expect("run sh");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(releases.as_bytes())
-            .expect("write the releases");
+        let mut stdin = child.stdin.take().expect("stdin");
+        match stdin.write_all(releases.as_bytes()) {
+            Err(err) if err.kind() != io::ErrorKind::BrokenPipe => {
+                panic!("write the releases: {err}")
+            }
+            _ => {}
+        }
+        // Closed, so a script that reads the releases sees where they end.
+        drop(stdin);
         child.wait_with_output().expect("wait for sh")
     }
 
