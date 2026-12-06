@@ -117,10 +117,10 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-pub use noos_node::{Address, TcpAddress};
+pub use noos_node::{Address, TcpAddress, format_rtt, format_size};
 use noos_node::{
-    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, GpuMemory, Hardware, Invite, Node,
-    NodeId, Route, RunEvent, SocketName, Usage,
+    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Node, NodeId, Route,
+    RunEvent, SocketName, exposed_text, ping_line, resources_text, route_word,
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -153,9 +153,6 @@ const STOP_POLL: Duration = Duration::from_millis(20);
 /// The column `noos net` starts each row's values in: its longest label, `network`, and then two
 /// spaces.
 const NET_COLUMNS: usize = "network".len() + 2;
-
-/// How wide `noos resources` pads each line's label, after the two spaces it is indented by.
-const RESOURCE_LABEL: usize = 8;
 
 /// Private distributed harness for personal assistant agents.
 //
@@ -1074,15 +1071,7 @@ impl Handler for App {
             client.exposed().await.map_err(node_error)
         })?;
 
-        let width = sockets
-            .iter()
-            .map(|socket| socket.name.as_str().len())
-            .max()
-            .unwrap_or(0)
-            + 2;
-        for socket in sockets {
-            writeln!(out, "{:width$}{}", socket.name.as_str(), socket.address)?;
-        }
+        out.write_all(exposed_text(&sockets).as_bytes())?;
 
         Ok(())
     }
@@ -1228,20 +1217,7 @@ impl Handler for App {
             client.ping(node).await.map_err(|err| ping_error(err, node))
         })?;
 
-        // Only a connection agreed with X25519MLKEM768 says so: a member on 0.1.14 or earlier gets
-        // the line it always had.
-        let post_quantum = if pong.post_quantum {
-            ", post-quantum"
-        } else {
-            ""
-        };
-        writeln!(
-            out,
-            "{}: {}, {}{post_quantum}",
-            node.fmt_short(),
-            format_rtt(pong.rtt),
-            route_word(pong.route),
-        )
+        out.write_all(ping_line(node, &pong).as_bytes())
     }
 
     /// Remove a member from this node's network for good, and print nothing.
@@ -1279,21 +1255,7 @@ impl Handler for App {
             Ok::<_, io::Error>((this_node, resources))
         })?;
 
-        writeln!(out, "{this_node} (self)")?;
-        write_hardware(out, &resources.hardware, &resources.usage)?;
-
-        let mut members = resources.members;
-        members.sort_by_key(|member| member.node);
-        for member in members {
-            writeln!(out)?;
-            writeln!(out, "{}", member.node)?;
-            match &member.hardware {
-                Some(hardware) => write_hardware(out, hardware, &member.usage)?,
-                None => writeln!(out, "  unknown")?,
-            }
-        }
-
-        Ok(())
+        out.write_all(resources_text(this_node, &resources).as_bytes())
     }
 
     /// Print the names exposed anywhere in this node's network, one line each, ordered by name:
@@ -1839,102 +1801,6 @@ fn link_word(link: Option<Route>) -> &'static str {
     link.map_or("-", route_word)
 }
 
-/// A round-trip time as `noos ping` prints it: milliseconds with one decimal place.
-///
-/// One decimal place keeps a link faster than a millisecond (a reused connection on one
-/// machine) from reading as `0 ms`, without implying more accuracy than the measurement has.
-pub fn format_rtt(rtt: Duration) -> String {
-    format!("{:.1} ms", rtt.as_secs_f64() * 1000.0)
-}
-
-/// A size in bytes as `noos resources` prints it: the largest of B, KiB, MiB, GiB and TiB in
-/// which it is at least 1, with one decimal, halves rounded up, and bytes with none.
-pub fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
-
-    let bytes = u128::from(bytes);
-    let mut unit = None;
-    for (power, name) in UNITS.iter().enumerate() {
-        let size = 1u128 << (10 * (power + 1));
-        if bytes >= size {
-            unit = Some((size, *name));
-        }
-    }
-
-    let Some((size, name)) = unit else {
-        return format!("{bytes} B");
-    };
-    // Tenths of the unit, with a half rounded up: (bytes * 10 / size), rounded.
-    let tenths = (bytes * 20 + size) / (size * 2);
-    format!("{}.{} {name}", tenths / 10, tenths % 10)
-}
-
-/// The lines of one block after its first: system, CPU and how busy it is, memory and how much
-/// is free, then each disk and GPU.
-///
-/// A GPU `nvidia-smi` lists, which on Linux is every one, ends with its free memory. A Mac's
-/// GPUs come from `system_profiler`, which says nothing of what is free, so their lines don't.
-fn write_hardware(out: &mut dyn Write, hardware: &Hardware, usage: &Usage) -> io::Result<()> {
-    let line = |out: &mut dyn Write, label: &str, value: &str| {
-        writeln!(out, "  {label:RESOURCE_LABEL$}{value}")
-    };
-
-    let arch = hardware.arch.as_deref().unwrap_or("unknown");
-    line(out, "system", &format!("{} {arch}", hardware.os))?;
-
-    let cpu = match &hardware.cpu {
-        Some(cpu) => match cpu.cores {
-            Some(cores) => format!("{}, {cores} cores, {} threads", cpu.model, cpu.threads),
-            None => format!("{}, {} threads", cpu.model, cpu.threads),
-        },
-        None => "unknown".to_owned(),
-    };
-    line(out, "cpu", &cpu)?;
-    let busy = usage
-        .busy
-        .map_or("unknown".to_owned(), |busy| format!("{busy}%"));
-    line(out, "busy", &busy)?;
-
-    let memory = hardware.memory.map_or("unknown".to_owned(), format_size);
-    line(out, "memory", &memory)?;
-    let free = usage.free.map_or("unknown".to_owned(), format_size);
-    line(out, "free", &free)?;
-
-    for disk in &hardware.disks {
-        line(
-            out,
-            "disk",
-            &format!("{} at {}", format_size(disk.size), disk.path),
-        )?;
-    }
-
-    let from_nvidia_smi = hardware.os == "linux";
-    for (at, gpu) in hardware.gpus.iter().enumerate() {
-        let memory = match gpu.memory {
-            GpuMemory::Bytes(bytes) => format_size(bytes),
-            GpuMemory::Shared => "shared memory".to_owned(),
-            GpuMemory::Unknown => "unknown".to_owned(),
-        };
-        let mut shown = format!("{}, {memory}", gpu.name);
-        if from_nvidia_smi {
-            let free = usage.gpus.get(at).copied().flatten();
-            let free = free.map_or("unknown".to_owned(), format_size);
-            shown.push_str(&format!(", {free} free"));
-        }
-        line(out, "gpu", &shown)?;
-    }
-
-    Ok(())
-}
-
-/// The words for a route, in the lower case of a column rather than the name of a variant.
-fn route_word(route: Route) -> &'static str {
-    match route {
-        Route::Direct => "direct",
-        Route::Relayed => "relayed",
-    }
-}
-
 /// Turn a `noos-node` error into something the CLI can print.
 fn node_error(err: NodeError) -> io::Error {
     match err {
@@ -2021,17 +1887,16 @@ fn honour_ctrl_c() {
 
 #[cfg(test)]
 mod tests {
-    use noos_node::{Cpu, Disk, Gpu};
-
-    use super::*;
+    use noos_node::{Cpu, Disk, Gpu, GpuMemory, Hardware, Usage, hardware_lines};
 
     const GIB: u64 = 1 << 30;
 
-    /// The lines [`write_hardware`] prints for `hardware` and `usage`.
+    /// The lines `noos resources` prints for `hardware` and `usage`, after a block's first.
     fn block(hardware: &Hardware, usage: &Usage) -> String {
-        let mut out = Vec::new();
-        write_hardware(&mut out, hardware, usage).expect("write to memory");
-        String::from_utf8(out).expect("UTF-8")
+        hardware_lines(Some(hardware), usage)
+            .lines()
+            .map(|line| format!("  {line}\n"))
+            .collect()
     }
 
     fn linux() -> Hardware {
