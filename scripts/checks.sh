@@ -13,6 +13,7 @@ set -u
 checks='cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo deny check
+cargo machete crates
 rumdl check .
 shellcheck install.sh scripts/*.sh
 dist generate --check
