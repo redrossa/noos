@@ -486,9 +486,10 @@ fn ctrl_c_stops_a_tcp_forward() {
         .stderr(Stdio::null())
         .spawn()
         .expect("start noos forward");
-    wait_until("`noos forward` to listen", || {
-        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
-    });
+    drop(crate::tcp::first_connection(
+        addr,
+        std::net::TcpStream::connect,
+    ));
 
     assert_eq!(run_helper("press-ctrl-c", forward.id()), 0, "press Ctrl+C");
     let pressed = Instant::now();

@@ -296,6 +296,7 @@ These must pass before a PR merges. CI runs them on every PR, through
 cargo fmt --check				# checks Rust formatting
 cargo clippy --all-targets --locked -- -D warnings	# lints Rust
 cargo deny check				# checks dependencies' advisories, licenses and sources
+cargo machete crates				# checks for unused dependencies
 rumdl check .					# lints Markdown
 shellcheck install.sh scripts/*.sh		# lints shell scripts
 dist generate --check				# checks release.yml is generated
@@ -311,6 +312,16 @@ crates.io. Advisories are published without any change to noos, so it can fail
 a PR that didn't touch dependencies, and the Advisories workflow checks `main`
 daily. Update the crate with `cargo update -p <crate>`. Only if noos isn't
 affected, add the advisory's ID to `ignore` in `deny.toml`, with the reason.
+
+`cargo machete crates` fails when a noos crate declares a dependency its code
+doesn't use, and names both. When the dependency is used in a way it can't see,
+such as only inside a macro, list it in that crate's `Cargo.toml`, with the
+reason beside it:
+
+```toml
+[package.metadata.cargo-machete]
+ignored = ["<crate>"]  # <why the check can't see it used>
+```
 
 Clippy also runs in CI on macOS and Windows, as `Clippy (macos)` and
 `Clippy (windows)`, because code built only on one platform isn't linted on
