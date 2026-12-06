@@ -6,7 +6,8 @@
 //!
 //! A [`Noos`] owns that directory and stops whatever node its command started before
 //! the directory goes away, including when the test fails on the way out: a test that
-//! starts a node leaves no node and no directory behind.
+//! starts a node leaves no node and no directory behind. A command that fails to start its node
+//! names that node's log, which goes with the directory, so [`show_node_log`] shows it first.
 //!
 //! The node a command talks to is either one a command started itself ([`joined_node`]) or one this
 //! process started in the same directory ([`LocalNode`], [`Inviter`]). [`seed_network`] writes the
@@ -560,7 +561,8 @@ impl Noos {
                 command.env(key, value);
             }
         }
-        command.stdin(Stdio::null()).output()
+        command.stdin(Stdio::null());
+        output_showing_node_log(&mut command)
     }
 
     pub fn args<I, S>(&mut self, args: I) -> &mut Self
@@ -595,13 +597,20 @@ impl Noos {
     }
 
     /// Run it and assert it succeeded, which is what `Assert` checks.
+    ///
+    /// Like every way to run it here, it shows the log of a node the command failed to start: see
+    /// [`show_node_log`].
     pub fn assert(&mut self) -> Assert {
-        self.command.assert()
+        let assert = self.command.assert();
+        show_node_log(&assert.get_output().stderr);
+        assert
     }
 
     /// Run it and wait, without asserting anything about the result.
     pub fn output(&mut self) -> io::Result<Output> {
-        self.command.output()
+        let output = self.command.output()?;
+        show_node_log(&output.stderr);
+        Ok(output)
     }
 
     /// Run it without waiting, and read what it prints as it prints it.
@@ -619,8 +628,8 @@ impl Noos {
             .stderr(Stdio::piped());
 
         let mut child = command.spawn().expect("spawn the noos binary");
-        let stdout = read_lines(child.stdout.take().expect("piped stdout"));
-        let stderr = read_lines(child.stderr.take().expect("piped stderr"));
+        let stdout = read_lines(child.stdout.take().expect("piped stdout"), |_| ());
+        let stderr = read_lines(child.stderr.take().expect("piped stderr"), show_node_log);
 
         Running {
             child,
@@ -807,7 +816,10 @@ impl Lines {
 }
 
 /// Read `stream` on a thread, sending each line and then `None` when it ends.
-fn read_lines<S: Read + Send + 'static>(stream: S) -> Lines {
+///
+/// Each line goes to `inspect` first, so what it does is done by the time a test has the line.
+/// The thread prints where the test that started it does, so [`show_node_log`] works there too.
+fn read_lines<S: Read + Send + 'static>(stream: S, inspect: fn(&[u8])) -> Lines {
     let (tx, rx) = mpsc::channel();
 
     thread::spawn(move || {
@@ -823,6 +835,8 @@ fn read_lines<S: Read + Send + 'static>(stream: S) -> Lines {
                 Err(_) => break,
             }
 
+            inspect(line.as_bytes());
+
             // The test stopped reading, so there is no point carrying on.
             if tx.send(Some(line.clone())).is_err() {
                 break;
@@ -832,6 +846,104 @@ fn read_lines<S: Read + Send + 'static>(stream: S) -> Lines {
     });
 
     Lines { lines: rx }
+}
+
+/// The line a command prints when the node it started in the background never answered, up to
+/// the path of that node's log.
+const FAILED_TO_START: &str = "noos: the node failed to start; see ";
+
+/// Show the log of each node `stderr` says failed to start, where the test harness keeps this
+/// test's output.
+///
+/// The log is in the test's temporary folder, which is gone by the time anyone reads the failure,
+/// so it is read now, while the command that named it has just printed the line. The harness shows
+/// what a test printed only when the test fails, after it, so a test that passes, or that never
+/// sees such a line, shows nothing more. A missing or empty log is said to be one.
+pub fn show_node_log(stderr: &[u8]) {
+    for line in String::from_utf8_lossy(stderr).lines() {
+        if let Some(report) = node_log_report(line) {
+            eprintln!("{report}");
+        }
+    }
+}
+
+/// Run `command` and wait, for a test that runs a `noos` binary, or a script that runs one,
+/// without [`Noos`]: it shows the log of a node the command failed to start, as [`Noos::output`]
+/// does. See [`show_node_log`].
+pub fn output_showing_node_log(command: &mut StdCommand) -> io::Result<Output> {
+    let output = command.output()?;
+    show_node_log(&output.stderr);
+    Ok(output)
+}
+
+/// A file to send a command's stderr to, for a test that can't read it through a pipe: one that
+/// runs `noos start` in a console window of its own, say. Dropped, it shows the log of a node that
+/// the command said there failed to start, as [`show_node_log`] does.
+///
+/// So a test that waits for such a node and times out still shows why. Create it after the folder
+/// the node keeps its log in, so it is dropped, and reads the log, before that folder goes.
+pub struct StderrFile {
+    path: PathBuf,
+    // Holds the file, apart from the test's folder, so the two go away in their own order.
+    _dir: TempDir,
+}
+
+impl StderrFile {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().expect("a temp folder for a command's stderr");
+        let path = dir.path().join("stderr.txt");
+        std::fs::write(&path, "").expect("create the stderr file");
+        Self { path, _dir: dir }
+    }
+
+    /// Where the command writes its stderr: for a shell to redirect it to.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file as a command's stderr, which the command appends to.
+    pub fn stdio(&self) -> Stdio {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .expect("open the stderr file")
+            .into()
+    }
+}
+
+impl Drop for StderrFile {
+    fn drop(&mut self) {
+        // A test that timed out waiting for the command's node can get here before the command
+        // gives up on that node and says so, which takes it up to 5 seconds more. So a failing
+        // test waits a little for the line; a passing one doesn't wait at all.
+        let deadline = Instant::now() + READY_TIMEOUT;
+        loop {
+            let stderr = std::fs::read(&self.path).unwrap_or_default();
+            let named = String::from_utf8_lossy(&stderr).contains(FAILED_TO_START);
+            if named || !thread::panicking() || Instant::now() >= deadline {
+                show_node_log(&stderr);
+                return;
+            }
+            thread::sleep(POLL);
+        }
+    }
+}
+
+/// What [`show_node_log`] prints for one line of stderr, if it names a node that failed to start.
+fn node_log_report(line: &str) -> Option<String> {
+    let path = line.trim_end_matches('\r').strip_prefix(FAILED_TO_START)?;
+    let heading = format!("noos failed to start a node; its log at {path}");
+
+    Some(match std::fs::read(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => format!("{heading} is missing"),
+        Err(err) => format!("{heading} can't be read: {err}"),
+        Ok(log) if log.is_empty() => format!("{heading} is empty"),
+        Ok(log) => {
+            let log = String::from_utf8_lossy(&log);
+            format!("{heading} reads:\n{}", log.trim_end_matches(['\r', '\n']))
+        }
+    })
 }
 
 /// The config for a node whose state lives under `root`, in local-only mode.
