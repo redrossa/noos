@@ -27,7 +27,7 @@ pub(crate) fn create_private_file(path: &Path) -> Result<File> {
 /// [`crate::win`].
 #[cfg(windows)]
 pub(crate) fn create_private_file(path: &Path) -> Result<File> {
-    crate::win::create_new(path).map_err(Error::Io)
+    noos_sys::windows::create_new(path).map_err(Error::Io)
 }
 
 /// Open the lock file at `path` to read and write, creating it if it is not there.
@@ -47,7 +47,7 @@ pub(crate) fn open_lock_file(path: &Path) -> Result<File> {
 
 #[cfg(windows)]
 pub(crate) fn open_lock_file(path: &Path) -> Result<File> {
-    crate::win::open_or_create(path).map_err(Error::Io)
+    noos_sys::windows::open_or_create(path).map_err(Error::Io)
 }
 
 /// Open the log at `path` to append to, creating it if it is not there, private on Windows
@@ -63,7 +63,7 @@ pub(crate) fn open_log(path: &Path) -> Result<File> {
 
 #[cfg(windows)]
 pub(crate) fn open_log(path: &Path) -> Result<File> {
-    crate::win::append(path).map_err(Error::Io)
+    noos_sys::windows::append(path).map_err(Error::Io)
 }
 
 /// Remove `path` if it is there.
