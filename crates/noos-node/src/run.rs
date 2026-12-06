@@ -341,11 +341,13 @@ impl Running {
 
     fn kill(&mut self) {
         #[cfg(unix)]
-        if let Some(pid) = self.child.id() {
-            // SAFETY: a signal to the process group this command leads, which it was started in.
-            unsafe {
-                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-            }
+        if let Some(pid) = self
+            .child
+            .id()
+            .and_then(|pid| rustix::process::Pid::from_raw(pid as i32))
+        {
+            // The process group this command leads, which it was started in.
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
         let _ = self.child.start_kill();
     }

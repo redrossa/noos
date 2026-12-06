@@ -1,0 +1,32 @@
+[package]
+name = "noos-sys"
+description = "The operating system calls Noös makes that need unsafe code, behind safe functions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Its own lints, not the workspace's: it is the one noos crate allowed `unsafe` code, and every
+# use of it says why it's sound.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[features]
+# Calls only tests make, such as inspecting consoles, windows and pipes. The tests turn it on
+# through their dev-dependency, so the noos binary never has it.
+testing = []
+
+# Named pipes with the node's own security attributes, which tokio takes only raw.
+[target.'cfg(windows)'.dependencies]
+tokio.workspace = true
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+tokio.workspace = true

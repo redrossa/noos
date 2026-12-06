@@ -395,8 +395,6 @@ mod runs_log;
 mod services;
 mod sockets;
 mod usage;
-#[cfg(windows)]
-mod win;
 
 pub use client::{
     Client, JOIN_REQUEST_TIMEOUT, LEAVE_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT,

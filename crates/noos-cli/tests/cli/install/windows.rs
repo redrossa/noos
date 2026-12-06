@@ -14,12 +14,10 @@ use noos_node::{Config, NetworkMode, NodeId};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_SHARE_READ, GetLongPathNameW, GetShortPathNameW,
-};
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use super::{ZIP, install_ps1, ps_quote};
-use crate::common::{node_id, node_running, shutdown_node};
+use crate::common::{node_id, node_running, output_showing_node_log, shutdown_node};
 
 const TARGET: &str = "x86_64-pc-windows-msvc";
 const FOLDER: &str = "noos-cli-x86_64-pc-windows-msvc";
@@ -657,7 +655,7 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
         let _ = fs::remove_file(self.root().join("registry.txt"));
         let output = {
             let _turn = Turn::take();
-            self.command(shell, mode).output().expect("run PowerShell")
+            output_showing_node_log(&mut self.command(shell, mode)).expect("run PowerShell")
         };
         if mode == Mode::Iex {
             let left = fs::read_to_string(self.root().join("registry.txt"))
@@ -688,13 +686,16 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
     }
 
     /// Runs `exe` with one argument, in this case's environment.
+    ///
+    /// It shows the log of a node it failed to start, like every run of noos in these tests.
     fn noos(&self, exe: &Path, arg: &str) -> Output {
-        Command::new(exe)
-            .arg(arg)
-            .env("NOOS_HOME", self.home())
-            .env("NOOS_NETWORK", "local")
-            .output()
-            .expect("run noos.exe")
+        output_showing_node_log(
+            Command::new(exe)
+                .arg(arg)
+                .env("NOOS_HOME", self.home())
+                .env("NOOS_NETWORK", "local"),
+        )
+        .expect("run noos.exe")
     }
 }
 
@@ -733,10 +734,7 @@ fn installed(tag: &str, version: &str, exe: &Path) -> Vec<String> {
 }
 
 fn version_of(exe: &Path) -> String {
-    let output = Command::new(exe)
-        .arg("--version")
-        .output()
-        .expect("run noos.exe");
+    let output = output_showing_node_log(Command::new(exe).arg("--version")).expect("run noos.exe");
     assert!(output.status.success(), "{} --version", exe.display());
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
@@ -1162,33 +1160,15 @@ fn relative_install_dir_is_relative_to_the_current_directory() {
 
 /// `path` with every 8.3 short name in it lengthened, as `RUNNER~1` to `runneradmin`.
 fn long_path(path: &Path) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut long = vec![0u16; 1024];
-    // SAFETY: a NUL-terminated path and a buffer of the length given.
-    let len = unsafe { GetLongPathNameW(wide.as_ptr(), long.as_mut_ptr(), long.len() as u32) };
-    assert!(
-        len > 0 && (len as usize) < long.len(),
-        "the long name of {}",
-        path.display()
-    );
-    PathBuf::from(OsString::from_wide(&long[..len as usize]))
+    noos_sys::testing::long_path(path)
+        .unwrap_or_else(|err| panic!("the long name of {}: {err}", path.display()))
 }
 
 /// The 8.3 short name Windows gives `path`, such as `LONGFO~1` for `Long folder`, or `path`
 /// itself where the volume makes no short names.
 fn short_path(path: &Path) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut short = vec![0u16; 1024];
-    // SAFETY: a NUL-terminated path and a buffer of the length given.
-    let len = unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
-    assert!(
-        len > 0 && (len as usize) < short.len(),
-        "the short name of {}",
-        path.display()
-    );
-    PathBuf::from(OsString::from_wide(&short[..len as usize]))
+    noos_sys::testing::short_path(path)
+        .unwrap_or_else(|err| panic!("the short name of {}: {err}", path.display()))
 }
 
 #[test]

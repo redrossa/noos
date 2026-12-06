@@ -445,10 +445,10 @@ mod windows {
     fn windows_zipped_noos_prints_its_version() {
         let out = packaged();
         let unpacked = unzip(&zip_path(out.path()));
-        let output = Command::new(unpacked.path().join(WINDOWS_ARCHIVE).join("noos.exe"))
-            .arg("--version")
-            .output()
-            .expect("run the zipped noos.exe");
+        let output = crate::common::output_showing_node_log(
+            Command::new(unpacked.path().join(WINDOWS_ARCHIVE).join("noos.exe")).arg("--version"),
+        )
+        .expect("run the zipped noos.exe");
         assert_eq!(output.status.code(), Some(0));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),

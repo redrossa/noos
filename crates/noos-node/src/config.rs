@@ -676,5 +676,5 @@ fn create_data_dir(path: &Path) -> Result<()> {
 /// what is created in it inherits. See [`crate::win`].
 #[cfg(windows)]
 fn create_data_dir(path: &Path) -> Result<()> {
-    crate::win::create_dir(path).map_err(Error::Io)
+    noos_sys::windows::create_dir(path).map_err(Error::Io)
 }

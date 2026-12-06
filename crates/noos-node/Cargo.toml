@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 iroh.workspace = true
 iroh-tickets.workspace = true
@@ -26,8 +29,14 @@ tokio.workspace = true
 
 # The process group `noos run` stops a member's command with, which std doesn't wrap.
 [target.'cfg(unix)'.dependencies]
-libc.workspace = true
+rustix.workspace = true
 
-# Private files and pipes on Windows, which std and tokio do not make.
+# The host's CPU ticks on macOS, which std does not read.
+[target.'cfg(target_os = "macos")'.dependencies]
+noos-sys.workspace = true
+
+# Private files and pipes on Windows, which std and tokio do not make, and the constants
+# they take.
 [target.'cfg(windows)'.dependencies]
+noos-sys.workspace = true
 windows-sys.workspace = true

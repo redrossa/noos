@@ -37,6 +37,8 @@ mod leave;
 #[cfg(unix)]
 mod leftover;
 mod net;
+// A test whose node fails to start shows that node's log.
+mod node_log;
 // A node on an older noos, a stand-in on a Unix socket.
 #[cfg(unix)]
 mod outdated;

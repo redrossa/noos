@@ -24,6 +24,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::repo;
+use crate::common::output_showing_node_log;
 
 const LATEST: &str = "v1.2.3";
 const OLDER: &str = "v1.0.0";
@@ -480,7 +481,8 @@ impl Case {
             .stdin(Stdio::from(
                 fs::File::open(install_sh()).expect("open install.sh"),
             ));
-        let output = command.output().expect("run install.sh");
+        // install.sh passes on what `noos start` prints when it restarts a node.
+        let output = output_showing_node_log(&mut command).expect("run install.sh");
         let run = Run {
             code: output.status.code(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),

@@ -1,0 +1,47 @@
+# cargo-deny's config: `cargo deny check`, one of CONTRIBUTING.md's checks.
+# See https://embarkstudios.github.io/cargo-deny/checks/cfg.html
+
+[graph]
+# Every target and feature noos is built for, dev dependencies included.
+all-features = true
+
+[advisories]
+# Vulnerabilities and unsound code fail for any crate in the tree. Unmaintained crates fail
+# only when noos depends on them directly: further down, they're iroh's to replace.
+unmaintained = "workspace"
+yanked = "deny"
+# Ignore an advisory only by its ID, with the reason beside it:
+# ignore = [
+#     { id = "RUSTSEC-0000-0000", reason = "..." },
+# ]
+ignore = []
+
+[licenses]
+# Permissive licenses only, so the MIT binaries noos ships can include every crate. A crate
+# offering a choice passes when one of its licenses is here.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+# iroh brings several versions of some crates; that alone isn't a problem.
+multiple-versions = "allow"
+
+[sources]
+# crates.io only. The vendored netwatch is a path, which is always allowed.
+unknown-registry = "deny"
+unknown-git = "deny"

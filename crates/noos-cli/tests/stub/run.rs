@@ -66,8 +66,7 @@ fn main() -> ExitCode {
             }
             "uid" => {
                 #[cfg(unix)]
-                // SAFETY: getuid has no preconditions and cannot fail.
-                let uid = unsafe { libc::getuid() }.to_string();
+                let uid = rustix::process::getuid().as_raw().to_string();
                 #[cfg(not(unix))]
                 let uid = "-".to_owned();
                 writeln!(stdout, "{uid}").expect("write stdout");
@@ -105,9 +104,12 @@ fn main() -> ExitCode {
             "signal" => {
                 let signal: i32 = text(args.next(), &step).parse().expect("a signal");
                 #[cfg(unix)]
-                // SAFETY: raising a signal at this process, which is what this step is for.
-                unsafe {
-                    libc::raise(signal);
+                {
+                    // At this process, which is what this step is for. A signal sent to the
+                    // sender itself arrives before the call returns.
+                    let signal =
+                        rustix::process::Signal::from_named_raw(signal).expect("a named signal");
+                    let _ = rustix::process::kill_process(rustix::process::getpid(), signal);
                 }
                 #[cfg(not(unix))]
                 panic!("no signal {signal} off Unix");
