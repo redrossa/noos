@@ -29,6 +29,16 @@ body:
     validations:
       required: true
 
+  - type: input
+    id: discussion
+    attributes:
+      label: Discussion
+      description: |
+        Optional. The [Ideas discussion](https://github.com/redrossa/noos/discussions/categories/ideas)
+        this feature comes from, as `#<number>`. The issue must stand on its
+        own without it.
+      placeholder: "#77"
+
   - type: textarea
     id: acceptance-criteria
     attributes:
