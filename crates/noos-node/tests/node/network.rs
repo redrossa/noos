@@ -678,7 +678,9 @@ async fn a_connected_trio_holds_the_connections_a_leave_is_told_over() {
 #[tokio::test(flavor = "multi_thread")]
 async fn leave_removes_the_node_everywhere() {
     bounded(async {
-        let (_a, _b, c, mut client_a, mut client_b, mut client_c) = joined_trio().await;
+        // Connected, so A tells B of C's join, and C tells A and B it leaves, with one message
+        // on a connection already open: all the trio's one-second announcement limit covers.
+        let (_a, _b, c, mut client_a, mut client_b, mut client_c) = connected_trio().await;
 
         client_c.leave().await.expect("C leaves");
 

@@ -399,5 +399,24 @@ pub async fn joined_trio() -> (TestNode, TestNode, TestNode, Client, Client, Cli
 /// the message and its answer are all there is to wait for. The pings that open them are
 /// bounded by the ping limit instead, the default 10 seconds.
 pub async fn connected_trio() -> (TestNode, TestNode, TestNode, Client, Client, Client) {
-    todo!("three nodes in one network, with C connected to A and B, and B to A")
+    let short = |config: &mut Config| config.announce_timeout = TRIO_ANNOUNCE_LIMIT;
+    let a = spawn_changing_config(short).await;
+    let b = spawn_changing_config(short).await;
+    let c = spawn_changing_config(short).await;
+
+    let invite_b = issue(&a).await;
+    let mut client_b = b.client().await;
+    client_b.join(&invite_b).await.expect("B joins");
+    client_b.ping(a.id()).await.expect("B reaches A");
+
+    let invite_c = issue(&a).await;
+    let mut client_c = c.client().await;
+    client_c.join(&invite_c).await.expect("C joins");
+    for member in [a.id(), b.id()] {
+        client_c.ping(member).await.expect("C reaches a member");
+    }
+
+    let client_a = a.client().await;
+
+    (a, b, c, client_a, client_b, client_c)
 }
