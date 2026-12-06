@@ -184,7 +184,7 @@ pub(crate) fn bind(socket: &Path) -> Result<UnixListener> {
 }
 
 /// Serve `tree` to every client of `listener`, until the task this returns is stopped, which
-/// closes every connection with it.
+/// closes every connection with it and stops every request still running on them.
 pub(crate) fn serve<T: Tree>(listener: UnixListener, tree: Arc<T>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut connections = JoinSet::new();
@@ -221,38 +221,56 @@ enum Opened {
 
 type Fids = Arc<Mutex<HashMap<u32, Fid>>>;
 
+/// A task this connection started, stopped when this is dropped: so a connection that is
+/// dropped, as every one is when [`serve`]'s task is stopped, leaves none of its requests
+/// running, holding the tree.
+struct Running(JoinHandle<()>);
+
+impl Running {
+    /// Stop the task, and wait until it has.
+    async fn stop(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Answer one client until it hangs up or sends something that isn't 9P.
 async fn serve_connection<T: Tree>(stream: UnixStream, tree: Arc<T>) {
     let (mut reader, mut writer) = stream.into_split();
     let (replies, mut outgoing) = mpsc::channel::<Vec<u8>>(64);
 
     // One writer, so each reply goes out whole.
-    let writing = tokio::spawn(async move {
+    let mut writing = Running(tokio::spawn(async move {
         while let Some(reply) = outgoing.recv().await {
             if writer.write_all(&reply).await.is_err() {
                 return;
             }
         }
-    });
+    }));
 
     let fids: Fids = Arc::default();
     let mut msize = 8192;
-    let mut running: HashMap<u16, JoinHandle<()>> = HashMap::new();
+    let mut running: HashMap<u16, Running> = HashMap::new();
 
     loop {
         let message = match read_message(&mut reader, msize.max(MAX_MSIZE)).await {
             Ok(message) => message,
             Err(_) => break,
         };
-        running.retain(|_, task| !task.is_finished());
+        running.retain(|_, task| !task.0.is_finished());
         let (kind, tag, body) = message;
 
         match kind {
             TVERSION => {
                 // A new session: whatever was running and every fid goes.
                 for (_, task) in running.drain() {
-                    task.abort();
-                    let _ = task.await;
+                    task.stop().await;
                 }
                 fids.lock().expect("fids lock").clear();
                 let reply = version(&body, &mut msize);
@@ -265,8 +283,7 @@ async fn serve_connection<T: Tree>(stream: UnixStream, tree: Arc<T>) {
                 if let Ok(old) = fields.u16()
                     && let Some(task) = running.remove(&old)
                 {
-                    task.abort();
-                    let _ = task.await;
+                    task.stop().await;
                 }
                 if replies
                     .send(encode(kind + 1, tag, Vec::new()))
@@ -280,13 +297,13 @@ async fn serve_connection<T: Tree>(stream: UnixStream, tree: Arc<T>) {
                 let tree = Arc::clone(&tree);
                 let fids = Arc::clone(&fids);
                 let replies = replies.clone();
-                let task = tokio::spawn(async move {
+                let task = Running(tokio::spawn(async move {
                     let reply = match answer(&*tree, &fids, msize, kind, &body).await {
                         Ok(fields) => encode(kind + 1, tag, fields),
                         Err(errno) => encode(RLERROR, tag, errno.to_le_bytes().to_vec()),
                     };
                     let _ = replies.send(reply).await;
-                });
+                }));
                 // A tag a client reuses while its request still runs is its own mistake: the
                 // earlier request keeps running, and only the later can be flushed.
                 running.insert(tag, task);
@@ -294,11 +311,10 @@ async fn serve_connection<T: Tree>(stream: UnixStream, tree: Arc<T>) {
         }
     }
 
-    for (_, task) in running {
-        task.abort();
-    }
+    // The client hung up: what it asked for goes with it, and the replies already made go out.
+    drop(running);
     drop(replies);
-    let _ = writing.await;
+    let _ = (&mut writing.0).await;
 }
 
 /// Read one message: its type, tag and fields. Fails on a message larger than `limit`, or
