@@ -198,8 +198,9 @@ fn the_copy_holds_every_file_folder_and_link_unchanged() {
         ("../a.txt", "sub/up"),
     ];
     for (target, path) in links {
-        if symlink(Path::new(target), &dir.path().join(path)).is_err() {
-            assert!(cfg!(windows), "make a link");
+        let made = symlink(Path::new(target), &dir.path().join(path));
+        if !cfg!(windows) {
+            made.expect("make a link");
         }
     }
 
