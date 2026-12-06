@@ -26,7 +26,7 @@
 //! socket, and removes it as it stops; one a node that was killed left is replaced by the next.
 //! Windows has no tree.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use iroh::Endpoint;
 
@@ -187,16 +187,15 @@ fn members(
     hardware: Vec<(NodeId, Option<Hardware>)>,
     usages: Vec<(NodeId, Usage)>,
 ) -> Vec<MemberHardware> {
-    let mut usages = usages.into_iter();
+    // By node, as `Client::resources` looks them up, so a member missing here costs no other
+    // member its usage.
+    let mut usages: HashMap<NodeId, Usage> = usages.into_iter().collect();
     hardware
         .into_iter()
         .map(|(node, hardware)| MemberHardware {
             node,
             hardware,
-            usage: usages
-                .find(|(used, _)| *used == node)
-                .map(|(_, usage)| usage)
-                .unwrap_or_default(),
+            usage: usages.remove(&node).unwrap_or_default(),
         })
         .collect()
 }
