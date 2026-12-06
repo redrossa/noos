@@ -310,6 +310,8 @@ fn names_are_given_without_their_paths_or_addresses() {
     let this = nodes.this();
     let member = nodes.inviter.id();
     let (ours, theirs) = (tcp(free_port()), tcp(free_port()));
+    // Only Unix adds a socket's path to it.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut addresses = vec![theirs.clone()];
 
     nodes.inviter.node().expose_tcp("web", &theirs);
