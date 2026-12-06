@@ -131,6 +131,8 @@ use noos_node::{
 };
 use tokio::runtime::{Builder, Runtime};
 
+pub mod placement;
+
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
@@ -249,7 +251,7 @@ pub enum Command {
     /// this command exits. A path that was changed here as well keeps this version, and the
     /// run's is written beside it, as `<PATH>.noos-<RUN_ID>`.
     // The usage line its usage errors print too, which clap otherwise gives without the options.
-    #[command(override_usage = "noos run [OPTIONS] <NODE_ID> -- <COMMAND>...")]
+    #[command(override_usage = "noos run [OPTIONS] [NODE_ID] -- <COMMAND>...")]
     Run(RunArgs),
     /// List the services the network offers, and which nodes offer them.
     ///
@@ -422,12 +424,26 @@ pub struct AcceptRunsNode {
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct RunArgs {
-    /// Full ID of the member, as `noos net` prints it
+    /// Full ID of the member, as `noos net` prints it. Without it, noos chooses a node with room
     #[arg(value_name = "NODE_ID", value_parser = parse_full_node_id)]
-    pub node_id: NodeId,
+    pub node_id: Option<NodeId>,
     /// Run in a copy of the current folder, and bring its changes back
-    #[arg(long)]
+    #[arg(long, requires = "node_id")]
     pub here: bool,
+    /// Free threads the command needs
+    #[arg(long, value_name = "N", value_parser = placement::parse_cpus, conflicts_with = "node_id")]
+    pub cpus: Option<u64>,
+    /// Free memory the command needs
+    #[arg(long, value_name = "SIZE", value_parser = placement::parse_size, conflicts_with = "node_id")]
+    pub memory: Option<u64>,
+    /// Free memory the command needs on one GPU
+    #[arg(
+        long,
+        value_name = "SIZE",
+        value_parser = placement::parse_size,
+        conflicts_with = "node_id"
+    )]
+    pub gpu_memory: Option<u64>,
     /// The command to run there, and its arguments
     #[arg(
         value_name = "COMMAND",
@@ -899,7 +915,9 @@ impl App {
     /// and still bring its changes back.
     fn run_on_member(&mut self, args: &RunArgs, out: &mut dyn Write) -> io::Result<i32> {
         let config = self.ensure_node()?;
-        let node = args.node_id;
+        let Some(node) = args.node_id else {
+            return Err(io::Error::other(RunFailure("not yet".to_owned())));
+        };
         let program = args.command[0].to_string_lossy().into_owned();
         let command: Vec<Vec<u8>> = args.command.iter().map(|arg| os_bytes(arg)).collect();
         let folder = match args.here {

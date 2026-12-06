@@ -218,8 +218,11 @@ fn accept_runs(action: Option<(&str, &str)>) -> Call {
 /// The call `noos run <node_id> -- <command...>` should make.
 fn run_call(node_id: &str, command: &[&str]) -> Call {
     Call::Run(RunArgs {
-        node_id: node_id.parse().expect("a node id"),
+        node_id: Some(node_id.parse().expect("a node id")),
         here: false,
+        cpus: None,
+        memory: None,
+        gpu_memory: None,
         command: command.iter().map(OsString::from).collect(),
     })
 }
@@ -227,8 +230,29 @@ fn run_call(node_id: &str, command: &[&str]) -> Call {
 /// The call `noos run --here <node_id> -- <command...>` should make.
 fn run_here_call(node_id: &str, command: &[&str]) -> Call {
     Call::Run(RunArgs {
-        node_id: node_id.parse().expect("a node id"),
+        node_id: Some(node_id.parse().expect("a node id")),
         here: true,
+        cpus: None,
+        memory: None,
+        gpu_memory: None,
+        command: command.iter().map(OsString::from).collect(),
+    })
+}
+
+/// The call `noos run [--cpus <cpus>] [--memory <memory>] [--gpu-memory <gpu_memory>] --
+/// <command...>` should make, with the sizes in bytes.
+fn run_anywhere_call(
+    cpus: Option<u64>,
+    memory: Option<u64>,
+    gpu_memory: Option<u64>,
+    command: &[&str],
+) -> Call {
+    Call::Run(RunArgs {
+        node_id: None,
+        here: false,
+        cpus,
+        memory,
+        gpu_memory,
         command: command.iter().map(OsString::from).collect(),
     })
 }
@@ -758,12 +782,100 @@ fn run_refuses_what_is_not_a_full_node_id_and_a_command() {
         &["run", prefix, "--", "uname"],
         &["run", &upper, "--", "uname"],
         &["run", "web", "--", "uname"],
-        &["run", "--", "uname"],
+        &["run", "--"],
+        &["run", "uname"],
     ];
 
     for args in refused {
         let err = Cli::try_parse_from(std::iter::once("noos").chain(args.iter().copied()))
             .expect_err("not a member and a command");
+        assert!(
+            err.use_stderr(),
+            "`noos {}` is an error: {err}",
+            args.join(" ")
+        );
+    }
+}
+
+/// `noos run` without a node ID hands its handler the requirements given, sizes in bytes, and the
+/// command, wherever the options are before `--`; after `--`, they are the command's own.
+#[test]
+fn run_without_a_node_id_receives_its_requirements_and_the_command() {
+    const GIB: u64 = 1 << 30;
+
+    assert_eq!(
+        calls_for(&["run", "--", "make", "test"]),
+        [run_anywhere_call(None, None, None, &["make", "test"])]
+    );
+    assert_eq!(
+        calls_for(&[
+            "run",
+            "--cpus",
+            "4",
+            "--memory",
+            "16GiB",
+            "--gpu-memory",
+            "512MiB",
+            "--",
+            "train"
+        ]),
+        [run_anywhere_call(
+            Some(4),
+            Some(16 * GIB),
+            Some(512 << 20),
+            &["train"]
+        )]
+    );
+    assert_eq!(
+        calls_for(&["run", "--memory=2TiB", "--cpus=1", "--", "x"]),
+        [run_anywhere_call(Some(1), Some(2 << 40), None, &["x"])]
+    );
+    assert_eq!(
+        calls_for(&["run", "--gpu-memory", "0B", "--", "x"]),
+        [run_anywhere_call(None, None, Some(0), &["x"])]
+    );
+    assert_eq!(
+        calls_for(&["run", "--", "echo", "--cpus", "4", "--here"]),
+        [run_anywhere_call(
+            None,
+            None,
+            None,
+            &["echo", "--cpus", "4", "--here"]
+        )]
+    );
+}
+
+/// `--cpus` takes a whole number from 1, and `--memory` and `--gpu-memory` a whole number and a
+/// unit; they go only without a node ID, and `--here` only with one. Anything else is a usage
+/// error, before a handler or a node is involved.
+#[test]
+fn run_refuses_requirements_that_are_not_valid_or_go_with_a_node_id() {
+    let refused: &[&[&str]] = &[
+        &["run", "--cpus", "0", "--", "x"],
+        &["run", "--cpus", "-1", "--", "x"],
+        &["run", "--cpus", "1.5", "--", "x"],
+        &["run", "--cpus", "four", "--", "x"],
+        &["run", "--cpus", "", "--", "x"],
+        &["run", "--cpus", "--", "x"],
+        &["run", "--memory", "16", "--", "x"],
+        &["run", "--memory", "16GB", "--", "x"],
+        &["run", "--memory", "16gib", "--", "x"],
+        &["run", "--memory", "1.5GiB", "--", "x"],
+        &["run", "--memory", "16 GiB", "--", "x"],
+        &["run", "--memory", "-1GiB", "--", "x"],
+        &["run", "--memory", "GiB", "--", "x"],
+        &["run", "--gpu-memory", "8PiB", "--", "x"],
+        &["run", "--gpu-memory", "8G", "--", "x"],
+        &["run", "--cpus", "1", STRANGER_HEX, "--", "x"],
+        &["run", STRANGER_HEX, "--memory", "1GiB", "--", "x"],
+        &["run", STRANGER_HEX, "--gpu-memory", "1GiB", "--", "x"],
+        &["run", "--here", "--", "x"],
+        &["run", "--here", "--cpus", "1", "--", "x"],
+    ];
+
+    for args in refused {
+        let err = Cli::try_parse_from(std::iter::once("noos").chain(args.iter().copied()))
+            .expect_err("not a run");
         assert!(
             err.use_stderr(),
             "`noos {}` is an error: {err}",
