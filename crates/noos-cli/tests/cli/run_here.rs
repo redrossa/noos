@@ -9,7 +9,6 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Output, Stdio},
-    time::Duration,
 };
 
 use tempfile::TempDir;
@@ -572,7 +571,7 @@ fn a_folder_that_cannot_be_read_is_not_copied() {
     chmod(&dir.path().join("b.txt"), 0o644);
     let first = shown(dir.path()).join("b.txt");
     assert_run_failure(&output, &format!("could not copy {}", first.display()));
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(!pid_file.exists(), "the command never ran");
 }
 
