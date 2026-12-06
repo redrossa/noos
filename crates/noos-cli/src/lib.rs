@@ -236,6 +236,11 @@ pub enum Command {
     /// Starts it there with exactly these arguments and no shell, as the user the member's node
     /// runs as, in that user's home directory. Its output, input and exit code are this
     /// command's. The member must allow this node first, with `noos accept-runs add`.
+    ///
+    /// With `--here`, it runs in a copy of the current folder instead, without the paths a
+    /// `.noosignore` file in it matches, and what it changes there is changed here too before
+    /// this command exits. A path that was changed here as well keeps this version, and the
+    /// run's is written beside it, as `<PATH>.noos-<RUN_ID>`.
     Run(RunArgs),
     /// List the services the network offers, and which nodes offer them.
     ///
@@ -878,29 +883,54 @@ impl App {
     /// returns 130 for Ctrl+C or Ctrl+Break and 143 for the others.
     ///
     /// It starts the node when none is running, like `noos invite`.
+    ///
+    /// With `--here` it runs in a copy of the current folder, and its changes are brought back
+    /// before this returns: a path changed here too keeps the version here, and the run's version
+    /// is written beside it, with a line on stderr for each. Ctrl+C and SIGTERM stop the command
+    /// and still bring its changes back; a second one stops waiting for them.
     fn run_on_member(&mut self, args: &RunArgs, out: &mut dyn Write) -> io::Result<i32> {
         let config = self.ensure_node()?;
         let node = args.node_id;
         let program = args.command[0].to_string_lossy().into_owned();
         let command: Vec<Vec<u8>> = args.command.iter().map(|arg| os_bytes(arg)).collect();
+        let folder = match args.here {
+            true => Some(std::env::current_dir().map_err(|_| {
+                io::Error::other(RunFailure("could not copy the current folder".to_owned()))
+            })?),
+            false => None,
+        };
+        let lost = match folder {
+            Some(_) => "the command was stopped and its changes were not brought back",
+            None => "the command was stopped",
+        };
 
         self.runtime.block_on(async {
             let mut signals = Signals::catch()?;
 
             let client = Client::connect(&config).await.map_err(node_error)?;
+            let started = async {
+                match &folder {
+                    Some(folder) => client.run_here(node, command, folder).await,
+                    None => client.run(node, command).await,
+                }
+            };
             let (mut input, mut output) = tokio::select! {
-                started = client.run(node, command) => {
+                started = started => {
                     started.map_err(|err| run_error(err, node, &program))?
                 }
                 code = signals.recv() => return Ok(code),
             };
+            let stopper = input.stopper();
 
             // Read in a task of their own, since a read that is cut short loses what it had read.
             let (events_sent, mut events) = tokio::sync::mpsc::channel(16);
             let reading = tokio::spawn(async move {
                 loop {
                     let event = output.next().await;
-                    let last = !matches!(event, Ok(RunEvent::Stdout(_) | RunEvent::Stderr(_)));
+                    let last = !matches!(
+                        event,
+                        Ok(RunEvent::Stdout(_) | RunEvent::Stderr(_) | RunEvent::Kept { .. })
+                    );
                     if events_sent.send(event).await.is_err() || last {
                         return;
                     }
@@ -922,9 +952,20 @@ impl App {
             // However this ends, the halves go with their tasks, which hangs up on the node.
             let _stop = AbortOnDrop([reading, feeding]);
 
+            // The exit code of a signal that stopped a run in a copy, which brings its changes
+            // back before it exits with it.
+            let mut stopped = None;
             loop {
                 tokio::select! {
-                    code = signals.recv() => return Ok(code),
+                    code = signals.recv() => {
+                        if folder.is_none() || stopped.is_some() {
+                            return Ok(stopped.unwrap_or(code));
+                        }
+                        stopped = Some(code);
+                        if stopper.stop().await.is_err() {
+                            return Ok(code);
+                        }
+                    }
                     event = events.recv() => match event {
                         Some(Ok(RunEvent::Stdout(bytes))) => {
                             out.write_all(&bytes)?;
@@ -935,10 +976,23 @@ impl App {
                             stderr.write_all(&bytes)?;
                             stderr.flush()?;
                         }
-                        Some(Ok(RunEvent::Exited(code))) => return Ok(code),
+                        Some(Ok(RunEvent::Kept { path, beside })) => {
+                            let mut stderr = io::stderr().lock();
+                            writeln!(
+                                stderr,
+                                "noos: kept your {}; the run's version is at {}",
+                                path.display(),
+                                beside.display()
+                            )?;
+                            stderr.flush()?;
+                        }
+                        Some(Ok(RunEvent::Exited(code))) => return Ok(stopped.unwrap_or(code)),
+                        Some(Err(err @ NodeError::CouldNotBringBack { .. })) => {
+                            return Err(io::Error::other(RunFailure(err.to_string())));
+                        }
                         Some(Ok(RunEvent::Lost)) | Some(Err(_)) | None => {
                             return Err(io::Error::other(RunFailure(format!(
-                                "lost the connection to {node}; the command was stopped"
+                                "lost the connection to {node}; {lost}"
                             ))));
                         }
                     },
