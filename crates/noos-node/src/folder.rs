@@ -597,6 +597,9 @@ pub(crate) struct Copy {
     /// The folders made, which is where a path may go.
     dirs: HashSet<RelPath>,
     file: Option<Writing>,
+    /// The links still to make, once everything else is there: on Windows, a link to a folder is
+    /// made as one only when the folder is there.
+    links: Vec<(PathBuf, Vec<u8>)>,
 }
 
 impl Copy {
@@ -615,6 +618,7 @@ impl Copy {
             original: Manifest::new(),
             dirs: HashSet::new(),
             file: None,
+            links: Vec::new(),
         })
     }
 
@@ -638,7 +642,12 @@ impl Copy {
         }
 
         let path = match &item {
-            Item::Done => return Ok(true),
+            Item::Done => {
+                for (at, target) in self.links.drain(..) {
+                    make_link(&target, &at)?;
+                }
+                return Ok(true);
+            }
             Item::Dir { path } | Item::File { path, .. } | Item::Link { path, .. } => path.clone(),
             _ => return Err(out_of_place("an item out of place")),
         };
@@ -654,7 +663,7 @@ impl Copy {
                 self.original.insert(path, State::Dir);
             }
             Item::Link { target, .. } => {
-                make_link(&target, &at)?;
+                self.links.push((at, target.clone()));
                 self.original.insert(path, State::Link { target });
             }
             Item::File { executable, .. } => {
@@ -971,18 +980,28 @@ pub(crate) fn apply(
         if matches!(change, Change::Removed)
             && let Err(at) = bring_back(path, change, &mut redirects)
         {
+            drop(bring_back);
             applied.failed = Some(at);
             return applied;
         }
     }
-    for (path, change) in &wanted {
+    // Links last, so on Windows a link to a folder the run made is made once the folder is there.
+    let is_link = |change: &Change| matches!(change, Change::Link { .. });
+    let puts = wanted.iter().filter(|(_, change)| !is_link(change));
+    let links = wanted.iter().filter(|(_, change)| is_link(change));
+    for (path, change) in puts.chain(links) {
         if !matches!(change, Change::Removed)
             && let Err(at) = bring_back(path, change, &mut redirects)
         {
             applied.failed = Some(at);
-            return applied;
+            break;
         }
     }
+    applied.kept.sort_by(|(a, _), (b, _)| {
+        a.as_os_str()
+            .as_encoded_bytes()
+            .cmp(b.as_os_str().as_encoded_bytes())
+    });
     applied
 }
 
