@@ -1272,6 +1272,10 @@ async fn a_member_that_never_answers_costs_only_the_announcement_limit() {
             "S joined A's network: {joined:?}",
         );
 
+        // A holds a connection to B before C joins, so it tells B of C with one message on it.
+        // Reached after S's join, whose announcement to B may have run out on a busy machine.
+        reach(&a, b.id()).await;
+
         let c = TestNode::spawn().await;
         let invite_c = issue(&a).await;
         let mut client_c = c.client().await;
@@ -1341,8 +1345,11 @@ async fn a_node_holds_a_connection_to_a_member_it_reached() {
 /// busy machine doesn't always do in 200 ms. On a held connection, the announcement and its
 /// answer are all there is to wait for. The ping is bounded by the node's ping limit instead.
 async fn reach(node: &TestNode, member: NodeId) {
-    let _ = (node, member);
-    todo!()
+    node.client()
+        .await
+        .ping(member)
+        .await
+        .expect("the node reaches its member");
 }
 
 /// A bare iroh endpoint: no data directory, no network record, no local socket. This is
