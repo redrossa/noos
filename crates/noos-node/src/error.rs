@@ -241,6 +241,44 @@ pub enum Error {
         /// The name asked for.
         name: crate::SocketName,
     },
+    /// A run was refused by the member it was for: it doesn't allow this node to run commands on
+    /// it, doesn't count this node as a member, or runs a noos from before `noos run`.
+    #[error("{node} does not accept noos run from this node")]
+    DoesNotAcceptRuns {
+        /// The member that refused.
+        node: NodeId,
+    },
+    /// The member a run was for allows it, and couldn't start the command: there is no such
+    /// program there, say.
+    #[error("{node} could not start the command")]
+    CouldNotStart {
+        /// The member that was asked.
+        node: NodeId,
+    },
+    /// `accept-runs remove` was refused: this node doesn't allow that node to run commands on it.
+    #[error("{node} is not allowed to run commands on this node")]
+    NotAllowedToRun {
+        /// The node named.
+        node: NodeId,
+    },
+    /// A run in a copy of a folder didn't start: this path in the folder can't be read, or it is
+    /// a folder that can't be written to, so its changes couldn't be brought back. The first such
+    /// path, in byte order.
+    #[error("could not copy {}", .path.display())]
+    CouldNotCopy {
+        /// The path, absolute.
+        path: PathBuf,
+    },
+    /// A run in a copy of a folder ended, and this change it made couldn't be written back into
+    /// the folder. The changes before it, in byte order, were brought back, and none after it.
+    #[error(
+        "could not bring back {}; the changes after it were not brought back either",
+        .path.display()
+    )]
+    CouldNotBringBack {
+        /// The path, absolute.
+        path: PathBuf,
+    },
     /// Reading or writing files and sockets failed.
     ///
     /// This is also what a [`Config::network_path`](crate::Config::network_path) this

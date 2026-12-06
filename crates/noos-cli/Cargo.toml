@@ -33,6 +33,14 @@ path = "tests/stub/new.rs"
 test = false
 required-features = ["test-stub"]
 
+# The command the tests of `noos run` run on a member: it prints its arguments, its directory and
+# its environment, copies its input, and exits as it is told to.
+[[bin]]
+name = "noos-test-run"
+path = "tests/stub/run.rs"
+test = false
+required-features = ["test-stub"]
+
 [features]
 # Only for the tests: builds the stub noos programs above.
 test-stub = []

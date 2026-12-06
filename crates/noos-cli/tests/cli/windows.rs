@@ -727,3 +727,182 @@ fn another_user_cannot_open_the_node_s_private_files() {
         }
     }
 }
+
+/// Ctrl+C in its console stops a `noos run`: the command on the member is stopped, and `noos run`
+/// exits 130. Windows has no SIGTERM, so Ctrl+C is the one to test here.
+#[test]
+fn ctrl_c_stops_a_run_and_exits_130() {
+    let mut pair = crate::run::Pair::start();
+    let file = pair.there_home.path().join("pid");
+    let file_arg = file.display().to_string();
+    let mut command = pair
+        .run_command(&["pid", &file_arg, "sleep", "60"])
+        .std_command();
+
+    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone.
+    let mut run = command
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start noos run");
+    wait_until("the command to start", || {
+        std::fs::read_to_string(&file).is_ok_and(|pid| !pid.is_empty())
+    });
+    let pid: u32 = std::fs::read_to_string(&file)
+        .expect("the pid")
+        .parse()
+        .expect("a process ID");
+
+    assert_eq!(run_helper("press-ctrl-c", run.id()), 0, "press Ctrl+C");
+    let pressed = Instant::now();
+
+    let status = loop {
+        if let Some(status) = run.try_wait().expect("poll noos run") {
+            break status;
+        }
+        if pressed.elapsed() > Duration::from_secs(10) {
+            let _ = run.kill();
+            panic!("noos run was still running 10 seconds after Ctrl+C");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(130), "it exits 130 on Ctrl+C");
+    assert!(
+        wait_for_exit(pid, Duration::from_secs(10)),
+        "the command on the member stopped"
+    );
+}
+
+#[test]
+fn another_user_cannot_open_the_runs_log() {
+    use noos_node::{Client, RunEvent};
+
+    if !can_administer("adding a local user") {
+        return;
+    }
+
+    let other = OtherUser::create();
+    let inviter = Inviter::spawn();
+
+    // A folder any user can read, as in `another_user_cannot_open_the_node_s_private_files`.
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+    let shared = tempfile::Builder::new()
+        .prefix("noos-shared-")
+        .tempdir_in(format!("{drive}\\"))
+        .expect("a folder at the root of the system drive");
+    run_ok(
+        "icacls",
+        &[
+            &shared.path().display().to_string(),
+            "/grant",
+            "*S-1-1-0:(OI)(CI)RX",
+        ],
+    );
+
+    // A member that keeps its state there, and lets the inviter run a command on it.
+    let mut member = Noos::with_data_dir(shared.path());
+    member
+        .args(["join", &inviter.invite().to_string()])
+        .assert()
+        .success();
+    member
+        .reset_args()
+        .args(["accept-runs", "add", &inviter.id().to_string()])
+        .assert()
+        .success();
+    let member_id = node_id(member.config());
+
+    let program = crate::common::test_run_program();
+    let command = vec![
+        program.display().to_string().into_bytes(),
+        b"exit".to_vec(),
+        b"0".to_vec(),
+    ];
+    let config = inviter.config().clone();
+    inviter.node().block_on(async {
+        let client = Client::connect(&config).await.expect("connect");
+        let (_input, mut output) = client.run(member_id, command).await.expect("run");
+        loop {
+            match output.next().await.expect("the run's events") {
+                RunEvent::Exited(code) => break assert_eq!(code, 0),
+                RunEvent::Lost => panic!("the connection was lost"),
+                _ => (),
+            }
+        }
+    });
+
+    let log = member.config().runs_log_path();
+    assert!(log.is_file(), "the member wrote {}", log.display());
+    let err = other
+        .open(&log)
+        .expect_err("runs.log is private to its owner");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+}
+
+/// The copy `noos run --here` runs a command in is private to the user the member's node runs as,
+/// even in a data folder other users can read.
+#[test]
+fn another_user_cannot_open_a_runs_copy_of_a_folder() {
+    if !can_administer("adding a local user") {
+        return;
+    }
+
+    let other = OtherUser::create();
+
+    // A folder any user can read, as in `another_user_cannot_open_the_node_s_private_files`.
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+    let shared = tempfile::Builder::new()
+        .prefix("noos-shared-")
+        .tempdir_in(format!("{drive}\\"))
+        .expect("a folder at the root of the system drive");
+    run_ok(
+        "icacls",
+        &[
+            &shared.path().display().to_string(),
+            "/grant",
+            "*S-1-1-0:(OI)(CI)RX",
+        ],
+    );
+
+    // A member that keeps its state there, and lets the other node run commands on it.
+    let mut member = Noos::with_data_dir(shared.path());
+    let invite = member.arg("invite").output().expect("run noos invite");
+    assert!(invite.status.success(), "`noos invite` failed");
+    let invite = String::from_utf8_lossy(&invite.stdout)
+        .trim_end()
+        .to_owned();
+    let mut here = noos();
+    here.args(["join", &invite]).assert().success();
+    let here_id = node_id(here.config());
+    let member_id = node_id(member.config());
+    member
+        .reset_args()
+        .args(["accept-runs", "add", &here_id.to_string()])
+        .assert()
+        .success();
+
+    let dir = tempfile::tempdir().expect("a folder to run in");
+    std::fs::write(dir.path().join("a.txt"), "private").expect("a file");
+    let signals = tempfile::tempdir().expect("a folder for the go signal");
+    let go = signals.path().join("go");
+    let mut running = here
+        .current_dir(dir.path())
+        .reset_args()
+        .args(["run", &member_id.to_string(), "--here", "--"])
+        .arg(crate::common::test_run_program())
+        .args(["cwd", "out", "ready", "wait"])
+        .arg(&go)
+        .spawn();
+    let copy = std::path::PathBuf::from(running.stdout_line());
+    assert_eq!(running.stdout_line(), "ready");
+
+    let err = other
+        .open(&copy.join("a.txt"))
+        .expect_err("the copy is private to its owner");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+
+    std::fs::write(&go, "").expect("let the command end");
+    assert_eq!(running.wait().code(), Some(0));
+}

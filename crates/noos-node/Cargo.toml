@@ -11,6 +11,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+# `.noosignore`, which reads as `.gitignore` does, for `noos run --here`.
+ignore.workspace = true
 iroh.workspace = true
 iroh-tickets.workspace = true
 ml-kem.workspace = true
@@ -20,12 +22,18 @@ rand.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# What tells a file `noos run --here` copied from one a run changed.
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true
+
+# The process group `noos run` stops a member's command with, which std doesn't wrap.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 # The host's CPU ticks on macOS, which std does not read.
 [target.'cfg(target_os = "macos")'.dependencies]

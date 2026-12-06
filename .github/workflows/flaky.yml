@@ -1,0 +1,131 @@
+# Finds flaky tests: runs the whole suite many times on Linux, macOS and Windows, and names every
+# test that failed in any run. Every night on main, and on demand for any commit:
+#
+#   gh workflow run flaky.yml -f sha=<full commit hash> -f runs=<1 to 50>
+#
+# Each platform gets a job named `flaky (<platform>)`. It builds the tests once, runs
+# `cargo test --workspace --locked` `runs` times, every time even after a run fails, and lists
+# the tests that failed in its summary, `<test> failed in <K> of <N> runs`, through
+# scripts/flaky-summary.sh. A job in which any test failed fails, and keeps its runs' output
+# as an artifact. The inputs are checked first, by scripts/flaky-inputs.sh.
+
+name: Flaky
+run-name: flaky ${{ inputs.sha || github.sha }} x${{ inputs.runs || '10' }}
+
+on:
+  schedule:
+    - cron: "41 7 * * *"
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: The commit to test, as a full 40-character hash; main's head if empty
+        required: false
+        default: ""
+        type: string
+      runs:
+        description: How many times to run the suite, from 1 to 50
+        required: false
+        default: "10"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  inputs:
+    name: inputs
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      runs: ${{ steps.check.outputs.runs }}
+    steps:
+      # With history, so the commit can be checked to be this repository's.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Inputs go through the environment, never into the script's text. The nightly run has
+      # none: it tests the commit it started on, main's head, 10 times.
+      - id: check
+        name: Check the inputs
+        env:
+          SHA: ${{ inputs.sha || github.sha }}
+          RUNS: ${{ inputs.runs || '10' }}
+        run: sh scripts/flaky-inputs.sh "$SHA" "$RUNS" >> "$GITHUB_OUTPUT"
+
+  flaky:
+    name: flaky (${{ matrix.platform }})
+    needs: inputs
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-latest
+          - platform: macos
+            os: macos-latest
+          - platform: windows
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.inputs.outputs.sha }}
+
+      # Only Rust: the other tools in mise.toml aren't needed, and some don't run on Windows.
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the tests
+        run: cargo test --workspace --locked --no-run
+
+      # Every run, even after one fails: a run's output and exit status are kept for the
+      # summary. In the shell CI runs the tests in, so they see the same environment: bash on
+      # Linux and macOS, PowerShell on Windows.
+      - name: Run the suite ${{ needs.inputs.outputs.runs }} times
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          RUNS: ${{ needs.inputs.outputs.runs }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/flaky"
+          for i in $(seq 1 "$RUNS"); do
+            status=0
+            cargo test --workspace --locked >"$RUNNER_TEMP/flaky/run-$i.log" 2>&1 || status=$?
+            echo "$status" >"$RUNNER_TEMP/flaky/run-$i.status"
+            echo "run $i of $RUNS: exit $status"
+          done
+
+      - name: Run the suite ${{ needs.inputs.outputs.runs }} times
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUNS: ${{ needs.inputs.outputs.runs }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP flaky
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          foreach ($i in 1..[int]$env:RUNS) {
+            # cmd's redirection keeps cargo's bytes as they are.
+            cmd /c "cargo test --workspace --locked > ""$dir\run-$i.log"" 2>&1"
+            $status = $LASTEXITCODE
+            [IO.File]::WriteAllText((Join-Path $dir "run-$i.status"), "$status`n")
+            "run $i of $($env:RUNS): exit $status"
+          }
+          # A failed run isn't this step's failure: the summary decides.
+          exit 0
+
+      - name: Name the tests that failed
+        shell: bash
+        run: sh scripts/flaky-summary.sh "$RUNNER_TEMP/flaky" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the runs' output
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: flaky-${{ matrix.platform }}
+          path: ${{ runner.temp }}/flaky

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.19](https://github.com/redrossa/noos/compare/v0.1.18...v0.1.19) - 2026-12-06
+
+### Added
+
+- run a command on a member with noos run ([#75](https://github.com/redrossa/noos/pull/75))
+
+### Fixed
+
+- wait for noos forward in tests without leaving extra connections ([#108](https://github.com/redrossa/noos/pull/108))
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- show a node's log when a test's node fails to start ([#107](https://github.com/redrossa/noos/pull/107))
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
 ## [0.1.18](https://github.com/redrossa/noos/compare/v0.1.17...v0.1.18) - 2026-12-06
 
 ### Other

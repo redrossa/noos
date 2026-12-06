@@ -16,11 +16,23 @@
 //! [`Request::Network`], [`Request::Join`], [`Request::Ping`], [`Request::Leave`],
 //! [`Request::Resources`], [`Request::Remove`], [`Request::Usage`], [`Request::Expose`],
 //! [`Request::Unexpose`], [`Request::Exposed`], [`Request::Forward`], [`Request::ExposeTcp`],
-//! [`Request::PingWithKeyExchange`] and [`Request::Services`] exist today.
+//! [`Request::PingWithKeyExchange`], [`Request::Services`], [`Request::AcceptRuns`],
+//! [`Request::AcceptRunsAdd`], [`Request::AcceptRunsRemove`], [`Request::Run`] and
+//! [`Request::RunHere`] exist today.
 //!
 //! [`Request::Forward`] is the one request after which a connection stops carrying frames: once
 //! the node answers [`Reply::Forwarding`], the connection carries the bytes of the socket it was
 //! joined to, both ways, until either end closes.
+//!
+//! [`Request::Run`] is the one after which a connection carries other frames: once the node
+//! answers [`Reply::Running`], the command sends [`RunInput`] frames and the node [`RunOutput`]
+//! ones, until the run ends or either end closes. A command that closes the connection is one
+//! that stops the run.
+//!
+//! [`Request::RunHere`] is answered [`Reply::SendCopy`], after which the command sends the folder
+//! as [`RunInput::Item`] frames, and then [`Reply::RunningHere`], after which the connection
+//! carries the run as it does for [`Request::Run`], with the changes the run made as
+//! [`RunOutput::Item`] frames before [`RunOutput::Exited`].
 //!
 //! [`frame`]: crate::frame
 
@@ -41,7 +53,14 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///
 /// # Versions
 ///
-/// - **12**, today: [`Request::Services`] and [`Reply::Services`] were added, each after the last
+/// - **14**, today: [`Request::RunHere`], [`Reply::SendCopy`], [`Reply::RunningHere`],
+///   [`RunInput::Item`], [`RunInput::Stop`] and [`RunOutput::Item`] were added, each after the last
+///   variant, so nothing older moved.
+/// - **13**: [`Request::AcceptRuns`], [`Request::AcceptRunsAdd`],
+///   [`Request::AcceptRunsRemove`] and [`Request::Run`], their replies, and the failures
+///   [`Failure::DoesNotAcceptRuns`], [`Failure::CouldNotStart`] and [`Failure::NotAllowedToRun`]
+///   were added, each after the last variant, so nothing older moved.
+/// - **12**: [`Request::Services`] and [`Reply::Services`] were added, each after the last
 ///   variant, so nothing older moved.
 /// - **11**: [`Request::PingWithKeyExchange`] and [`Reply::PongWithKeyExchange`] were
 ///   added, each after the last variant, so nothing older moved. A command on protocol 10 still
@@ -75,7 +94,7 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 12;
+pub(crate) const PROTOCOL_VERSION: u32 = 14;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -191,6 +210,77 @@ pub(crate) enum Request {
     ///
     /// Read-only, like [`Request::Resources`]: nothing is dialled to answer it.
     Services,
+    /// Which members may run commands on this node? Answered with [`Reply::AcceptedRuns`].
+    AcceptRuns,
+    /// Let `node` run commands on this node. Refused with [`Failure::NotMember`] for a node that
+    /// isn't a member of its network.
+    AcceptRunsAdd {
+        /// The member, as the 32 bytes of its node ID.
+        node: [u8; 32],
+    },
+    /// Stop letting `node` run commands on this node. Refused with [`Failure::NotAllowedToRun`]
+    /// for a node that isn't allowed to.
+    AcceptRunsRemove {
+        /// The node, as the 32 bytes of its node ID.
+        node: [u8; 32],
+    },
+    /// Run `command` on the member `node`.
+    ///
+    /// Answered with [`Reply::Running`] once it runs, after which the connection carries the run,
+    /// or refused with [`Failure::NotInNetwork`], [`Failure::NotMember`],
+    /// [`Failure::Unreachable`], [`Failure::DoesNotAcceptRuns`] or [`Failure::CouldNotStart`].
+    Run {
+        /// The member, as the 32 bytes of its node ID.
+        node: [u8; 32],
+        /// The program, then its arguments, as bytes.
+        command: Vec<Vec<u8>>,
+    },
+    /// Run `command` on the member `node` in a copy of a folder, and bring its changes back.
+    ///
+    /// Answered with [`Reply::SendCopy`] once the member takes the folder, which the command then
+    /// sends, or refused as [`Request::Run`] is. Once the copy is there, answered with
+    /// [`Reply::RunningHere`] once the command runs, or refused with [`Failure::CouldNotStart`].
+    RunHere {
+        /// The member, as the 32 bytes of its node ID.
+        node: [u8; 32],
+        /// The program, then its arguments, as bytes.
+        command: Vec<Vec<u8>>,
+        /// The folder's `.noosignore`, empty when it has none.
+        ignore: Vec<u8>,
+    },
+}
+
+/// What a command sends a node during a run, after [`Reply::Running`].
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum RunInput {
+    /// Bytes for the command's stdin.
+    Stdin(Vec<u8>),
+    /// The command's stdin ends.
+    StdinEnd,
+    /// A piece of the folder a [`Request::RunHere`] runs in, before it runs.
+    Item(crate::folder::Item),
+    /// Stop the command, and still bring its changes back.
+    Stop,
+}
+
+/// What a node sends a command during a run, after [`Reply::Running`]. [`RunOutput::Exited`] and
+/// [`RunOutput::Lost`] are the last.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum RunOutput {
+    /// Bytes the command wrote to stdout.
+    Stdout(Vec<u8>),
+    /// Bytes the command wrote to stderr.
+    Stderr(Vec<u8>),
+    /// The command ended with this exit code, after every byte it wrote.
+    Exited(i32),
+    /// The connection to the member was lost before the command ended.
+    Lost,
+    /// The node takes this many more bytes of stdin: what the command sends stdin against, so the
+    /// node holds a bounded amount of it, and keeps reading the command's frames. See
+    /// [`run`](crate::run#carrying-stdin).
+    StdinCredit(u32),
+    /// A piece of the changes a [`Request::RunHere`] made, before [`RunOutput::Exited`].
+    Item(crate::folder::Item),
 }
 
 /// A reply from [`Node`](crate::Node) to [`Client`](crate::Client).
@@ -296,6 +386,24 @@ pub(crate) enum Reply {
     Services {
         /// Ordered by name.
         services: Vec<ReportedService>,
+    },
+    /// The members this node lets run commands on it, ordered as their IDs are written.
+    AcceptedRuns {
+        /// Each as the 32 bytes of its node ID.
+        nodes: Vec<[u8; 32]>,
+    },
+    /// A [`Request::AcceptRunsAdd`] or [`Request::AcceptRunsRemove`] is done.
+    AcceptRunsChanged,
+    /// A [`Request::Run`] runs: from here on, the connection carries [`RunInput`] and
+    /// [`RunOutput`] frames.
+    Running,
+    /// The member a [`Request::RunHere`] is for takes the folder: send it.
+    SendCopy,
+    /// A [`Request::RunHere`] runs, as the run with this ID in the member's `runs.log`: from here
+    /// on, the connection carries [`RunInput`] and [`RunOutput`] frames.
+    RunningHere {
+        /// The run's ID.
+        run: [u8; 8],
     },
 }
 
@@ -445,6 +553,21 @@ pub(crate) enum Failure {
         node: [u8; 32],
         /// The name.
         name: String,
+    },
+    /// The member a [`Request::Run`] was for doesn't let this node run commands on it.
+    DoesNotAcceptRuns {
+        /// The member.
+        node: [u8; 32],
+    },
+    /// The member a [`Request::Run`] was for lets this node run commands, and couldn't start it.
+    CouldNotStart {
+        /// The member.
+        node: [u8; 32],
+    },
+    /// A [`Request::AcceptRunsRemove`] named a node this node doesn't let run commands on it.
+    NotAllowedToRun {
+        /// The node.
+        node: [u8; 32],
     },
 }
 

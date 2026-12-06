@@ -375,6 +375,13 @@ pub struct Config {
     /// same on the wire. Unlike the other `share_` settings, it leaves
     /// [`post_quantum`](Self::post_quantum) on, as 0.1.15 has it.
     pub share_services: bool,
+    /// Whether this node answers members that run commands on it, on `noos/run/1`.
+    ///
+    /// `true` unless a test turns it off, which makes the node stand in for a node on noos 0.1.15
+    /// or earlier: one that doesn't answer that protocol, and is otherwise the same on the wire.
+    /// Unlike the other `share_` settings, it leaves [`post_quantum`](Self::post_quantum) on,
+    /// since 0.1.15 already agrees its keys with X25519MLKEM768.
+    pub share_runs: bool,
     /// The UDP port this node's endpoint binds, on IPv4 only.
     ///
     /// `None` unless a test sets one, which lets the system pick a port, on IPv4 and IPv6. A
@@ -433,6 +440,7 @@ impl Config {
             share_usage: true,
             share_sockets: true,
             share_services: true,
+            share_runs: true,
             bind_port: None,
             post_quantum: true,
             key_exchange_log: None,
@@ -554,6 +562,32 @@ impl Config {
     /// behind them. JSON, mode `0600`. Its absence means no member has given any.
     pub fn services_path(&self) -> PathBuf {
         self.data_dir.join("services.json")
+    }
+
+    /// Path of the members this node lets run commands on it, `<data_dir>/accept-runs.json`.
+    ///
+    /// Each node ID `noos accept-runs add` gave, until `noos accept-runs remove` takes it out or
+    /// that member leaves or is removed from the network. JSON, mode `0600`. Its absence means no
+    /// member may run commands on this node.
+    pub fn accept_runs_path(&self) -> PathBuf {
+        self.data_dir.join("accept-runs.json")
+    }
+
+    /// Path of the record of the commands members ran on this node, `<data_dir>/runs.log`.
+    ///
+    /// One line for each run this node refused, started, or saw end. Appended to, never shortened
+    /// or deleted, and readable and writable only by the user the node runs as.
+    pub fn runs_log_path(&self) -> PathBuf {
+        self.data_dir.join("runs.log")
+    }
+
+    /// Path of the folder that holds the copies `noos run --here` runs commands in on this node,
+    /// and the changes a run on a member brings back while they come, `<data_dir>/runs`.
+    ///
+    /// Each copy or set of changes is a folder in it, deleted once the run is over. Readable only
+    /// by the user the node runs as: mode `0700`, or an access list of that user alone on Windows.
+    pub fn runs_path(&self) -> PathBuf {
+        self.data_dir.join("runs")
     }
 
     /// Create the data directory if it is not there, with mode `0700`.

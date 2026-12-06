@@ -1,7 +1,7 @@
 //! Every command (and the built-in flags) runs and exits 0.
 
 use crate::common::{
-    Inviter, Noos, SPECS, exposed_node, joined_node, live_args, node_running, noos,
+    Inviter, Noos, SPECS, exposed_node, joined_node, live_args, node_id, node_running, noos,
 };
 
 #[test]
@@ -26,7 +26,12 @@ fn every_command_exits_zero() {
 
         // Kept alive for as long as the command that needs the node it started: dropping it stops
         // that node.
-        let prepared = (spec.needs_node || spec.needs_network).then(|| joined_node(&dir, &inviter));
+        let prepared = (spec.needs_node || spec.needs_network || spec.needs_runs)
+            .then(|| joined_node(&dir, &inviter));
+        // `noos run` runs its command on the inviter, which has to let this node do it.
+        if let Some(prepared) = prepared.as_ref().filter(|_| spec.needs_runs) {
+            inviter.node().accept_runs(node_id(prepared.config()));
+        }
         if let Some(prepared) = &prepared {
             assert!(
                 node_running(prepared.config()),
