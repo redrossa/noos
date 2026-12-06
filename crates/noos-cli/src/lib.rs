@@ -896,7 +896,7 @@ impl App {
     /// With `--here` it runs in a copy of the current folder, and its changes are brought back
     /// before this returns: a path changed here too keeps the version here, and the run's version
     /// is written beside it, with a line on stderr for each. Ctrl+C and SIGTERM stop the command
-    /// and still bring its changes back; a second one stops waiting for them.
+    /// and still bring its changes back.
     fn run_on_member(&mut self, args: &RunArgs, out: &mut dyn Write) -> io::Result<i32> {
         let config = self.ensure_node()?;
         let node = args.node_id;
@@ -966,9 +966,10 @@ impl App {
             let mut stopped = None;
             loop {
                 tokio::select! {
-                    code = signals.recv() => {
-                        if folder.is_none() || stopped.is_some() {
-                            return Ok(stopped.unwrap_or(code));
+                    // Once a run in a copy is stopped, what is left is bringing its changes back.
+                    code = signals.recv(), if stopped.is_none() => {
+                        if folder.is_none() {
+                            return Ok(code);
                         }
                         stopped = Some(code);
                         if stopper.stop().await.is_err() {
