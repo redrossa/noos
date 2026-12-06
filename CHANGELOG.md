@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.21](https://github.com/redrossa/noos/compare/v0.1.20...v0.1.21) - 2026-12-06
+
+### Added
+
+- run a command on whichever node has room without a node id ([#121](https://github.com/redrossa/noos/pull/121))
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
 ## [0.1.20](https://github.com/redrossa/noos/compare/v0.1.19...v0.1.20) - 2026-12-06
 
 ### Added
