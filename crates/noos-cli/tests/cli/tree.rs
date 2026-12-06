@@ -616,15 +616,17 @@ fn ping_output(noos: &mut Noos, member: NodeId) -> Output {
 #[cfg(unix)]
 type Release = (&'static str, fn(&mut Config), &'static str);
 
-/// Members on releases before this feature, 0.1.15 and 0.1.12, and members on this version still
-/// join, list and ping each other as before, either side inviting; and this version's tree pings
-/// them.
+/// Members on releases before this feature, 0.1.19, 0.1.15 and 0.1.12, and members on this version
+/// still join, list and ping each other as before, either side inviting; and this version's tree
+/// pings them.
 #[cfg(unix)]
 #[test]
 fn members_on_older_releases_still_join_net_and_ping() {
-    // 0.1.15 has neither the services nor the run protocol; 0.1.12 has no forward protocol
-    // either, and agrees its keys with X25519 alone.
-    let releases: [Release; 2] = [
+    // 0.1.19, the release before this feature, differs from this version only in serving no
+    // tree, which no member sees. 0.1.15 has neither the services nor the run protocol; 0.1.12
+    // has no forward protocol either, and agrees its keys with X25519 alone.
+    let releases: [Release; 3] = [
+        ("0.1.19", |_| {}, "direct, post-quantum"),
         (
             "0.1.15",
             |config| {
