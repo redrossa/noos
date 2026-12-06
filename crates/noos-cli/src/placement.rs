@@ -48,49 +48,108 @@ pub enum Place {
 
 /// `--cpus`: a whole number from 1, in decimal digits alone.
 pub fn parse_cpus(input: &str) -> Result<u64, String> {
-    let _ = input;
-    todo!()
+    match whole_number(input) {
+        Some(0) => Err("expected a whole number from 1".to_owned()),
+        Some(cpus) => Ok(cpus),
+        None => Err("expected a whole number from 1".to_owned()),
+    }
 }
 
 /// `--memory` and `--gpu-memory`: a whole number followed by `B`, `KiB`, `MiB`, `GiB` or `TiB`,
 /// with nothing between them, such as `16GiB`, in bytes.
 pub fn parse_size(input: &str) -> Result<u64, String> {
-    let _ = input;
-    todo!()
+    const UNITS: [(&str, u32); 5] = [("KiB", 10), ("MiB", 20), ("GiB", 30), ("TiB", 40), ("B", 0)];
+    let expected =
+        || "expected a whole number followed by B, KiB, MiB, GiB or TiB, such as 16GiB".to_owned();
+
+    let (number, shift) = UNITS
+        .iter()
+        .find_map(|(unit, shift)| input.strip_suffix(unit).map(|number| (number, *shift)))
+        .ok_or_else(expected)?;
+    let number = whole_number(number).ok_or_else(expected)?;
+    number
+        .checked_mul(1 << shift)
+        .ok_or_else(|| "the size is too big".to_owned())
+}
+
+/// `input` as a whole number written in decimal digits alone, or `None`: no sign, space or
+/// decimal point, and not too big for a `u64`.
+fn whole_number(input: &str) -> Option<u64> {
+    if input.is_empty() || !input.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    input.parse().ok()
 }
 
 /// How many threads a node has free: its threads times one minus its busy share, rounded down.
 /// `None` when either is unknown.
 pub fn free_threads(hardware: Option<&Hardware>, usage: &Usage) -> Option<u64> {
-    let _ = (hardware, usage);
-    todo!()
+    let threads = u64::from(hardware?.cpu.as_ref()?.threads);
+    let busy = u64::from(usage.busy?.min(100));
+    Some(threads * (100 - busy) / 100)
 }
 
 /// Whether a node with `hardware` and `usage` has room for `needs`.
 pub fn fits(needs: &Needs, hardware: Option<&Hardware>, usage: &Usage) -> bool {
-    let _ = (needs, hardware, usage);
-    todo!()
+    let cpus = needs
+        .cpus
+        .is_none_or(|cpus| free_threads(hardware, usage).is_some_and(|free| free >= cpus));
+    let memory = needs
+        .memory
+        .is_none_or(|memory| usage.free.is_some_and(|free| free >= memory));
+    let gpu_memory = needs.gpu_memory.is_none_or(|memory| {
+        usage
+            .gpus
+            .iter()
+            .any(|free| free.is_some_and(|free| free >= memory))
+    });
+    cpus && memory && gpu_memory
 }
 
 /// The nodes to try for `needs`, in order: this node when it fits, then every member that fits,
 /// by most free memory, most free threads and smallest node ID. Empty when none fits.
 pub fn places(needs: &Needs, resources: &Resources) -> Vec<Place> {
-    let _ = (needs, resources);
-    todo!()
+    let mut members: Vec<_> = resources
+        .members
+        .iter()
+        .filter(|member| fits(needs, member.hardware.as_ref(), &member.usage))
+        .map(|member| {
+            let threads = free_threads(member.hardware.as_ref(), &member.usage);
+            (member.node, member.usage.free, threads)
+        })
+        .collect();
+    members.sort_by(|(a, a_free, a_threads), (b, b_free, b_threads)| {
+        most_first(*a_free, *b_free)
+            .then(most_first(*a_threads, *b_threads))
+            .then(a.cmp(b))
+    });
+
+    let here = fits(needs, Some(&resources.hardware), &resources.usage).then_some(Place::Here);
+    here.into_iter()
+        .chain(members.into_iter().map(|(node, _, _)| Place::Member(node)))
+        .collect()
 }
 
 /// Whether a member that failed to start a run with `err` is passed over for the next one: it
 /// can't be reached, or doesn't accept `noos run` from this node.
 pub fn tries_next(err: &NodeError) -> bool {
-    let _ = err;
-    todo!()
+    matches!(
+        err,
+        NodeError::Unreachable { .. }
+            | NodeError::Timeout { .. }
+            | NodeError::Rejected { .. }
+            | NodeError::DoesNotAcceptRuns { .. }
+    )
 }
 
 /// Known values before unknown ones, and larger known values first.
-#[allow(dead_code)]
 fn most_first(a: Option<u64>, b: Option<u64>) -> Ordering {
-    let _ = (a, b);
-    todo!()
+    match (a, b) {
+        (Some(a), Some(b)) => b.cmp(&a),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 #[cfg(test)]
@@ -460,11 +519,11 @@ mod tests {
                 member(second, None, usage(None, None, vec![Some(GIB)])),
                 // Memory known, threads unknown.
                 member(third, None, usage(None, Some(GIB), vec![Some(GIB)])),
-                // Both known, though less of each.
+                // Both known: as much memory as `third`, and fewer threads than `first`.
                 member(
                     fourth,
                     Some(hardware(1, 1)),
-                    usage(Some(0), Some(1), vec![Some(GIB)]),
+                    usage(Some(0), Some(GIB), vec![Some(GIB)]),
                 ),
             ],
         );
