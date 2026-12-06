@@ -287,7 +287,8 @@ impl ProtocolHandler for RunHandler {
             answer(&connection, send, RunMessage::CouldNotStart).await;
             return Ok(());
         };
-        let mut child = Running::new(child);
+        let in_copy = copy.is_some();
+        let mut child = Running::new(child, copy);
         if start_line.started(remote, run, &command).is_err() {
             child.stop().await;
             answer(&connection, send, RunMessage::CouldNotStart).await;
@@ -296,13 +297,13 @@ impl ProtocolHandler for RunHandler {
         // From here its end is written down however this run ends, a node that stops included.
         child.record(Arc::clone(&self.log), remote, run);
 
-        let started = match copy {
-            Some(_) => RunMessage::StartedHere {
+        let started = match in_copy {
+            true => RunMessage::StartedHere {
                 run: run.to_bytes(),
             },
-            None => RunMessage::Started,
+            false => RunMessage::Started,
         };
-        serve(&connection, &mut child, send, recv, started, copy).await;
+        serve(&connection, &mut child, send, recv, started).await;
         Ok(())
     }
 }
@@ -398,6 +399,8 @@ struct Running {
     child: Child,
     /// Where its end is written, once its start is.
     record: Option<Record>,
+    /// The copy of a folder it runs in, deleted once it has ended.
+    copy: Option<Copy>,
 }
 
 /// Where a run's end goes: the log, the member that asked, and the run.
@@ -407,15 +410,20 @@ struct Record {
     run: RunId,
 }
 
+/// How long a command that is killed as its node stops is waited for, so the copy of a folder it
+/// runs in can be deleted.
+const COPY_EXIT_WAIT: Duration = Duration::from_secs(2);
+
 /// The exit code of a command stopped with [`Running::kill`]: 128 + SIGKILL's 9 on Linux and
 /// macOS, and the 1 that ending a process gives it on Windows.
 const KILLED: i32 = if cfg!(windows) { 1 } else { 137 };
 
 impl Running {
-    fn new(child: Child) -> Self {
+    fn new(child: Child, copy: Option<Copy>) -> Self {
         Self {
             child,
             record: None,
+            copy,
         }
     }
 
@@ -469,6 +477,15 @@ impl Drop for Running {
             }
         };
         self.ended(code);
+        // A folder a process is still in, or has a file open in, can't be deleted on Windows: the
+        // copy goes once the command has gone, which being killed takes it moments to.
+        if self.copy.is_some() {
+            let deadline = std::time::Instant::now() + COPY_EXIT_WAIT;
+            while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 }
 
@@ -486,16 +503,15 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 }
 
 /// Say the command runs with `started`, and carry its stdin, stdout and stderr until it ends, then
-/// write down its end, send the changes it made in `folder`, if it runs in a copy of one, delete that, and
-/// say how it ended; or stop it, if the connection closes first. A stop the dialler asks for stops
-/// it, and the rest still happens.
+/// write down its end, send the changes it made in the copy of a folder it runs in, if it does,
+/// delete that, and say how it ended; or stop it, if the connection closes first. A stop the
+/// dialler asks for stops it, and the rest still happens.
 async fn serve(
     connection: &Connection,
     child: &mut Running,
     mut send: SendStream,
     mut recv: RecvStream,
     started: RunMessage,
-    folder: Option<Copy>,
 ) {
     if frame::send(&mut send, &started).await.is_err() {
         child.stop().await;
@@ -549,7 +565,7 @@ async fn serve(
             // Written down before the dialler hears of it, so a `noos run` that has exited has its
             // run's end in the log.
             child.ended(code);
-            if let Some(folder) = folder {
+            if let Some(folder) = child.copy.take() {
                 if send_changes(&mut send, &folder).await.is_err() {
                     return;
                 }

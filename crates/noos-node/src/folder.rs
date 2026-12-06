@@ -518,11 +518,9 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 /// Delete the folder at `path` and all it holds, even folders a command took its own
 /// permissions away from.
 pub(crate) fn remove_all(path: &Path) {
-    if fs::remove_dir_all(path).is_ok() || !path.exists() {
-        return;
-    }
+    let removed = fs::remove_dir_all(path).is_ok() || !path.exists();
     #[cfg(unix)]
-    {
+    if !removed {
         fn open_up(dir: &Path) {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
@@ -536,6 +534,14 @@ pub(crate) fn remove_all(path: &Path) {
         }
         open_up(path);
         let _ = fs::remove_dir_all(path);
+    }
+    // A file a process that is ending still has open can't be deleted on Windows for moments.
+    #[cfg(not(unix))]
+    for _ in 0..20 {
+        if removed || fs::remove_dir_all(path).is_ok() || !path.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
