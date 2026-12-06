@@ -1345,6 +1345,18 @@ pub fn joined_node(dir: &TempDir, inviter: &Inviter) -> Noos {
     noos
 }
 
+/// A `noos` run that exposed `name` at `path` in `dir`, with the node it started still running.
+///
+/// Like [`joined_node`], keep the returned value alive for as long as the commands that need that
+/// node: dropping it stops the node, and a command run while that node is still stopping finds
+/// neither it nor a data directory a new node can take.
+pub fn exposed_node(dir: &TempDir, name: &str, path: &str) -> Noos {
+    let mut noos = Noos::in_dir(dir);
+    noos.args(["expose", name, path]).assert().success();
+
+    noos
+}
+
 /// A node running inside the test process, in a data directory of its own or in one the test
 /// owns.
 ///

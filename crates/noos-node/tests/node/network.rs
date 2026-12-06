@@ -28,8 +28,9 @@ use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use noos_node::{Error, Member, Network, NetworkId, NodeId, Route};
 
 use crate::common::{
-    Status, TRIO_ANNOUNCE_LIMIT, TestNode, bounded, issue, joined_trio, keyed_config, read_record,
-    record_entry, seeded_config, spawn_changing_config, stranger, until_network, write_record,
+    Status, TRIO_ANNOUNCE_LIMIT, TestNode, bounded, connected_trio, issue, joined_trio,
+    keyed_config, read_record, record_entry, seeded_config, spawn_changing_config, stranger,
+    until_network, write_record,
 };
 use crate::protocols::{CountingMember, Peer, SilentMemberHandler};
 
@@ -633,10 +634,53 @@ async fn a_restarted_node_learns_a_join_it_missed_without_a_command() {
     .await
 }
 
+/// [`connected_trio`] holds every connection C's join and C's leave are told over, with C a
+/// member of all three.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connected_trio_holds_the_connections_a_leave_is_told_over() {
+    bounded(async {
+        let (a, b, c, mut client_a, mut client_b, mut client_c) = connected_trio().await;
+
+        let held = |network: &Network, member: NodeId| {
+            network.member(member).and_then(|member| member.connection)
+        };
+
+        let network_c = client_c.network().await.expect("network on C");
+        for member in [a.id(), b.id()] {
+            assert_eq!(
+                held(&network_c, member),
+                Some(Route::Direct),
+                "C holds a connection to {member:?}: {network_c:?}",
+            );
+        }
+
+        let network_a = client_a.network().await.expect("network on A");
+        for member in [b.id(), c.id()] {
+            assert_eq!(
+                held(&network_a, member),
+                Some(Route::Direct),
+                "A holds a connection to {member:?}: {network_a:?}",
+            );
+        }
+
+        let network_b = client_b.network().await.expect("network on B");
+        for member in [a.id(), c.id()] {
+            assert_eq!(
+                held(&network_b, member),
+                Some(Route::Direct),
+                "B holds a connection to {member:?}: {network_b:?}",
+            );
+        }
+    })
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn leave_removes_the_node_everywhere() {
     bounded(async {
-        let (_a, _b, c, mut client_a, mut client_b, mut client_c) = joined_trio().await;
+        // Connected, so A tells B of C's join, and C tells A and B it leaves, with one message
+        // on a connection already open: all the trio's one-second announcement limit covers.
+        let (_a, _b, c, mut client_a, mut client_b, mut client_c) = connected_trio().await;
 
         client_c.leave().await.expect("C leaves");
 
