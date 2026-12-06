@@ -14,9 +14,7 @@ use noos_node::{Config, NetworkMode, NodeId};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_SHARE_READ, GetLongPathNameW, GetShortPathNameW,
-};
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use super::{ZIP, install_ps1, ps_quote};
 use crate::common::{node_id, node_running, shutdown_node};
@@ -1162,33 +1160,15 @@ fn relative_install_dir_is_relative_to_the_current_directory() {
 
 /// `path` with every 8.3 short name in it lengthened, as `RUNNER~1` to `runneradmin`.
 fn long_path(path: &Path) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut long = vec![0u16; 1024];
-    // SAFETY: a NUL-terminated path and a buffer of the length given.
-    let len = unsafe { GetLongPathNameW(wide.as_ptr(), long.as_mut_ptr(), long.len() as u32) };
-    assert!(
-        len > 0 && (len as usize) < long.len(),
-        "the long name of {}",
-        path.display()
-    );
-    PathBuf::from(OsString::from_wide(&long[..len as usize]))
+    noos_sys::testing::long_path(path)
+        .unwrap_or_else(|err| panic!("the long name of {}: {err}", path.display()))
 }
 
 /// The 8.3 short name Windows gives `path`, such as `LONGFO~1` for `Long folder`, or `path`
 /// itself where the volume makes no short names.
 fn short_path(path: &Path) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut short = vec![0u16; 1024];
-    // SAFETY: a NUL-terminated path and a buffer of the length given.
-    let len = unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
-    assert!(
-        len > 0 && (len as usize) < short.len(),
-        "the short name of {}",
-        path.display()
-    );
-    PathBuf::from(OsString::from_wide(&short[..len as usize]))
+    noos_sys::testing::short_path(path)
+        .unwrap_or_else(|err| panic!("the short name of {}: {err}", path.display()))
 }
 
 #[test]

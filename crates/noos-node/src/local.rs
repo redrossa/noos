@@ -94,18 +94,17 @@ mod unix {
 mod windows {
     use std::{
         io,
-        os::windows::io::AsRawHandle,
         path::{Path, PathBuf},
         time::{Duration, Instant},
     };
 
-    use tokio::net::windows::named_pipe::{
-        ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
-    };
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer};
     use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
+    use noos_sys::windows::{Private, owned_by_this_user};
+
     use super::not_running;
-    use crate::{Error, Result, win};
+    use crate::{Error, Result};
 
     /// A command's end of a connection to its node.
     pub(crate) type ClientStream = NamedPipeClient;
@@ -142,7 +141,7 @@ mod windows {
             }
         };
 
-        if !win::owned_by_this_user(client.as_raw_handle())? {
+        if !owned_by_this_user(&client)? {
             return Err(Error::Io(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{} belongs to another user", socket.display()),
@@ -155,7 +154,7 @@ mod windows {
     pub(crate) struct Listener {
         name: PathBuf,
         /// Who may open the pipe: this user only.
-        private: win::Private,
+        private: Private,
         next: NamedPipeServer,
     }
 
@@ -166,8 +165,8 @@ mod windows {
         /// else, since a node only gets here once it holds the data directory's lock, and a
         /// node closes its pipe before it lets go of the lock.
         pub(crate) fn bind(socket: &Path) -> Result<Listener> {
-            let private = win::Private::object()?;
-            let next = instance(&private, socket, true).map_err(|err| {
+            let private = Private::object()?;
+            let next = private.pipe_instance(socket, true).map_err(|err| {
                 Error::Io(io::Error::new(
                     err.kind(),
                     format!("could not create {}: {err}", socket.display()),
@@ -184,20 +183,8 @@ mod windows {
         /// The next command to connect, with a new instance waiting for the one after it.
         pub(crate) async fn accept(&mut self) -> io::Result<ServerStream> {
             self.next.connect().await?;
-            let next = instance(&self.private, &self.name, false)?;
+            let next = self.private.pipe_instance(&self.name, false)?;
             Ok(std::mem::replace(&mut self.next, next))
-        }
-    }
-
-    /// One instance of the pipe `name`, open to this user only and to nobody on another PC.
-    fn instance(private: &win::Private, name: &Path, first: bool) -> io::Result<NamedPipeServer> {
-        let mut attributes = private.attributes();
-        // SAFETY: the attributes point at `private`'s descriptor, which outlives the call.
-        unsafe {
-            ServerOptions::new()
-                .first_pipe_instance(first)
-                .reject_remote_clients(true)
-                .create_with_security_attributes_raw(name, win::raw(&mut attributes))
         }
     }
 

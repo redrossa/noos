@@ -1264,12 +1264,13 @@ impl PrivateListener {
     fn bind(path: &std::path::Path) -> io::Result<Self> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-        // SAFETY: umask only swaps this process's mask, and nothing else in this process creates
-        // files while it is swapped: the command's one thread is here.
-        let previous = unsafe { libc::umask(0o177) };
+        use rustix::{fs::Mode, process::umask};
+
+        // umask swaps this process's mask, and nothing else in this process creates files
+        // while it is swapped: the command's one thread is here.
+        let previous = umask(Mode::from_raw_mode(0o177));
         let bound = tokio::net::UnixListener::bind(path);
-        // SAFETY: as above, putting the mask back.
-        unsafe { libc::umask(previous) };
+        umask(previous);
         let listener = bound?;
 
         // The file this just bound, which nothing else can have replaced yet: if it can't be
@@ -1644,23 +1645,13 @@ fn catch_signal(kind: SignalKind) -> io::Result<tokio::signal::unix::Signal> {
 #[cfg(windows)]
 fn spawn_detached(command: &mut ProcessCommand) -> io::Result<std::process::Child> {
     use windows_sys::Win32::{
-        Foundation::{ERROR_ACCESS_DENIED, HANDLE_FLAG_INHERIT, SetHandleInformation},
-        System::{
-            Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
-            Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS},
+        Foundation::ERROR_ACCESS_DENIED,
+        System::Threading::{
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
         },
     };
 
-    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // SAFETY: a handle this process holds, or none; one that is not there, or that cannot
-        // be changed, is one nothing can inherit through here anyway.
-        unsafe {
-            let handle = GetStdHandle(which);
-            if !handle.is_null() {
-                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
-            }
-        }
-    }
+    noos_sys::windows::detach_std_handles();
 
     let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
     match command
@@ -1675,15 +1666,9 @@ fn spawn_detached(command: &mut ProcessCommand) -> io::Result<std::process::Chil
 }
 
 /// Let Ctrl+C reach this process's handlers even if whatever started it chose to ignore it.
-///
-/// Ignoring Ctrl+C is inherited on Windows, and a process started in a new process group
-/// begins ignoring it, so a node in the foreground has to say it wants it.
 #[cfg(windows)]
 fn honour_ctrl_c() {
-    // SAFETY: no handler, FALSE: clears this process's flag to ignore Ctrl+C.
-    unsafe {
-        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
-    }
+    noos_sys::windows::honour_ctrl_c();
 }
 
 #[cfg(test)]

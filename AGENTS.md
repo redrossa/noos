@@ -17,6 +17,9 @@
   refers to them with `dep.workspace = true`
 - ALWAYS write failing tests and interfaces first before passing
   implementations in small iterative steps
+- NEVER write `unsafe` code, and NEVER change `crates/noos-sys`. When a change
+  needs an operating system call that nothing wraps safely, stop and say so.
+  See [Unsafe code](CONTRIBUTING.md#unsafe-code)
 
 ## Conversing
 
