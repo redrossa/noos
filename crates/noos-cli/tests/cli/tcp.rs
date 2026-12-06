@@ -176,22 +176,18 @@ pub(crate) fn connect(addr: SocketAddr) -> TcpStream {
 /// Wait until something listens at `addr`, connecting with `connect`, and return the first
 /// connection made, which the caller then uses like any other.
 ///
-/// Each attempt is given 500 ms, and one that takes longer is given up on and the next begins.
-pub(crate) fn first_connection<C>(addr: SocketAddr, connect: C) -> TcpStream
-where
-    C: Fn(SocketAddr) -> std::io::Result<TcpStream> + Clone + Send + 'static,
-{
+/// Each attempt runs to its end, with no time limit of the wait's own. An attempt given up on
+/// while still under way can reach the listener afterwards: on Windows, a connection to a port
+/// nothing listens on yet is tried again 500 ms later. The listener would then get a connection
+/// nobody uses, and `noos forward` would report refusing it. A connection on this machine ends
+/// soon on its own, refused or made, so the wait still ends.
+pub(crate) fn first_connection(
+    addr: SocketAddr,
+    connect: impl Fn(SocketAddr) -> std::io::Result<TcpStream>,
+) -> TcpStream {
     let mut first = None;
     wait_until("`noos forward` to listen", || {
-        let (made, attempt) = mpsc::channel();
-        let connect = connect.clone();
-        thread::spawn(move || {
-            let _ = made.send(connect(addr));
-        });
-        first = attempt
-            .recv_timeout(Duration::from_millis(500))
-            .ok()
-            .and_then(Result::ok);
+        first = connect(addr).ok();
         first.is_some()
     });
     let first = first.expect("a connection");
@@ -213,15 +209,7 @@ pub(crate) fn forward(
         .args(["forward", &format!("{node}:{name}"), address])
         .spawn();
 
-    let mut first = None;
-    wait_until("`noos forward` to listen", || {
-        first = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok();
-        first.is_some()
-    });
-    let first = first.expect("a connection");
-    first.set_read_timeout(Some(WAIT)).expect("a read timeout");
-
-    (running, first)
+    (running, first_connection(addr, TcpStream::connect))
 }
 
 /// Send `bytes` on `stream` and read the same bytes back, as an echo server answers them.
