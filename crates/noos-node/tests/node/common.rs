@@ -388,3 +388,16 @@ pub async fn joined_trio() -> (TestNode, TestNode, TestNode, Client, Client, Cli
 
     (a, b, c, client_a, client_b, client_c)
 }
+
+/// [`joined_trio`], with the member connections C's join and C's leave are told over already
+/// open: B pings A before C joins, so A tells B about C on a connection it holds, and C pings A
+/// and B once it has joined, so its leave goes out on connections it holds.
+///
+/// Within [`TRIO_ANNOUNCE_LIMIT`], a member that has to be dialled first has to finish a
+/// handshake, a hello and a sync, with a record write on each side, before it hears the
+/// message itself. On a busy machine that takes longer than a second. On a held connection,
+/// the message and its answer are all there is to wait for. The pings that open them are
+/// bounded by the ping limit instead, the default 10 seconds.
+pub async fn connected_trio() -> (TestNode, TestNode, TestNode, Client, Client, Client) {
+    todo!("three nodes in one network, with C connected to A and B, and B to A")
+}

@@ -297,6 +297,21 @@ mod scripts {
         }
     }
 
+    /// A tag that isn't vX.Y.Z is refused before the script reads the releases, so it never
+    /// reads them. With more releases than a pipe holds, writing them can only end once the
+    /// script has exited, which is the race a short list loses only sometimes, every time.
+    #[test]
+    fn image_tags_refuse_a_bad_tag_without_reading_a_long_list() {
+        let releases = "v0.1.0\n".repeat(100_000);
+        let output = image_tags("v0.1", &releases);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "tag is 'v0.1'; it takes vX.Y.Z\n"
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+        assert_eq!(output.status.code(), Some(1));
+    }
+
     /// A release archive at `dir/<name>`: one folder, named after the archive, with `noos`
     /// holding `bytes` and the docs dist puts next to it.
     fn write_archive(dir: &Path, name: &str, bytes: &[u8]) {

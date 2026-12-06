@@ -45,6 +45,14 @@ async fn joined_pair() -> (TestNode, TestNode) {
     (a, b)
 }
 
+/// A and B in one network, like [`joined_pair`], with `idle` as their idle window.
+///
+/// A test that only needs a connection to be there after the ping that made it, and doesn't
+/// watch it go away, gives them the default window.
+async fn joined_pair_with(_idle: Duration) -> (TestNode, TestNode) {
+    todo!("a joined pair with its own idle window")
+}
+
 /// What this node's client reports as its link to `member`.
 async fn link(client: &mut Client, member: NodeId) -> Option<Route> {
     let network = client.network().await.expect("network");
@@ -93,6 +101,32 @@ async fn a_ping_leaves_both_nodes_connected_to_each_other() {
             link(&mut client_b, a.id()).await,
             Some(Route::Direct),
             "B holds the connection it answered A on",
+        );
+    })
+    .await
+}
+
+/// A pair with the default idle window still holds a ping's connection after several of
+/// [`IDLE`], so what a test asks straight after that ping doesn't race the window.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_with_the_default_idle_window_holds_a_connection_past_idle() {
+    bounded(async {
+        let (a, b) = joined_pair_with(DEFAULT_IDLE_LIMIT).await;
+        let mut client_a = a.client().await;
+        let mut client_b = b.client().await;
+
+        client_a.ping(b.id()).await.expect("A pings B");
+        tokio::time::sleep(IDLE * 4).await;
+
+        assert_eq!(
+            link(&mut client_a, b.id()).await,
+            Some(Route::Direct),
+            "A still holds the connection it dialled",
+        );
+        assert_eq!(
+            link(&mut client_b, a.id()).await,
+            Some(Route::Direct),
+            "and B the one it answered",
         );
     })
     .await
