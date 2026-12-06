@@ -404,18 +404,27 @@ pub const SPECS: &[Spec] = &[
                      `noos accept-runs add`.",
         positionals: &[
             (
-                "<NODE_ID>",
-                "Full ID of the member, as `noos net` prints it",
+                "[NODE_ID]",
+                "Full ID of the member, as `noos net` prints it. Without it, noos chooses a \
+                 node with room",
             ),
             (
                 "<COMMAND>...",
                 "The command to run there, and its arguments",
             ),
         ],
-        options: &[(
-            "--here",
-            "Run in a copy of the current folder, and bring its changes back",
-        )],
+        options: &[
+            (
+                "--here",
+                "Run in a copy of the current folder, and bring its changes back",
+            ),
+            ("--cpus <N>", "Free threads the command needs"),
+            ("--memory <SIZE>", "Free memory the command needs"),
+            (
+                "--gpu-memory <SIZE>",
+                "Free memory the command needs on one GPU",
+            ),
+        ],
         // [`STRANGER_HEX`] and a command: they only have to parse. Running it well needs a member
         // that lets this node run commands on it, which `needs_runs` and `live_args` give it.
         sample_args: &[STRANGER_HEX, "--", "noos-test-run"],
@@ -426,7 +435,7 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
-        usage: Some("Usage: noos run [OPTIONS] <NODE_ID> -- <COMMAND>..."),
+        usage: Some("Usage: noos run [OPTIONS] [NODE_ID] -- <COMMAND>..."),
         subcommands: &[],
         needs_runs: true,
     },
