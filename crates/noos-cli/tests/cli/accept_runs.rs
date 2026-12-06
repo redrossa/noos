@@ -230,3 +230,73 @@ fn a_member_that_is_removed_is_dropped() {
 
     assert_printed(&accept_runs(&mut pair.there, &[]), "");
 }
+
+/// When this node itself leaves its network, its whole list is dropped, and a member of the
+/// network it joins next, even one it allowed before, may run nothing until it is added again.
+#[test]
+fn leaving_drops_the_whole_list() {
+    let mut pair = Pair::start();
+
+    pair.there.reset_args().arg("leave").assert().success();
+    assert_printed(&accept_runs(&mut pair.there, &[]), "");
+
+    let output = pair
+        .here
+        .reset_args()
+        .arg("invite")
+        .output()
+        .expect("run noos invite");
+    assert!(output.status.success(), "`noos invite` failed");
+    let code = String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_owned();
+    pair.there
+        .reset_args()
+        .args(["join", &code])
+        .assert()
+        .success();
+    let here_id = pair.here_id;
+    crate::common::wait_until("there to list here again", || {
+        crate::common::listed(&crate::common::network(pair.there.config())).contains(&here_id)
+    });
+
+    assert_printed(&accept_runs(&mut pair.there, &[]), "");
+    assert_run_failure(
+        &pair.run(&["exit", "0"]),
+        &format!("{} does not accept noos run from this node", pair.there_id),
+    );
+}
+
+/// A member that is gone from the network record while the node was stopped is dropped as the
+/// node starts again.
+#[test]
+fn a_member_gone_while_stopped_is_dropped_on_start() {
+    let mut pair = Pair::start();
+
+    pair.there.reset_args().arg("stop").assert().success();
+    let path = pair.there.config().network_path();
+    let mut record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read the network record"))
+            .expect("the network record is JSON");
+    let here =
+        serde_json::to_value(iroh::EndpointId::from(pair.here_id)).expect("encode here's ID");
+    let nodes = record["nodes"]
+        .as_array_mut()
+        .expect("the network record lists its nodes");
+    let before = nodes.len();
+    nodes.retain(|node| node["id"] != here);
+    assert_eq!(nodes.len(), before - 1, "here was in the record");
+    std::fs::write(&path, record.to_string()).expect("write the network record");
+    assert!(
+        pair.there.config().accept_runs_path().is_file(),
+        "here was still allowed"
+    );
+
+    // Starts the node again, as `noos invite` would.
+    assert_printed(&accept_runs(&mut pair.there, &[]), "");
+    assert!(
+        !crate::common::listed(&crate::common::network(pair.there.config()))
+            .contains(&pair.here_id),
+        "here is gone from the network"
+    );
+}
