@@ -722,12 +722,12 @@ fn help_lists_it_between_ping_and_start() {
         .map(|(name, _)| name)
         .collect();
     let at = |name: &str| names.iter().position(|n| n == name).expect(name);
-    // `remove` comes between them in the alphabet, and so does `services`.
+    // `remove` comes between them in the alphabet, and so do `run` and `services`.
     assert!(at("resources") > at("ping"), "{help}");
     assert!(at("start") > at("resources"), "{help}");
     assert!(
         help.lines()
-            .any(|line| line == "  resources  Show the hardware of every node in this network"),
+            .any(|line| line == "  resources    Show the hardware of every node in this network"),
         "{help}",
     );
 
