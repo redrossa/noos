@@ -304,6 +304,7 @@ cargo test --workspace --locked			# runs all tests
 sh scripts/test-install.sh			# tests install.sh against stubs
 sh scripts/test-checks.sh			# tests checks.sh against stubs
 sh scripts/test-gate-inputs.sh		# tests the Gate workflow's inputs
+sh scripts/test-flaky.sh			# tests the Flaky workflow's scripts
 ```
 
 `cargo deny check` fails on a dependency with a security advisory, a yanked
@@ -348,6 +349,23 @@ platform, named `test (<platform>)`, and the platforms default to
 
 ```sh
 gh workflow run gate.yml -f sha=<commit> -f platforms=linux,macos,windows
+```
+
+## Flaky tests
+
+A test that fails and then passes with no change is a bug, not bad luck.
+Re-running a check may unblock a PR, but the test gets a bug report with the
+failed run's log. No test retries itself, or is ignored or removed, to hide
+it.
+
+The Flaky workflow finds them. Every night it runs the whole suite 10 times on
+`main`, on Linux, macOS and Windows, and lists every test that failed in its
+jobs' summaries, as `<test> failed in <K> of <N> runs`. A job in which a test
+failed fails, and keeps each run's output as an artifact. Run it for any
+commit, up to 50 times:
+
+```sh
+gh workflow run flaky.yml -f sha=<commit> -f runs=20
 ```
 
 ## Unsafe code
