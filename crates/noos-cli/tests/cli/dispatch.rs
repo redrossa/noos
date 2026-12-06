@@ -7,9 +7,11 @@ use std::io::{self, Write};
 
 use clap::Parser;
 use clap::error::ErrorKind;
+use std::ffi::OsString;
+
 use noos_cli::{
-    Address, Cli, ExposeArgs, ForwardArgs, Handler, JoinArgs, PingArgs, RemoveArgs, StartArgs,
-    UnexposeArgs, run,
+    AcceptRunsAction, AcceptRunsArgs, AcceptRunsNode, Address, Cli, ExposeArgs, ForwardArgs,
+    Handler, JoinArgs, PingArgs, RemoveArgs, RunArgs, StartArgs, UnexposeArgs, run,
 };
 
 use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_with_addr};
@@ -17,6 +19,7 @@ use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_w
 /// A handler call, with the arguments it received.
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
+    AcceptRuns(AcceptRunsArgs),
     Expose(ExposeArgs),
     Exposed,
     Forward(ForwardArgs),
@@ -27,6 +30,7 @@ enum Call {
     Ping(PingArgs),
     Remove(RemoveArgs),
     Resources,
+    Run(RunArgs),
     Services,
     Start(StartArgs),
     Status,
@@ -37,6 +41,7 @@ enum Call {
 impl Call {
     fn command_name(&self) -> &'static str {
         match self {
+            Call::AcceptRuns(_) => "accept-runs",
             Call::Expose(_) => "expose",
             Call::Exposed => "exposed",
             Call::Forward(_) => "forward",
@@ -47,6 +52,7 @@ impl Call {
             Call::Ping(_) => "ping",
             Call::Remove(_) => "remove",
             Call::Resources => "resources",
+            Call::Run(_) => "run",
             Call::Services => "services",
             Call::Start(_) => "start",
             Call::Status => "status",
@@ -63,6 +69,16 @@ struct Recorder {
 }
 
 impl Handler for Recorder {
+    fn accept_runs(&mut self, args: &AcceptRunsArgs, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::AcceptRuns(args.clone()));
+        Ok(())
+    }
+
+    fn run(&mut self, args: &RunArgs, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Run(args.clone()));
+        Ok(())
+    }
+
     fn expose(&mut self, args: &ExposeArgs, _out: &mut dyn Write) -> io::Result<()> {
         self.calls.push(Call::Expose(args.clone()));
         Ok(())
@@ -184,6 +200,29 @@ fn unexpose(name: &str) -> Call {
     })
 }
 
+/// The call `noos accept-runs [add|remove <node_id>]` should make.
+fn accept_runs(action: Option<(&str, &str)>) -> Call {
+    let action = action.map(|(action, node_id)| {
+        let node = AcceptRunsNode {
+            node_id: node_id.parse().expect("a node id"),
+        };
+        match action {
+            "add" => AcceptRunsAction::Add(node),
+            "remove" => AcceptRunsAction::Remove(node),
+            other => panic!("no such action {other}"),
+        }
+    });
+    Call::AcceptRuns(AcceptRunsArgs { action })
+}
+
+/// The call `noos run <node_id> -- <command...>` should make.
+fn run_call(node_id: &str, command: &[&str]) -> Call {
+    Call::Run(RunArgs {
+        node_id: node_id.parse().expect("a node id"),
+        command: command.iter().map(OsString::from).collect(),
+    })
+}
+
 fn remove(node_id: &str) -> Call {
     Call::Remove(RemoveArgs {
         node_id: node_id.parse().expect("a node id"),
@@ -194,10 +233,8 @@ fn remove(node_id: &str) -> Call {
 fn every_command_runs_its_own_handler() {
     let target = format!("{STRANGER_HEX}:web");
     let cases = [
-        (
-            &["expose", "web", "web.sock"][..],
-            expose("web", "web.sock"),
-        ),
+        (&["accept-runs"][..], accept_runs(None)),
+        (&["expose", "web", "web.sock"], expose("web", "web.sock")),
         (&["exposed"], Call::Exposed),
         (
             &["forward", &target, "web.sock"],
@@ -210,6 +247,10 @@ fn every_command_runs_its_own_handler() {
         (&["ping", STRANGER_HEX], ping(STRANGER_HEX)),
         (&["remove", STRANGER_HEX], remove(STRANGER_HEX)),
         (&["resources"], Call::Resources),
+        (
+            &["run", STRANGER_HEX, "--", "uname", "-a"],
+            run_call(STRANGER_HEX, &["uname", "-a"]),
+        ),
         (&["services"], Call::Services),
         (&["start"], Call::Start(StartArgs { foreground: false })),
         (&["status"], Call::Status),
@@ -634,6 +675,114 @@ fn text_not_starting_with_tcp_is_a_path() {
         assert_eq!(
             calls_for(&["forward", &target, path]),
             [forward(STRANGER_HEX, "web", path)]
+        );
+    }
+}
+
+/// `noos run` hands its handler the member's ID and, after `--`, the command and its arguments
+/// exactly as given: spaces, quotes, globs, variables, empty arguments and what looks like a flag
+/// are the command's, not a shell's or noos's own.
+#[test]
+fn run_receives_the_node_id_and_the_command_as_given() {
+    for id in sample_ids() {
+        for command in [
+            &["uname"][..],
+            &[
+                "echo",
+                "two words",
+                "",
+                "'quoted'",
+                "\"double\"",
+                "*",
+                "$HOME",
+                "nöde",
+            ],
+            &["ls", "--help", "-l", "--", "-"],
+            &["--", "starts-with-dashes"],
+            &["run", "--", "x"],
+        ] {
+            let mut args = vec!["run", id.as_str(), "--"];
+            args.extend(command);
+            assert_eq!(
+                calls_for(&args),
+                [run_call(&id, command)],
+                "`noos {}`",
+                args.join(" ")
+            );
+        }
+    }
+}
+
+/// `noos run` takes the member's full ID, as `noos net` prints it, and a command after `--`:
+/// anything else is a usage error before a handler or a node is involved.
+#[test]
+fn run_refuses_what_is_not_a_full_node_id_and_a_command() {
+    let prefix = &STRANGER_HEX[..16];
+    let upper = STRANGER_HEX.to_uppercase();
+    let refused: &[&[&str]] = &[
+        &["run"],
+        &["run", STRANGER_HEX],
+        &["run", STRANGER_HEX, "--"],
+        &["run", STRANGER_HEX, "uname"],
+        &["run", STRANGER_HEX, "uname", "--", "-a"],
+        &["run", prefix, "--", "uname"],
+        &["run", &upper, "--", "uname"],
+        &["run", "web", "--", "uname"],
+        &["run", "--", "uname"],
+    ];
+
+    for args in refused {
+        let err = Cli::try_parse_from(std::iter::once("noos").chain(args.iter().copied()))
+            .expect_err("not a member and a command");
+        assert!(
+            err.use_stderr(),
+            "`noos {}` is an error: {err}",
+            args.join(" ")
+        );
+    }
+}
+
+/// `noos accept-runs` lists, `add` and `remove` each take one full node ID.
+#[test]
+fn accept_runs_receives_its_action_and_node_id() {
+    for id in sample_ids() {
+        assert_eq!(calls_for(&["accept-runs"]), [accept_runs(None)]);
+        for action in ["add", "remove"] {
+            assert_eq!(
+                calls_for(&["accept-runs", action, &id]),
+                [accept_runs(Some((action, &id)))],
+                "`noos accept-runs {action} {id}`"
+            );
+        }
+    }
+}
+
+/// Anything else given to `noos accept-runs` is a usage error, exit 2, before a handler or a node
+/// is involved.
+#[test]
+fn accept_runs_refuses_anything_else() {
+    let prefix = &STRANGER_HEX[..16];
+    let upper = STRANGER_HEX.to_uppercase();
+    let refused: &[&[&str]] = &[
+        &["accept-runs", "list"],
+        &["accept-runs", STRANGER_HEX],
+        &["accept-runs", "add"],
+        &["accept-runs", "remove"],
+        &["accept-runs", "add", prefix],
+        &["accept-runs", "add", &upper],
+        &["accept-runs", "add", STRANGER_HEX, OTHER_HEX],
+        &["accept-runs", "remove", STRANGER_HEX, "extra"],
+        &["accept-runs", "help"],
+    ];
+
+    for args in refused {
+        let err = Cli::try_parse_from(std::iter::once("noos").chain(args.iter().copied()))
+            .expect_err("not an accept-runs command");
+        assert_eq!(
+            err.exit_code(),
+            USAGE_ERROR,
+            "`noos {}`: {err}",
+            args.join(" ")
         );
     }
 }

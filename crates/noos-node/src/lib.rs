@@ -311,6 +311,22 @@
 //! names come only from that member, and a node gives its own only to members of its network. A
 //! node on noos 0.1.15 or earlier doesn't speak the protocol and gives no names. The `services`
 //! module says how.
+//! # Running commands
+//!
+//! A member can run a command on another node, such as `nvidia-smi` on the device with the GPU
+//! ([`Client::run`]): the node it asks dials the member on a seventh iroh protocol, `noos/run/1`,
+//! and the member starts the command, with no shell, as the user its node runs as, in that user's
+//! home directory, with its node's environment. Its stdin, stdout, stderr and exit code travel
+//! over that connection, and a connection that closes before the command ends stops it, so a
+//! `noos run` stopped with Ctrl+C stops its command too.
+//!
+//! A node runs commands only for members of its network that its owner allowed, by node ID
+//! ([`Client::accept_runs_add`]), and for none until then. The list is kept in
+//! [`Config::accept_runs_path`], and a member is dropped from it as soon as it stops being a
+//! member. Every run a node refuses, starts or sees end is a line in [`Config::runs_log_path`],
+//! which only the node's user can read. A node on noos 0.1.15 or earlier doesn't speak the
+//! protocol, and is reported as not accepting runs. The `run`, `accept_runs` and `runs_log`
+//! modules say how.
 //!
 //! # State
 //!
@@ -350,6 +366,7 @@
 //!
 //! [iroh]: https://docs.rs/iroh
 
+mod accept_runs;
 mod client;
 mod config;
 mod connections;
@@ -373,6 +390,8 @@ mod protocol;
 mod remote;
 mod removals;
 mod resources;
+mod run;
+mod runs_log;
 mod services;
 mod sockets;
 mod usage;
@@ -394,5 +413,6 @@ pub use network::{Member, Network, Pong, Route};
 pub use network_id::NetworkId;
 pub use node::Node;
 pub use node_id::NodeId;
+pub use run::{RunEvent, RunInput, RunOutput};
 pub use services::Service;
 pub use sockets::{Address, Exposed, SocketName, TcpAddress, absolute_path};
