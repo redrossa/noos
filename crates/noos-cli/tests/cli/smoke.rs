@@ -1,8 +1,8 @@
 //! Every command (and the built-in flags) runs and exits 0.
 
-#[cfg(unix)]
-use crate::common::exposed_node;
-use crate::common::{Inviter, Noos, SPECS, joined_node, live_args, node_running, noos};
+use crate::common::{
+    Inviter, Noos, SPECS, exposed_node, joined_node, live_args, node_running, noos,
+};
 
 #[test]
 fn every_command_exits_zero() {
@@ -36,12 +36,11 @@ fn every_command_exits_zero() {
             );
         }
 
-        if spec.needs_exposed {
-            Noos::in_dir(&dir)
-                .args(["expose", "web", "web.sock"])
-                .assert()
-                .success();
-        }
+        // Kept alive like `prepared`: a run dropped straight after `noos expose` would stop the
+        // node that exposed the name, and the command would find it still stopping.
+        let _exposed = spec
+            .needs_exposed
+            .then(|| exposed_node(&dir, "web", "web.sock"));
 
         let mut run = Noos::in_dir(&dir);
         run.arg(spec.name)
