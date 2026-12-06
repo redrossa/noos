@@ -41,6 +41,14 @@ path = "tests/stub/run.rs"
 test = false
 required-features = ["test-stub"]
 
+# A 9P2000.L client on the command line, for demos of the file tree a node serves: the one the tests
+# read it with.
+[[bin]]
+name = "noos-test-9p"
+path = "tests/stub/ninep.rs"
+test = false
+required-features = ["test-stub"]
+
 [features]
 # Only for the tests: builds the stub noos programs above.
 test-stub = []
