@@ -16,7 +16,7 @@ use std::{
     process::{Command, Output},
 };
 
-use crate::common::{Noos, show_node_log};
+use crate::common::{Noos, output_showing_node_log, show_node_log};
 
 /// Names what [`fixture`] does when this binary runs it again, and is unset in every ordinary run.
 const FIXTURE: &str = "NODE_LOG_FIXTURE";
@@ -35,6 +35,8 @@ const FAILED_TO_START: &str = "noos: the node failed to start; see ";
 ///
 /// - `assert`, `output`, `spawn`: `noos invite`, whose node fails to start, run with
 ///   [`Noos::assert`], [`Noos::output`] or [`Noos::spawn`].
+/// - `command`: the same, run directly as a std `Command`, the way the install and release tests
+///   run a `noos` binary or a script that runs one, with [`output_showing_node_log`].
 /// - `missing`, `empty`: the line a command prints, for a log that is missing or empty.
 /// - `none`: `noos start`, whose node starts.
 #[test]
@@ -52,6 +54,13 @@ fn fixture() {
         }
         "output" => {
             let output = failing_node().arg("invite").output().expect("run noos");
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        }
+        "command" => {
+            let mut node = failing_node();
+            node.arg("invite");
+            let output =
+                output_showing_node_log(&mut node.std_command()).expect("run noos directly");
             String::from_utf8_lossy(&output.stderr).into_owned()
         }
         "spawn" => {
@@ -75,7 +84,9 @@ fn fixture() {
             String::new()
         }
         mode => {
-            panic!("{FIXTURE} is '{mode}'; it takes assert, output, spawn, missing, empty or none")
+            panic!(
+                "{FIXTURE} is '{mode}'; it takes assert, output, command, spawn, missing, empty or none"
+            )
         }
     };
 
@@ -165,6 +176,26 @@ fn an_assert_shows_the_log_of_a_node_that_failed_to_start() {
 #[test]
 fn an_output_shows_the_log_of_a_node_that_failed_to_start() {
     let printed = run_fixture("output");
+    let shown = shown_output(&printed);
+
+    let log = named_log(&printed);
+    assert!(
+        shown.contains(&format!(
+            "noos failed to start a node; its log at {} reads:\n",
+            log.display()
+        )),
+        "the failure names the log:\n{printed}",
+    );
+    assert!(
+        shown.contains(NODE_ERROR),
+        "the failure shows the log's contents:\n{printed}",
+    );
+}
+
+/// A test that runs a `noos` binary directly, rather than through [`Noos`], shows the log too.
+#[test]
+fn a_direct_command_shows_the_log_of_a_node_that_failed_to_start() {
+    let printed = run_fixture("command");
     let shown = shown_output(&printed);
 
     let log = named_log(&printed);

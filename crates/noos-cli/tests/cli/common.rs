@@ -873,6 +873,12 @@ pub fn show_node_log(stderr: &[u8]) {
     }
 }
 
+/// Run `command` and wait, for a test that runs a `noos` binary, or a script that runs one,
+/// without [`Noos`].
+pub fn output_showing_node_log(command: &mut StdCommand) -> io::Result<Output> {
+    command.output()
+}
+
 /// What [`show_node_log`] prints for one line of stderr, if it names a node that failed to start.
 fn node_log_report(line: &str) -> Option<String> {
     let path = line.trim_end_matches('\r').strip_prefix(FAILED_TO_START)?;
