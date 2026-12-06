@@ -876,6 +876,60 @@ pub fn output_showing_node_log(command: &mut StdCommand) -> io::Result<Output> {
     Ok(output)
 }
 
+/// A file to send a command's stderr to, for a test that can't read it through a pipe: one that
+/// runs `noos start` in a console window of its own, say. Dropped, it shows the log of a node that
+/// the command said there failed to start, as [`show_node_log`] does.
+///
+/// So a test that waits for such a node and times out still shows why. Create it after the folder
+/// the node keeps its log in, so it is dropped, and reads the log, before that folder goes.
+pub struct StderrFile {
+    path: PathBuf,
+    // Holds the file, apart from the test's folder, so the two go away in their own order.
+    _dir: TempDir,
+}
+
+impl StderrFile {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().expect("a temp folder for a command's stderr");
+        let path = dir.path().join("stderr.txt");
+        std::fs::write(&path, "").expect("create the stderr file");
+        Self { path, _dir: dir }
+    }
+
+    /// Where the command writes its stderr: for a shell to redirect it to.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file as a command's stderr, which the command appends to.
+    pub fn stdio(&self) -> Stdio {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .expect("open the stderr file")
+            .into()
+    }
+}
+
+impl Drop for StderrFile {
+    fn drop(&mut self) {
+        // A test that timed out waiting for the command's node can get here before the command
+        // gives up on that node and says so, which takes it up to 5 seconds more. So a failing
+        // test waits a little for the line; a passing one doesn't wait at all.
+        let deadline = Instant::now() + READY_TIMEOUT;
+        loop {
+            let stderr = std::fs::read(&self.path).unwrap_or_default();
+            let named = String::from_utf8_lossy(&stderr).contains(FAILED_TO_START);
+            if named || !thread::panicking() || Instant::now() >= deadline {
+                show_node_log(&stderr);
+                return;
+            }
+            thread::sleep(POLL);
+        }
+    }
+}
+
 /// What [`show_node_log`] prints for one line of stderr, if it names a node that failed to start.
 fn node_log_report(line: &str) -> Option<String> {
     let path = line.trim_end_matches('\r').strip_prefix(FAILED_TO_START)?;

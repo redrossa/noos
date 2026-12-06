@@ -20,7 +20,7 @@ use std::{
     io,
     os::windows::process::CommandExt,
     path::Path,
-    process::{Command as StdCommand, Stdio},
+    process::{Child, Command as StdCommand, Stdio},
     time::{Duration, Instant},
 };
 
@@ -35,8 +35,8 @@ use windows_sys::Win32::{
 };
 
 use crate::common::{
-    Inviter, Noos, SAMPLE_INVITE, STRANGER_HEX, listed, network, node_id, node_running, noos,
-    wait_for_client, wait_until,
+    Inviter, Noos, SAMPLE_INVITE, STRANGER_HEX, StderrFile, listed, network, node_id, node_running,
+    noos, wait_for_client, wait_until,
 };
 
 /// The variable [`console_helper`] reads its job from: `<action> <pid>`.
@@ -373,13 +373,12 @@ fn start_returns_within_five_seconds_and_its_node_owns_no_window() {
     );
 }
 
-#[test]
-fn a_node_outlives_the_console_that_started_it() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let run = Noos::in_dir(&dir);
-
-    // A console of its own, as a person's console window is, running `noos start` at its
-    // prompt and staying open after it.
+/// Open a console of its own, as a person's console window is, running `run`'s `noos start` at
+/// its prompt and staying open after it.
+///
+/// The window is the console's, so what `noos start` prints there is out of the test's reach:
+/// its stderr goes to `stderr` instead, which shows the log of a node it failed to start.
+pub fn start_in_own_console(run: &Noos, stderr: &StderrFile) -> Child {
     let noos = run.std_command();
     let mut shell = StdCommand::new("cmd.exe");
     for (key, value) in noos.get_envs() {
@@ -389,11 +388,20 @@ fn a_node_outlives_the_console_that_started_it() {
         };
     }
     let program = Path::new(noos.get_program()).display().to_string();
-    let mut console = shell
-        .raw_arg(format!("/k \"\"{program}\" start\""))
+    let err = stderr.path().display().to_string();
+    shell
+        .raw_arg(format!("/k \"\"{program}\" start 2>> \"{err}\"\""))
         .creation_flags(CREATE_NEW_CONSOLE)
         .spawn()
-        .expect("open a console running `noos start`");
+        .expect("open a console running `noos start`")
+}
+
+#[test]
+fn a_node_outlives_the_console_that_started_it() {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let run = Noos::in_dir(&dir);
+    let stderr = StderrFile::new();
+    let mut console = start_in_own_console(&run, &stderr);
 
     wait_until("the node `noos start` started", || {
         node_running(run.config())
@@ -423,7 +431,9 @@ fn ctrl_c_stops_a_foreground_node_within_two_seconds() {
     let mut run = Noos::in_dir(&dir);
     run.args(["start", "--foreground"]);
 
-    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone.
+    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone. Its
+    // stderr is dropped: a foreground node is the node itself, started by nothing that could
+    // fail to start it, so it never says a node failed to start.
     let mut node = run
         .std_command()
         .creation_flags(CREATE_NEW_CONSOLE)
@@ -477,13 +487,15 @@ fn ctrl_c_stops_a_tcp_forward() {
         &format!("tcp:127.0.0.1:{port}"),
     ]);
 
-    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone.
+    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone. Its
+    // stderr goes to a file, which shows the log of a node it failed to start.
+    let stderr = StderrFile::new();
     let mut forward = run
         .std_command()
         .creation_flags(CREATE_NEW_CONSOLE)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr.stdio())
         .spawn()
         .expect("start noos forward");
     drop(crate::tcp::first_connection(

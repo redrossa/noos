@@ -16,7 +16,7 @@ use std::{
     process::{Command, Output},
 };
 
-use crate::common::{Noos, output_showing_node_log, show_node_log};
+use crate::common::{Noos, StderrFile, output_showing_node_log, show_node_log};
 
 /// Names what [`fixture`] does when this binary runs it again, and is unset in every ordinary run.
 const FIXTURE: &str = "NODE_LOG_FIXTURE";
@@ -37,6 +37,11 @@ const FAILED_TO_START: &str = "noos: the node failed to start; see ";
 ///   [`Noos::assert`], [`Noos::output`] or [`Noos::spawn`].
 /// - `command`: the same, run directly as a std `Command`, the way the install and release tests
 ///   run a `noos` binary or a script that runs one, with [`output_showing_node_log`].
+/// - `file`: the same, run with its stderr sent to a [`StderrFile`], which shows the log as the
+///   fixture's failure drops it.
+/// - `console`, on Windows: `noos start`, whose node fails to start, run in a console window of its
+///   own by [`start_in_own_console`](crate::windows::start_in_own_console), while the fixture waits
+///   for its node and times out.
 /// - `missing`, `empty`: the line a command prints, for a log that is missing or empty.
 /// - `none`: `noos start`, whose node starts.
 #[test]
@@ -69,6 +74,26 @@ fn fixture() {
             running.wait();
             running.stderr_text()
         }
+        "file" => {
+            let mut node = failing_node();
+            let stderr = StderrFile::new();
+            node.arg("invite")
+                .std_command()
+                .stderr(stderr.stdio())
+                .status()
+                .expect("run noos");
+            panic!("{FIXTURE_FAILED}");
+        }
+        #[cfg(windows)]
+        "console" => {
+            let node = failing_node();
+            let stderr = StderrFile::new();
+            let _console = Closed(crate::windows::start_in_own_console(&node, &stderr));
+            crate::common::wait_until("the node `noos start` started", || {
+                crate::common::node_running(node.config())
+            });
+            panic!("{FIXTURE_FAILED}: its node started");
+        }
         "missing" | "empty" => {
             let dir = tempfile::tempdir().expect("a temp folder");
             let log = dir.path().join("node.log");
@@ -85,12 +110,24 @@ fn fixture() {
         }
         mode => {
             panic!(
-                "{FIXTURE} is '{mode}'; it takes assert, output, command, spawn, missing, empty or none"
+                "{FIXTURE} is '{mode}'; it takes assert, output, command, spawn, file, console, missing, empty or none"
             )
         }
     };
 
     panic!("{FIXTURE_FAILED}: {stderr}");
+}
+
+/// A console the `console` fixture opened, closed when dropped so it leaves no window behind.
+#[cfg(windows)]
+struct Closed(std::process::Child);
+
+#[cfg(windows)]
+impl Drop for Closed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// A `noos` run whose node fails to start: its network record is not one, which the node says in
@@ -134,6 +171,26 @@ fn shown_output(printed: &str) -> &str {
         .find("thread 'node_log::fixture'")
         .expect("the fixture's panic");
     &section[..end]
+}
+
+/// Everything the harness printed as the fixture's output, its panic included: a [`StderrFile`]
+/// shows the log after the panic, as the failing test unwinds.
+fn whole_output(printed: &str) -> &str {
+    let start = printed
+        .find("---- node_log::fixture stdout ----")
+        .expect("the harness shows the fixture's output");
+    let section = &printed[start..];
+    let end = section.find("\nfailures:").unwrap_or(section.len());
+    &section[..end]
+}
+
+/// The log's path in what the harness printed, from the report that shows it.
+fn reported_log(printed: &str) -> PathBuf {
+    const HEADING: &str = "noos failed to start a node; its log at ";
+    let start = printed.find(HEADING).expect("the report on the log") + HEADING.len();
+    let rest = &printed[start..];
+    let end = rest.find("node.log").expect("the log's file name") + "node.log".len();
+    PathBuf::from(&rest[..end])
 }
 
 /// The log's path in what the harness printed: the path the command named first.
@@ -275,5 +332,53 @@ fn a_test_with_no_node_failure_prints_nothing_more() {
         shown_output(&printed).trim(),
         "",
         "nothing comes before the failure:\n{printed}",
+    );
+}
+
+/// A test that sends a command's stderr to a [`StderrFile`], because it can't read it through a
+/// pipe, shows the log too, as it fails.
+#[test]
+fn a_stderr_file_shows_the_log_of_a_node_that_failed_to_start() {
+    let printed = run_fixture("file");
+    let shown = whole_output(&printed);
+
+    let log = reported_log(shown);
+    assert!(
+        shown.contains(&format!(
+            "noos failed to start a node; its log at {} reads:\n",
+            log.display()
+        )),
+        "the failure names the log:\n{printed}",
+    );
+    assert!(
+        shown.contains(NODE_ERROR),
+        "the failure shows the log's contents:\n{printed}",
+    );
+    assert!(!log.exists(), "the test's folder is gone, log and all");
+}
+
+/// A test that runs `noos start` in a console window of its own, and times out waiting for its
+/// node, shows the log that `noos start` named in that window.
+#[cfg(windows)]
+#[test]
+fn a_console_s_noos_start_shows_the_log_of_a_node_that_failed_to_start() {
+    let printed = run_fixture("console");
+    let shown = whole_output(&printed);
+
+    assert!(
+        shown.contains("timed out waiting for the node `noos start` started"),
+        "the fixture timed out waiting:\n{printed}",
+    );
+    let log = reported_log(shown);
+    assert!(
+        shown.contains(&format!(
+            "noos failed to start a node; its log at {} reads:\n",
+            log.display()
+        )),
+        "the failure names the log:\n{printed}",
+    );
+    assert!(
+        shown.contains(NODE_ERROR),
+        "the failure shows the log's contents:\n{printed}",
     );
 }
