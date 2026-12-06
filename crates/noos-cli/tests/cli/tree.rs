@@ -672,8 +672,8 @@ fn members_on_older_releases_still_join_net_and_ping() {
             &format!("every node to list the others on {release}"),
             || {
                 let net = stdout_of(&mut noos, &["net"]);
-                net.contains(&format!("member  {}", old.id()))
-                    && net.contains(&format!("member  {}", third.id()))
+                net.contains(&format!("member   {}", old.id()))
+                    && net.contains(&format!("member   {}", third.id()))
             },
         );
 
