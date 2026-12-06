@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.18](https://github.com/redrossa/noos/compare/v0.1.17...v0.1.18) - 2026-12-06
+
+### Other
+
+- run clippy on macos and windows too ([#103](https://github.com/redrossa/noos/pull/103))
+
 ## [0.1.17](https://github.com/redrossa/noos/compare/v0.1.16...v0.1.17) - 2026-12-05
 
 ### Other
