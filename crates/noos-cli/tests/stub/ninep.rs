@@ -6,7 +6,6 @@
 //! `noos-test-9p: <PATH>: <errno>` on stderr and exits 1. Linux and macOS only.
 
 #[cfg(unix)]
-#[allow(dead_code)]
 #[path = "../cli/ninep.rs"]
 mod ninep;
 
