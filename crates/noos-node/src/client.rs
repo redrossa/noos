@@ -100,6 +100,8 @@ pub struct Client {
     node: NodeId,
     /// The protocol version that node speaks, from the same answer.
     protocol: u32,
+    /// Where a run in a copy of a folder keeps its changes aside: [`Config::runs_path`].
+    runs: PathBuf,
 }
 
 impl Client {
@@ -133,6 +135,7 @@ impl Client {
             stream,
             node,
             protocol,
+            runs: config.runs_path(),
         })
     }
 
@@ -707,10 +710,83 @@ impl Client {
         )
         .await?
         {
-            Reply::Running => Ok(crate::run::halves(self.stream)),
+            Reply::Running => Ok(crate::run::halves(self.stream, None)),
             Reply::Failed(failure) => Err(failure_error(failure)?),
             reply => Err(invalid_answer_str(format!(
                 "the node answered Run with {reply:?}"
+            ))),
+        }
+    }
+
+    /// [`Client::run`], in a copy of the folder at `folder`, absolute, rather than the home folder
+    /// of the member's user (`noos run --here`): every file, folder and link in it but what its
+    /// `.noosignore` matches. The changes the command makes there are brought back into `folder`
+    /// before [`RunEvent::Exited`](crate::RunEvent::Exited), with a
+    /// [`RunEvent::Kept`](crate::RunEvent::Kept) for each path changed in `folder` too while it
+    /// ran. [`RunInput::stopper`] stops the command and still brings them back.
+    ///
+    /// Fails as [`Client::run`] does, and with [`Error::CouldNotCopy`], before anything starts,
+    /// for a path in `folder` that can't be read, or a folder in it that can't be written to. A
+    /// node on an older noos answers [`Error::NodeOutdated`].
+    pub async fn run_here(
+        mut self,
+        node: NodeId,
+        command: Vec<Vec<u8>>,
+        folder: &Path,
+    ) -> Result<(RunInput, RunOutput)> {
+        self.speaks(HERE_PROTOCOL)?;
+        let snapshot = crate::folder::scan(folder).map_err(|path| Error::CouldNotCopy { path })?;
+
+        let asked = Request::RunHere {
+            node: *EndpointId::from(node).as_bytes(),
+            command,
+            ignore: snapshot.ignore_text().to_vec(),
+        };
+        match request_within(
+            &mut self.stream,
+            &self.socket_path,
+            asked,
+            PING_REQUEST_TIMEOUT,
+        )
+        .await?
+        {
+            Reply::SendCopy => (),
+            Reply::Failed(failure) => return Err(failure_error(failure)?),
+            reply => {
+                return Err(invalid_answer_str(format!(
+                    "the node answered RunHere with {reply:?}"
+                )));
+            }
+        }
+
+        let mut reader = snapshot.reader();
+        while let Some(item) = reader
+            .next_item()
+            .map_err(|path| Error::CouldNotCopy { path })?
+        {
+            frame::send(&mut self.stream, &crate::protocol::RunInput::Item(item)).await?;
+        }
+
+        // As long as the copy takes the member to write and the command to start.
+        let reply = frame::recv(&mut self.stream)
+            .await?
+            .ok_or_else(|| Error::NodeNotRunning {
+                socket: self.socket_path.clone(),
+            })?;
+        match reply {
+            Reply::RunningHere { run } => {
+                let here = crate::run::Here::new(
+                    folder.to_path_buf(),
+                    snapshot.ignore_text(),
+                    reader.into_manifest(),
+                    crate::runs_log::RunId::from_bytes(run),
+                    self.runs.clone(),
+                );
+                Ok(crate::run::halves(self.stream, Some(here)))
+            }
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered RunHere with {reply:?}"
             ))),
         }
     }
@@ -838,6 +914,9 @@ const SERVICES_PROTOCOL: u32 = 12;
 /// The first protocol version a node answers [`Request::AcceptRuns`], [`Request::AcceptRunsAdd`],
 /// [`Request::AcceptRunsRemove`] and [`Request::Run`] in.
 const RUNS_PROTOCOL: u32 = 13;
+
+/// The first protocol version a node answers [`Request::RunHere`] in.
+const HERE_PROTOCOL: u32 = 14;
 
 /// How long a [`Client::resources`] request is allowed for: a node that just started may
 /// still be reading its machine, which takes at most 20 seconds, before it can answer.
