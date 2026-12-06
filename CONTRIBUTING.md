@@ -339,6 +339,20 @@ platform, named `test (<platform>)`, and the platforms default to
 gh workflow run gate.yml -f sha=<commit> -f platforms=linux,macos,windows
 ```
 
+## Unsafe code
+
+noos's crates forbid `unsafe` code, all but `noos-sys`: `unsafe` in them fails
+to compile, and no `allow` can turn that off. Code that needs an operating
+system call that std and tokio don't wrap safely uses a dependency when the
+dependency is widely used, does only that job, and adds less code than it
+replaces, or is already in the dependency tree. Otherwise the call goes in
+`noos-sys`, behind a safe function, as small as possible, with a `// SAFETY:`
+comment saying why it's sound and a test. Calls only tests make go in its
+`testing` module, which the noos binary never has.
+
+Only the maintainer changes `noos-sys`, so that every `unsafe` call is one they
+decided on.
+
 ## Releasing
 
 Releases are automated with [release-plz](https://release-plz.dev)
