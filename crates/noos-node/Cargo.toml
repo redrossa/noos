@@ -27,6 +27,10 @@ tokio.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 
+# The process group `noos run` stops a member's command with, which std doesn't wrap.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 # The host's CPU ticks on macOS, which std does not read.
 [target.'cfg(target_os = "macos")'.dependencies]
 noos-sys.workspace = true

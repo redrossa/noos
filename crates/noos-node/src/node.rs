@@ -21,6 +21,7 @@ use tokio::{
 
 use crate::{
     Config, Error, Invite, NetworkMode, NodeId, Result, SocketName,
+    accept_runs::{AcceptRuns, Adding},
     connections::Connections,
     forward::{FORWARD_ALPN, ForwardHandler},
     frame, fs,
@@ -38,6 +39,8 @@ use crate::{
     remote::{self, JoinBudget, JoinHandler},
     removals::{REMOVALS_ALPN, RemovalsHandler},
     resources::{HardwareStore, RESOURCES_ALPN, ResourcesHandler},
+    run::{RUN_ALPN, RunHandler},
+    runs_log::RunsLog,
     services::{SERVICES_ALPN, ServicesHandler, ServicesStore},
     sockets::{ExposedStore, Exposing},
     usage::{USAGE_ALPN, UsageHandler, UsageStore},
@@ -208,6 +211,10 @@ impl Node {
             Arc::clone(&exposed),
         ));
 
+        // The members that may run commands on this node, kept in step with the network record
+        // from here on, and read like it: a node that can't read them doesn't start.
+        let accept_runs = AcceptRuns::open(config.accept_runs_path(), &network)?;
+
         // What a node reports is the machine it started on, read in the background so a slow
         // tool never holds up the start. Until the reading is done, asking for this node's
         // hardware waits for it.
@@ -294,6 +301,18 @@ impl Node {
                 ForwardHandler::new(Arc::clone(&network), Arc::clone(&exposed)),
             );
         }
+        // A node on noos 0.1.15 or earlier has no run protocol, so one that stands in for it in a
+        // test doesn't offer it.
+        if config.share_runs {
+            router = router.accept(
+                RUN_ALPN,
+                RunHandler::new(
+                    Arc::clone(&network),
+                    Arc::clone(&accept_runs),
+                    Arc::new(RunsLog::new(config.runs_log_path())),
+                ),
+            );
+        }
         // A node on noos 0.1.15 or earlier has no services protocol, so one that stands in for it
         // in a test neither offers it nor dials it.
         let services_handler = config.share_services.then(|| {
@@ -350,6 +369,7 @@ impl Node {
             member: member.clone(),
             removals: removals.clone(),
             exposed,
+            accept_runs,
             services,
             network: config.network,
             join_limit: config.join_limit,
@@ -537,6 +557,8 @@ struct LocalRequests {
     removals: RemovalsHandler,
     /// The sockets this node offers its members, by name.
     exposed: Arc<ExposedStore>,
+    /// The members that may run commands on this node.
+    accept_runs: Arc<AcceptRuns>,
     /// The names each member gave, and what tells the sharing that this node's changed.
     services: Arc<ServicesStore>,
     /// How this node reaches other nodes, which decides what its own address can advertise.
@@ -896,6 +918,56 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::AcceptRuns => {
+                let nodes = requests
+                    .accept_runs
+                    .list()
+                    .into_iter()
+                    .map(|node| *EndpointId::from(node).as_bytes())
+                    .collect();
+
+                if frame::send(&mut stream, &Reply::AcceptedRuns { nodes })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Request::AcceptRunsAdd { node } => {
+                let reply = match accept_runs_add(&requests, node) {
+                    Ok(()) => Reply::AcceptRunsChanged,
+                    Err(failure) => Reply::Failed(failure),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
+            Request::AcceptRunsRemove { node } => {
+                let reply = match accept_runs_remove(&requests, node) {
+                    Ok(()) => Reply::AcceptRunsChanged,
+                    Err(failure) => Reply::Failed(failure),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
+            Request::Run { node, command } => {
+                // Running, the connection is the run's until it ends, and then there is nothing
+                // more to answer on it.
+                let refused = match run_on(&mut stream, &requests, node, command).await {
+                    Ok(()) => return,
+                    Err(failure) => failure,
+                };
+
+                if frame::send(&mut stream, &Reply::Failed(refused))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
             Request::Leave => {
                 let reply = match leave(&requests).await {
                     Ok(()) => Reply::Left,
@@ -1076,6 +1148,79 @@ async fn forward_to(
         crate::forward::carry(&connection, stream, send, recv).await;
     }
     connection.close(0u32.into(), b"done");
+
+    Ok(())
+}
+
+/// The node ID `node` is the bytes of, or the failure of one that isn't.
+fn node_from(node: [u8; 32]) -> Result<NodeId, Failure> {
+    EndpointId::from_bytes(&node)
+        .map(NodeId::from)
+        .map_err(|err| Failure::Io {
+            message: format!("that is not a node id: {err}"),
+        })
+}
+
+/// Let `node` run commands on this node, refused for a node that isn't a member.
+fn accept_runs_add(requests: &LocalRequests, node: [u8; 32]) -> Result<(), Failure> {
+    let target = node_from(node)?;
+
+    match requests
+        .accept_runs
+        .add(&requests.store, target)
+        .map_err(io_failure)?
+    {
+        Adding::Added => Ok(()),
+        Adding::NotMember => Err(Failure::NotMember { node }),
+    }
+}
+
+/// Stop letting `node` run commands on this node, refused for a node that isn't allowed to.
+fn accept_runs_remove(requests: &LocalRequests, node: [u8; 32]) -> Result<(), Failure> {
+    let target = node_from(node)?;
+
+    if requests.accept_runs.remove(target).map_err(io_failure)? {
+        Ok(())
+    } else {
+        Err(Failure::NotAllowedToRun { node })
+    }
+}
+
+/// Run `command` on the member `node`, answering [`Reply::Running`] once it runs, and carry the
+/// run until it ends or either end closes. The failure, without having answered, when it can't:
+/// see [`crate::run`].
+///
+/// Refused in no network, and for a node this node doesn't list, before anyone is dialled: this
+/// node itself among them, as it is no member of its own network.
+async fn run_on(
+    stream: &mut ServerStream,
+    requests: &LocalRequests,
+    node: [u8; 32],
+    command: Vec<Vec<u8>>,
+) -> Result<(), Failure> {
+    let target = node_from(node)?;
+    let network = requests.store.network_id().ok_or(Failure::NotInNetwork)?;
+    let member = requests
+        .store
+        .member_addr(target)
+        .ok_or(Failure::NotMember { node })?;
+
+    let (connection, send, recv) = crate::run::open(
+        &requests.endpoint,
+        &requests.dialled,
+        &requests.member,
+        &member,
+        network,
+        command,
+        requests.ping_limit,
+    )
+    .await?;
+    if frame::send(stream, &Reply::Running).await.is_ok() {
+        crate::run::carry(stream, connection, send, recv).await;
+    } else {
+        // Whoever asked is gone, which stops the command.
+        connection.close(0u32.into(), b"stopped");
+    }
 
     Ok(())
 }

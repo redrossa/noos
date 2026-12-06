@@ -8,6 +8,8 @@
 //! platform has: Unix signals and socket files ([`leftover`], and the tests in other modules
 //! marked `cfg(unix)`), and Windows consoles, firewall rules and accounts ([`windows`]).
 
+// `noos accept-runs`, which members may run commands on a node.
+mod accept_runs;
 mod autostart;
 mod common;
 mod dispatch;
@@ -51,6 +53,8 @@ mod release;
 // `noos resources` reports on a node, and its tests give that node a Linux machine.
 #[cfg(target_os = "linux")]
 mod resources;
+// `noos run`, a command run on a member, and the record a node keeps of runs.
+mod run;
 mod smoke;
 mod start;
 mod status;
