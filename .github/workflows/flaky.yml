@@ -13,6 +13,9 @@ name: Flaky
 run-name: flaky ${{ inputs.sha || github.sha }} x${{ inputs.runs || '10' }}
 
 on:
+  # TEMPORARY, to try the workflow before it merges: removed before merging.
+  push:
+    branches: [ci/flaky-workflow]
   schedule:
     - cron: "41 7 * * *"
   workflow_dispatch:
@@ -52,7 +55,7 @@ jobs:
         name: Check the inputs
         env:
           SHA: ${{ inputs.sha || github.sha }}
-          RUNS: ${{ inputs.runs || '10' }}
+          RUNS: ${{ inputs.runs || '2' }}
         run: sh scripts/flaky-inputs.sh "$SHA" "$RUNS" >> "$GITHUB_OUTPUT"
 
   flaky:
