@@ -31,7 +31,7 @@ use std::{sync::Arc, time::Duration};
 use iroh::Endpoint;
 
 use crate::{
-    MemberHardware, NodeId, Resources, exposed_text, hardware_lines,
+    Hardware, MemberHardware, NodeId, Resources, Usage, exposed_text, hardware_lines,
     network_store::NetworkStore,
     ninep::{EHOSTUNREACH, EIO, Kind, Tree},
     ping_line,
@@ -120,20 +120,10 @@ impl NetworkTree {
 
     /// What `noos resources` reports, from what this node holds now.
     async fn resources(&self) -> Resources {
-        let mut usages = self.usage.report(&self.store).into_iter();
-        let members = self
-            .hardware
-            .report(&self.store)
-            .into_iter()
-            .map(|(node, hardware)| MemberHardware {
-                node,
-                hardware,
-                usage: usages
-                    .find(|(used, _)| *used == node)
-                    .map(|(_, usage)| usage)
-                    .unwrap_or_default(),
-            })
-            .collect();
+        let members = members(
+            self.hardware.report(&self.store),
+            self.usage.report(&self.store),
+        );
 
         Resources {
             // This node's own may still be being read, for a node that just started.
@@ -190,6 +180,27 @@ impl NetworkTree {
     }
 }
 
+/// Each member in `hardware` with its usage from `usages`, or an unknown usage when `usages`
+/// lacks it. The two are separate reads of the member list, so a member that joins or leaves
+/// between them is in one and not the other.
+fn members(
+    hardware: Vec<(NodeId, Option<Hardware>)>,
+    usages: Vec<(NodeId, Usage)>,
+) -> Vec<MemberHardware> {
+    let mut usages = usages.into_iter();
+    hardware
+        .into_iter()
+        .map(|(node, hardware)| MemberHardware {
+            node,
+            hardware,
+            usage: usages
+                .find(|(used, _)| *used == node)
+                .map(|(_, usage)| usage)
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
 impl Tree for NetworkTree {
     fn kind(&self, path: &[String]) -> Option<Kind> {
         Some(match self.place(path)? {
@@ -235,5 +246,41 @@ impl Tree for NetworkTree {
     async fn peek(&self, path: &[String]) -> Option<Vec<u8>> {
         let place = self.place(path)?;
         self.contents(place).await.map(String::into_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(seed: u8) -> NodeId {
+        NodeId::from(iroh::SecretKey::from_bytes(&[seed; 32]).public())
+    }
+
+    fn busy(percent: u8) -> Usage {
+        Usage {
+            busy: Some(percent),
+            ..Usage::default()
+        }
+    }
+
+    /// A member missing from the usage list, as one that joined between the two reads is, has
+    /// an unknown usage, and every other member keeps its own, whatever their order.
+    #[test]
+    fn a_member_missing_from_the_usages_leaves_the_others_theirs() {
+        let (a, b, c) = (node(1), node(2), node(3));
+        let hardware = vec![(a, None), (b, None), (c, None)];
+        let usages = vec![(c, busy(30)), (a, busy(10))];
+
+        let members = members(hardware, usages);
+
+        let usages: Vec<(NodeId, Usage)> = members
+            .into_iter()
+            .map(|member| (member.node, member.usage))
+            .collect();
+        assert_eq!(
+            usages,
+            vec![(a, busy(10)), (b, Usage::default()), (c, busy(30))]
+        );
     }
 }
