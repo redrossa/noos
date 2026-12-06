@@ -25,7 +25,7 @@ use crate::common::{
     Inviter, LocalNode, Noos, Running, joined_node, listed, network, node_id, node_running,
     wait_until,
 };
-use crate::tcp::{connect, echoes, free_port, refused, stop_quietly, v4};
+use crate::tcp::{connect, echoes, first_connection, free_port, refused, stop_quietly, v4};
 
 /// How long a test waits for bytes to arrive.
 const WAIT: Duration = Duration::from_secs(10);
@@ -192,15 +192,7 @@ fn forward_name(noos: &mut Noos, name: &str, port: u16) -> (Running, TcpStream) 
         .args(["forward", name, &tcp(port)])
         .spawn();
 
-    let mut first = None;
-    wait_until("`noos forward` to listen", || {
-        first = TcpStream::connect_timeout(&v4(port), Duration::from_millis(500)).ok();
-        first.is_some()
-    });
-    let first = first.expect("a connection");
-    first.set_read_timeout(Some(WAIT)).expect("a read timeout");
-
-    (running, first)
+    (running, first_connection(v4(port), TcpStream::connect))
 }
 
 /// This node, run by the `noos` binary, in a network with an inviter.
