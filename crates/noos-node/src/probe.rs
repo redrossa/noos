@@ -798,34 +798,7 @@ fn proc_stat_ticks(text: &str) -> Option<BTreeMap<u32, Ticks>> {
 /// The host's CPU ticks, on macOS.
 #[cfg(target_os = "macos")]
 fn macos_cpu_times() -> Option<CpuTimes> {
-    use std::sync::OnceLock;
-
-    unsafe extern "C" {
-        fn mach_host_self() -> u32;
-        fn host_statistics(host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
-    }
-    /// `HOST_CPU_LOAD_INFO`, whose answer is `CPU_STATE_MAX` (4) tick counts.
-    const HOST_CPU_LOAD_INFO: i32 = 3;
-    const CPU_STATE_MAX: u32 = 4;
-
-    // Each call to `mach_host_self` takes another reference to the port, so it is asked once.
-    static HOST: OnceLock<u32> = OnceLock::new();
-    // SAFETY: it takes nothing, and returns the host's port.
-    let host = *HOST.get_or_init(|| unsafe { mach_host_self() });
-
-    let mut ticks = [0u32; CPU_STATE_MAX as usize];
-    let mut count = CPU_STATE_MAX;
-    // SAFETY: `ticks` holds `count` integers, which is what this flavor writes.
-    let status = unsafe {
-        host_statistics(
-            host,
-            HOST_CPU_LOAD_INFO,
-            ticks.as_mut_ptr().cast(),
-            &mut count,
-        )
-    };
-
-    (status == 0 && count == CPU_STATE_MAX).then_some(CpuTimes::Host(ticks))
+    noos_sys::macos::cpu_ticks().map(CpuTimes::Host)
 }
 
 /// Off macOS, a probe of a Mac can't read its CPU ticks: they are only the host's own.
