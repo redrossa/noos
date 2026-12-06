@@ -328,6 +328,14 @@
 //! protocol, and is reported as not accepting runs. The `run`, `accept_runs` and `runs_log`
 //! modules say how.
 //!
+//! A command can also run in a copy of a folder on the machine that asked for it
+//! ([`Client::run_here`]), such as a project to build where the GPU is. The folder travels on the
+//! same connection before the command starts, and is kept on the member in a folder only its
+//! node's user can read, in [`Config::runs_path`]. Once the command ends, or is stopped, the
+//! changes it made there travel back, and are written into the folder, except where the folder
+//! changed too while it ran; then the version there is kept, and the run's goes beside it. The
+//! copy is deleted once the run is over. The `folder` module says how.
+//!
 //! # State
 //!
 //! A node keeps its state in [`Config::data_dir`], which [`Node::spawn`] creates with
