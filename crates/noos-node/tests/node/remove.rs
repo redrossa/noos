@@ -132,8 +132,10 @@ async fn until_lists(node: &TestNode, what: &str, listed: &[NodeId], unlisted: &
 /// in time: `node`'s close then runs out of its wait, and iroh keeps `node`'s port until it gives
 /// up on that connection, which can be longer than a restart tries the port for.
 async fn remove_and_tell(node: &TestNode, member: NodeId, told: &[&TestNode]) {
-    let _ = (node, member, told);
-    todo!()
+    remove(node, member).await;
+    for other in told {
+        until_lists(other, "told of the removal", &[node.id()], &[member]).await;
+    }
 }
 
 /// `from`'s ping of `to` is refused by `to`: `to` doesn't take `from` as a member.
@@ -184,7 +186,8 @@ async fn a_removal_survives_a_restart() {
         let c = nodes.pop().expect("C");
         let b = nodes.pop().expect("B");
         let a = nodes.pop().expect("A");
-        remove(&a, b.id()).await;
+        // C has the removal before A stops, so A isn't stopped in the middle of telling it.
+        remove_and_tell(&a, b.id(), &[&c]).await;
 
         let a = a.stop().await.start_on_its_port().await;
         until_lists(&a, "A after a restart", &[c.id()], &[b.id()]).await;
