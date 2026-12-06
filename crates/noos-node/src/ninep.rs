@@ -789,9 +789,13 @@ mod tests {
 
     /// A connection to [`Slow`], versioned and attached as fid 0.
     async fn attached() -> UnixStream {
-        let (mut client, server) = UnixStream::pair().unwrap();
+        let (client, server) = UnixStream::pair().unwrap();
         tokio::spawn(serve_connection(server, Arc::new(Slow)));
+        handshake(client).await
+    }
 
+    /// `client`, versioned and attached as fid 0.
+    async fn handshake(mut client: UnixStream) -> UnixStream {
         let mut fields = Vec::new();
         put_u32(&mut fields, 8192);
         put_str(&mut fields, VERSION);
@@ -849,5 +853,44 @@ mod tests {
         send(&mut client, TWALK, 4, walk_fields(0, 1, &["nope"])).await;
         let (kind, _, fields) = next(&mut client).await;
         assert_eq!((kind, fields), (RLERROR, ENOENT.to_le_bytes().to_vec()));
+    }
+
+    /// Stopping the server while a request is still running, as a node that stops does during a
+    /// slow open, stops that request too: nothing is left holding the tree.
+    #[tokio::test]
+    async fn stopping_the_server_stops_its_running_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("noos.9p");
+        let tree = Arc::new(Slow);
+        let server = serve(bind(&socket).unwrap(), Arc::clone(&tree));
+
+        let mut client = handshake(UnixStream::connect(&socket).await.unwrap()).await;
+        send(&mut client, TWALK, 2, walk_fields(0, 1, &["slow"])).await;
+        assert_eq!(next(&mut client).await.0, TWALK + 1);
+        let mut fields = Vec::new();
+        put_u32(&mut fields, 1);
+        put_u32(&mut fields, 0);
+        send(&mut client, TLOPEN, 3, fields).await;
+
+        // The open is running once it holds the tree.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(&tree) < 4 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the open never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        server.abort();
+        let _ = server.await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(&tree) > 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a request still holds the tree after the server stopped"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 }
