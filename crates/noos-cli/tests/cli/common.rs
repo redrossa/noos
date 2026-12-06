@@ -550,13 +550,6 @@ impl Noos {
     // Only the Linux `noos resources` tests need it so far.
     #[cfg(target_os = "linux")]
     pub fn output_under(&self, wrapper: &[&str]) -> io::Result<Output> {
-        let output = self.output_under_unshown(wrapper)?;
-        show_node_log(&output.stderr);
-        Ok(output)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn output_under_unshown(&self, wrapper: &[&str]) -> io::Result<Output> {
         let (program, rest) = wrapper.split_first().expect("a wrapper names a program");
         let mut command = StdCommand::new(program);
         command
@@ -568,7 +561,8 @@ impl Noos {
                 command.env(key, value);
             }
         }
-        command.stdin(Stdio::null()).output()
+        command.stdin(Stdio::null());
+        output_showing_node_log(&mut command)
     }
 
     pub fn args<I, S>(&mut self, args: I) -> &mut Self
@@ -874,9 +868,12 @@ pub fn show_node_log(stderr: &[u8]) {
 }
 
 /// Run `command` and wait, for a test that runs a `noos` binary, or a script that runs one,
-/// without [`Noos`].
+/// without [`Noos`]: it shows the log of a node the command failed to start, as [`Noos::output`]
+/// does. See [`show_node_log`].
 pub fn output_showing_node_log(command: &mut StdCommand) -> io::Result<Output> {
-    command.output()
+    let output = command.output()?;
+    show_node_log(&output.stderr);
+    Ok(output)
 }
 
 /// What [`show_node_log`] prints for one line of stderr, if it names a node that failed to start.
