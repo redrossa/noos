@@ -12,7 +12,7 @@
 
 use std::{
     fs,
-    path::Path,
+    path::PathBuf,
     process::{Command, Output},
 };
 
@@ -125,15 +125,18 @@ fn shown_output(printed: &str) -> &str {
     &section[..end]
 }
 
-/// The log's path in what the harness printed: the path the command named.
-fn named_log(printed: &str) -> &Path {
+/// The log's path in what the harness printed: the path the command named first.
+///
+/// `assert_cmd` shows a command's stderr as a Rust string literal, which doubles the backslashes
+/// in a Windows path, so they are made single again. A node's log is always `node.log`.
+fn named_log(printed: &str) -> PathBuf {
     let start = printed
         .find(FAILED_TO_START)
         .expect("the command's error line")
         + FAILED_TO_START.len();
     let rest = &printed[start..];
-    let end = rest.find(['\n', '\r', '"']).unwrap_or(rest.len());
-    Path::new(&rest[..end])
+    let end = rest.find("node.log").expect("the log's file name") + "node.log".len();
+    PathBuf::from(rest[..end].replace("\\\\", "\\"))
 }
 
 /// A test that checks a command's exit code with `assert` shows the log of the node it failed to
