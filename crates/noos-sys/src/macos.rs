@@ -40,16 +40,24 @@ mod tests {
 
     #[test]
     fn the_host_s_ticks_are_read_and_grow() {
-        let before = cpu_ticks().expect("Mach answers");
-        let start = std::time::Instant::now();
-        let mut spin = 0u64;
-        while start.elapsed() < std::time::Duration::from_millis(50) {
-            spin = spin.wrapping_add(1);
-        }
-        std::hint::black_box(spin);
-        let after = cpu_ticks().expect("Mach answers again");
+        use std::time::{Duration, Instant};
 
         let total = |ticks: [u32; 4]| ticks.iter().map(|&t| u64::from(t)).sum::<u64>();
-        assert!(total(after) > total(before), "{before:?} then {after:?}");
+        let before = total(cpu_ticks().expect("Mach answers"));
+
+        // Ticks count in steps of the host's clock, which a short spin can fall between, so
+        // they're waited for rather than timed. Each counter wraps, so a change is growth.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let after = total(cpu_ticks().expect("Mach answers again"));
+            if after != before {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the host's ticks stayed at {before} for 5 seconds"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
