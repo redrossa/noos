@@ -411,6 +411,9 @@ pub struct RunArgs {
     /// Full ID of the member, as `noos net` prints it
     #[arg(value_name = "NODE_ID", value_parser = parse_full_node_id)]
     pub node_id: NodeId,
+    /// Run in a copy of the current folder, and bring its changes back
+    #[arg(long)]
+    pub here: bool,
     /// The command to run there, and its arguments
     #[arg(
         value_name = "COMMAND",

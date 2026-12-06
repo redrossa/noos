@@ -219,6 +219,16 @@ fn accept_runs(action: Option<(&str, &str)>) -> Call {
 fn run_call(node_id: &str, command: &[&str]) -> Call {
     Call::Run(RunArgs {
         node_id: node_id.parse().expect("a node id"),
+        here: false,
+        command: command.iter().map(OsString::from).collect(),
+    })
+}
+
+/// The call `noos run --here <node_id> -- <command...>` should make.
+fn run_here_call(node_id: &str, command: &[&str]) -> Call {
+    Call::Run(RunArgs {
+        node_id: node_id.parse().expect("a node id"),
+        here: true,
         command: command.iter().map(OsString::from).collect(),
     })
 }
@@ -710,6 +720,26 @@ fn run_receives_the_node_id_and_the_command_as_given() {
                 args.join(" ")
             );
         }
+    }
+}
+
+/// `noos run --here` tells its handler to run in a copy of the current folder, wherever the flag is
+/// before `--`; after `--`, `--here` is the command's own.
+#[test]
+fn run_receives_here_before_the_command() {
+    for id in sample_ids() {
+        assert_eq!(
+            calls_for(&["run", "--here", &id, "--", "make", "test"]),
+            [run_here_call(&id, &["make", "test"])]
+        );
+        assert_eq!(
+            calls_for(&["run", &id, "--here", "--", "make"]),
+            [run_here_call(&id, &["make"])]
+        );
+        assert_eq!(
+            calls_for(&["run", &id, "--", "echo", "--here"]),
+            [run_call(&id, &["echo", "--here"])]
+        );
     }
 }
 

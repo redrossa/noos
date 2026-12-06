@@ -840,3 +840,69 @@ fn another_user_cannot_open_the_runs_log() {
         .expect_err("runs.log is private to its owner");
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
 }
+
+/// The copy `noos run --here` runs a command in is private to the user the member's node runs as,
+/// even in a data folder other users can read.
+#[test]
+fn another_user_cannot_open_a_runs_copy_of_a_folder() {
+    if !can_administer("adding a local user") {
+        return;
+    }
+
+    let other = OtherUser::create();
+
+    // A folder any user can read, as in `another_user_cannot_open_the_node_s_private_files`.
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+    let shared = tempfile::Builder::new()
+        .prefix("noos-shared-")
+        .tempdir_in(format!("{drive}\\"))
+        .expect("a folder at the root of the system drive");
+    run_ok(
+        "icacls",
+        &[
+            &shared.path().display().to_string(),
+            "/grant",
+            "*S-1-1-0:(OI)(CI)RX",
+        ],
+    );
+
+    // A member that keeps its state there, and lets the other node run commands on it.
+    let mut member = Noos::with_data_dir(shared.path());
+    let invite = member.arg("invite").output().expect("run noos invite");
+    assert!(invite.status.success(), "`noos invite` failed");
+    let invite = String::from_utf8_lossy(&invite.stdout)
+        .trim_end()
+        .to_owned();
+    let mut here = noos();
+    here.args(["join", &invite]).assert().success();
+    let here_id = node_id(here.config());
+    let member_id = node_id(member.config());
+    member
+        .reset_args()
+        .args(["accept-runs", "add", &here_id.to_string()])
+        .assert()
+        .success();
+
+    let dir = tempfile::tempdir().expect("a folder to run in");
+    std::fs::write(dir.path().join("a.txt"), "private").expect("a file");
+    let signals = tempfile::tempdir().expect("a folder for the go signal");
+    let go = signals.path().join("go");
+    let mut running = here
+        .current_dir(dir.path())
+        .reset_args()
+        .args(["run", &member_id.to_string(), "--here", "--"])
+        .arg(crate::common::test_run_program())
+        .args(["cwd", "out", "ready", "wait"])
+        .arg(&go)
+        .spawn();
+    let copy = std::path::PathBuf::from(running.stdout_line());
+    assert_eq!(running.stdout_line(), "ready");
+
+    let err = other
+        .open(&copy.join("a.txt"))
+        .expect_err("the copy is private to its owner");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+
+    std::fs::write(&go, "").expect("let the command end");
+    assert_eq!(running.wait().code(), Some(0));
+}

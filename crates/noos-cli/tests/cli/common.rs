@@ -412,7 +412,10 @@ pub const SPECS: &[Spec] = &[
                 "The command to run there, and its arguments",
             ),
         ],
-        options: &[],
+        options: &[(
+            "--here",
+            "Run in a copy of the current folder, and bring its changes back",
+        )],
         // [`STRANGER_HEX`] and a command: they only have to parse. Running it well needs a member
         // that lets this node run commands on it, which `needs_runs` and `live_args` give it.
         sample_args: &[STRANGER_HEX, "--", "noos-test-run"],
@@ -423,7 +426,7 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
-        usage: Some("Usage: noos run <NODE_ID> -- <COMMAND>..."),
+        usage: Some("Usage: noos run [OPTIONS] <NODE_ID> -- <COMMAND>..."),
         subcommands: &[],
         needs_runs: true,
     },
@@ -674,9 +677,7 @@ impl Noos {
     }
 
     /// Run this command in `dir`, and every command after [`reset_args`](Self::reset_args)
-    /// too: for a command that takes a relative path.
-    // Only the Unix tests of `noos expose` and `noos forward` need it so far.
-    #[cfg(unix)]
+    /// too: for a command that takes a relative path, or works on the folder it runs in.
     pub fn current_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
         let dir = dir.into();
         self.command.current_dir(&dir);
