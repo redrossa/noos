@@ -231,7 +231,10 @@ fn invalid_requirements_are_usage_errors_that_exit_255() {
         );
         assert!(output.stdout.is_empty());
         assert!(stderr.starts_with("error: "), "{stderr}");
-        assert!(stderr.contains(USAGE), "{stderr}");
+        assert!(
+            stderr.ends_with("For more information, try '--help'.\n"),
+            "{stderr}"
+        );
     }
 }
 
@@ -442,7 +445,7 @@ mod machines {
         ran(&run_anywhere(
             &mut net.here,
             dir.path(),
-            &["--memory", "30GiB", "--cpus", "1"],
+            &["--memory", "30GiB"],
             &[],
         ));
         assert_eq!(started(net.most.config(), here_id).len(), 2);

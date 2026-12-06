@@ -105,6 +105,14 @@
 //! is written beside it, as `<PATH>.noos-<RUN_ID>`, with `noos: kept your <PATH>; the run's
 //! version is at <PATH>.noos-<RUN_ID>` on stderr for each.
 //!
+//! `noos run [--cpus <N>] [--memory <SIZE>] [--gpu-memory <SIZE>] -- <COMMAND> [ARGS...]`, with no
+//! node ID, runs it on a node with room for what the options ask, chosen as
+//! [`placement`] describes: this node when it fits, which runs the command itself in the current
+//! folder with this command's environment, and otherwise a member, as `noos run <NODE_ID> --here`
+//! would, trying the next one that fits when one can't be reached or doesn't accept it. When none
+//! fits, it fails with `noos: no node has room for this command`, exit 255. It says nothing about
+//! which node it chose.
+//!
 //! A member runs commands only for the nodes its owner allowed with `noos accept-runs add
 //! <NODE_ID>`, and `noos accept-runs remove <NODE_ID>` stops allowing one; both print nothing.
 //! `noos accept-runs` lists the allowed node IDs, one per line. Like `noos invite`, both commands
@@ -132,6 +140,8 @@ use noos_node::{
 use tokio::runtime::{Builder, Runtime};
 
 pub mod placement;
+
+use placement::Place;
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -250,6 +260,11 @@ pub enum Command {
     /// `.noosignore` file in it matches, and what it changes there is changed here too before
     /// this command exits. A path that was changed here as well keeps this version, and the
     /// run's is written beside it, as `<PATH>.noos-<RUN_ID>`.
+    ///
+    /// Without a node ID, it runs on a node with room for what `--cpus`, `--memory` and
+    /// `--gpu-memory` ask: this node, in the current folder, when it has room, and otherwise the
+    /// member with the most free memory that has room and accepts it, as with `--here`. A size is
+    /// a whole number and a unit, B, KiB, MiB, GiB or TiB, such as `16GiB`.
     // The usage line its usage errors print too, which clap otherwise gives without the options.
     #[command(override_usage = "noos run [OPTIONS] [NODE_ID] -- <COMMAND>...")]
     Run(RunArgs),
@@ -428,7 +443,7 @@ pub struct RunArgs {
     #[arg(value_name = "NODE_ID", value_parser = parse_full_node_id)]
     pub node_id: Option<NodeId>,
     /// Run in a copy of the current folder, and bring its changes back
-    #[arg(long, requires = "node_id")]
+    #[arg(long, requires = "node_id", conflicts_with_all = ["cpus", "memory", "gpu_memory"])]
     pub here: bool,
     /// Free threads the command needs
     #[arg(long, value_name = "N", value_parser = placement::parse_cpus, conflicts_with = "node_id")]
@@ -899,7 +914,9 @@ impl App {
 }
 
 impl App {
-    /// `noos run`: run `args`' command on the member it names, and return its exit code.
+    /// `noos run`: run `command` on the first of `nodes`, members, that takes it, through the node
+    /// in `config`, and return its exit code. A member that can't be reached or doesn't accept the
+    /// run is passed over while there is another to try; the last one's failure is the error.
     ///
     /// What the command writes to stdout and stderr is written to this command's as it arrives, and
     /// what this command reads from stdin is sent to the command's, until stdin ends, which ends
@@ -907,20 +924,21 @@ impl App {
     /// closing, this command hangs up on its node, which stops the command on the member, and
     /// returns 130 for Ctrl+C or Ctrl+Break and 143 for the others.
     ///
-    /// It starts the node when none is running, like `noos invite`.
-    ///
-    /// With `--here` it runs in a copy of the current folder, and its changes are brought back
+    /// With `here` it runs in a copy of the current folder, and its changes are brought back
     /// before this returns: a path changed here too keeps the version here, and the run's version
     /// is written beside it, with a line on stderr for each. Ctrl+C and SIGTERM stop the command
     /// and still bring its changes back.
-    fn run_on_member(&mut self, args: &RunArgs, out: &mut dyn Write) -> io::Result<i32> {
-        let config = self.ensure_node()?;
-        let Some(node) = args.node_id else {
-            return Err(io::Error::other(RunFailure("not yet".to_owned())));
-        };
-        let program = args.command[0].to_string_lossy().into_owned();
-        let command: Vec<Vec<u8>> = args.command.iter().map(|arg| os_bytes(arg)).collect();
-        let folder = match args.here {
+    fn run_on_member(
+        &mut self,
+        config: &Config,
+        nodes: &[NodeId],
+        here: bool,
+        command: &[OsString],
+        out: &mut dyn Write,
+    ) -> io::Result<i32> {
+        let program = command[0].to_string_lossy().into_owned();
+        let command: Vec<Vec<u8>> = command.iter().map(|arg| os_bytes(arg)).collect();
+        let folder = match here {
             true => Some(std::env::current_dir().map_err(|_| {
                 io::Error::other(RunFailure("could not copy the current folder".to_owned()))
             })?),
@@ -934,18 +952,33 @@ impl App {
         self.runtime.block_on(async {
             let mut signals = Signals::catch()?;
 
-            let client = Client::connect(&config).await.map_err(node_error)?;
-            let started = async {
-                match &folder {
-                    Some(folder) => client.run_here(node, command, folder).await,
-                    None => client.run(node, command).await,
+            // Each node in turn, passing over one that can't be reached or doesn't accept the run
+            // while there is another to try.
+            let mut started = None;
+            for (at, node) in nodes.iter().copied().enumerate() {
+                let client = Client::connect(config).await.map_err(node_error)?;
+                let command = command.clone();
+                let starting = async {
+                    match &folder {
+                        Some(folder) => client.run_here(node, command, folder).await,
+                        None => client.run(node, command).await,
+                    }
+                };
+                let tried = tokio::select! {
+                    tried = starting => tried,
+                    code = signals.recv() => return Ok(code),
+                };
+                match tried {
+                    Ok(halves) => {
+                        started = Some((node, halves));
+                        break;
+                    }
+                    Err(err) if placement::tries_next(&err) && at + 1 < nodes.len() => continue,
+                    Err(err) => return Err(run_error(err, node, &program)),
                 }
-            };
-            let (mut input, mut output) = tokio::select! {
-                started = started => {
-                    started.map_err(|err| run_error(err, node, &program))?
-                }
-                code = signals.recv() => return Ok(code),
+            }
+            let Some((node, (mut input, mut output))) = started else {
+                return Err(io::Error::other(RunFailure(NO_ROOM.to_owned())));
             };
             let stopper = input.stopper();
 
@@ -1028,6 +1061,92 @@ impl App {
             }
         })
     }
+}
+
+impl App {
+    /// `noos run` without a node ID: run `args`' command on the first node [`placement::places`]
+    /// gives for its requirements, and return its exit code.
+    ///
+    /// This node runs it itself, in the current folder, as a child of this command with its
+    /// environment, stdin, stdout and stderr, and records nothing in `runs.log`, which is for runs
+    /// members ask for. A member runs it as `noos run <NODE_ID> --here` would, and the next one is
+    /// tried when it can't be reached or doesn't accept it. With no node to try, it fails with
+    /// [`NO_ROOM`].
+    fn run_anywhere(&mut self, args: &RunArgs, out: &mut dyn Write) -> io::Result<i32> {
+        let config = self.ensure_node()?;
+        let needs = placement::Needs {
+            cpus: args.cpus,
+            memory: args.memory,
+            gpu_memory: args.gpu_memory,
+        };
+
+        let (this_node, resources) = self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+            let this_node = client.node_id();
+            let resources = client.resources().await.map_err(node_error)?;
+            Ok::<_, io::Error>((this_node, resources))
+        })?;
+
+        let places = placement::places(&needs, &resources);
+        match places.first() {
+            None => Err(io::Error::other(RunFailure(NO_ROOM.to_owned()))),
+            Some(Place::Here) => self.run_on_this_node(this_node, &args.command),
+            Some(Place::Member(_)) => {
+                let members: Vec<NodeId> = places
+                    .iter()
+                    .filter_map(|place| match place {
+                        Place::Member(node) => Some(*node),
+                        Place::Here => None,
+                    })
+                    .collect();
+                self.run_on_member(&config, &members, true, &args.command, out)
+            }
+        }
+    }
+
+    /// Run `command` on this node, `this_node`, in the current folder, and return its exit code:
+    /// 128 + `N` for a command ended by signal `N`. On Ctrl+C or SIGTERM, or on Windows Ctrl+C,
+    /// Ctrl+Break or its console closing, it kills the command, and returns 130 or 143 as for a
+    /// member's.
+    fn run_on_this_node(&mut self, this_node: NodeId, command: &[OsString]) -> io::Result<i32> {
+        let program = command[0].to_string_lossy().into_owned();
+
+        self.runtime.block_on(async {
+            let mut signals = Signals::catch()?;
+
+            let mut child = tokio::process::Command::new(&command[0])
+                .args(&command[1..])
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|_| {
+                    io::Error::other(RunFailure(format!("{this_node} could not start {program}")))
+                })?;
+
+            tokio::select! {
+                status = child.wait() => Ok(exit_code(status?)),
+                code = signals.recv() => {
+                    let _ = child.kill().await;
+                    Ok(code)
+                }
+            }
+        })
+    }
+}
+
+/// What `noos run` says when no node has room for its command.
+const NO_ROOM: &str = "no node has room for this command";
+
+/// What a command that exited with `status` makes `noos run` exit with: its exit code, or 128 +
+/// `N` for a command ended by signal `N`.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    status.code().unwrap_or(1)
 }
 
 /// Tasks stopped when this is dropped.
@@ -1116,7 +1235,13 @@ impl Handler for App {
     /// it is, is a [`RunFailure`], which exits 255. A stdout that is gone, `noos run | head` say,
     /// stops the command, and exits as every command does then.
     fn run(&mut self, args: &RunArgs, out: &mut dyn Write) -> io::Result<()> {
-        match self.run_on_member(args, out) {
+        let ran = match args.node_id {
+            Some(node) => self.ensure_node().and_then(|config| {
+                self.run_on_member(&config, &[node], args.here, &args.command, out)
+            }),
+            None => self.run_anywhere(args, out),
+        };
+        match ran {
             Ok(0) => Ok(()),
             Ok(code) => Err(io::Error::other(CommandExit(code))),
             Err(err) if is_run_failure(&err) || err.kind() == io::ErrorKind::BrokenPipe => Err(err),
