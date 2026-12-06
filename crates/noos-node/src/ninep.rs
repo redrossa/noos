@@ -722,3 +722,132 @@ fn put_str(out: &mut Vec<u8>, text: &str) {
     put_u16(out, text.len() as u16);
     out.extend_from_slice(text.as_bytes());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A root with one file, `slow`, whose open never finishes, and `fast`, which reads `hi`.
+    struct Slow;
+
+    impl Tree for Slow {
+        fn kind(&self, path: &[String]) -> Option<Kind> {
+            match path {
+                [] => Some(Kind::Dir),
+                [name] if name == "slow" || name == "fast" => Some(Kind::File),
+                _ => None,
+            }
+        }
+
+        fn list(&self, path: &[String]) -> Option<Vec<(String, Kind)>> {
+            path.is_empty().then(|| {
+                vec![
+                    ("fast".to_owned(), Kind::File),
+                    ("slow".to_owned(), Kind::File),
+                ]
+            })
+        }
+
+        async fn open(&self, path: &[String]) -> Option<std::result::Result<Vec<u8>, u32>> {
+            if path == ["slow"] {
+                std::future::pending::<()>().await;
+            }
+            Some(Ok(b"hi".to_vec()))
+        }
+
+        async fn peek(&self, _path: &[String]) -> Option<Vec<u8>> {
+            Some(b"hi".to_vec())
+        }
+    }
+
+    /// Send a message of `kind` with `tag` and `fields`.
+    async fn send(stream: &mut UnixStream, kind: u8, tag: u16, fields: Vec<u8>) {
+        stream.write_all(&encode(kind, tag, fields)).await.unwrap();
+    }
+
+    /// The next message: its type, tag and fields.
+    async fn next(stream: &mut UnixStream) -> (u8, u16, Vec<u8>) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_message(stream, MAX_MSIZE),
+        )
+        .await
+        .expect("a reply in time")
+        .unwrap()
+    }
+
+    fn walk_fields(fid: u32, newfid: u32, names: &[&str]) -> Vec<u8> {
+        let mut fields = Vec::new();
+        put_u32(&mut fields, fid);
+        put_u32(&mut fields, newfid);
+        put_u16(&mut fields, names.len() as u16);
+        for name in names {
+            put_str(&mut fields, name);
+        }
+        fields
+    }
+
+    /// A connection to [`Slow`], versioned and attached as fid 0.
+    async fn attached() -> UnixStream {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(serve_connection(server, Arc::new(Slow)));
+
+        let mut fields = Vec::new();
+        put_u32(&mut fields, 8192);
+        put_str(&mut fields, VERSION);
+        send(&mut client, TVERSION, u16::MAX, fields).await;
+        assert_eq!(next(&mut client).await.0, TVERSION + 1);
+
+        let mut fields = Vec::new();
+        put_u32(&mut fields, 0);
+        put_u32(&mut fields, u32::MAX);
+        put_str(&mut fields, "");
+        put_str(&mut fields, "");
+        put_u32(&mut fields, u32::MAX);
+        send(&mut client, TATTACH, 1, fields).await;
+        assert_eq!(next(&mut client).await.0, TATTACH + 1);
+        client
+    }
+
+    /// A flushed request is never answered: the `Rflush` comes, and nothing for the request after
+    /// it, so a client can use its tag again.
+    #[tokio::test]
+    async fn a_flushed_request_is_never_answered() {
+        let mut client = attached().await;
+        send(&mut client, TWALK, 2, walk_fields(0, 1, &["slow"])).await;
+        assert_eq!(next(&mut client).await.0, TWALK + 1);
+
+        let mut fields = Vec::new();
+        put_u32(&mut fields, 1);
+        put_u32(&mut fields, 0);
+        send(&mut client, TLOPEN, 5, fields).await;
+        send(&mut client, TFLUSH, 6, 5u16.to_le_bytes().to_vec()).await;
+        let (kind, tag, _) = next(&mut client).await;
+        assert_eq!((kind, tag), (TFLUSH + 1, 6));
+
+        // The fid is still there, unopened, and the next answer is to the next request.
+        send(&mut client, TCLUNK, 5, 1u32.to_le_bytes().to_vec()).await;
+        let (kind, tag, _) = next(&mut client).await;
+        assert_eq!((kind, tag), (TCLUNK + 1, 5));
+    }
+
+    /// A walk that stops part of the way answers with the names it walked, and makes no fid; one
+    /// whose first name isn't there is `ENOENT`.
+    #[tokio::test]
+    async fn a_walk_part_of_the_way_makes_no_fid() {
+        let mut client = attached().await;
+
+        send(&mut client, TWALK, 2, walk_fields(0, 1, &["fast", "nope"])).await;
+        let (kind, _, fields) = next(&mut client).await;
+        assert_eq!(kind, TWALK + 1);
+        assert_eq!(u16::from_le_bytes([fields[0], fields[1]]), 1);
+
+        send(&mut client, TCLUNK, 3, 1u32.to_le_bytes().to_vec()).await;
+        let (kind, _, fields) = next(&mut client).await;
+        assert_eq!((kind, fields), (RLERROR, EBADF.to_le_bytes().to_vec()));
+
+        send(&mut client, TWALK, 4, walk_fields(0, 1, &["nope"])).await;
+        let (kind, _, fields) = next(&mut client).await;
+        assert_eq!((kind, fields), (RLERROR, ENOENT.to_le_bytes().to_vec()));
+    }
+}
