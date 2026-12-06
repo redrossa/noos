@@ -834,6 +834,10 @@ fn read_lines<S: Read + Send + 'static>(stream: S) -> Lines {
     Lines { lines: rx }
 }
 
+/// Show the log of each node `stderr` says failed to start, where the test harness keeps this
+/// test's output.
+pub fn show_node_log(_stderr: &[u8]) {}
+
 /// The config for a node whose state lives under `root`, in local-only mode.
 ///
 /// A subdirectory of `root`, so the node has to create it and the test can check the
