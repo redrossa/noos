@@ -428,6 +428,45 @@ fn stdout_and_stderr_give_everything_and_wait_at_the_end() {
     assert_eq!(read_run(&mut client, "run", run, "stderr"), "oops\n");
 }
 
+/// A command that writes a lot reads back whole, a small read at a time, each read costing what it
+/// returns: 4 MiB in 4 KiB reads, within the time a test allows.
+#[test]
+fn a_large_output_reads_back_whole_in_small_reads() {
+    const SIZE: usize = 4 * 1024 * 1024;
+    let noos = alone(&[]);
+    let mut client = tree(noos.config());
+    let run = started(&mut client, "run", &request(&["bytes", &SIZE.to_string()]));
+    assert_eq!(read_run(&mut client, "run", run, "status"), "0\n");
+    let path = format!("run/{run}/stdout");
+    assert_eq!(client.getattr(&path).unwrap().size, SIZE as u64);
+
+    let began = Instant::now();
+    let fid = client.open(&path, O_RDONLY).unwrap();
+    let mut read = Vec::with_capacity(SIZE);
+    loop {
+        let chunk = client.read_at(fid, read.len() as u64, 4096).unwrap();
+        if chunk.is_empty() {
+            break;
+        }
+        assert!(chunk.len() <= 4096, "a read gives at most what it asked");
+        read.extend_from_slice(&chunk);
+        assert_eq!(client.getattr_fid(fid).unwrap().size, SIZE as u64);
+    }
+    client.clunk(fid).unwrap();
+
+    let expected: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+    assert!(
+        read == expected,
+        "read {} bytes, not what was written",
+        read.len()
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "reading 4 MiB took {:?}",
+        began.elapsed()
+    );
+}
+
 /// A read of `status` waits until the command ends, then gives the code `noos run` would exit
 /// with: the command's own, or 128 + `N` for one ended by signal `N`.
 #[test]
