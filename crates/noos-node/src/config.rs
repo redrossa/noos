@@ -473,11 +473,14 @@ impl Config {
     /// - [`ENV_TEST_ROOT`]: [`Config::test_root`], for tests. Unset (or empty) is `None`.
     /// - [`ENV_TEST_KEY_EXCHANGES`]: [`Config::key_exchange_log`], for tests. Unset (or empty)
     ///   is `None`.
+    /// - [`ENV_TEST_RUN_KEEP`]: [`Config::run_keep`] in whole seconds, for tests. Unset (or empty)
+    ///   is [`DEFAULT_RUN_KEEP`], and anything else is [`Error::InvalidRunKeep`].
     ///
     /// Nothing is created or checked here: it is paths and a mode only, and
     /// [`Node::spawn`](crate::Node::spawn) is what creates the directory.
     ///
     /// [`Error::InvalidNetworkMode`]: crate::Error::InvalidNetworkMode
+    /// [`Error::InvalidRunKeep`]: crate::Error::InvalidRunKeep
     pub fn from_env() -> Result<Config> {
         Self::from_vars(|name| std::env::var(name).ok())
     }
@@ -512,11 +515,19 @@ impl Config {
 
         let test_root = value(&var, ENV_TEST_ROOT).map(PathBuf::from);
         let key_exchange_log = value(&var, ENV_TEST_KEY_EXCHANGES).map(PathBuf::from);
+        let run_keep = match value(&var, ENV_TEST_RUN_KEEP) {
+            None => DEFAULT_RUN_KEEP,
+            Some(value) => match whole_seconds(&value) {
+                Some(keep) => keep,
+                None => return Err(Error::InvalidRunKeep { value }),
+            },
+        };
 
         Ok(Config {
             network,
             test_root,
             key_exchange_log,
+            run_keep,
             ..Config::new_on(platform, data_dir)
         })
     }
@@ -691,6 +702,14 @@ fn default_data_dir(platform: Platform, var: &impl Fn(&str) -> Option<String>) -
 /// A variable's value, with an empty value counting as unset.
 fn value(var: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
     var(name).filter(|v| !v.is_empty())
+}
+
+/// `text` as a whole number of seconds, in decimal digits alone, or `None`.
+fn whole_seconds(text: &str) -> Option<Duration> {
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok().map(Duration::from_secs)
 }
 
 /// Create `path` and its parents with mode `0700`: no group and no other user may read
