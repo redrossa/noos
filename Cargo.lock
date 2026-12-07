@@ -1963,7 +1963,7 @@ dependencies = [
 
 [[package]]
 name = "noos-cli"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -1982,7 +1982,7 @@ dependencies = [
 
 [[package]]
 name = "noos-node"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "ignore",
  "iroh",
@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "noos-sys"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "tempfile",
  "tokio",
