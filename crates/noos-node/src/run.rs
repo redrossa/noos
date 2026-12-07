@@ -352,7 +352,7 @@ async fn receive_copy(recv: &mut RecvStream, root: PathBuf, ignore: &[u8]) -> Re
 /// Start `command`: the program, then its arguments, with no shell, with piped stdin, stdout and
 /// stderr, in `dir`, or else the home directory of the user this node runs as, with this node's
 /// environment. `None` when it didn't start.
-fn start(command: &[Vec<u8>], dir: Option<&Path>) -> Option<Child> {
+pub(crate) fn start(command: &[Vec<u8>], dir: Option<&Path>) -> Option<Child> {
     let (program, args) = command.split_first()?;
 
     let mut started = Command::new(os_string(program));
@@ -395,8 +395,8 @@ fn os_string(bytes: &[u8]) -> OsString {
 /// A command that is running, stopped if this is dropped before it ends: a node that stops stops
 /// the commands it runs. Once its start is in `runs.log`, its end is written there too, once,
 /// however it ends: by itself, stopped, or dropped with the task that ran it.
-struct Running {
-    child: Child,
+pub(crate) struct Running {
+    pub(crate) child: Child,
     /// Where its end is written, once its start is.
     record: Option<Record>,
     /// The copy of a folder it runs in, deleted once it has ended.
@@ -419,7 +419,7 @@ const COPY_EXIT_WAIT: Duration = Duration::from_secs(2);
 const KILLED: i32 = if cfg!(windows) { 1 } else { 137 };
 
 impl Running {
-    fn new(child: Child, copy: Option<Copy>) -> Self {
+    pub(crate) fn new(child: Child, copy: Option<Copy>) -> Self {
         Self {
             child,
             record: None,
@@ -491,7 +491,7 @@ impl Drop for Running {
 
 /// The exit code `noos run` exits with for `status`: the command's own, or on Linux and macOS
 /// 128 + `N` for a command ended by signal `N`.
-fn exit_code(status: std::process::ExitStatus) -> i32 {
+pub(crate) fn exit_code(status: std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
