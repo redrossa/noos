@@ -365,17 +365,17 @@ impl TreeRuns {
         }))
     }
 
-    /// What `file` of run `number` in `scope`'s `run/` reads now, for its size.
-    pub(crate) fn peek(&self, scope: Scope, number: u64, file: RunFile) -> Option<Vec<u8>> {
+    /// The size of `file` of run `number` in `scope`'s `run/` now.
+    pub(crate) fn len(&self, scope: Scope, number: u64, file: RunFile) -> Option<u64> {
         let run = self.run(scope, number)?;
-        Some(run.now(file))
+        Some(run.len(file))
     }
 
     /// The size of the open file `handle` now.
     pub(crate) fn size(&self, handle: &Handle) -> u64 {
         match handle {
             Handle::New(_) => 0,
-            Handle::File(handle) => handle.run.now(handle.file).len() as u64,
+            Handle::File(handle) => handle.run.len(handle.file),
         }
     }
 
@@ -552,18 +552,26 @@ fn slice(bytes: &[u8], offset: u64, count: u32) -> Vec<u8> {
 }
 
 impl Run {
-    /// What `file` reads now.
-    fn now(&self, file: RunFile) -> Vec<u8> {
-        let state = self.state.lock().expect("run lock");
+    /// What the short `file`, `node`, `status` or `stdin`, reads, from `state`; nothing for
+    /// `stdout` and `stderr`, which are never copied whole: see [`Run::len`] and [`Run::read`].
+    fn short(node: NodeId, state: &State, file: RunFile) -> Vec<u8> {
         match file {
-            RunFile::Node => format!("{}\n", self.node).into_bytes(),
+            RunFile::Node => format!("{node}\n").into_bytes(),
             RunFile::Status => state
                 .code
                 .map(|code| format!("{code}\n").into_bytes())
                 .unwrap_or_default(),
-            RunFile::Stdout => state.stdout.clone(),
-            RunFile::Stderr => state.stderr.clone(),
-            RunFile::Stdin => Vec::new(),
+            RunFile::Stdout | RunFile::Stderr | RunFile::Stdin => Vec::new(),
+        }
+    }
+
+    /// The size of `file` now.
+    fn len(&self, file: RunFile) -> u64 {
+        let state = self.state.lock().expect("run lock");
+        match file {
+            RunFile::Stdout => state.stdout.len() as u64,
+            RunFile::Stderr => state.stderr.len() as u64,
+            file => Self::short(self.node, &state, file).len() as u64,
         }
     }
 
@@ -581,9 +589,14 @@ impl Run {
                     RunFile::Status => state.code.is_some(),
                     RunFile::Node | RunFile::Stdin => true,
                 };
+                // Only what is asked for is copied, so reading a long output a piece at a time
+                // costs what it reads.
                 if ready {
-                    drop(state);
-                    return slice(&self.now(file), offset, count);
+                    return match file {
+                        RunFile::Stdout => slice(&state.stdout, offset, count),
+                        RunFile::Stderr => slice(&state.stderr, offset, count),
+                        file => slice(&Self::short(self.node, &state, file), offset, count),
+                    };
                 }
             }
             if changed.changed().await.is_err() {

@@ -219,18 +219,13 @@ impl NetworkTree {
             Place::NodeResources(node) => self.node_resources(node).await,
             Place::Exposed => exposed_text(&self.exposed.list()),
             Place::RunNew(_) => String::new(),
-            Place::RunFile(scope, number, file) => {
-                return self
-                    .runs
-                    .peek(scope, number, file)
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-            }
             Place::Root
             | Place::Nodes
             | Place::Node(_)
             | Place::Ping(_)
             | Place::Runs(_)
-            | Place::Run(..) => return None,
+            | Place::Run(..)
+            | Place::RunFile(..) => return None,
         })
     }
 }
@@ -336,9 +331,15 @@ impl Tree for NetworkTree {
     }
 
     async fn peek(&self, path: &[String]) -> Option<Vec<u8>> {
+        let place = self.place(path)?;
+        self.contents(place).await.map(String::into_bytes)
+    }
+
+    async fn size_of(&self, path: &[String]) -> Option<u64> {
         match self.place(path)? {
-            Place::RunFile(scope, number, file) => self.runs.peek(scope, number, file),
-            place => self.contents(place).await.map(String::into_bytes),
+            // A run's output is sized without copying it.
+            Place::RunFile(scope, number, file) => self.runs.len(scope, number, file),
+            place => self.contents(place).await.map(|text| text.len() as u64),
         }
     }
 

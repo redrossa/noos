@@ -122,6 +122,13 @@ pub(crate) trait Tree: Send + Sync + 'static {
     /// sized without acting, such as a ping: what opening it does.
     fn peek(&self, path: &[String]) -> impl Future<Output = Option<Vec<u8>>> + Send;
 
+    /// The size of the file at `path` now, for one that isn't open: the length of what
+    /// [`peek`](Self::peek) gives, unless the tree can say it without computing that, or `None`
+    /// for a file that can't be sized without acting.
+    fn size_of(&self, path: &[String]) -> impl Future<Output = Option<u64>> + Send {
+        async move { self.peek(path).await.map(|contents| contents.len() as u64) }
+    }
+
     /// Read at most `count` bytes of a live file from `offset`, waiting as long as the file says.
     fn read(
         &self,
@@ -629,10 +636,7 @@ async fn getattr<T: Tree>(
         (Kind::Dir, _) => 0,
         (Kind::File, Some(Opened::File(Ok(contents)))) => contents.len() as u64,
         (Kind::File, Some(Opened::Live(handle, _))) => tree.size(&handle),
-        (Kind::File, _) => tree
-            .peek(&path)
-            .await
-            .map_or(0, |contents| contents.len() as u64),
+        (Kind::File, _) => tree.size_of(&path).await.unwrap_or(0),
     };
     let (mode, nlink) = match kind {
         Kind::Dir => (0o040_555, 2),
