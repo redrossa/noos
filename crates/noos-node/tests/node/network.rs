@@ -1041,7 +1041,9 @@ async fn leaving_with_every_member_offline_succeeds() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_counter_survives_a_leave_and_a_restart() {
     bounded(async {
-        let (a, _b, c, _client_a, _client_b, mut client_c) = joined_trio().await;
+        // Connected, so C tells A it leaves with one message on a connection it holds, all the
+        // trio's one-second announcement limit covers: A's record is read straight after.
+        let (a, _b, c, _client_a, _client_b, mut client_c) = connected_trio().await;
         let before = read_record(&c.config)["counter"]
             .as_u64()
             .expect("C has a counter");
