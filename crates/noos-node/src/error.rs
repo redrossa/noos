@@ -73,6 +73,13 @@ pub enum Error {
         /// The address, as it was given.
         address: crate::TreeAddress,
     },
+    /// `NOOS_TEST_RUN_KEEP`, for tests, is set to something other than a whole number of
+    /// seconds.
+    #[error("NOOS_TEST_RUN_KEEP is '{value}'; it takes a whole number of seconds")]
+    InvalidRunKeep {
+        /// The rejected value.
+        value: String,
+    },
     /// No data directory could be worked out: `NOOS_HOME` is unset and none of the
     /// variables the platform's default comes from is set: `XDG_DATA_HOME` and `HOME` on
     /// Linux and macOS, `LOCALAPPDATA` on Windows.

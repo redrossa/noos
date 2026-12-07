@@ -27,6 +27,8 @@ pub const EACCES: u32 = 13;
 pub const ENOTDIR: u32 = 20;
 pub const EISDIR: u32 = 21;
 pub const EINVAL: u32 = 22;
+pub const ENOSPC: u32 = 28;
+pub const EPIPE: u32 = 32;
 pub const EHOSTUNREACH: u32 = 113;
 
 /// `lopen`'s and `lcreate`'s flags, as 9P2000.L gives them.
@@ -238,6 +240,27 @@ impl Client {
         put_u32(&mut body, fid);
         put_u32(&mut body, flags);
         self.request(TLOPEN, &body).map(drop)
+    }
+
+    /// Walk to `path` and open it with `flags`, as a new fid; nothing is left on a failure.
+    pub fn open(&mut self, path: &str, flags: u32) -> Result<u32> {
+        let fid = self.walk(path)?;
+        if let Err(err) = self.lopen(fid, flags) {
+            let _ = self.clunk(fid);
+            return Err(err);
+        }
+        Ok(fid)
+    }
+
+    /// One read of the open `fid`: at most `count` bytes from `offset`, as one `Tread` gives them.
+    pub fn read_at(&mut self, fid: u32, offset: u64, count: u32) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        put_u32(&mut body, fid);
+        put_u64(&mut body, offset);
+        put_u32(&mut body, count.min(self.msize - 24));
+        let mut reply = self.request(TREAD, &body)?;
+        let count = reply.u32()? as usize;
+        Ok(reply.bytes(count)?.to_vec())
     }
 
     /// Read all of the open `fid`, from the start, a message at a time.

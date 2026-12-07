@@ -1,5 +1,6 @@
-//! A read-only 9P2000.L server, over a Unix socket or TCP, for a tree of files whose contents are
-//! computed when each is opened: what the `tree` module serves a node's network as.
+//! A 9P2000.L server, over a Unix socket or TCP, for a tree of files whose contents are computed
+//! when each is opened, and of live files the tree answers each read and write of: what the `tree`
+//! module serves a node's network as.
 //!
 //! # The protocol
 //!
@@ -33,13 +34,20 @@
 //! - A file's contents are computed when it is opened, and that open reads them, whatever happens
 //!   after. A failure to compute them that isn't "there is no such file" is kept, and answers each
 //!   read of that open with its errno, so a client sees it where it reads.
-//! - Nothing can be changed: every request that would write, create, remove, rename or change an
-//!   attribute fails with `EACCES`, as opening a file to write or truncate does.
+//! - A live file is the tree's to answer instead: each read and write of an open goes to the tree,
+//!   which may make a read wait, and what it opened goes once every fid opened as it is let go,
+//!   or its connection closes.
+//! - Only the files whose mode the tree gives write bits take writes, and only once they are
+//!   opened to write: every other write, and every request that would create, remove, rename or
+//!   change an attribute, fails with `EACCES`, as opening a read-only file to write or truncate
+//!   does. A file that takes writes may be truncated to nothing, which changes nothing, as a
+//!   shell's `>` does before it writes. A file opened to read needs read bits in its mode.
 //! - A name that isn't there fails a walk with `ENOENT`. A walk of several names that stops part
 //!   of the way answers with the names it walked, as 9P has it, and makes no fid.
-//! - Directories have mode `0555` and files `0444`, all owned by the user the server runs as, and
-//!   a file's size is the length of what opening it reads now; a file the tree says it can't size
-//!   without acting, such as a ping, has size 0 until it is opened.
+//! - Directories have mode `0555` and files the mode the tree gives, `0444` unless it says
+//!   otherwise, all owned by the user the server runs as, and a file's size is the length of what
+//!   opening it reads now; a file the tree says it can't size without acting, such as a ping, has
+//!   size 0 until it is opened.
 //! - A directory lists its names in order, without `.` and `..`.
 //! - On TCP, which any program on the machine can connect to, an attach succeeds only when its
 //!   attach name (`aname`) is the server's token, and fails with `EACCES` otherwise. Every request
@@ -79,6 +87,8 @@ pub(crate) const EACCES: u32 = 13;
 pub(crate) const ENOTDIR: u32 = 20;
 pub(crate) const EISDIR: u32 = 21;
 pub(crate) const EINVAL: u32 = 22;
+pub(crate) const ENOSPC: u32 = 28;
+pub(crate) const EPIPE: u32 = 32;
 pub(crate) const EOPNOTSUPP: u32 = 95;
 pub(crate) const EHOSTUNREACH: u32 = 113;
 
@@ -92,23 +102,82 @@ pub(crate) enum Kind {
 /// A tree of files a [`serve`] serves, named by their paths, a name per directory below the root:
 /// `[]` is the root, `["nodes", "<id>"]` a directory in it.
 pub(crate) trait Tree: Send + Sync + 'static {
+    /// What an open live file holds: see [`Contents::Live`]. Dropped when the last fid it was
+    /// opened as is let go, or its connection closes.
+    type Handle: Send + Sync + 'static;
+
     /// What is at `path` now, or `None` when nothing is.
     fn kind(&self, path: &[String]) -> Option<Kind>;
+
+    /// The permission bits of the file at `path`: `0o444`, read-only, unless the tree says it
+    /// takes writes.
+    fn mode(&self, _path: &[String]) -> u32 {
+        0o444
+    }
 
     /// The names in the directory at `path`, ordered by name, each with what it is; `None` when
     /// it isn't a directory any more.
     fn list(&self, path: &[String]) -> Option<Vec<(String, Kind)>>;
 
-    /// What the file at `path` reads, computed now: `None` when it isn't there any more, and the
-    /// errno its reads fail with when it can't be computed.
+    /// Open the file at `path` for `access`, which its [`mode`](Self::mode) allows: what it reads,
+    /// computed now, or a live file. `None` when it isn't there any more.
     fn open(
         &self,
         path: &[String],
-    ) -> impl Future<Output = Option<std::result::Result<Vec<u8>, u32>>> + Send;
+        access: Access,
+    ) -> impl Future<Output = Option<Contents<Self::Handle>>> + Send;
 
     /// What the file at `path` would read, for its size, or `None` for a file that can't be
     /// sized without acting, such as a ping: what opening it does.
     fn peek(&self, path: &[String]) -> impl Future<Output = Option<Vec<u8>>> + Send;
+
+    /// The size of the file at `path` now, for one that isn't open: the length of what
+    /// [`peek`](Self::peek) gives, unless the tree can say it without computing that, or `None`
+    /// for a file that can't be sized without acting.
+    fn size_of(&self, path: &[String]) -> impl Future<Output = Option<u64>> + Send {
+        async move { self.peek(path).await.map(|contents| contents.len() as u64) }
+    }
+
+    /// Read at most `count` bytes of a live file from `offset`, waiting as long as the file says.
+    fn read(
+        &self,
+        _handle: &Self::Handle,
+        _offset: u64,
+        _count: u32,
+    ) -> impl Future<Output = std::result::Result<Vec<u8>, u32>> + Send {
+        std::future::ready(Ok(Vec::new()))
+    }
+
+    /// Write `data` to a live file opened to write, and the count it took.
+    fn write(
+        &self,
+        _handle: &Self::Handle,
+        _data: Vec<u8>,
+    ) -> impl Future<Output = std::result::Result<u32, u32>> + Send {
+        std::future::ready(Err(EACCES))
+    }
+
+    /// The size of a live file now.
+    fn size(&self, _handle: &Self::Handle) -> u64 {
+        0
+    }
+}
+
+/// What a file is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Access {
+    pub(crate) read: bool,
+    pub(crate) write: bool,
+}
+
+/// What opening a file gives.
+pub(crate) enum Contents<H> {
+    /// What it reads, computed when it was opened, whatever happens after; or the errno each of
+    /// its reads fails with.
+    Fixed(std::result::Result<Vec<u8>, u32>),
+    /// A file whose reads and writes the tree answers as they come: see [`Tree::read`] and
+    /// [`Tree::write`].
+    Live(H),
 }
 
 /// The largest message this server takes or sends.
@@ -160,6 +229,7 @@ const TREMOVE: u8 = 122;
 
 /// `Tlopen`'s flags that would change a file: the access mode bits, and truncating or creating.
 const O_ACCMODE: u32 = 0o3;
+const O_WRONLY: u32 = 0o1;
 const O_CREAT: u32 = 0o100;
 const O_TRUNC: u32 = 0o1000;
 
@@ -170,6 +240,11 @@ const DT_REG: u8 = 8;
 
 /// The attributes `Rgetattr` gives: every basic one.
 const GETATTR_BASIC: u64 = 0x7ff;
+
+/// `Tsetattr`'s mask bits: the size, and the times, which a file that takes writes lets a client
+/// set, and which change nothing.
+const SETATTR_SIZE: u32 = 0x8;
+const SETATTR_TIMES: u32 = 0x10 | 0x20 | 0x40 | 0x80 | 0x100;
 
 /// `Rgetlock`'s answer that nothing holds a lock.
 const F_UNLCK: u8 = 2;
@@ -293,23 +368,42 @@ async fn accept_all<L: Accept, T: Tree>(listener: L, tree: Arc<T>, token: Option
     }
 }
 
-/// One fid: the path it names, and what opening it read, once it is open.
-#[derive(Debug, Clone)]
-struct Fid {
+/// One fid: the path it names, and what opening it gave, once it is open.
+struct Fid<H> {
     path: Vec<String>,
-    open: Option<Opened>,
+    open: Option<Opened<H>>,
+}
+
+impl<H> Clone for Fid<H> {
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            open: self.open.clone(),
+        }
+    }
 }
 
 /// What an open fid reads.
-#[derive(Debug, Clone)]
-enum Opened {
+enum Opened<H> {
     /// A file's contents, or the errno each read fails with.
     File(std::result::Result<Arc<Vec<u8>>, u32>),
+    /// A live file, and what it was opened for.
+    Live(Arc<H>, Access),
     /// A directory's entries.
     Dir(Arc<Vec<(String, Kind)>>),
 }
 
-type Fids = Arc<Mutex<HashMap<u32, Fid>>>;
+impl<H> Clone for Opened<H> {
+    fn clone(&self) -> Self {
+        match self {
+            Opened::File(contents) => Opened::File(contents.clone()),
+            Opened::Live(handle, access) => Opened::Live(Arc::clone(handle), *access),
+            Opened::Dir(entries) => Opened::Dir(Arc::clone(entries)),
+        }
+    }
+}
+
+type Fids<H> = Arc<Mutex<HashMap<u32, Fid<H>>>>;
 
 /// A task this connection started, stopped when this is dropped: so a connection that is
 /// dropped, as every one is when [`serve`]'s task is stopped, leaves none of its requests
@@ -349,7 +443,7 @@ where
         }
     }));
 
-    let fids: Fids = Arc::default();
+    let fids: Fids<T::Handle> = Arc::default();
     let mut msize = 8192;
     let mut running: HashMap<u16, Running> = HashMap::new();
 
@@ -467,9 +561,8 @@ fn version(body: &[u8], msize: &mut u32) -> Vec<u8> {
 
 /// What a request is answered in: its connection's fids, the token an attach must name, if any,
 /// and the message size agreed.
-#[derive(Clone, Copy)]
-struct Session<'a> {
-    fids: &'a Fids,
+struct Session<'a, H> {
+    fids: &'a Fids<H>,
     token: Option<&'a str>,
     msize: u32,
 }
@@ -488,7 +581,7 @@ fn is_token(given: &str, token: &str) -> bool {
 /// The fields of the reply to a request of `kind` with `body`, or the errno it fails with.
 async fn answer<T: Tree>(
     tree: &T,
-    session: Session<'_>,
+    session: Session<'_, T::Handle>,
     kind: u8,
     body: &[u8],
 ) -> std::result::Result<Vec<u8>, u32> {
@@ -535,7 +628,23 @@ async fn answer<T: Tree>(
             let fid = fields.u32()?;
             let offset = fields.u64()?;
             let count = fields.u32()?.min(msize - IO_HEADER);
-            read(fids, fid, offset, count)
+            read(tree, fids, fid, offset, count).await
+        }
+        TWRITE => {
+            let fid = fields.u32()?;
+            fields.u64()?;
+            let count = fields.u32()?;
+            let data = fields.take(count as usize)?.to_vec();
+            write(tree, fids, fid, data).await
+        }
+        TSETATTR => {
+            let fid = fields.u32()?;
+            let valid = fields.u32()?;
+            for _ in 0..3 {
+                fields.u32()?;
+            }
+            let size = fields.u64()?;
+            setattr(tree, fids, fid, valid, size)
         }
         TREADDIR => {
             let fid = fields.u32()?;
@@ -579,8 +688,8 @@ async fn answer<T: Tree>(
             put_str(&mut reply, &client_id);
             Ok(reply)
         }
-        TWRITE | TLCREATE | TSYMLINK | TMKNOD | TRENAME | TSETATTR | TXATTRCREATE | TLINK
-        | TMKDIR | TRENAMEAT | TUNLINKAT => Err(EACCES),
+        TLCREATE | TSYMLINK | TMKNOD | TRENAME | TXATTRCREATE | TLINK | TMKDIR | TRENAMEAT
+        | TUNLINKAT => Err(EACCES),
         TREADLINK => Err(EINVAL),
         TAUTH | TXATTRWALK => Err(EOPNOTSUPP),
         _ => Err(EOPNOTSUPP),
@@ -588,7 +697,11 @@ async fn answer<T: Tree>(
 }
 
 /// `Twalk`: walk the names from a fid, as a new fid or the same one.
-fn walk<T: Tree>(tree: &T, fids: &Fids, fields: &mut Fields) -> std::result::Result<Vec<u8>, u32> {
+fn walk<T: Tree>(
+    tree: &T,
+    fids: &Fids<T::Handle>,
+    fields: &mut Fields,
+) -> std::result::Result<Vec<u8>, u32> {
     let fid = fields.u32()?;
     let newfid = fields.u32()?;
     let count = usize::from(fields.u16()?);
@@ -644,7 +757,11 @@ fn walk<T: Tree>(tree: &T, fids: &Fids, fields: &mut Fields) -> std::result::Res
 }
 
 /// `Tgetattr`: what is at a fid's path, now.
-async fn getattr<T: Tree>(tree: &T, fids: &Fids, fid: u32) -> std::result::Result<Vec<u8>, u32> {
+async fn getattr<T: Tree>(
+    tree: &T,
+    fids: &Fids<T::Handle>,
+    fid: u32,
+) -> std::result::Result<Vec<u8>, u32> {
     let Fid { path, open } = fids
         .lock()
         .expect("fids lock")
@@ -656,14 +773,12 @@ async fn getattr<T: Tree>(tree: &T, fids: &Fids, fid: u32) -> std::result::Resul
     let size = match (kind, open) {
         (Kind::Dir, _) => 0,
         (Kind::File, Some(Opened::File(Ok(contents)))) => contents.len() as u64,
-        (Kind::File, _) => tree
-            .peek(&path)
-            .await
-            .map_or(0, |contents| contents.len() as u64),
+        (Kind::File, Some(Opened::Live(handle, _))) => tree.size(&handle),
+        (Kind::File, _) => tree.size_of(&path).await.unwrap_or(0),
     };
     let (mode, nlink) = match kind {
         Kind::Dir => (0o040_555, 2),
-        Kind::File => (0o100_444, 1),
+        Kind::File => (0o100_000 | tree.mode(&path), 1),
     };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -708,10 +823,12 @@ fn owner() -> (u32, u32) {
     (0, 0)
 }
 
-/// `Tlopen`: open a fid to read, which computes what it reads.
+/// `Tlopen`: open a fid, which computes what a file reads, or opens a live one. A file opens to
+/// write, or to truncate, only when its mode says it takes writes, and a directory never does;
+/// truncating such a file changes nothing.
 async fn lopen<T: Tree>(
     tree: &T,
-    fids: &Fids,
+    fids: &Fids<T::Handle>,
     fid: u32,
     flags: u32,
 ) -> std::result::Result<Vec<u8>, u32> {
@@ -724,13 +841,25 @@ async fn lopen<T: Tree>(
         found.path.clone()
     };
     let kind = tree.kind(&path).ok_or(ENOENT)?;
-    if flags & O_ACCMODE != 0 || flags & (O_TRUNC | O_CREAT) != 0 {
+    let access = Access {
+        read: flags & O_ACCMODE != O_WRONLY,
+        write: flags & O_ACCMODE != 0,
+    };
+    let changes = access.write || flags & (O_TRUNC | O_CREAT) != 0;
+    let mode = match kind {
+        Kind::Dir => 0o555,
+        Kind::File => tree.mode(&path),
+    };
+    if (changes && mode & 0o200 == 0) || (access.read && mode & 0o400 == 0) {
         return Err(EACCES);
     }
 
     let opened = match kind {
         Kind::Dir => Opened::Dir(Arc::new(tree.list(&path).ok_or(ENOENT)?)),
-        Kind::File => Opened::File(tree.open(&path).await.ok_or(ENOENT)?.map(Arc::new)),
+        Kind::File => match tree.open(&path, access).await.ok_or(ENOENT)? {
+            Contents::Fixed(contents) => Opened::File(contents.map(Arc::new)),
+            Contents::Live(handle) => Opened::Live(Arc::new(handle), access),
+        },
     };
 
     // A fid let go while it was being opened stays gone.
@@ -743,18 +872,36 @@ async fn lopen<T: Tree>(
     Ok(reply)
 }
 
-/// `Tread`: what an open file read, from `offset`.
-fn read(fids: &Fids, fid: u32, offset: u64, count: u32) -> std::result::Result<Vec<u8>, u32> {
-    let opened = fids
-        .lock()
+/// What the open `fid` is, if it is open.
+fn opened<H>(fids: &Fids<H>, fid: u32) -> std::result::Result<Opened<H>, u32> {
+    fids.lock()
         .expect("fids lock")
         .get(&fid)
         .ok_or(EBADF)?
         .open
         .clone()
-        .ok_or(EBADF)?;
-    let contents = match opened {
+        .ok_or(EBADF)
+}
+
+/// `Tread`: what an open file reads, from `offset`.
+async fn read<T: Tree>(
+    tree: &T,
+    fids: &Fids<T::Handle>,
+    fid: u32,
+    offset: u64,
+    count: u32,
+) -> std::result::Result<Vec<u8>, u32> {
+    let contents = match opened(fids, fid)? {
         Opened::Dir(_) => return Err(EISDIR),
+        Opened::Live(_, access) if !access.read => return Err(EBADF),
+        Opened::Live(handle, _) => {
+            let mut bytes = tree.read(&handle, offset, count).await?;
+            bytes.truncate(count as usize);
+            let mut reply = Vec::with_capacity(4 + bytes.len());
+            put_u32(&mut reply, bytes.len() as u32);
+            reply.extend_from_slice(&bytes);
+            return Ok(reply);
+        }
         Opened::File(contents) => contents?,
     };
 
@@ -768,8 +915,59 @@ fn read(fids: &Fids, fid: u32, offset: u64, count: u32) -> std::result::Result<V
     Ok(reply)
 }
 
+/// `Twrite`: write to a live file opened to write. Anything else is `EACCES`, as nothing else
+/// takes writes.
+async fn write<T: Tree>(
+    tree: &T,
+    fids: &Fids<T::Handle>,
+    fid: u32,
+    data: Vec<u8>,
+) -> std::result::Result<Vec<u8>, u32> {
+    let Ok(Opened::Live(handle, access)) = opened(fids, fid) else {
+        return Err(EACCES);
+    };
+    if !access.write {
+        return Err(EACCES);
+    }
+    let count = tree.write(&handle, data).await?;
+    let mut reply = Vec::new();
+    put_u32(&mut reply, count);
+    Ok(reply)
+}
+
+/// `Tsetattr`: only a file that takes writes takes one, and only to truncate it to nothing or set
+/// its times, which change nothing: what a shell's `>` does before it writes.
+fn setattr<T: Tree>(
+    tree: &T,
+    fids: &Fids<T::Handle>,
+    fid: u32,
+    valid: u32,
+    size: u64,
+) -> std::result::Result<Vec<u8>, u32> {
+    let path = fids
+        .lock()
+        .expect("fids lock")
+        .get(&fid)
+        .ok_or(EBADF)?
+        .path
+        .clone();
+    let writable = tree.kind(&path) == Some(Kind::File) && tree.mode(&path) & 0o200 != 0;
+    let harmless =
+        valid & !(SETATTR_SIZE | SETATTR_TIMES) == 0 && (valid & SETATTR_SIZE == 0 || size == 0);
+    if writable && harmless {
+        Ok(Vec::new())
+    } else {
+        Err(EACCES)
+    }
+}
+
 /// `Treaddir`: the entries of an open directory, from the one after `offset`, as many as fit.
-fn readdir(fids: &Fids, fid: u32, offset: u64, count: u32) -> std::result::Result<Vec<u8>, u32> {
+fn readdir<H>(
+    fids: &Fids<H>,
+    fid: u32,
+    offset: u64,
+    count: u32,
+) -> std::result::Result<Vec<u8>, u32> {
     let fid = fids
         .lock()
         .expect("fids lock")
@@ -777,7 +975,7 @@ fn readdir(fids: &Fids, fid: u32, offset: u64, count: u32) -> std::result::Resul
         .cloned()
         .ok_or(EBADF)?;
     let entries = match fid.open.ok_or(EBADF)? {
-        Opened::File(_) => return Err(ENOTDIR),
+        Opened::File(_) | Opened::Live(..) => return Err(ENOTDIR),
         Opened::Dir(entries) => entries,
     };
 
@@ -902,6 +1100,8 @@ mod tests {
     struct Slow;
 
     impl Tree for Slow {
+        type Handle = ();
+
         fn kind(&self, path: &[String]) -> Option<Kind> {
             match path {
                 [] => Some(Kind::Dir),
@@ -919,11 +1119,11 @@ mod tests {
             })
         }
 
-        async fn open(&self, path: &[String]) -> Option<std::result::Result<Vec<u8>, u32>> {
+        async fn open(&self, path: &[String], _access: Access) -> Option<Contents<()>> {
             if path == ["slow"] {
                 std::future::pending::<()>().await;
             }
-            Some(Ok(b"hi".to_vec()))
+            Some(Contents::Fixed(Ok(b"hi".to_vec())))
         }
 
         async fn peek(&self, _path: &[String]) -> Option<Vec<u8>> {

@@ -444,6 +444,7 @@ impl Node {
             exposed: Arc::clone(&exposed),
             member: member.clone(),
             ping_limit: config.ping_limit,
+            runs: crate::tree_runs::TreeRuns::new(config.clone(), NodeId::from(endpoint.id())),
         });
         #[cfg(unix)]
         let tree = {

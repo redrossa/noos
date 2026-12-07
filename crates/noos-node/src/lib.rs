@@ -340,23 +340,30 @@
 //!
 //! A node on Linux or macOS also serves its network as a tree of files, over 9P2000.L on
 //! [`Config::tree_path`], `noos.9p` in its data folder, so a program or an agent reads what
-//! `noos net`, `noos resources`, `noos ping` and `noos exposed` print with plain file reads, for
-//! instance through Linux's `mount -t 9p -o trans=unix,version=9p2000.L`:
+//! `noos net`, `noos resources`, `noos ping` and `noos exposed` print with plain file reads, and
+//! runs commands with plain file writes, for instance through Linux's
+//! `mount -t 9p -o trans=unix,version=9p2000.L`:
 //!
 //! ```text
 //! version                  noos-9p-v0
 //! self                     this node's ID
 //! network                  the network's ID, or nothing in no network
 //! resources                what `noos resources` prints
+//! run/                     runs on the node noos chooses, as `noos run` without a node ID
+//!   new                    a JSON line written here starts a run, then reads its number
+//!   <N>/                   node, stdin, stdout, stderr and status of run N
 //! nodes/<NODE_ID>/         one per node `noos resources` lists
 //!   resources              its block in `noos resources`, after its first line, unindented
 //!   ping                   a member's: reading it pings the member
 //!   exposed                this node's: what `noos exposed` prints
+//!   run/                   a member's: runs on that member, as `noos run <NODE_ID>`
 //! ```
 //!
-//! What a file reads is computed when it is opened, and nothing can be written. The socket is
-//! there from just before the node's own socket answers until the node stops, and only the user
-//! the node runs as can connect to it. Windows has no `noos.9p`.
+//! What a file reads is computed when it is opened, but for a run's files, which follow its
+//! command; nothing but a `run/new` and a run's `stdin` can be written. A run's directory stays
+//! until its command has ended and none of its files has been open for [`Config::run_keep`], 60
+//! seconds. The socket is there from just before the node's own socket answers until the node
+//! stops, and only the user the node runs as can connect to it. Windows has no `noos.9p`.
 //!
 //! With [`Config::tree_address`], from `NOOS_9P_ADDRESS`, a node on any platform also serves the
 //! same tree on that loopback TCP address, for clients that can't use a Unix socket, such as every
@@ -364,7 +371,7 @@
 //! must name a token as its attach name (`aname`): 32 lowercase hex characters, new each time the
 //! node starts, in [`Config::tree_token_path`], `9p-token` in the data folder, which only the
 //! user the node runs as can read. Any other attach fails with `EACCES`. A node that can't listen
-//! on the address doesn't start. The `tree` and `ninep` modules say how.
+//! on the address doesn't start. The `tree`, `tree_runs` and `ninep` modules say how.
 //!
 //! # State
 //!
@@ -425,6 +432,7 @@ mod network_store;
 mod ninep;
 mod node;
 mod node_id;
+mod placement;
 mod probe;
 mod protocol;
 mod remote;
@@ -436,6 +444,7 @@ mod services;
 mod sockets;
 mod text;
 mod tree;
+mod tree_runs;
 mod usage;
 
 pub use client::{
@@ -444,8 +453,9 @@ pub use client::{
 };
 pub use config::{
     Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_IDLE_LIMIT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT,
-    DEFAULT_PING_LIMIT, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK, ENV_TEST_KEY_EXCHANGES,
-    ENV_TEST_ROOT, NETWORK_LOCAL, NetworkMode, Platform, TreeAddress,
+    DEFAULT_PING_LIMIT, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK,
+    ENV_TEST_KEY_EXCHANGES, ENV_TEST_ROOT, ENV_TEST_RUN_KEEP, NETWORK_LOCAL, NetworkMode, Platform,
+    TreeAddress,
 };
 pub use error::{Error, Result};
 pub use forward::join_streams;
@@ -455,6 +465,7 @@ pub use network::{Member, Network, Pong, Route};
 pub use network_id::NetworkId;
 pub use node::Node;
 pub use node_id::NodeId;
+pub use placement::{Needs, Place, fits, free_threads, parse_cpus, parse_size, places, tries_next};
 pub use run::{RunEvent, RunInput, RunOutput, RunStop};
 pub use services::Service;
 pub use sockets::{Address, Exposed, SocketName, TcpAddress, absolute_path};

@@ -29,7 +29,7 @@ use crate::{
 
 /// The names at the root, in the order a directory lists them: by name.
 #[cfg(unix)]
-const ROOT: [&str; 5] = ["network", "nodes", "resources", "self", "version"];
+const ROOT: [&str; 6] = ["network", "nodes", "resources", "run", "self", "version"];
 
 /// A client of the tree the node in `config` serves.
 #[cfg(unix)]
@@ -174,7 +174,7 @@ fn a_node_on_windows_serves_no_tree() {
     );
 }
 
-/// A node in no network: the root lists its five names, `self` is its ID, `network` is empty,
+/// A node in no network: the root lists its six names, `self` is its ID, `network` is empty,
 /// and `nodes/` has this node alone.
 #[cfg(unix)]
 #[test]
@@ -349,7 +349,7 @@ fn this_node_has_exposed_and_no_ping() {
     );
 }
 
-/// A member's directory has `ping` and `resources`, and no `exposed`.
+/// A member's directory has `ping`, `resources` and `run`, and no `exposed`.
 #[cfg(unix)]
 #[test]
 fn a_member_has_ping_and_no_exposed() {
@@ -359,7 +359,7 @@ fn a_member_has_ping_and_no_exposed() {
     let mut client = tree(noos.config());
     let dir = format!("nodes/{}", inviter.id());
 
-    assert_eq!(client.list(&dir).unwrap(), ["ping", "resources"]);
+    assert_eq!(client.list(&dir).unwrap(), ["ping", "resources", "run"]);
     assert_errno(
         client.walk(&format!("{dir}/exposed")),
         ENOENT,
@@ -390,8 +390,8 @@ fn contents_are_computed_when_a_file_is_opened() {
     );
 }
 
-/// Every write fails with `EACCES`: opening a file to write, writing to one opened to read,
-/// truncating, creating, making a directory, removing and renaming. Nothing changes.
+/// Every write outside `run/` fails with `EACCES`: opening a file to write, writing to one opened
+/// to read, truncating, creating, making a directory, removing and renaming. Nothing changes.
 #[cfg(unix)]
 #[test]
 fn every_write_fails_with_eacces() {

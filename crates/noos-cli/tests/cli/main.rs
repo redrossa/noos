@@ -61,6 +61,9 @@ mod run;
 mod run_here;
 // `noos run` without a node ID, a command run on whichever node has room for it.
 mod run_anywhere;
+// Commands run through the 9P file tree's `run/` directories, on Linux and macOS.
+#[cfg(unix)]
+mod run_tree;
 mod smoke;
 mod start;
 mod status;

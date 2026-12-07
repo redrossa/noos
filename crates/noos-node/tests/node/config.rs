@@ -7,7 +7,12 @@
 
 use std::path::PathBuf;
 
-use noos_node::{Config, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK, Error, NetworkMode, Platform};
+use std::time::Duration;
+
+use noos_node::{
+    Config, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK, ENV_TEST_RUN_KEEP, Error,
+    NetworkMode, Platform,
+};
 
 /// A variable lookup over a fixed set of variables.
 ///
@@ -187,6 +192,55 @@ fn an_invalid_tree_address_is_reported() {
             Error::InvalidTreeAddress { value: got } => assert_eq!(got, value),
             other => panic!("expected InvalidTreeAddress for {value:?}, got {other:?}"),
         }
+    }
+}
+
+/// A run started through the file tree keeps its directory 60 seconds by default, and as many
+/// whole seconds as `NOOS_TEST_RUN_KEEP` says, for tests; empty is unset.
+#[test]
+fn run_keep_is_60_seconds_unless_the_test_variable_says() {
+    assert_eq!(DEFAULT_RUN_KEEP, Duration::from_secs(60));
+    for pairs in [
+        &[(ENV_HOME, "/srv/noos-home")][..],
+        &[(ENV_HOME, "/srv/noos-home"), (ENV_TEST_RUN_KEEP, "")],
+    ] {
+        let config = Config::from_vars(vars(pairs)).expect("no keep given");
+        assert_eq!(config.run_keep, DEFAULT_RUN_KEEP, "{pairs:?}");
+    }
+    assert_eq!(Config::new("/srv/noos-home").run_keep, DEFAULT_RUN_KEEP);
+
+    for (value, seconds) in [("0", 0), ("2", 2), ("3600", 3600)] {
+        let config = Config::from_vars(vars(&[
+            (ENV_HOME, "/srv/noos-home"),
+            (ENV_TEST_RUN_KEEP, value),
+        ]))
+        .expect("a whole number of seconds");
+        assert_eq!(config.run_keep, Duration::from_secs(seconds), "{value}");
+    }
+}
+
+/// A `NOOS_TEST_RUN_KEEP` that isn't a whole number of seconds is refused, and says what it takes.
+#[test]
+fn an_invalid_run_keep_is_reported() {
+    for value in [
+        "soon",
+        "-1",
+        "1.5",
+        " 2",
+        "2s",
+        "+2",
+        "99999999999999999999999",
+    ] {
+        let err = Config::from_vars(vars(&[
+            (ENV_HOME, "/srv/noos-home"),
+            (ENV_TEST_RUN_KEEP, value),
+        ]))
+        .expect_err("not a whole number of seconds");
+
+        assert_eq!(
+            err.to_string(),
+            format!("NOOS_TEST_RUN_KEEP is '{value}'; it takes a whole number of seconds")
+        );
     }
 }
 
