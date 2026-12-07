@@ -1,4 +1,5 @@
-//! Where a node's state comes from before it runs: `NOOS_HOME` and `NOOS_NETWORK`.
+//! Where a node's state comes from before it runs: `NOOS_HOME`, `NOOS_NETWORK` and
+//! `NOOS_9P_ADDRESS`.
 //!
 //! [`noos_node::Config::from_vars`] is [`noos_node::Config::from_env`] with the
 //! variable lookup supplied by the caller, so these tests never touch the process
@@ -9,8 +10,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use noos_node::{
-    Config, DEFAULT_RUN_KEEP, ENV_HOME, ENV_NETWORK, ENV_TEST_RUN_KEEP, Error, NetworkMode,
-    Platform,
+    Config, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK, ENV_TEST_RUN_KEEP, Error,
+    NetworkMode, Platform,
 };
 
 /// A variable lookup over a fixed set of variables.
@@ -130,6 +131,66 @@ fn an_unrecognized_network_mode_is_reported() {
         match err {
             Error::InvalidNetworkMode { value: got } => assert_eq!(got, value),
             other => panic!("expected InvalidNetworkMode for {value:?}, got {other:?}"),
+        }
+    }
+}
+
+/// `NOOS_9P_ADDRESS` takes `<HOST>:<PORT>` with a loopback host, shown as it was given, and
+/// unset or empty is no address.
+#[test]
+fn a_tree_address_is_a_loopback_host_and_port() {
+    for (value, addrs) in [
+        ("127.0.0.1:5640", &["127.0.0.1:5640"][..]),
+        ("[::1]:1", &["[::1]:1"]),
+        ("localhost:65535", &["127.0.0.1:65535", "[::1]:65535"]),
+    ] {
+        let config = Config::from_vars(vars(&[
+            (ENV_HOME, "/srv/noos-home"),
+            (ENV_9P_ADDRESS, value),
+        ]))
+        .expect("a loopback address");
+        let address = config.tree_address.expect("an address");
+        assert_eq!(address.to_string(), value);
+        let expected: Vec<std::net::SocketAddr> =
+            addrs.iter().map(|addr| addr.parse().unwrap()).collect();
+        assert_eq!(address.socket_addrs(), expected);
+    }
+
+    for pairs in [
+        &[(ENV_HOME, "/srv/noos-home")][..],
+        &[(ENV_HOME, "/srv/noos-home"), (ENV_9P_ADDRESS, "")],
+    ] {
+        let config = Config::from_vars(vars(pairs)).expect("no address");
+        assert_eq!(config.tree_address, None, "{pairs:?}");
+    }
+}
+
+/// Anything else is reported with the value, in the words every command prints.
+#[test]
+fn an_invalid_tree_address_is_reported() {
+    for value in [
+        "127.0.0.1:0",
+        "127.0.0.1:05640",
+        "0.0.0.0:5640",
+        "[0:0::1]:5640",
+        "tcp:127.0.0.1:5640",
+        "localhost:5640/",
+        " localhost:5640",
+    ] {
+        let err = Config::from_vars(vars(&[
+            (ENV_HOME, "/srv/noos-home"),
+            (ENV_9P_ADDRESS, value),
+        ]))
+        .expect_err("not a tree address");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "NOOS_9P_ADDRESS is '{value}'; it takes a loopback address such as 127.0.0.1:5640"
+            )
+        );
+        match err {
+            Error::InvalidTreeAddress { value: got } => assert_eq!(got, value),
+            other => panic!("expected InvalidTreeAddress for {value:?}, got {other:?}"),
         }
     }
 }

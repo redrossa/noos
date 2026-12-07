@@ -15,7 +15,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// - the local node is not there ([`Error::NodeNotRunning`]), or could not be started
 ///   ([`Error::AlreadyRunning`], [`Error::DaemonFailedToStart`]);
 /// - the settings it was started from are not usable ([`Error::MissingDataDir`],
-///   [`Error::InvalidNetworkMode`], [`Error::Endpoint`]);
+///   [`Error::InvalidNetworkMode`], [`Error::InvalidTreeAddress`], [`Error::Endpoint`],
+///   [`Error::CouldNotListen`]);
 /// - the input was not a valid ID, network ID, or invite;
 /// - the local node refused because of its own state ([`Error::AlreadyInNetwork`],
 ///   [`Error::NotInNetwork`], [`Error::NotMember`]), before anything was sent;
@@ -58,6 +59,19 @@ pub enum Error {
     InvalidNetworkMode {
         /// The rejected value.
         value: String,
+    },
+    /// `NOOS_9P_ADDRESS` was set to something other than a loopback address, `<HOST>:<PORT>`.
+    #[error("NOOS_9P_ADDRESS is '{value}'; it takes a loopback address such as 127.0.0.1:5640")]
+    InvalidTreeAddress {
+        /// The rejected value.
+        value: String,
+    },
+    /// A node couldn't listen on the address in `NOOS_9P_ADDRESS`: something else listens there,
+    /// say. The node doesn't start.
+    #[error("could not listen on {address}")]
+    CouldNotListen {
+        /// The address, as it was given.
+        address: crate::TreeAddress,
     },
     /// `NOOS_TEST_RUN_KEEP`, for tests, is set to something other than a whole number of
     /// seconds.

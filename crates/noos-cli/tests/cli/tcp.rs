@@ -58,7 +58,7 @@ pub(crate) fn free_port() -> u16 {
 
 /// Whether this machine can listen on `::1`. Some containers have no IPv6 at all, and there
 /// the IPv6 halves of these tests have nothing to check.
-fn has_ipv6() -> bool {
+pub(crate) fn has_ipv6() -> bool {
     TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
 }
 
@@ -66,7 +66,7 @@ pub(crate) fn v4(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-fn v6(port: u16) -> SocketAddr {
+pub(crate) fn v6(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv6Addr::LOCALHOST, port))
 }
 

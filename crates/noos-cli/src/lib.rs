@@ -622,7 +622,9 @@ impl App {
         }
     }
 
-    /// The node this command talks to, from `NOOS_HOME` and `NOOS_NETWORK`.
+    /// The node this command talks to, from `NOOS_HOME`, `NOOS_NETWORK` and `NOOS_9P_ADDRESS`.
+    ///
+    /// A value none of them takes fails every command here, before it starts a node.
     fn config() -> io::Result<Config> {
         Config::from_env().map_err(node_error)
     }

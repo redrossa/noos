@@ -1,5 +1,5 @@
-//! A 9P2000.L server, over a Unix socket, for a tree of files whose contents are computed when
-//! each is opened, and of live files the tree answers each read and write of: what the `tree`
+//! A 9P2000.L server, over a Unix socket or TCP, for a tree of files whose contents are computed
+//! when each is opened, and of live files the tree answers each read and write of: what the `tree`
 //! module serves a node's network as.
 //!
 //! # The protocol
@@ -49,26 +49,35 @@
 //!   opening it reads now; a file the tree says it can't size without acting, such as a ping, has
 //!   size 0 until it is opened.
 //! - A directory lists its names in order, without `.` and `..`.
+//! - On TCP, which any program on the machine can connect to, an attach succeeds only when its
+//!   attach name (`aname`) is the server's token, and fails with `EACCES` otherwise. Every request
+//!   but `Tversion`, `Tflush` and `Tattach` names a fid that only an attach makes, so a client
+//!   that hasn't attached with the token gets `EBADF` for all of them and is served nothing.
 //! - `Tflush` stops the request it names, if it is still running, before it is answered, so no
 //!   reply to that request comes after the `Rflush`, as 9P requires.
 
+#[cfg(unix)]
+use std::path::Path;
 use std::{
     collections::HashMap,
     future::Future,
     io,
-    path::Path,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
     sync::mpsc,
     task::{JoinHandle, JoinSet},
 };
 
-use crate::{Error, Result, fs};
+#[cfg(unix)]
+use crate::fs;
+use crate::{Error, Result, TreeAddress};
 
 /// The errnos this server answers with: Linux's numbers, as 9P2000.L has them on every platform.
 pub(crate) const ENOENT: u32 = 2;
@@ -243,8 +252,36 @@ const F_UNLCK: u8 = 2;
 /// What `Rstatfs` says the file system is: v9fs's magic number.
 const V9FS_MAGIC: u32 = 0x0102_1997;
 
+/// Listen on `address`, on each address its host stands for: `localhost` is 127.0.0.1 and `::1`.
+///
+/// A machine with no IPv6 can't listen on `::1`, and there `localhost` is 127.0.0.1 alone; any
+/// other failure, such as a port in use on either, is [`Error::CouldNotListen`]: as `noos
+/// forward` listens.
+pub(crate) async fn bind_tcp(address: &TreeAddress) -> Result<Vec<TcpListener>> {
+    let mut listeners = Vec::new();
+    for (at, addr) in address.socket_addrs().into_iter().enumerate() {
+        match TcpListener::bind(addr).await {
+            Ok(listener) => listeners.push(listener),
+            Err(err)
+                if address.is_localhost()
+                    && at > 0
+                    && !matches!(
+                        err.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                    ) => {}
+            Err(_) => {
+                return Err(Error::CouldNotListen {
+                    address: address.clone(),
+                });
+            }
+        }
+    }
+    Ok(listeners)
+}
+
 /// Bind `socket` for clients of this user alone, mode `0600`, clearing whatever a server that was
 /// killed left there first: the caller owns the folder it is in, so nothing there is a server.
+#[cfg(unix)]
 pub(crate) fn bind(socket: &Path) -> Result<UnixListener> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -260,22 +297,75 @@ pub(crate) fn bind(socket: &Path) -> Result<UnixListener> {
 
 /// Serve `tree` to every client of `listener`, until the task this returns is stopped, which
 /// closes every connection with it and stops every request still running on them.
+#[cfg(unix)]
 pub(crate) fn serve<T: Tree>(listener: UnixListener, tree: Arc<T>) -> JoinHandle<()> {
+    tokio::spawn(accept_all(listener, tree, None))
+}
+
+/// [`serve`], on every one of `listeners`, to the clients that attach with `token` alone.
+pub(crate) fn serve_tcp<T: Tree>(
+    listeners: Vec<TcpListener>,
+    tree: Arc<T>,
+    token: String,
+) -> JoinHandle<()> {
+    let token: Arc<str> = token.into();
     tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, _addr)) => {
-                        connections.spawn(serve_connection(stream, Arc::clone(&tree)));
-                    }
-                    // Out of file descriptors, say: the next may work.
-                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
-                },
-                Some(_) = connections.join_next(), if !connections.is_empty() => (),
-            }
+        // Stopping this task drops these, which stops each listener's task and its connections.
+        let mut accepting = JoinSet::new();
+        for listener in listeners {
+            accepting.spawn(accept_all(
+                listener,
+                Arc::clone(&tree),
+                Some(Arc::clone(&token)),
+            ));
         }
+        while accepting.join_next().await.is_some() {}
     })
+}
+
+/// A listener a connection is accepted from.
+trait Accept: Send + 'static {
+    type Stream: AsyncRead + AsyncWrite + Send + 'static;
+
+    fn accept_stream(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+}
+
+#[cfg(unix)]
+impl Accept for UnixListener {
+    type Stream = tokio::net::UnixStream;
+
+    async fn accept_stream(&self) -> io::Result<Self::Stream> {
+        self.accept().await.map(|(stream, _addr)| stream)
+    }
+}
+
+impl Accept for TcpListener {
+    type Stream = tokio::net::TcpStream;
+
+    async fn accept_stream(&self) -> io::Result<Self::Stream> {
+        let (stream, _addr) = self.accept().await?;
+        // A reply is a small write the client waits on.
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    }
+}
+
+/// Answer every client of `listener`, each attaching with `token` when there is one, until this
+/// is dropped, which drops every connection with it.
+async fn accept_all<L: Accept, T: Tree>(listener: L, tree: Arc<T>, token: Option<Arc<str>>) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept_stream() => match accepted {
+                Ok(stream) => {
+                    connections.spawn(serve_connection(stream, Arc::clone(&tree), token.clone()));
+                }
+                // Out of file descriptors, say: the next may work.
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            },
+            Some(_) = connections.join_next(), if !connections.is_empty() => (),
+        }
+    }
 }
 
 /// One fid: the path it names, and what opening it gave, once it is open.
@@ -334,9 +424,14 @@ impl Drop for Running {
     }
 }
 
-/// Answer one client until it hangs up or sends something that isn't 9P.
-async fn serve_connection<T: Tree>(stream: UnixStream, tree: Arc<T>) {
-    let (mut reader, mut writer) = stream.into_split();
+/// Answer one client until it hangs up or sends something that isn't 9P. With a `token`, an attach
+/// must name it.
+async fn serve_connection<S, T>(stream: S, tree: Arc<T>, token: Option<Arc<str>>)
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+    T: Tree,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let (replies, mut outgoing) = mpsc::channel::<Vec<u8>>(64);
 
     // One writer, so each reply goes out whole.
@@ -391,8 +486,14 @@ async fn serve_connection<T: Tree>(stream: UnixStream, tree: Arc<T>) {
                 let tree = Arc::clone(&tree);
                 let fids = Arc::clone(&fids);
                 let replies = replies.clone();
+                let token = token.clone();
                 let task = Running(tokio::spawn(async move {
-                    let reply = match answer(&*tree, &fids, msize, kind, &body).await {
+                    let session = Session {
+                        fids: &fids,
+                        token: token.as_deref(),
+                        msize,
+                    };
+                    let reply = match answer(&*tree, session, kind, &body).await {
                         Ok(fields) => encode(kind + 1, tag, fields),
                         Err(errno) => encode(RLERROR, tag, errno.to_le_bytes().to_vec()),
                     };
@@ -458,18 +559,55 @@ fn version(body: &[u8], msize: &mut u32) -> Vec<u8> {
     reply
 }
 
+/// What a request is answered in: its connection's fids, the token an attach must name, if any,
+/// and the message size agreed.
+struct Session<'a, H> {
+    fids: &'a Fids<H>,
+    token: Option<&'a str>,
+    msize: u32,
+}
+
+/// Whether `given` is `token`, taking as long for every `given` of its length, so the time an
+/// attach takes says nothing about how much of a guess was right.
+fn is_token(given: &str, token: &str) -> bool {
+    given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0, |differ, (a, b)| differ | (a ^ b))
+            == 0
+}
+
 /// The fields of the reply to a request of `kind` with `body`, or the errno it fails with.
 async fn answer<T: Tree>(
     tree: &T,
-    fids: &Fids<T::Handle>,
-    msize: u32,
+    session: Session<'_, T::Handle>,
     kind: u8,
     body: &[u8],
 ) -> std::result::Result<Vec<u8>, u32> {
+    let Session { fids, token, msize } = session;
     let mut fields = Fields::new(body);
+
+    // Every request but these names a fid first, which only an attach makes: one that isn't there
+    // is `EBADF`, whatever the request, so nothing is served before an attach.
+    if !matches!(kind, TATTACH | TAUTH | TVERSION | TFLUSH) {
+        let fid = Fields::new(body).u32()?;
+        if !fids.lock().expect("fids lock").contains_key(&fid) {
+            return Err(EBADF);
+        }
+    }
+
     match kind {
         TATTACH => {
             let fid = fields.u32()?;
+            let _afid = fields.u32()?;
+            let _uname = fields.string()?;
+            let aname = fields.string()?;
+            if let Some(token) = token
+                && !is_token(&aname, token)
+            {
+                return Err(EACCES);
+            }
             fids.lock().expect("fids lock").insert(
                 fid,
                 Fid {
@@ -650,8 +788,9 @@ async fn getattr<T: Tree>(
     put_u64(&mut reply, GETATTR_BASIC);
     reply.extend_from_slice(&qid(&path, kind));
     put_u32(&mut reply, mode);
-    put_u32(&mut reply, rustix::process::getuid().as_raw());
-    put_u32(&mut reply, rustix::process::getgid().as_raw());
+    let (uid, gid) = owner();
+    put_u32(&mut reply, uid);
+    put_u32(&mut reply, gid);
     put_u64(&mut reply, nlink);
     put_u64(&mut reply, 0);
     put_u64(&mut reply, size);
@@ -667,6 +806,21 @@ async fn getattr<T: Tree>(
         put_u64(&mut reply, 0);
     }
     Ok(reply)
+}
+
+/// The user and group a file is owned by: the server's own on Unix, and none on Windows, which
+/// has no such numbers.
+#[cfg(unix)]
+fn owner() -> (u32, u32) {
+    (
+        rustix::process::getuid().as_raw(),
+        rustix::process::getgid().as_raw(),
+    )
+}
+
+#[cfg(not(unix))]
+fn owner() -> (u32, u32) {
+    (0, 0)
 }
 
 /// `Tlopen`: open a fid, which computes what a file reads, or opens a live one. A file opens to
@@ -978,12 +1132,12 @@ mod tests {
     }
 
     /// Send a message of `kind` with `tag` and `fields`.
-    async fn send(stream: &mut UnixStream, kind: u8, tag: u16, fields: Vec<u8>) {
+    async fn send(stream: &mut (impl AsyncWrite + Unpin), kind: u8, tag: u16, fields: Vec<u8>) {
         stream.write_all(&encode(kind, tag, fields)).await.unwrap();
     }
 
     /// The next message: its type, tag and fields.
-    async fn next(stream: &mut UnixStream) -> (u8, u16, Vec<u8>) {
+    async fn next(stream: &mut (impl AsyncRead + Unpin)) -> (u8, u16, Vec<u8>) {
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             read_message(stream, MAX_MSIZE),
@@ -1005,29 +1159,84 @@ mod tests {
     }
 
     /// A connection to [`Slow`], versioned and attached as fid 0.
-    async fn attached() -> UnixStream {
-        let (client, server) = UnixStream::pair().unwrap();
-        tokio::spawn(serve_connection(server, Arc::new(Slow)));
+    async fn attached() -> tokio::io::DuplexStream {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(serve_connection(server, Arc::new(Slow), None));
         handshake(client).await
     }
 
     /// `client`, versioned and attached as fid 0.
-    async fn handshake(mut client: UnixStream) -> UnixStream {
+    async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(mut client: S) -> S {
+        versioned(&mut client).await;
+        let (kind, _, _) = attach(&mut client, "").await;
+        assert_eq!(kind, TATTACH + 1);
+        client
+    }
+
+    /// Agree on 9P2000.L on `client`.
+    async fn versioned(client: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
         let mut fields = Vec::new();
         put_u32(&mut fields, 8192);
         put_str(&mut fields, VERSION);
-        send(&mut client, TVERSION, u16::MAX, fields).await;
-        assert_eq!(next(&mut client).await.0, TVERSION + 1);
+        send(client, TVERSION, u16::MAX, fields).await;
+        assert_eq!(next(client).await.0, TVERSION + 1);
+    }
 
+    /// Attach fid 0 with the attach name `aname`, and the reply.
+    async fn attach(
+        client: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        aname: &str,
+    ) -> (u8, u16, Vec<u8>) {
         let mut fields = Vec::new();
         put_u32(&mut fields, 0);
         put_u32(&mut fields, u32::MAX);
         put_str(&mut fields, "");
-        put_str(&mut fields, "");
+        put_str(&mut fields, aname);
         put_u32(&mut fields, u32::MAX);
-        send(&mut client, TATTACH, 1, fields).await;
-        assert_eq!(next(&mut client).await.0, TATTACH + 1);
-        client
+        send(client, TATTACH, 1, fields).await;
+        next(client).await
+    }
+
+    /// On TCP, an attach must name the token: any other fails with `EACCES`, and makes no fid,
+    /// so every request after it that names one is `EBADF`.
+    #[tokio::test]
+    async fn an_attach_on_tcp_must_name_the_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = serve_tcp(vec![listener], Arc::new(Slow), "secret".to_owned());
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        versioned(&mut client).await;
+
+        for aname in ["", "secreT", "secret\n", "secre", "secrets"] {
+            let (kind, _, fields) = attach(&mut client, aname).await;
+            assert_eq!(
+                (kind, fields),
+                (RLERROR, EACCES.to_le_bytes().to_vec()),
+                "{aname:?}"
+            );
+            for kind in [TSTATFS, TGETATTR, TCLUNK, TFSYNC] {
+                send(&mut client, kind, 2, 0u32.to_le_bytes().to_vec()).await;
+                let (got, _, fields) = next(&mut client).await;
+                assert_eq!((got, fields), (RLERROR, EBADF.to_le_bytes().to_vec()));
+            }
+            send(&mut client, TWALK, 3, walk_fields(0, 1, &["fast"])).await;
+            let (got, _, fields) = next(&mut client).await;
+            assert_eq!((got, fields), (RLERROR, EBADF.to_le_bytes().to_vec()));
+        }
+
+        assert_eq!(attach(&mut client, "secret").await.0, TATTACH + 1);
+        send(&mut client, TWALK, 3, walk_fields(0, 1, &["fast"])).await;
+        assert_eq!(next(&mut client).await.0, TWALK + 1);
+        server.abort();
+    }
+
+    /// Whether an attach name is the token compares every byte, and the length.
+    #[test]
+    fn a_token_is_the_same_bytes_alone() {
+        assert!(is_token("0a1b", "0a1b"));
+        for other in ["", "0a1", "0a1b2", "0A1B", "0a1c"] {
+            assert!(!is_token(other, "0a1b"), "{other:?}");
+        }
     }
 
     /// A flushed request is never answered: the `Rflush` comes, and nothing for the request after
@@ -1074,6 +1283,7 @@ mod tests {
 
     /// Stopping the server while a request is still running, as a node that stops does during a
     /// slow open, stops that request too: nothing is left holding the tree.
+    #[cfg(unix)]
     #[tokio::test]
     async fn stopping_the_server_stops_its_running_requests() {
         let dir = tempfile::tempdir().unwrap();
@@ -1081,7 +1291,7 @@ mod tests {
         let tree = Arc::new(Slow);
         let server = serve(bind(&socket).unwrap(), Arc::clone(&tree));
 
-        let mut client = handshake(UnixStream::connect(&socket).await.unwrap()).await;
+        let mut client = handshake(tokio::net::UnixStream::connect(&socket).await.unwrap()).await;
         send(&mut client, TWALK, 2, walk_fields(0, 1, &["slow"])).await;
         assert_eq!(next(&mut client).await.0, TWALK + 1);
         let mut fields = Vec::new();

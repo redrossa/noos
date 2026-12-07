@@ -4,34 +4,47 @@
 //! `noos-test-9p <SOCKET> ls [PATH]` prints the names in a directory, one per line,
 //! `noos-test-9p <SOCKET> cat <PATH>...` prints what each file reads, and
 //! `noos-test-9p <SOCKET> start <PATH> <LINE>` opens the file to read and write, writes `<LINE>`
-//! and a newline to it, and prints what the same open reads then, as a `run/new` wants. A failure
-//! prints `noos-test-9p: <PATH>: <errno>` on stderr and exits 1. Linux and macOS only.
+//! and a newline to it, and prints what the same open reads then, as a `run/new` wants. For the
+//! tree on a TCP address, `noos-test-9p <IP>:<PORT> <TOKEN_FILE> ...` attaches with the token in
+//! that file, such as a node's `9p-token`. A failure prints `noos-test-9p: <PATH>: <errno>` on
+//! stderr and exits 1. A Unix socket on Linux and macOS only.
 
-#[cfg(unix)]
 #[path = "../cli/ninep.rs"]
 mod ninep;
 
-use std::process::ExitCode;
+use std::{io::Write, net::SocketAddr, process::ExitCode};
 
-#[cfg(unix)]
+use ninep::{Client, Error};
+
 fn main() -> ExitCode {
-    use std::io::Write;
-
-    use ninep::{Client, Error};
-
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (socket, command, paths) = match args.as_slice() {
-        [socket, command, paths @ ..] => (socket, command.as_str(), paths),
+    let Some((target, rest)) = args.split_first() else {
+        return usage();
+    };
+    let (client, rest) = match target.parse::<SocketAddr>() {
+        Ok(address) => {
+            let Some((token_file, rest)) = rest.split_first() else {
+                return usage();
+            };
+            let token = match std::fs::read_to_string(token_file) {
+                Ok(token) => token,
+                Err(err) => return failed(token_file, &err),
+            };
+            (Client::connect_tcp(address, token.trim_end()), rest)
+        }
+        Err(_) => (connect_socket(target), rest),
+    };
+    let (command, paths) = match rest {
+        [command, paths @ ..] => (command.as_str(), paths),
         _ => return usage(),
     };
-    let mut client = match Client::connect(std::path::Path::new(socket)) {
-        Ok(client) => client,
-        Err(err) => return failed(socket, &err),
-    };
-
     let errno = |path: &str, err: Error| match err {
         Error::Errno(errno) => failed(path, &errno_name(errno)),
         err => failed(path, &err),
+    };
+    let mut client = match client {
+        Ok(client) => client,
+        Err(err) => return errno(target, err),
     };
     let mut out = std::io::stdout().lock();
     match (command, paths) {
@@ -76,26 +89,32 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(not(unix))]
-fn main() -> ExitCode {
-    eprintln!("noos-test-9p: Linux and macOS only");
-    ExitCode::FAILURE
+/// A client of the tree on the Unix socket `socket`.
+#[cfg(unix)]
+fn connect_socket(socket: &str) -> ninep::Result<Client> {
+    Client::connect(std::path::Path::new(socket))
 }
 
-#[cfg(unix)]
+#[cfg(not(unix))]
+fn connect_socket(_socket: &str) -> ninep::Result<Client> {
+    Err(Error::Io(std::io::Error::other(
+        "a Unix socket on Linux and macOS only",
+    )))
+}
+
 fn usage() -> ExitCode {
-    eprintln!("usage: noos-test-9p <SOCKET> ls [PATH] | cat <PATH>... | start <PATH> <LINE>");
+    eprintln!(
+        "usage: noos-test-9p <SOCKET> | <IP>:<PORT> <TOKEN_FILE>  ls [PATH] | cat <PATH>... | start <PATH> <LINE>"
+    );
     ExitCode::from(2)
 }
 
-#[cfg(unix)]
 fn failed(what: &str, err: &dyn std::fmt::Display) -> ExitCode {
     eprintln!("noos-test-9p: {what}: {err}");
     ExitCode::FAILURE
 }
 
 /// The name of a Linux errno, as 9P2000.L gives it.
-#[cfg(unix)]
 fn errno_name(errno: u32) -> String {
     match errno {
         ninep::ENOENT => "ENOENT".to_owned(),

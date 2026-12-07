@@ -363,8 +363,15 @@
 //! command; nothing but a `run/new` and a run's `stdin` can be written. A run's directory stays
 //! until its command has ended and none of its files has been open for [`Config::run_keep`], 60
 //! seconds. The socket is there from just before the node's own socket answers until the node
-//! stops, and only the user the node runs as can connect to it. Windows has no tree. The `tree`,
-//! `tree_runs` and `ninep` modules say how.
+//! stops, and only the user the node runs as can connect to it. Windows has no `noos.9p`.
+//!
+//! With [`Config::tree_address`], from `NOOS_9P_ADDRESS`, a node on any platform also serves the
+//! same tree on that loopback TCP address, for clients that can't use a Unix socket, such as every
+//! client on Windows. Any program on the machine can connect to a TCP address, so an attach there
+//! must name a token as its attach name (`aname`): 32 lowercase hex characters, new each time the
+//! node starts, in [`Config::tree_token_path`], `9p-token` in the data folder, which only the
+//! user the node runs as can read. Any other attach fails with `EACCES`. A node that can't listen
+//! on the address doesn't start. The `tree`, `tree_runs` and `ninep` modules say how.
 //!
 //! # State
 //!
@@ -422,7 +429,6 @@ mod membership;
 mod network;
 mod network_id;
 mod network_store;
-#[cfg(unix)]
 mod ninep;
 mod node;
 mod node_id;
@@ -437,9 +443,7 @@ mod runs_log;
 mod services;
 mod sockets;
 mod text;
-#[cfg(unix)]
 mod tree;
-#[cfg(unix)]
 mod tree_runs;
 mod usage;
 
@@ -449,8 +453,9 @@ pub use client::{
 };
 pub use config::{
     Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_IDLE_LIMIT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT,
-    DEFAULT_PING_LIMIT, DEFAULT_RUN_KEEP, ENV_HOME, ENV_NETWORK, ENV_TEST_KEY_EXCHANGES,
-    ENV_TEST_ROOT, ENV_TEST_RUN_KEEP, NETWORK_LOCAL, NetworkMode, Platform,
+    DEFAULT_PING_LIMIT, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK,
+    ENV_TEST_KEY_EXCHANGES, ENV_TEST_ROOT, ENV_TEST_RUN_KEEP, NETWORK_LOCAL, NetworkMode, Platform,
+    TreeAddress,
 };
 pub use error::{Error, Result};
 pub use forward::join_streams;

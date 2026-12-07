@@ -38,7 +38,6 @@ mod leave;
 mod leftover;
 mod net;
 // A 9P2000.L client, for the tests of the file tree a node serves.
-#[cfg(unix)]
 mod ninep;
 // A test whose node fails to start shows that node's log.
 mod node_log;
@@ -73,5 +72,7 @@ mod stop;
 mod tcp;
 // The 9P file tree a node serves on Linux and macOS, and doesn't on Windows.
 mod tree;
+// The same tree on a TCP address, `NOOS_9P_ADDRESS`, on every platform.
+mod tree_tcp;
 #[cfg(windows)]
 mod windows;
