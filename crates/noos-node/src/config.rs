@@ -35,6 +35,17 @@ pub const ENV_TEST_ROOT: &str = "NOOS_TEST_ROOT";
 /// it that every connection, whatever it carries, agreed its keys the same way.
 pub const ENV_TEST_KEY_EXCHANGES: &str = "NOOS_TEST_KEY_EXCHANGES";
 
+/// Environment variable setting how long a run started through a node's file tree keeps its
+/// directory once its command ended and none of its files is open, in whole seconds, for tests.
+///
+/// [`Config::run_keep`] is [`DEFAULT_RUN_KEEP`], 60 seconds, without it. It exists only for tests,
+/// which would otherwise wait a minute to see a run's directory go.
+pub const ENV_TEST_RUN_KEEP: &str = "NOOS_TEST_RUN_KEEP";
+
+/// How long a run started through a node's file tree keeps its directory once its command ended
+/// and none of its files is open: what [`Config::run_keep`] starts at.
+pub const DEFAULT_RUN_KEEP: Duration = Duration::from_secs(60);
+
 /// The value of [`ENV_NETWORK`] that means [`NetworkMode::LocalOnly`].
 pub const NETWORK_LOCAL: &str = "local";
 
@@ -402,6 +413,10 @@ pub struct Config {
     /// The file this node writes the key exchange of each of its connections to:
     /// [`ENV_TEST_KEY_EXCHANGES`], for tests. `None` writes nothing.
     pub key_exchange_log: Option<PathBuf>,
+    /// How long a run started through this node's file tree keeps its directory once its command
+    /// ended and none of its files is open: [`DEFAULT_RUN_KEEP`], or [`ENV_TEST_RUN_KEEP`] for
+    /// tests.
+    pub run_keep: Duration,
 }
 
 impl Config {
@@ -444,6 +459,7 @@ impl Config {
             bind_port: None,
             post_quantum: true,
             key_exchange_log: None,
+            run_keep: DEFAULT_RUN_KEEP,
         }
     }
 
