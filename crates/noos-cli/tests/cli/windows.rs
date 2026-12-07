@@ -841,6 +841,46 @@ fn another_user_cannot_open_the_runs_log() {
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
 }
 
+/// The token a client attaches to the tree on a TCP address with, `9p-token`, is private to the
+/// user the node runs as, even in a data folder other users can read.
+#[test]
+fn another_user_cannot_open_the_9p_token() {
+    if !can_administer("adding a local user") {
+        return;
+    }
+
+    let other = OtherUser::create();
+
+    // A folder any user can read, as in `another_user_cannot_open_the_node_s_private_files`.
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+    let shared = tempfile::Builder::new()
+        .prefix("noos-shared-")
+        .tempdir_in(format!("{drive}\\"))
+        .expect("a folder at the root of the system drive");
+    run_ok(
+        "icacls",
+        &[
+            &shared.path().display().to_string(),
+            "/grant",
+            "*S-1-1-0:(OI)(CI)RX",
+        ],
+    );
+
+    let mut node = Noos::with_data_dir(shared.path());
+    node.env(
+        noos_node::ENV_9P_ADDRESS,
+        format!("127.0.0.1:{}", crate::tcp::free_port()),
+    );
+    node.arg("start").assert().success();
+
+    let token = node.config().tree_token_path();
+    assert!(token.is_file(), "the node wrote {}", token.display());
+    let err = other
+        .open(&token)
+        .expect_err("9p-token is private to its owner");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+}
+
 /// The copy `noos run --here` runs a command in is private to the user the member's node runs as,
 /// even in a data folder other users can read.
 #[test]

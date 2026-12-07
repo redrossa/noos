@@ -19,6 +19,13 @@ pub const ENV_HOME: &str = "NOOS_HOME";
 /// else is an error, so a typo cannot silently change how a node reaches other nodes.
 pub const ENV_NETWORK: &str = "NOOS_NETWORK";
 
+/// Environment variable naming the loopback TCP address a node also serves its 9P file tree on.
+///
+/// `<HOST>:<PORT>`, with `<HOST>` `127.0.0.1`, `[::1]` or `localhost` and `<PORT>` 1 to 65535.
+/// Unset (or empty) serves the tree on no TCP address. Anything else is an error, so a typo
+/// can't put the tree somewhere else.
+pub const ENV_9P_ADDRESS: &str = "NOOS_9P_ADDRESS";
+
 /// Environment variable naming a directory a node reads its system files inside, for tests.
 ///
 /// With it set, a node that reads its hardware or measures its usage reads `/proc/cpuinfo` as
@@ -597,6 +604,15 @@ impl Config {
     /// Windows serves no tree, so nothing is ever at this path there.
     pub fn tree_path(&self) -> PathBuf {
         self.data_dir.join("noos.9p")
+    }
+
+    /// Path of the token a client attaches to the tree on a TCP address with,
+    /// `<data_dir>/9p-token`.
+    ///
+    /// 32 lowercase hex characters and a newline, new each time a node with a tree address
+    /// starts, readable only by the user the node runs as, and there only while such a node runs.
+    pub fn tree_token_path(&self) -> PathBuf {
+        self.data_dir.join("9p-token")
     }
 
     /// Create the data directory if it is not there, with mode `0700`.

@@ -1,5 +1,5 @@
-//! A small 9P2000.L client, blocking, over a Unix socket: what the tests read a node's file tree
-//! with, and what `noos-test-9p` is built from.
+//! A small 9P2000.L client, blocking, over a Unix socket or a TCP address: what the tests read a
+//! node's file tree with, and what `noos-test-9p` is built from.
 //!
 //! 9P is a request and reply protocol for files. Each message is its size in 4 bytes, its type in
 //! one, a tag that pairs a reply with its request in two, then its fields, all little-endian. A
@@ -13,9 +13,11 @@
 
 use std::{
     io::{self, Read, Write},
-    os::unix::net::UnixStream,
-    path::Path,
+    net::{SocketAddr, TcpStream},
+    time::Duration,
 };
+#[cfg(unix)]
+use std::{os::unix::net::UnixStream, path::Path};
 
 /// The errnos a 9P2000.L server answers with: Linux's numbers, on every platform.
 pub const ENOENT: u32 = 2;
@@ -81,6 +83,7 @@ const NOFID: u32 = u32::MAX;
 const TAG: u16 = 1;
 
 const RLERROR: u8 = 7;
+const TSTATFS: u8 = 8;
 const TLOPEN: u8 = 12;
 const TLCREATE: u8 = 14;
 const TGETATTR: u8 = 24;
@@ -99,9 +102,17 @@ const TCLUNK: u8 = 120;
 /// The fid the root is attached as.
 const ROOT: u32 = 0;
 
+/// How long a reply may take before the client gives up.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What a client talks over: a Unix socket or a TCP connection.
+trait Stream: Read + Write + Send {}
+
+impl<T: Read + Write + Send> Stream for T {}
+
 /// A connection to a 9P2000.L server.
 pub struct Client {
-    stream: UnixStream,
+    stream: Box<dyn Stream>,
     msize: u32,
     version: String,
     next_fid: u32,
@@ -109,15 +120,43 @@ pub struct Client {
 
 impl Client {
     /// Connect to the server on `socket`, agree on 9P2000.L, and attach to its root.
+    #[cfg(unix)]
     pub fn connect(socket: &Path) -> Result<Client> {
         Self::connect_as(socket, "9P2000.L")
     }
 
     /// Connect, and offer `version` rather than 9P2000.L. A server that doesn't speak it answers
     /// `unknown`, and nothing is attached then.
+    #[cfg(unix)]
     pub fn connect_as(socket: &Path, version: &str) -> Result<Client> {
         let stream = UnixStream::connect(socket)?;
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+        stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
+        let mut client = Self::versioned(Box::new(stream), version)?;
+        if client.version == "9P2000.L" {
+            client.attach("")?;
+        }
+        Ok(client)
+    }
+
+    /// Connect to the server on the TCP address `address`, agree on 9P2000.L, and attach to its
+    /// root with the attach name `aname`.
+    pub fn connect_tcp(address: SocketAddr, aname: &str) -> Result<Client> {
+        let mut client = Self::open_tcp(address)?;
+        client.attach(aname)?;
+        Ok(client)
+    }
+
+    /// Connect to the server on the TCP address `address` and agree on 9P2000.L, attaching
+    /// nothing yet.
+    pub fn open_tcp(address: SocketAddr) -> Result<Client> {
+        let stream = TcpStream::connect_timeout(&address, REPLY_TIMEOUT)?;
+        stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
+        stream.set_nodelay(true)?;
+        Self::versioned(Box::new(stream), "9P2000.L")
+    }
+
+    /// A client on `stream`, once it offered `version` and read what the server agreed on.
+    fn versioned(stream: Box<dyn Stream>, version: &str) -> Result<Client> {
         let mut client = Client {
             stream,
             msize: 64 * 1024,
@@ -131,18 +170,31 @@ impl Client {
         let mut reply = client.request_tagged(TVERSION, u16::MAX, &body)?;
         client.msize = reply.u32()?.min(client.msize);
         client.version = reply.string()?;
-        if client.version != "9P2000.L" {
-            return Ok(client);
-        }
+        Ok(client)
+    }
 
+    /// Attach the root as its fid, with the attach name `aname`.
+    pub fn attach(&mut self, aname: &str) -> Result<()> {
         let mut body = Vec::new();
         put_u32(&mut body, ROOT);
         put_u32(&mut body, NOFID);
         put_str(&mut body, "");
-        put_str(&mut body, "");
+        put_str(&mut body, aname);
         put_u32(&mut body, NOFID);
-        client.request(TATTACH, &body)?;
-        Ok(client)
+        self.request(TATTACH, &body).map(drop)
+    }
+
+    /// What `statfs` says about the file system `fid` is in: its type, v9fs's magic number.
+    pub fn statfs_fid(&mut self, fid: u32) -> Result<u32> {
+        let mut body = Vec::new();
+        put_u32(&mut body, fid);
+        let mut reply = self.request(TSTATFS, &body)?;
+        reply.u32()
+    }
+
+    /// The fid the root is attached as.
+    pub fn root(&self) -> u32 {
+        ROOT
     }
 
     /// The version the server agreed on.
