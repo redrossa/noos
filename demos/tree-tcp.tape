@@ -13,7 +13,7 @@ Output demos/tree-tcp.gif
 Set Shell "bash"
 Set FontSize 18
 Set Width 1400
-Set Height 620
+Set Height 660
 Set TypingSpeed 35ms
 
 # Two nodes, "desktop" and "laptop", each with its own data folder, on a local-only network.
