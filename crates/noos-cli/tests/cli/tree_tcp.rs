@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// The names at the root, in the order a directory lists them.
-const ROOT: [&str; 5] = ["network", "nodes", "resources", "self", "version"];
+const ROOT: [&str; 6] = ["network", "nodes", "resources", "run", "self", "version"];
 
 /// What a command prints for a value of `NOOS_9P_ADDRESS` it doesn't take.
 fn invalid(value: &str) -> String {
@@ -444,7 +444,7 @@ fn the_tree_with_the_token_is_the_same_tree() {
     );
     assert_eq!(
         client.list(&format!("nodes/{member}")).unwrap(),
-        ["ping", "resources"]
+        ["ping", "resources", "run"]
     );
 
     stdout_of(&mut noos, &["expose", "web", "tcp:127.0.0.1:8080"]);
