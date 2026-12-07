@@ -1,7 +1,7 @@
 //! A node's network as a tree of files, which a node on Linux or macOS serves over 9P2000.L on
-//! [`Config::tree_path`](crate::Config::tree_path), `noos.9p` in its data folder, so that a
-//! program reads what `noos net`, `noos resources`, `noos ping` and `noos exposed` print with
-//! plain file reads.
+//! [`Config::tree_path`](crate::Config::tree_path), `noos.9p` in its data folder, and any node on
+//! its TCP address, if it has one, so that a program reads what `noos net`, `noos resources`,
+//! `noos ping` and `noos exposed` print with plain file reads.
 //!
 //! ```text
 //! version              noos-9p-v0
@@ -24,7 +24,16 @@
 //! The socket is the node's like its data folder is: mode `0600`, in a folder with mode `0700`,
 //! so only the user the node runs as can connect to it. A node binds it just before its own
 //! socket, and removes it as it stops; one a node that was killed left is replaced by the next.
-//! Windows has no tree.
+//! Windows has no `noos.9p`.
+//!
+//! A node with [`Config::tree_address`](crate::Config::tree_address), from `NOOS_9P_ADDRESS`,
+//! serves the same tree on that loopback TCP address too, on every platform. Any program on the
+//! machine can connect there, so an attach must name the token in
+//! [`Config::tree_token_path`](crate::Config::tree_token_path), which only the node's user can
+//! read. The node listens on the address as it starts, before anything else binds, and fails to
+//! start if it can't; it writes a new token just before it serves the tree, and removes it as it
+//! stops. A token a node that was killed left is removed by the next node, with an address or
+//! without.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 

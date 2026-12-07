@@ -2,11 +2,14 @@
 
 use std::{
     ffi::OsString,
+    fmt,
+    net::SocketAddr,
     path::{Path, PathBuf},
+    str::FromStr,
     time::Duration,
 };
 
-use crate::{Error, Result};
+use crate::{Error, Result, TcpAddress};
 
 /// Environment variable naming a node's data directory.
 ///
@@ -409,6 +412,63 @@ pub struct Config {
     /// The file this node writes the key exchange of each of its connections to:
     /// [`ENV_TEST_KEY_EXCHANGES`], for tests. `None` writes nothing.
     pub key_exchange_log: Option<PathBuf>,
+    /// The loopback TCP address this node also serves its 9P file tree on, from
+    /// [`ENV_9P_ADDRESS`]. `None`, the default, serves it on no TCP address.
+    pub tree_address: Option<TreeAddress>,
+}
+
+/// A loopback TCP address a node serves its 9P file tree on, as [`ENV_9P_ADDRESS`] takes it:
+/// `<HOST>:<PORT>`.
+///
+/// `<HOST>` is `127.0.0.1`, `[::1]` or `localhost`, written just so, and `<PORT>` is 1 to 65535,
+/// without leading zeros, as a [`TcpAddress`]'s port. It is shown as it was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeAddress {
+    /// The address as it was given.
+    text: String,
+    /// The same address, which says what it stands for.
+    tcp: TcpAddress,
+}
+
+impl FromStr for TreeAddress {
+    type Err = Error;
+
+    /// Anything else is [`Error::InvalidTreeAddress`].
+    fn from_str(value: &str) -> Result<Self> {
+        let invalid = || Error::InvalidTreeAddress {
+            value: value.to_owned(),
+        };
+        if !["127.0.0.1:", "[::1]:", "localhost:"]
+            .iter()
+            .any(|host| value.starts_with(host))
+        {
+            return Err(invalid());
+        }
+        let tcp = format!("tcp:{value}").parse().map_err(|_| invalid())?;
+        Ok(TreeAddress {
+            text: value.to_owned(),
+            tcp,
+        })
+    }
+}
+
+impl TreeAddress {
+    /// The socket addresses it stands for, in the order to listen on them: `localhost` is
+    /// 127.0.0.1, then `::1`.
+    pub fn socket_addrs(&self) -> Vec<SocketAddr> {
+        self.tcp.socket_addrs()
+    }
+
+    /// Whether its host is `localhost`, which stands for more than one address.
+    pub fn is_localhost(&self) -> bool {
+        self.tcp.is_localhost()
+    }
+}
+
+impl fmt::Display for TreeAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 impl Config {
@@ -451,6 +511,7 @@ impl Config {
             bind_port: None,
             post_quantum: true,
             key_exchange_log: None,
+            tree_address: None,
         }
     }
 
@@ -461,6 +522,8 @@ impl Config {
     ///   `$HOME/Library/Application Support/noos` on macOS.
     /// - [`ENV_NETWORK`]: `local` for [`NetworkMode::LocalOnly`], unset for
     ///   [`NetworkMode::N0`], anything else is [`Error::InvalidNetworkMode`].
+    /// - [`ENV_9P_ADDRESS`]: [`Config::tree_address`]. Unset (or empty) is `None`, and anything
+    ///   but a [`TreeAddress`] is [`Error::InvalidTreeAddress`].
     /// - [`ENV_TEST_ROOT`]: [`Config::test_root`], for tests. Unset (or empty) is `None`.
     /// - [`ENV_TEST_KEY_EXCHANGES`]: [`Config::key_exchange_log`], for tests. Unset (or empty)
     ///   is `None`.
@@ -469,6 +532,7 @@ impl Config {
     /// [`Node::spawn`](crate::Node::spawn) is what creates the directory.
     ///
     /// [`Error::InvalidNetworkMode`]: crate::Error::InvalidNetworkMode
+    /// [`Error::InvalidTreeAddress`]: crate::Error::InvalidTreeAddress
     pub fn from_env() -> Result<Config> {
         Self::from_vars(|name| std::env::var(name).ok())
     }
@@ -501,6 +565,10 @@ impl Config {
             None => NetworkMode::default(),
         };
 
+        let tree_address = value(&var, ENV_9P_ADDRESS)
+            .map(|value| value.parse())
+            .transpose()?;
+
         let test_root = value(&var, ENV_TEST_ROOT).map(PathBuf::from);
         let key_exchange_log = value(&var, ENV_TEST_KEY_EXCHANGES).map(PathBuf::from);
 
@@ -508,6 +576,7 @@ impl Config {
             network,
             test_root,
             key_exchange_log,
+            tree_address,
             ..Config::new_on(platform, data_dir)
         })
     }
@@ -601,7 +670,8 @@ impl Config {
     /// `<data_dir>/noos.9p`.
     ///
     /// A Unix socket, mode `0600`, there while the node runs: see the `tree` module. A node on
-    /// Windows serves no tree, so nothing is ever at this path there.
+    /// Windows serves no tree here, only on [`tree_address`](Self::tree_address) when it has one,
+    /// so nothing is ever at this path there.
     pub fn tree_path(&self) -> PathBuf {
         self.data_dir.join("noos.9p")
     }

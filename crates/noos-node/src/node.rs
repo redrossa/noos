@@ -151,6 +151,50 @@ pub struct Node {
     /// [`shutdown`](Self::shutdown) has stopped it.
     #[cfg(unix)]
     tree: Option<TreeServer>,
+    /// The same tree on [`Config::tree_address`](crate::Config::tree_address), when it has one.
+    /// `None` without one, and once [`shutdown`](Self::shutdown) has stopped it.
+    tcp_tree: Option<TcpTreeServer>,
+}
+
+/// The task serving a node's file tree on a TCP address, and the token a client attaches with:
+/// dropping it stops the one and removes the other, so the token is there only while the tree is
+/// served.
+#[derive(Debug)]
+struct TcpTreeServer {
+    task: JoinHandle<()>,
+    token: std::path::PathBuf,
+}
+
+impl Drop for TcpTreeServer {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = fs::remove_if_present(&self.token);
+    }
+}
+
+/// A token a client of the tree on a TCP address attaches with: 16 random bytes, as 32 lowercase
+/// hex characters.
+fn tree_token() -> String {
+    use rand::Rng;
+
+    let mut bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Write `token` and a newline to `path`, which only the user this node runs as can read: a new
+/// file, private from the moment it exists. One that can't be written whole is removed.
+fn write_tree_token(path: &Path, token: &str) -> Result<()> {
+    let mut file = fs::create_private_file(path)?;
+    let written = file
+        .write_all(format!("{token}\n").as_bytes())
+        .and_then(|()| file.sync_all());
+    if let Err(err) = written {
+        drop(file);
+        let _ = fs::remove_if_present(path);
+        return Err(Error::Io(err));
+    }
+    Ok(())
 }
 
 /// The task serving a node's file tree, and its socket: dropping it stops the one and removes the
@@ -216,6 +260,15 @@ impl Node {
         // The copies of folders that runs left when this node last stopped without deleting them:
         // no run is left to bring their changes back.
         crate::folder::remove_all(&config.runs_path());
+
+        // A token a node that was killed left is no one's now: only a node serving its tree on a
+        // TCP address has one, and that node writes a new one. Then the address, early, so a node
+        // that can't listen there fails before it binds anything else.
+        fs::remove_if_present(&config.tree_token_path())?;
+        let tree_listeners = match &config.tree_address {
+            Some(address) => Some(crate::ninep::bind_tcp(address).await?),
+            None => None,
+        };
 
         let secret_key = load_or_create_secret_key(&config.secret_key_path())?;
 
@@ -380,25 +433,38 @@ impl Node {
         // killed is not a node, nor is any other file there: this one owns the directory
         // now, so binding clears the leftover before a new socket appears.
         //
-        // The file tree goes just before it, so it is there once the socket answers.
+        // The file tree goes just before it, so it is there once the socket answers: on its
+        // socket, and on its TCP address with the token written first.
+        let network_tree = Arc::new(crate::tree::NetworkTree {
+            this: NodeId::from(endpoint.id()),
+            endpoint: endpoint.clone(),
+            store: Arc::clone(&network),
+            hardware: Arc::clone(&hardware),
+            usage: Arc::clone(&usage),
+            exposed: Arc::clone(&exposed),
+            member: member.clone(),
+            ping_limit: config.ping_limit,
+        });
         #[cfg(unix)]
         let tree = {
             let socket = config.tree_path();
             let listener = crate::ninep::bind(&socket)?;
-            let tree = crate::tree::NetworkTree {
-                this: NodeId::from(endpoint.id()),
-                endpoint: endpoint.clone(),
-                store: Arc::clone(&network),
-                hardware: Arc::clone(&hardware),
-                usage: Arc::clone(&usage),
-                exposed: Arc::clone(&exposed),
-                member: member.clone(),
-                ping_limit: config.ping_limit,
-            };
             TreeServer {
-                task: crate::ninep::serve(listener, Arc::new(tree)),
+                task: crate::ninep::serve(listener, Arc::clone(&network_tree)),
                 socket,
             }
+        };
+        let tcp_tree = match tree_listeners {
+            Some(listeners) => {
+                let token = tree_token();
+                let path = config.tree_token_path();
+                write_tree_token(&path, &token)?;
+                Some(TcpTreeServer {
+                    task: crate::ninep::serve_tcp(listeners, network_tree, token),
+                    token: path,
+                })
+            }
+            None => None,
         };
         let listener = Listener::bind(&config.socket_path)?;
         let (open, closed) = mpsc::channel(1);
@@ -460,6 +526,7 @@ impl Node {
             naming,
             #[cfg(unix)]
             tree: Some(tree),
+            tcp_tree,
         })
     }
 
@@ -566,9 +633,10 @@ impl Node {
         })
         .await;
 
-        // Like the socket, the tree's goes before the lock does.
+        // Like the socket, the tree's goes before the lock does, and its token with it.
         #[cfg(unix)]
         drop(self.tree.take());
+        drop(self.tcp_tree.take());
         local::remove(&self.config.socket_path)?;
         self.lock.release()?;
 
