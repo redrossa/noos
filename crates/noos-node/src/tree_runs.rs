@@ -263,10 +263,11 @@ enum Stdin {
 
 /// How a run that started is carried.
 enum Started {
-    /// This node runs the command itself.
-    Here(Running),
+    /// This node runs the command itself. Each variant is boxed, since what it holds differs in
+    /// size by hundreds of bytes from one platform to another.
+    Here(Box<Running>),
     /// A member runs it, through this node.
-    Member(RunInput, RunOutput),
+    Member(Box<(RunInput, RunOutput)>),
 }
 
 /// What an open `run/new` holds: the `run/` it is in, and the number of the run it started.
@@ -484,7 +485,7 @@ impl Inner {
     async fn on_member(&self, node: NodeId, command: Vec<Vec<u8>>) -> Result<Started, Error> {
         let client = Client::connect(&self.config).await?;
         let (input, output) = client.run(node, command).await?;
-        Ok(Started::Member(input, output))
+        Ok(Started::Member(Box::new((input, output))))
     }
 
     /// Keep a run that started on `node` in `scope`'s `run/`, start carrying it, and return its
@@ -539,7 +540,7 @@ impl Drop for Inner {
 /// Start `command` on this node, in the home folder of the user it runs as, with its environment.
 fn here(command: &[Vec<u8>]) -> Result<Started, u32> {
     let child = crate::run::start(command, None).ok_or(EIO)?;
-    Ok(Started::Here(Running::new(child, None)))
+    Ok(Started::Here(Box::new(Running::new(child, None))))
 }
 
 /// At most `count` bytes of `bytes` from `offset`.
@@ -701,8 +702,11 @@ async fn drive(
     runs: Weak<Inner>,
 ) {
     let code = match started {
-        Started::Here(running) => drive_here(&run, running, &mut fed).await,
-        Started::Member(input, output) => drive_member(&run, input, output, &mut fed).await,
+        Started::Here(running) => drive_here(&run, *running, &mut fed).await,
+        Started::Member(member) => {
+            let (input, output) = *member;
+            drive_member(&run, input, output, &mut fed).await
+        }
     };
     run.ended(code, &runs);
 }
