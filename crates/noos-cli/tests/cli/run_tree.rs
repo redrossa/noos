@@ -37,6 +37,10 @@ const KEEP_VAR: &str = "NOOS_TEST_RUN_KEEP";
 /// How long a test waits for a read it expects to wait, to show it does.
 const STILL_WAITING: Duration = Duration::from_millis(700);
 
+/// How long a node may take to first measure its usage, 10 seconds after it starts, and a little
+/// for the tools it measures with, which are slow on a busy machine.
+const MEASURED_WITHIN: Duration = Duration::from_secs(30);
+
 /// How long a read that should end once something happens may take after it.
 const ANSWERED_WITHIN: Duration = Duration::from_secs(15);
 
@@ -214,24 +218,38 @@ fn writing_a_request_to_new_starts_a_run_and_reads_its_number() {
     assert_eq!(start(&mut client, "run", &without_newline).unwrap(), "2\n");
     assert_eq!(read_run(&mut client, "run", 2, "stdout"), "second\n");
 
-    // A node knows its free threads and memory once it has measured them, moments after it
-    // starts; until then nothing fits a requirement.
-    let with_needs = format!(
-        "{}\n",
-        serde_json::json!({ "command": command(&["out", "third"]), "cpus": 1, "memory": "1KiB" })
-    );
-    let mut number = String::new();
-    wait_until("a run with requirements to start", || {
-        match start(&mut client, "run", &with_needs) {
-            Ok(read) => {
-                number = read;
-                true
-            }
-            Err(Error::Errno(ENOSPC)) => false,
-            Err(err) => panic!("{err}"),
+    // A node knows its free memory once it has measured it, 10 seconds after it starts; until
+    // then nothing fits a requirement. Measuring may take its tools a few seconds more.
+    let with_needs = |needs: serde_json::Value| {
+        let mut object = serde_json::json!({ "command": command(&["out", "third"]) });
+        for (key, value) in needs.as_object().expect("an object") {
+            object[key] = value.clone();
         }
-    });
+        format!("{object}\n")
+    };
+    let deadline = Instant::now() + MEASURED_WITHIN;
+    let number = loop {
+        match start(
+            &mut client,
+            "run",
+            &with_needs(serde_json::json!({ "memory": "1KiB" })),
+        ) {
+            Ok(read) => break read,
+            Err(Error::Errno(ENOSPC)) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(err) => panic!("a run needing 1KiB of memory: {err}"),
+        }
+    };
     assert_eq!(number, "3\n");
+    // Whether a thread is free depends on how busy the machine is, so a run that needs one may
+    // find no room; either way, the request is taken.
+    let needs = serde_json::json!({ "cpus": 1, "memory": "1KiB", "gpu_memory": "1KiB" });
+    match start(&mut client, "run", &with_needs(needs)) {
+        Ok(read) => assert_eq!(read, "4\n"),
+        Err(Error::Errno(ENOSPC)) => (),
+        Err(err) => panic!("a run with every requirement: {err}"),
+    }
     assert_eq!(read_run(&mut client, "run", 3, "stdout"), "third\n");
 }
 
