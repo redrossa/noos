@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.23](https://github.com/redrossa/noos/compare/v0.1.22...v0.1.23) - 2026-12-07
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- make three more tests that failed by chance pass every time ([#126](https://github.com/redrossa/noos/pull/126))
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
 ## [0.1.22](https://github.com/redrossa/noos/compare/v0.1.21...v0.1.22) - 2026-12-06
 
 ### Fixed
