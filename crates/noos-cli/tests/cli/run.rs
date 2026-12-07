@@ -54,6 +54,12 @@ impl Pair {
 
     /// Two nodes in one network, where `there` lets nobody run commands on it.
     pub(crate) fn joined() -> Self {
+        Self::joined_with(|_| {})
+    }
+
+    /// [`Pair::joined`], with `change` made to `here` before its node starts: a variable it, and
+    /// its node, have, say.
+    pub(crate) fn joined_with(change: impl FnOnce(&mut Noos)) -> Self {
         let here_dir = tempfile::tempdir().expect("here's NOOS_HOME");
         let there_dir = tempfile::tempdir().expect("there's NOOS_HOME");
         let there_home = tempfile::tempdir().expect("the home of there's user");
@@ -71,6 +77,7 @@ impl Pair {
             .expect("`noos invite` prints a code");
 
         let mut here = Noos::in_dir(&here_dir);
+        change(&mut here);
         here.args(["join", &code.to_string()]).assert().success();
 
         let here_id = node_id(here.config());

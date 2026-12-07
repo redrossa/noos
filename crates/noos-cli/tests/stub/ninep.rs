@@ -1,9 +1,11 @@
 //! A 9P2000.L client on the command line, for demos of the file tree a node serves: built from the
 //! client the tests read the tree with, `tests/cli/ninep.rs`, by cargo like noos itself.
 //!
-//! `noos-test-9p <SOCKET> ls [PATH]` prints the names in a directory, one per line, and
-//! `noos-test-9p <SOCKET> cat <PATH>...` prints what each file reads. A failure prints
-//! `noos-test-9p: <PATH>: <errno>` on stderr and exits 1. Linux and macOS only.
+//! `noos-test-9p <SOCKET> ls [PATH]` prints the names in a directory, one per line,
+//! `noos-test-9p <SOCKET> cat <PATH>...` prints what each file reads, and
+//! `noos-test-9p <SOCKET> start <PATH> <LINE>` opens the file to read and write, writes `<LINE>`
+//! and a newline to it, and prints what the same open reads then, as a `run/new` wants. A failure
+//! prints `noos-test-9p: <PATH>: <errno>` on stderr and exits 1. Linux and macOS only.
 
 #[cfg(unix)]
 #[path = "../cli/ninep.rs"]
@@ -54,6 +56,21 @@ fn main() -> ExitCode {
                 }
             }
         }
+        ("start", [path, line]) => {
+            let started = client.open(path, ninep::O_RDWR).and_then(|fid| {
+                let read = client
+                    .write_fid(fid, format!("{line}\n").as_bytes())
+                    .and_then(|_| client.read_fid(fid));
+                let _ = client.clunk(fid);
+                read
+            });
+            match started {
+                Ok(bytes) => {
+                    let _ = out.write_all(&bytes);
+                }
+                Err(err) => return errno(path, err),
+            }
+        }
         _ => return usage(),
     }
     ExitCode::SUCCESS
@@ -67,7 +84,7 @@ fn main() -> ExitCode {
 
 #[cfg(unix)]
 fn usage() -> ExitCode {
-    eprintln!("usage: noos-test-9p <SOCKET> ls [PATH] | cat <PATH>...");
+    eprintln!("usage: noos-test-9p <SOCKET> ls [PATH] | cat <PATH>... | start <PATH> <LINE>");
     ExitCode::from(2)
 }
 
@@ -84,6 +101,8 @@ fn errno_name(errno: u32) -> String {
         ninep::ENOENT => "ENOENT".to_owned(),
         ninep::EIO => "EIO".to_owned(),
         ninep::EACCES => "EACCES".to_owned(),
+        ninep::EINVAL => "EINVAL".to_owned(),
+        ninep::ENOSPC => "ENOSPC".to_owned(),
         ninep::EHOSTUNREACH => "EHOSTUNREACH".to_owned(),
         errno => format!("errno {errno}"),
     }

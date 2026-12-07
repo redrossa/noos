@@ -8,18 +8,23 @@
 //! self                 this node's ID
 //! network              the network's ID, or nothing in no network
 //! resources            what `noos resources` prints
+//! run/                 runs on the node noos chooses, as `noos run` without a node ID
+//!   new                a JSON line written here starts a run, then reads its number
+//!   <N>/               one per run started here: node, stdin, stdout, stderr, status
 //! nodes/
 //!   <NODE_ID>/         one per node `noos resources` lists
 //!     resources        its block in `noos resources`, after its first line, unindented
 //!     ping             a member's: reading pings it, and gives the line `noos ping` prints
 //!     exposed          this node's: what `noos exposed` prints
+//!     run/             a member's: runs on that member, as `noos run <NODE_ID>`
 //! ```
 //!
 //! Each line ends in a newline. What a file reads is computed when it is opened, from what the
 //! node holds then: only `ping` dials anyone. A ping that fails as `noos ping` would say fails
 //! the read, with `EHOSTUNREACH` for a member that can't be reached and `EIO` otherwise. The
-//! `ninep` module says how the files are served, and the rest: nothing can be written, and a path
-//! that isn't there is `ENOENT`.
+//! `ninep` module says how the files are served, and the rest: nothing but a `run/new` and a run's
+//! `stdin` can be written, and a path that isn't there is `ENOENT`. The `tree_runs` module says
+//! how runs work.
 //!
 //! The socket is the node's like its data folder is: mode `0600`, in a folder with mode `0700`,
 //! so only the user the node runs as can connect to it. A node binds it just before its own
@@ -33,13 +38,14 @@ use iroh::Endpoint;
 use crate::{
     Hardware, MemberHardware, NodeId, Resources, Usage, exposed_text, hardware_lines,
     network_store::NetworkStore,
-    ninep::{EHOSTUNREACH, EIO, Kind, Tree},
+    ninep::{Access, Contents, EHOSTUNREACH, EIO, Kind, Tree},
     ping_line,
     protocol::Failure,
     remote::MemberHandler,
     resources::HardwareStore,
     resources_text,
     sockets::ExposedStore,
+    tree_runs::{Handle, RunFile, Scope, TreeRuns},
     usage::UsageStore,
 };
 
@@ -56,6 +62,8 @@ pub(crate) struct NetworkTree {
     pub(crate) exposed: Arc<ExposedStore>,
     pub(crate) member: MemberHandler,
     pub(crate) ping_limit: Duration,
+    /// The runs started through the tree's `run/` directories.
+    pub(crate) runs: TreeRuns,
 }
 
 /// What a path in the tree is.
@@ -71,6 +79,14 @@ enum Place {
     NodeResources(NodeId),
     Ping(NodeId),
     Exposed,
+    /// A `run/`: the root's, or a member's.
+    Runs(Scope),
+    /// Its `new`.
+    RunNew(Scope),
+    /// A run's directory in it, by number.
+    Run(Scope, u64),
+    /// A file in a run's directory.
+    RunFile(Scope, u64, RunFile),
 }
 
 impl NetworkTree {
@@ -111,11 +127,38 @@ impl NetworkTree {
                     "resources" => Some(Place::NodeResources(node)),
                     "ping" if node != self.this => Some(Place::Ping(node)),
                     "exposed" if node == self.this => Some(Place::Exposed),
+                    "run" if node != self.this => Some(Place::Runs(Scope::Member(node))),
                     _ => None,
                 }
             }
+            ["run", rest @ ..] => self.run_place(Scope::Anywhere, rest),
+            ["nodes", node, "run", rest @ ..] => {
+                let node = self.node(node).filter(|node| *node != self.this)?;
+                self.run_place(Scope::Member(node), rest)
+            }
             _ => None,
         }
+    }
+
+    /// What `names` below `scope`'s `run/` are, if anything.
+    fn run_place(&self, scope: Scope, names: &[&str]) -> Option<Place> {
+        match names {
+            [] => Some(Place::Runs(scope)),
+            ["new"] => Some(Place::RunNew(scope)),
+            [number] => self.run_number(scope, number).map(|n| Place::Run(scope, n)),
+            [number, file] => {
+                let number = self.run_number(scope, number)?;
+                RunFile::from_name(file).map(|file| Place::RunFile(scope, number, file))
+            }
+            _ => None,
+        }
+    }
+
+    /// The run `name` is the number of in `scope`'s `run/`, written as its directory is named,
+    /// if it is there.
+    fn run_number(&self, scope: Scope, name: &str) -> Option<u64> {
+        let number: u64 = name.parse().ok()?;
+        (number.to_string() == name && self.runs.contains(scope, number)).then_some(number)
     }
 
     /// What `noos resources` reports, from what this node holds now.
@@ -175,7 +218,14 @@ impl NetworkTree {
             Place::Resources => resources_text(self.this, &self.resources().await),
             Place::NodeResources(node) => self.node_resources(node).await,
             Place::Exposed => exposed_text(&self.exposed.list()),
-            Place::Root | Place::Nodes | Place::Node(_) | Place::Ping(_) => return None,
+            Place::RunNew(_) => String::new(),
+            Place::Root
+            | Place::Nodes
+            | Place::Node(_)
+            | Place::Ping(_)
+            | Place::Runs(_)
+            | Place::Run(..)
+            | Place::RunFile(..) => return None,
         })
     }
 }
@@ -201,11 +251,23 @@ fn members(
 }
 
 impl Tree for NetworkTree {
+    type Handle = Handle;
+
     fn kind(&self, path: &[String]) -> Option<Kind> {
         Some(match self.place(path)? {
-            Place::Root | Place::Nodes | Place::Node(_) => Kind::Dir,
+            Place::Root | Place::Nodes | Place::Node(_) | Place::Runs(_) | Place::Run(..) => {
+                Kind::Dir
+            }
             _ => Kind::File,
         })
+    }
+
+    fn mode(&self, path: &[String]) -> u32 {
+        match self.place(path) {
+            Some(Place::RunNew(_)) => 0o666,
+            Some(Place::RunFile(_, _, file)) => file.mode(),
+            _ => 0o444,
+        }
     }
 
     fn list(&self, path: &[String]) -> Option<Vec<(String, Kind)>> {
@@ -214,6 +276,7 @@ impl Tree for NetworkTree {
                 ("network".to_owned(), Kind::File),
                 ("nodes".to_owned(), Kind::Dir),
                 ("resources".to_owned(), Kind::File),
+                ("run".to_owned(), Kind::Dir),
                 ("self".to_owned(), Kind::File),
                 ("version".to_owned(), Kind::File),
             ],
@@ -229,22 +292,72 @@ impl Tree for NetworkTree {
             Place::Node(_) => vec![
                 ("ping".to_owned(), Kind::File),
                 ("resources".to_owned(), Kind::File),
+                ("run".to_owned(), Kind::Dir),
             ],
+            Place::Runs(scope) => {
+                let mut names: Vec<(String, Kind)> = self
+                    .runs
+                    .numbers(scope)
+                    .into_iter()
+                    .map(|number| (number.to_string(), Kind::Dir))
+                    .collect();
+                names.push(("new".to_owned(), Kind::File));
+                // By name, comparing bytes, as every directory is: `10` before `2`.
+                names.sort_by(|a, b| a.0.cmp(&b.0));
+                names
+            }
+            Place::Run(..) => RunFile::ALL
+                .into_iter()
+                .map(|file| (file.name().to_owned(), Kind::File))
+                .collect(),
             _ => return None,
         };
         Some(names)
     }
 
-    async fn open(&self, path: &[String]) -> Option<Result<Vec<u8>, u32>> {
+    async fn open(&self, path: &[String], access: Access) -> Option<Contents<Handle>> {
         match self.place(path)? {
-            Place::Ping(node) => self.ping(node).await,
-            place => self.contents(place).await.map(|text| Ok(text.into_bytes())),
+            Place::Ping(node) => self.ping(node).await.map(Contents::Fixed),
+            Place::RunNew(scope) => Some(Contents::Live(self.runs.open_new(scope))),
+            Place::RunFile(scope, number, file) => self
+                .runs
+                .open_file(scope, number, file, access)
+                .map(Contents::Live),
+            place => self
+                .contents(place)
+                .await
+                .map(|text| Contents::Fixed(Ok(text.into_bytes()))),
         }
     }
 
     async fn peek(&self, path: &[String]) -> Option<Vec<u8>> {
         let place = self.place(path)?;
         self.contents(place).await.map(String::into_bytes)
+    }
+
+    async fn size_of(&self, path: &[String]) -> Option<u64> {
+        match self.place(path)? {
+            // A run's output is sized without copying it.
+            Place::RunFile(scope, number, file) => self.runs.len(scope, number, file),
+            place => self.contents(place).await.map(|text| text.len() as u64),
+        }
+    }
+
+    async fn read(&self, handle: &Handle, offset: u64, count: u32) -> Result<Vec<u8>, u32> {
+        Ok(self.runs.read(handle, offset, count).await)
+    }
+
+    async fn write(&self, handle: &Handle, data: Vec<u8>) -> Result<u32, u32> {
+        // The root's run goes where `noos run` would choose, from what `noos resources` reports.
+        let resources = match handle {
+            Handle::New(new) if new.scope() == Scope::Anywhere => Some(self.resources().await),
+            _ => None,
+        };
+        self.runs.write(handle, data, resources).await
+    }
+
+    fn size(&self, handle: &Handle) -> u64 {
+        self.runs.size(handle)
     }
 }
 
