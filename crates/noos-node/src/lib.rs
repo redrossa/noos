@@ -336,6 +336,29 @@
 //! changed too while it ran; then the version there is kept, and the run's goes beside it. The
 //! copy is deleted once the run is over. The `folder` module says how.
 //!
+//! # The network as files
+//!
+//! A node on Linux or macOS also serves its network as a tree of files, over 9P2000.L on
+//! [`Config::tree_path`], `noos.9p` in its data folder, so a program or an agent reads what
+//! `noos net`, `noos resources`, `noos ping` and `noos exposed` print with plain file reads, for
+//! instance through Linux's `mount -t 9p -o trans=unix,version=9p2000.L`:
+//!
+//! ```text
+//! version                  noos-9p-v0
+//! self                     this node's ID
+//! network                  the network's ID, or nothing in no network
+//! resources                what `noos resources` prints
+//! nodes/<NODE_ID>/         one per node `noos resources` lists
+//!   resources              its block in `noos resources`, after its first line, unindented
+//!   ping                   a member's: reading it pings the member
+//!   exposed                this node's: what `noos exposed` prints
+//! ```
+//!
+//! What a file reads is computed when it is opened, and nothing can be written. The socket is
+//! there from just before the node's own socket answers until the node stops, and only the user
+//! the node runs as can connect to it. Windows has no tree. The `tree` and `ninep` modules say
+//! how.
+//!
 //! # State
 //!
 //! A node keeps its state in [`Config::data_dir`], which [`Node::spawn`] creates with
@@ -392,6 +415,8 @@ mod membership;
 mod network;
 mod network_id;
 mod network_store;
+#[cfg(unix)]
+mod ninep;
 mod node;
 mod node_id;
 mod probe;
@@ -403,6 +428,9 @@ mod run;
 mod runs_log;
 mod services;
 mod sockets;
+mod text;
+#[cfg(unix)]
+mod tree;
 mod usage;
 
 pub use client::{
@@ -425,3 +453,6 @@ pub use node_id::NodeId;
 pub use run::{RunEvent, RunInput, RunOutput, RunStop};
 pub use services::Service;
 pub use sockets::{Address, Exposed, SocketName, TcpAddress, absolute_path};
+pub use text::{
+    exposed_text, format_rtt, format_size, hardware_lines, ping_line, resources_text, route_word,
+};

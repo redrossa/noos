@@ -590,6 +590,15 @@ impl Config {
         self.data_dir.join("runs")
     }
 
+    /// Path of the socket a node on Linux or macOS serves its 9P file tree on,
+    /// `<data_dir>/noos.9p`.
+    ///
+    /// A Unix socket, mode `0600`, there while the node runs: see the `tree` module. A node on
+    /// Windows serves no tree, so nothing is ever at this path there.
+    pub fn tree_path(&self) -> PathBuf {
+        self.data_dir.join("noos.9p")
+    }
+
     /// Create the data directory if it is not there, with mode `0700`.
     ///
     /// Only this user may read it, because it holds the node's secret key.
