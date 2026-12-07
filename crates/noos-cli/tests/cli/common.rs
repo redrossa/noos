@@ -404,15 +404,27 @@ pub const SPECS: &[Spec] = &[
                      `noos accept-runs add`.",
         positionals: &[
             (
-                "<NODE_ID>",
-                "Full ID of the member, as `noos net` prints it",
+                "[NODE_ID]",
+                "Full ID of the member, as `noos net` prints it. Without it, noos chooses a \
+                 node with room",
             ),
             (
                 "<COMMAND>...",
                 "The command to run there, and its arguments",
             ),
         ],
-        options: &[],
+        options: &[
+            (
+                "--here",
+                "Run in a copy of the current folder, and bring its changes back",
+            ),
+            ("--cpus <N>", "Free threads the command needs"),
+            ("--memory <SIZE>", "Free memory the command needs"),
+            (
+                "--gpu-memory <SIZE>",
+                "Free memory the command needs on one GPU",
+            ),
+        ],
         // [`STRANGER_HEX`] and a command: they only have to parse. Running it well needs a member
         // that lets this node run commands on it, which `needs_runs` and `live_args` give it.
         sample_args: &[STRANGER_HEX, "--", "noos-test-run"],
@@ -423,7 +435,7 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
-        usage: Some("Usage: noos run <NODE_ID> -- <COMMAND>..."),
+        usage: Some("Usage: noos run [OPTIONS] [NODE_ID] -- <COMMAND>..."),
         subcommands: &[],
         needs_runs: true,
     },
@@ -674,9 +686,7 @@ impl Noos {
     }
 
     /// Run this command in `dir`, and every command after [`reset_args`](Self::reset_args)
-    /// too: for a command that takes a relative path.
-    // Only the Unix tests of `noos expose` and `noos forward` need it so far.
-    #[cfg(unix)]
+    /// too: for a command that takes a relative path, or works on the folder it runs in.
     pub fn current_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
         let dir = dir.into();
         self.command.current_dir(&dir);
@@ -1331,6 +1341,18 @@ pub fn joined_node(dir: &TempDir, inviter: &Inviter) -> Noos {
         "`noos join` left no node running in {:?}",
         noos.config().data_dir,
     );
+
+    noos
+}
+
+/// A `noos` run that exposed `name` at `path` in `dir`, with the node it started still running.
+///
+/// Like [`joined_node`], keep the returned value alive for as long as the commands that need that
+/// node: dropping it stops the node, and a command run while that node is still stopping finds
+/// neither it nor a data directory a new node can take.
+pub fn exposed_node(dir: &TempDir, name: &str, path: &str) -> Noos {
+    let mut noos = Noos::in_dir(dir);
+    noos.args(["expose", name, path]).assert().success();
 
     noos
 }

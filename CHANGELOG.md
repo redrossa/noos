@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.23](https://github.com/redrossa/noos/compare/v0.1.22...v0.1.23) - 2026-12-07
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- make three more tests that failed by chance pass every time ([#126](https://github.com/redrossa/noos/pull/126))
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
+## [0.1.22](https://github.com/redrossa/noos/compare/v0.1.21...v0.1.22) - 2026-12-06
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- make four tests that failed by chance pass every time ([#113](https://github.com/redrossa/noos/pull/113))
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
+## [0.1.21](https://github.com/redrossa/noos/compare/v0.1.20...v0.1.21) - 2026-12-06
+
+### Added
+
+- run a command on whichever node has room without a node id ([#121](https://github.com/redrossa/noos/pull/121))
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
+## [0.1.20](https://github.com/redrossa/noos/compare/v0.1.19...v0.1.20) - 2026-12-06
+
+### Added
+
+- run a command on a member in a copy of the current folder ([#116](https://github.com/redrossa/noos/pull/116))
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
 ## [0.1.19](https://github.com/redrossa/noos/compare/v0.1.18...v0.1.19) - 2026-12-06
 
 ### Added

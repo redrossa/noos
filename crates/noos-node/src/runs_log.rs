@@ -56,6 +56,16 @@ impl RunId {
         rand::rng().fill_bytes(&mut bytes);
         RunId(bytes)
     }
+
+    /// The one these bytes are.
+    pub(crate) fn from_bytes(bytes: [u8; 8]) -> Self {
+        RunId(bytes)
+    }
+
+    /// Its bytes.
+    pub(crate) fn to_bytes(self) -> [u8; 8] {
+        self.0
+    }
 }
 
 impl std::fmt::Display for RunId {

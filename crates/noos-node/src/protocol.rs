@@ -17,7 +17,8 @@
 //! [`Request::Resources`], [`Request::Remove`], [`Request::Usage`], [`Request::Expose`],
 //! [`Request::Unexpose`], [`Request::Exposed`], [`Request::Forward`], [`Request::ExposeTcp`],
 //! [`Request::PingWithKeyExchange`], [`Request::Services`], [`Request::AcceptRuns`],
-//! [`Request::AcceptRunsAdd`], [`Request::AcceptRunsRemove`] and [`Request::Run`] exist today.
+//! [`Request::AcceptRunsAdd`], [`Request::AcceptRunsRemove`], [`Request::Run`] and
+//! [`Request::RunHere`] exist today.
 //!
 //! [`Request::Forward`] is the one request after which a connection stops carrying frames: once
 //! the node answers [`Reply::Forwarding`], the connection carries the bytes of the socket it was
@@ -27,6 +28,11 @@
 //! answers [`Reply::Running`], the command sends [`RunInput`] frames and the node [`RunOutput`]
 //! ones, until the run ends or either end closes. A command that closes the connection is one
 //! that stops the run.
+//!
+//! [`Request::RunHere`] is answered [`Reply::SendCopy`], after which the command sends the folder
+//! as [`RunInput::Item`] frames, and then [`Reply::RunningHere`], after which the connection
+//! carries the run as it does for [`Request::Run`], with the changes the run made as
+//! [`RunOutput::Item`] frames before [`RunOutput::Exited`].
 //!
 //! [`frame`]: crate::frame
 
@@ -47,7 +53,10 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///
 /// # Versions
 ///
-/// - **13**, today: [`Request::AcceptRuns`], [`Request::AcceptRunsAdd`],
+/// - **14**, today: [`Request::RunHere`], [`Reply::SendCopy`], [`Reply::RunningHere`],
+///   [`RunInput::Item`], [`RunInput::Stop`] and [`RunOutput::Item`] were added, each after the last
+///   variant, so nothing older moved.
+/// - **13**: [`Request::AcceptRuns`], [`Request::AcceptRunsAdd`],
 ///   [`Request::AcceptRunsRemove`] and [`Request::Run`], their replies, and the failures
 ///   [`Failure::DoesNotAcceptRuns`], [`Failure::CouldNotStart`] and [`Failure::NotAllowedToRun`]
 ///   were added, each after the last variant, so nothing older moved.
@@ -85,7 +94,7 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 13;
+pub(crate) const PROTOCOL_VERSION: u32 = 14;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -226,6 +235,19 @@ pub(crate) enum Request {
         /// The program, then its arguments, as bytes.
         command: Vec<Vec<u8>>,
     },
+    /// Run `command` on the member `node` in a copy of a folder, and bring its changes back.
+    ///
+    /// Answered with [`Reply::SendCopy`] once the member takes the folder, which the command then
+    /// sends, or refused as [`Request::Run`] is. Once the copy is there, answered with
+    /// [`Reply::RunningHere`] once the command runs, or refused with [`Failure::CouldNotStart`].
+    RunHere {
+        /// The member, as the 32 bytes of its node ID.
+        node: [u8; 32],
+        /// The program, then its arguments, as bytes.
+        command: Vec<Vec<u8>>,
+        /// The folder's `.noosignore`, empty when it has none.
+        ignore: Vec<u8>,
+    },
 }
 
 /// What a command sends a node during a run, after [`Reply::Running`].
@@ -235,6 +257,10 @@ pub(crate) enum RunInput {
     Stdin(Vec<u8>),
     /// The command's stdin ends.
     StdinEnd,
+    /// A piece of the folder a [`Request::RunHere`] runs in, before it runs.
+    Item(crate::folder::Item),
+    /// Stop the command, and still bring its changes back.
+    Stop,
 }
 
 /// What a node sends a command during a run, after [`Reply::Running`]. [`RunOutput::Exited`] and
@@ -253,6 +279,8 @@ pub(crate) enum RunOutput {
     /// node holds a bounded amount of it, and keeps reading the command's frames. See
     /// [`run`](crate::run#carrying-stdin).
     StdinCredit(u32),
+    /// A piece of the changes a [`Request::RunHere`] made, before [`RunOutput::Exited`].
+    Item(crate::folder::Item),
 }
 
 /// A reply from [`Node`](crate::Node) to [`Client`](crate::Client).
@@ -369,6 +397,14 @@ pub(crate) enum Reply {
     /// A [`Request::Run`] runs: from here on, the connection carries [`RunInput`] and
     /// [`RunOutput`] frames.
     Running,
+    /// The member a [`Request::RunHere`] is for takes the folder: send it.
+    SendCopy,
+    /// A [`Request::RunHere`] runs, as the run with this ID in the member's `runs.log`: from here
+    /// on, the connection carries [`RunInput`] and [`RunOutput`] frames.
+    RunningHere {
+        /// The run's ID.
+        run: [u8; 8],
+    },
 }
 
 /// One name in a [`Reply::Services`].

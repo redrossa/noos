@@ -261,6 +261,24 @@ pub enum Error {
         /// The node named.
         node: NodeId,
     },
+    /// A run in a copy of a folder didn't start: this path in the folder can't be read, or it is
+    /// a folder that can't be written to, so its changes couldn't be brought back. The first such
+    /// path, in byte order.
+    #[error("could not copy {}", .path.display())]
+    CouldNotCopy {
+        /// The path, absolute.
+        path: PathBuf,
+    },
+    /// A run in a copy of a folder ended, and this change it made couldn't be written back into
+    /// the folder. The changes before it, in byte order, were brought back, and none after it.
+    #[error(
+        "could not bring back {}; the changes after it were not brought back either",
+        .path.display()
+    )]
+    CouldNotBringBack {
+        /// The path, absolute.
+        path: PathBuf,
+    },
     /// Reading or writing files and sockets failed.
     ///
     /// This is also what a [`Config::network_path`](crate::Config::network_path) this

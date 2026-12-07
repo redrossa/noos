@@ -213,6 +213,10 @@ impl Node {
         // moment must not share this directory.
         let lock = NodeLock::acquire(&config)?;
 
+        // The copies of folders that runs left when this node last stopped without deleting them:
+        // no run is left to bring their changes back.
+        crate::folder::remove_all(&config.runs_path());
+
         let secret_key = load_or_create_secret_key(&config.secret_key_path())?;
 
         // The network record is read before the socket exists, so a node that cannot
@@ -331,6 +335,7 @@ impl Node {
                     Arc::clone(&network),
                     Arc::clone(&accept_runs),
                     Arc::new(RunsLog::new(config.runs_log_path())),
+                    config.runs_path(),
                 ),
             );
         }
@@ -1015,6 +1020,25 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::RunHere {
+                node,
+                command,
+                ignore,
+            } => {
+                // As for a run, the connection is the run's once it is answered.
+                let refused = match run_here_on(&mut stream, &requests, node, command, ignore).await
+                {
+                    Ok(()) => return,
+                    Err(failure) => failure,
+                };
+
+                if frame::send(&mut stream, &Reply::Failed(refused))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
             Request::Leave => {
                 let reply = match leave(&requests).await {
                     Ok(()) => Reply::Left,
@@ -1259,10 +1283,62 @@ async fn run_on(
         &member,
         network,
         command,
+        None,
         requests.ping_limit,
     )
     .await?;
     if frame::send(stream, &Reply::Running).await.is_ok() {
+        crate::run::carry(stream, connection, send, recv).await;
+    } else {
+        // Whoever asked is gone, which stops the command.
+        connection.close(0u32.into(), b"stopped");
+    }
+
+    Ok(())
+}
+
+/// Run `command` on the member `node` in a copy of the folder the command that asked sends, made
+/// with the `.noosignore` `ignore`: answer [`Reply::SendCopy`] once the member takes it, pass the
+/// copy on, answer [`Reply::RunningHere`] once the command runs, and carry the run as
+/// [`run_on`] does. The failure, without having answered it, when it can't: see [`crate::run`].
+async fn run_here_on(
+    stream: &mut ServerStream,
+    requests: &LocalRequests,
+    node: [u8; 32],
+    command: Vec<Vec<u8>>,
+    ignore: Vec<u8>,
+) -> Result<(), Failure> {
+    let target = node_from(node)?;
+    let network = requests.store.network_id().ok_or(Failure::NotInNetwork)?;
+    let member = requests
+        .store
+        .member_addr(target)
+        .ok_or(Failure::NotMember { node })?;
+
+    let (connection, mut send, mut recv) = crate::run::open(
+        &requests.endpoint,
+        &requests.dialled,
+        &requests.member,
+        &member,
+        network,
+        command,
+        Some(ignore),
+        requests.ping_limit,
+    )
+    .await?;
+    if frame::send(stream, &Reply::SendCopy).await.is_err() {
+        connection.close(0u32.into(), b"stopped");
+        return Ok(());
+    }
+    let run = match crate::run::relay_copy(stream, &connection, &mut send, &mut recv, node).await {
+        Ok(run) => run,
+        Err(Some(failure)) => return Err(failure),
+        Err(None) => return Ok(()),
+    };
+    if frame::send(stream, &Reply::RunningHere { run })
+        .await
+        .is_ok()
+    {
         crate::run::carry(stream, connection, send, recv).await;
     } else {
         // Whoever asked is gone, which stops the command.

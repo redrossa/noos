@@ -1,6 +1,8 @@
 //! Every command (and the built-in flags) runs and exits 0.
 
-use crate::common::{Inviter, Noos, SPECS, joined_node, live_args, node_id, node_running, noos};
+use crate::common::{
+    Inviter, Noos, SPECS, exposed_node, joined_node, live_args, node_id, node_running, noos,
+};
 
 #[test]
 fn every_command_exits_zero() {
@@ -39,12 +41,11 @@ fn every_command_exits_zero() {
             );
         }
 
-        if spec.needs_exposed {
-            Noos::in_dir(&dir)
-                .args(["expose", "web", "web.sock"])
-                .assert()
-                .success();
-        }
+        // Kept alive like `prepared`: a run dropped straight after `noos expose` would stop the
+        // node that exposed the name, and the command would find it still stopping.
+        let _exposed = spec
+            .needs_exposed
+            .then(|| exposed_node(&dir, "web", "web.sock"));
 
         let mut run = Noos::in_dir(&dir);
         run.arg(spec.name)
@@ -53,6 +54,30 @@ fn every_command_exits_zero() {
             .success()
             .stderr("");
     }
+}
+
+/// The node `noos unexpose` needs is the one that exposed the name, still running when it runs.
+///
+/// `noos expose` refuses to run on Windows, so there is no such node there.
+#[cfg(unix)]
+#[test]
+fn an_exposed_node_keeps_running_with_its_name_exposed() {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let exposed = exposed_node(&dir, "web", "web.sock");
+
+    assert!(
+        node_running(exposed.config()),
+        "the node that exposed `web` is still running in {:?}",
+        exposed.config().data_dir,
+    );
+    let listed = Noos::in_dir(&dir)
+        .arg("exposed")
+        .output()
+        .expect("run noos exposed");
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).starts_with("web "),
+        "`web` is exposed: {listed:?}",
+    );
 }
 
 #[test]

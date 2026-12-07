@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["vendor/netwatch"]
 
 [workspace.package]
-version = "0.1.19"
+version = "0.1.23"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -21,6 +21,8 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 assert_cmd = "2.2.2"
 clap = { version = "4.6.10", features = ["derive"] }
+# `.gitignore`'s pattern syntax, for `.noosignore`.
+ignore = "0.4.35"
 iroh = "1.5.0"
 iroh-tickets = "1.0.0"
 # The ML-KEM-768 half of the X25519MLKEM768 key exchange, in Rust alone, so every release target
@@ -44,7 +46,8 @@ rustix = { version = "1.1.6", default-features = false, features = ["fs", "proce
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-# Already in the tree through iroh. Only the release tests use it, to check the Windows zip's checksum.
+# Already in the tree through iroh. The hashes `noos run --here` tells changed files by, and the
+# release tests' check of the Windows zip's checksum.
 sha2 = { version = "0.11.2", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"

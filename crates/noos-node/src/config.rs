@@ -581,6 +581,15 @@ impl Config {
         self.data_dir.join("runs.log")
     }
 
+    /// Path of the folder that holds the copies `noos run --here` runs commands in on this node,
+    /// and the changes a run on a member brings back while they come, `<data_dir>/runs`.
+    ///
+    /// Each copy or set of changes is a folder in it, deleted once the run is over. Readable only
+    /// by the user the node runs as: mode `0700`, or an access list of that user alone on Windows.
+    pub fn runs_path(&self) -> PathBuf {
+        self.data_dir.join("runs")
+    }
+
     /// Path of the socket a node on Linux or macOS serves its 9P file tree on,
     /// `<data_dir>/noos.9p`.
     ///

@@ -47,7 +47,9 @@ fn unknown_command() {
 #[test]
 fn missing_positional() {
     for spec in SPECS {
-        if let Some((placeholder, _)) = spec.positionals.first() {
+        // The first the command can't go without: `[NODE_ID]` may be left out.
+        let required = spec.positionals.iter().find(|(p, _)| !p.starts_with('['));
+        if let Some((placeholder, _)) = required {
             assert_usage_error_code(
                 &[spec.name],
                 &format!("the following required arguments were not provided:\n  {placeholder}"),

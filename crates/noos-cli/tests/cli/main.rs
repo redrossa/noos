@@ -58,6 +58,10 @@ mod release;
 mod resources;
 // `noos run`, a command run on a member, and the record a node keeps of runs.
 mod run;
+// `noos run --here`, a command run on a member in a copy of the current folder.
+mod run_here;
+// `noos run` without a node ID, a command run on whichever node has room for it.
+mod run_anywhere;
 mod smoke;
 mod start;
 mod status;

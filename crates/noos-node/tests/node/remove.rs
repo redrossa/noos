@@ -123,6 +123,21 @@ async fn until_lists(node: &TestNode, what: &str, listed: &[NodeId], unlisted: &
     .await;
 }
 
+/// `node` removes `member`, and waits until each of `told` lists it nowhere, within
+/// [`SETTLE_TIMEOUT`](crate::common::SETTLE_TIMEOUT).
+///
+/// `node` tells the other members in the background, over a connection it dials to each. A test
+/// that stops `node` straight after the removal can stop it in the middle of that, and a
+/// connection whose handshake or exchange is cut short is one a busy member can't confirm closed
+/// in time: `node`'s close then runs out of its wait, and iroh keeps `node`'s port until it gives
+/// up on that connection, which can be longer than a restart tries the port for.
+async fn remove_and_tell(node: &TestNode, member: NodeId, told: &[&TestNode]) {
+    remove(node, member).await;
+    for other in told {
+        until_lists(other, "told of the removal", &[node.id()], &[member]).await;
+    }
+}
+
 /// `from`'s ping of `to` is refused by `to`: `to` doesn't take `from` as a member.
 async fn expect_refused(from: &TestNode, to: &TestNode) {
     match from.client().await.ping(to.id()).await {
@@ -171,11 +186,31 @@ async fn a_removal_survives_a_restart() {
         let c = nodes.pop().expect("C");
         let b = nodes.pop().expect("B");
         let a = nodes.pop().expect("A");
-        remove(&a, b.id()).await;
+        // C has the removal before A stops, so A isn't stopped in the middle of telling it.
+        remove_and_tell(&a, b.id(), &[&c]).await;
 
         let a = a.stop().await.start_on_its_port().await;
         until_lists(&a, "A after a restart", &[c.id()], &[b.id()]).await;
         expect_refused(&b, &a).await;
+    })
+    .await
+}
+
+/// When [`remove_and_tell`] returns, the members it waited for already list the removed node
+/// nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_waited_for_has_reached_the_members_told() {
+    bounded(async {
+        let mut nodes = network_of(&[FIXED, NEW, NEW]).await;
+        let c = nodes.pop().expect("C");
+        let b = nodes.pop().expect("B");
+        let a = nodes.pop().expect("A");
+
+        remove_and_tell(&a, b.id(), &[&c]).await;
+
+        let network_c = c.client().await.network().await.expect("C's network");
+        assert!(!network_c.is_member(b.id()), "{network_c:?}");
+        assert!(network_c.is_member(a.id()), "{network_c:?}");
     })
     .await
 }
