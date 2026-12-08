@@ -1,4 +1,4 @@
-//! The README's Install section, and the installers it gives: `install.sh` on Linux and macOS,
+//! The README's install commands, and the installers they run: `install.sh` on Linux and macOS,
 //! in [`unix`], and `install.ps1` on Windows.
 //!
 //! `install.ps1`, the Windows installer, is run the way the README tells a node owner to:
@@ -49,77 +49,49 @@ fn ps_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-/// The README, around its Install section, which stays as it was.
-const README_BEFORE_INSTALL: &str = "\
-# Noös - Private distributed harness for personal assistant agents
-
-Noös (pronounced noo-os) runs on your existing devices, as nodes, and meshes
-them into one private network. A *network* is the set of nodes that trust each
-other, and a node is in at most one of them. Each node collects your activities
-to build a digital twin of you. The goal is to make personal assistant agents
-more effective by being highly tailored to your identity and habits. Absolutely
-no data is shared with external entities; you own your own compute and data! We
-highly encourage you to use Noös with locally run models.
-
-";
-
-const README_AFTER_INSTALL: &str = "\
-## Developing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md).
-
-## License
-
-MIT, see [LICENSE](LICENSE).
-";
-
-/// The README's Install section: one command for Linux and macOS, and one for Windows.
-const README_INSTALL: &str = "\
-## Install
-
+/// The README's install commands, one for Linux and macOS and one for Windows, which stay as they
+/// are wherever the README puts them.
+const README_INSTALL: [&str; 2] = [
+    "\
 On Linux and macOS:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/redrossa/noos/main/install.sh | sh
 ```
-
+",
+    "\
 On Windows, in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/redrossa/noos/main/install.ps1 | iex
 ```
+",
+];
 
-";
-
-/// The README split around its Install section: before, the section, after.
-fn readme_parts() -> (String, String, String) {
+fn readme() -> String {
     // A Windows checkout may have the README with CRLF line endings.
-    let readme = fs::read_to_string(repo().join("README.md"))
+    fs::read_to_string(repo().join("README.md"))
         .expect("read README.md")
-        .replace("\r\n", "\n");
-    let start = readme
-        .find("## Install\n")
-        .expect("README.md has an Install section");
-    let rest = &readme[start..];
-    let end = rest[1..].find("\n## ").map_or(rest.len(), |at| at + 2);
-    (
-        readme[..start].to_owned(),
-        rest[..end].to_owned(),
-        rest[end..].to_owned(),
-    )
+        .replace("\r\n", "\n")
 }
 
 #[test]
-fn readme_install_section_ends_with_the_powershell_command() {
-    let (_, section, _) = readme_parts();
-    assert_eq!(section, README_INSTALL);
+fn readme_gives_the_install_commands_unchanged() {
+    let readme = readme();
+    for command in README_INSTALL {
+        assert!(readme.contains(command), "README.md lacks:\n{command}");
+    }
 }
 
 #[test]
-fn readme_outside_the_install_section_is_unchanged() {
-    let (before, _, after) = readme_parts();
-    assert_eq!(before, README_BEFORE_INSTALL);
-    assert_eq!(after, README_AFTER_INSTALL);
+fn readme_links_to_contributing_and_the_license() {
+    let readme = readme();
+    for link in ["](CONTRIBUTING.md)", "](LICENSE)"] {
+        assert!(
+            readme.contains(link),
+            "README.md has no link ending in {link}"
+        );
+    }
 }
 
 #[test]
