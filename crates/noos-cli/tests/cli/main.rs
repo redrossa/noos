@@ -52,6 +52,8 @@ mod post_quantum;
 mod remove;
 // `noos services`, and `noos forward` by name alone.
 mod services;
+// The README's introduction, above its Getting started section.
+mod readme;
 // The release's Windows zip, and the settings of the workflows that build the release.
 mod release;
 // `noos resources` reports on a node, and its tests give that node a Linux machine.
