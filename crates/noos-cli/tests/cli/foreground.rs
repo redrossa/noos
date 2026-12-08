@@ -43,6 +43,29 @@ fn a_foreground_node_stops_on_sigterm() {
     );
 }
 
+/// A foreground node exits 0 on Ctrl+C, SIGINT, too.
+#[cfg(unix)]
+#[test]
+fn a_foreground_node_stops_on_ctrl_c() {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut node = Noos::in_dir(&dir);
+    let mut command = node.args(FOREGROUND).spawn();
+
+    node.client();
+
+    command.signal("INT");
+    let status = command.wait();
+
+    assert!(
+        status.success(),
+        "it should exit 0 after SIGINT: {status:?}"
+    );
+    assert!(
+        !node_running(node.config()),
+        "nothing should answer after it exits",
+    );
+}
+
 /// Closing the terminal that started a node must not kill it, so a foreground node
 /// catches SIGHUP and drops it.
 #[cfg(unix)]

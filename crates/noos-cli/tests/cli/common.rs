@@ -701,8 +701,9 @@ impl Noos {
 
     /// Run this command under `wrapper`, such as `taskset -c 0`, and wait for it: the same
     /// program, arguments and environment, started by the wrapper.
-    // Only the Linux `noos resources` tests need it so far.
-    #[cfg(target_os = "linux")]
+    // Only the Linux `noos resources` tests and the Unix session tests of `noos start` need it so
+    // far.
+    #[cfg(unix)]
     pub fn output_under(&self, wrapper: &[&str]) -> io::Result<Output> {
         let (program, rest) = wrapper.split_first().expect("a wrapper names a program");
         let mut command = StdCommand::new(program);
@@ -1254,6 +1255,80 @@ pub fn signal(pid: u32, name: &str) {
         .expect("run `kill` to signal a test process");
 
     assert!(status.success(), "`kill -{name} {pid}` failed");
+}
+
+/// Run `noos` with `noos_args` in a session of its own, as a terminal runs its shell, and wait for
+/// it: the session's ID and the command's output, after the line with that ID.
+///
+/// `noos-test-session` starts the session and then becomes `noos`, so the session is the one the
+/// command ran in, and the test's own session is not it. See `tests/stub/session.rs`.
+#[cfg(unix)]
+pub fn output_in_new_session(run: &Noos) -> (u32, Output) {
+    let mut output = run
+        .output_under(&[env!("CARGO_BIN_EXE_noos-test-session")])
+        .expect("run noos-test-session");
+    let stdout = String::from_utf8(std::mem::take(&mut output.stdout)).expect("UTF-8 stdout");
+    let (session, rest) = stdout
+        .split_once('\n')
+        .unwrap_or_else(|| panic!("no session ID in {stdout:?}: {output:?}"));
+    let session = session.parse().expect("a session ID");
+    output.stdout = rest.as_bytes().to_vec();
+    (session, output)
+}
+
+/// Send a signal to every process of `session`, as a terminal does to its session when it
+/// closes, and as `pkill -<signal> -s <session>` does on Linux. A session with no process left is
+/// fine.
+///
+/// macOS's `pkill` has no `-s`, so this lists every process with `ps -A -o pid=` and finds each
+/// one's session with [`session_of`]. A process that exits on the way is not in the session any
+/// more.
+#[cfg(unix)]
+pub fn signal_session(session: u32, signal: rustix::process::Signal) {
+    use rustix::process::{Pid, kill_process};
+
+    let output = StdCommand::new("ps")
+        .args(["-A", "-o", "pid="])
+        .output()
+        .expect("run `ps` to list processes");
+    assert!(
+        output.status.success(),
+        "`ps -A -o pid=` failed: {output:?}"
+    );
+
+    for pid in String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .filter_map(|pid| pid.parse::<u32>().ok())
+    {
+        if session_of(pid) == Some(session)
+            && let Some(pid) = Pid::from_raw(pid.try_into().expect("a process ID"))
+        {
+            let _ = kill_process(pid, signal);
+        }
+    }
+}
+
+/// The session process `pid` is in, or `None` if it has exited.
+///
+/// On Linux it is read from `/proc/<pid>/stat`, because `getsid` can't be asked there: Linux's
+/// kernel threads are in session 0, which rustix's `getsid` can't return as a process ID.
+#[cfg(target_os = "linux")]
+fn session_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `<pid> (<name>) <state> <ppid> <pgrp> <session> ...`, where the name may hold anything,
+    // spaces and parentheses included, so the fields are counted from its last `)`.
+    let (_, fields) = stat.rsplit_once(')')?;
+    fields.split_whitespace().nth(3)?.parse().ok()
+}
+
+/// The session process `pid` is in, or `None` if it has exited.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn session_of(pid: u32) -> Option<u32> {
+    use rustix::process::{Pid, getsid};
+
+    let pid = Pid::from_raw(pid.try_into().ok()?)?;
+    let session = getsid(Some(pid)).ok()?;
+    u32::try_from(session.as_raw_nonzero().get()).ok()
 }
 
 /// Parses a help section such as `Commands:` into `(name, description)` rows.

@@ -49,6 +49,13 @@ path = "tests/stub/ninep.rs"
 test = false
 required-features = ["test-stub"]
 
+# Runs a command in a session of its own, for the tests that signal every process of a session.
+[[bin]]
+name = "noos-test-session"
+path = "tests/stub/session.rs"
+test = false
+required-features = ["test-stub"]
+
 [features]
 # Only for the tests: builds the stub noos programs above.
 test-stub = []
