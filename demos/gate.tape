@@ -1,4 +1,4 @@
-# CONTRIBUTING.md's checks, run in a container with this checkout mounted read-only.
+# The checks in docs/checks.md, run in a container with this checkout mounted read-only.
 #
 # Record from the repo root, after `docker compose build gate`:
 #   mise x -- vhs demos/gate.tape

@@ -1,5 +1,5 @@
 # Release PRs, made by release-plz (pinned in mise.toml), which
-# .github/workflows/release-plz.yml runs. See CONTRIBUTING.md, "Releasing".
+# .github/workflows/release-plz.yml runs. See docs/releasing.md.
 #
 # release-plz bumps the version, writes CHANGELOG.md, and pushes the tag. dist
 # (.github/workflows/release.yml) then builds and creates the GitHub release.

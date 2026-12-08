@@ -1,4 +1,4 @@
-# cargo-deny's config: `cargo deny check`, one of CONTRIBUTING.md's checks.
+# cargo-deny's config: `cargo deny check`, one of the checks in docs/checks.md.
 # See https://embarkstudios.github.io/cargo-deny/checks/cfg.html
 
 [graph]
