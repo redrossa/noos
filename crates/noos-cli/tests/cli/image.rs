@@ -19,7 +19,7 @@
 //! Containers run with `NOOS_NETWORK=local`, as every other test's nodes do, so no test asks
 //! n0's servers anything: two containers on one Docker network reach each other directly.
 
-use crate::release::{code_lines, repo, repo_file};
+use crate::release::{code_lines, repo_file};
 
 /// Where every release's image is published.
 const IMAGE: &str = "ghcr.io/redrossa/noos";
@@ -223,15 +223,20 @@ fn image_ci_builds_both_platforms_from_this_commit_and_tests_them() {
 mod scripts {
     use std::{
         fs,
-        io::Write,
+        io::{self, Write},
         os::unix::fs::PermissionsExt,
         path::Path,
         process::{Command, Output, Stdio},
     };
 
-    use super::{AMD64_ARCHIVE, ARM64_ARCHIVE, IMAGE, repo};
+    use super::{AMD64_ARCHIVE, ARM64_ARCHIVE, IMAGE};
+    use crate::release::repo;
 
     /// `sh scripts/image-tags.sh <IMAGE> <tag>`, with `releases` on stdin.
+    ///
+    /// A script that refuses the tag exits without reading stdin, so it may be gone before the
+    /// releases are all written, or before any are. Writing to a pipe nobody reads then fails
+    /// with `BrokenPipe`: that is the script having answered already, and its output says how.
     fn image_tags(tag: &str, releases: &str) -> Output {
         let mut child = Command::new("sh")
             .arg(repo().join("scripts/image-tags.sh"))
@@ -241,12 +246,15 @@ mod scripts {
             .stderr(Stdio::piped())
             .spawn()
             .expect("run sh");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(releases.as_bytes())
-            .expect("write the releases");
+        let mut stdin = child.stdin.take().expect("stdin");
+        match stdin.write_all(releases.as_bytes()) {
+            Err(err) if err.kind() != io::ErrorKind::BrokenPipe => {
+                panic!("write the releases: {err}")
+            }
+            _ => {}
+        }
+        // Closed, so a script that reads the releases sees where they end.
+        drop(stdin);
         child.wait_with_output().expect("wait for sh")
     }
 
@@ -294,6 +302,21 @@ mod scripts {
             assert_eq!(String::from_utf8_lossy(&output.stdout), "");
             assert_eq!(output.status.code(), Some(1));
         }
+    }
+
+    /// A tag that isn't vX.Y.Z is refused before the script reads the releases, so it never
+    /// reads them. With more releases than a pipe holds, writing them can only end once the
+    /// script has exited, which is the race a short list loses only sometimes, every time.
+    #[test]
+    fn image_tags_refuse_a_bad_tag_without_reading_a_long_list() {
+        let releases = "v0.1.0\n".repeat(100_000);
+        let output = image_tags("v0.1", &releases);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "tag is 'v0.1'; it takes vX.Y.Z\n"
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+        assert_eq!(output.status.code(), Some(1));
     }
 
     /// A release archive at `dir/<name>`: one folder, named after the archive, with `noos`

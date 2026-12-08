@@ -22,9 +22,16 @@ changelog_update = false
 [[package]]
 name = "noos-cli"
 changelog_update = true
-changelog_include = ["noos-node"]
+changelog_include = ["noos-node", "noos-sys"]
 
 # noos-node shares the workspace version, so noos-cli's tag covers it.
 [[package]]
 name = "noos-node"
 git_tag_enable = false
+
+# So does noos-sys. Its tag name is its own, never created, so release-plz doesn't read noos-cli's
+# tags as noos-sys's releases: they predate it, and release-plz would look for it in them.
+[[package]]
+name = "noos-sys"
+git_tag_enable = false
+git_tag_name = "noos-sys-v{{ version }}"

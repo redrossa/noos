@@ -58,7 +58,7 @@ pub(crate) fn free_port() -> u16 {
 
 /// Whether this machine can listen on `::1`. Some containers have no IPv6 at all, and there
 /// the IPv6 halves of these tests have nothing to check.
-fn has_ipv6() -> bool {
+pub(crate) fn has_ipv6() -> bool {
     TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
 }
 
@@ -66,7 +66,7 @@ pub(crate) fn v4(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-fn v6(port: u16) -> SocketAddr {
+pub(crate) fn v6(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv6Addr::LOCALHOST, port))
 }
 
@@ -173,6 +173,28 @@ pub(crate) fn connect(addr: SocketAddr) -> TcpStream {
     stream
 }
 
+/// Wait until something listens at `addr`, connecting with `connect`, and return the first
+/// connection made, which the caller then uses like any other.
+///
+/// Each attempt runs to its end, with no time limit of the wait's own. An attempt given up on
+/// while still under way can reach the listener afterwards: on Windows, a connection to a port
+/// nothing listens on yet is tried again 500 ms later. The listener would then get a connection
+/// nobody uses, and `noos forward` would report refusing it. A connection on this machine ends
+/// soon on its own, refused or made, so the wait still ends.
+pub(crate) fn first_connection(
+    addr: SocketAddr,
+    connect: impl Fn(SocketAddr) -> std::io::Result<TcpStream>,
+) -> TcpStream {
+    let mut first = None;
+    wait_until("`noos forward` to listen", || {
+        first = connect(addr).ok();
+        first.is_some()
+    });
+    let first = first.expect("a connection");
+    first.set_read_timeout(Some(WAIT)).expect("a read timeout");
+    first
+}
+
 /// Run `noos forward <node>:<name> <address>`, wait until it accepts connections at `addr`, and
 /// return it with that first connection, which is joined like any other.
 pub(crate) fn forward(
@@ -187,15 +209,7 @@ pub(crate) fn forward(
         .args(["forward", &format!("{node}:{name}"), address])
         .spawn();
 
-    let mut first = None;
-    wait_until("`noos forward` to listen", || {
-        first = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok();
-        first.is_some()
-    });
-    let first = first.expect("a connection");
-    first.set_read_timeout(Some(WAIT)).expect("a read timeout");
-
-    (running, first)
+    (running, first_connection(addr, TcpStream::connect))
 }
 
 /// Send `bytes` on `stream` and read the same bytes back, as an echo server answers them.
@@ -831,4 +845,59 @@ fn a_tcp_address_is_forwarded_to_a_unix_socket() {
         std::fs::symlink_metadata(&local).is_err(),
         "the socket is removed"
     );
+}
+
+/// Waiting for a listener leaves it no connection but the one the wait returns, even when an
+/// attempt to connect takes longer than the wait would give it. On Windows, an attempt that finds
+/// nothing listening yet tries again 500 ms later, and that try may reach `noos forward` once it
+/// listens. The first attempt here stands for that one.
+#[test]
+fn waiting_for_a_listener_leaves_no_connection_it_does_not_use() {
+    let listener = TcpListener::bind(v4(0)).expect("a listener");
+    let addr = listener.local_addr().expect("its address");
+    let attempts = Arc::new(AtomicU16::new(0));
+    let connect = move |addr: SocketAddr| {
+        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            thread::sleep(Duration::from_millis(700));
+        }
+        TcpStream::connect(addr)
+    };
+
+    let mut first = first_connection(addr, connect);
+
+    // Every connection that arrives while an attempt could still be under way.
+    listener
+        .set_nonblocking(true)
+        .expect("a listener that can be polled");
+    let mut accepted = Vec::new();
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < until {
+        match listener.accept() {
+            Ok((stream, _)) => accepted.push(stream),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("accept: {err}"),
+        }
+    }
+    assert_eq!(
+        accepted.len(),
+        1,
+        "the wait made {} connections, not just the one it returned",
+        accepted.len()
+    );
+
+    // That one connection is the one the wait returned.
+    let mut server = accepted.remove(0);
+    server
+        .set_nonblocking(false)
+        .expect("a blocking connection");
+    server
+        .write_all(b"used")
+        .expect("write to the listener's end");
+    let mut said = [0; 4];
+    first
+        .read_exact(&mut said)
+        .expect("read on the returned end");
+    assert_eq!(&said, b"used");
 }

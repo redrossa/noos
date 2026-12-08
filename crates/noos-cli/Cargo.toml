@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [lib]
 name = "noos_cli"
 path = "src/lib.rs"
@@ -30,6 +33,22 @@ path = "tests/stub/new.rs"
 test = false
 required-features = ["test-stub"]
 
+# The command the tests of `noos run` run on a member: it prints its arguments, its directory and
+# its environment, copies its input, and exits as it is told to.
+[[bin]]
+name = "noos-test-run"
+path = "tests/stub/run.rs"
+test = false
+required-features = ["test-stub"]
+
+# A 9P2000.L client on the command line, for demos of the file tree a node serves: the one the tests
+# read it with.
+[[bin]]
+name = "noos-test-9p"
+path = "tests/stub/ninep.rs"
+test = false
+required-features = ["test-stub"]
+
 [features]
 # Only for the tests: builds the stub noos programs above.
 test-stub = []
@@ -41,10 +60,11 @@ tokio.workspace = true
 
 # The umask `noos forward` creates its socket under, which std does not wrap.
 [target.'cfg(unix)'.dependencies]
-libc.workspace = true
+rustix.workspace = true
 
-# Windows console handling that tokio does not wrap.
+# Windows console handling that tokio does not wrap, and the constants it takes.
 [target.'cfg(windows)'.dependencies]
+noos-sys.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
@@ -58,9 +78,10 @@ predicates.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
-# The Windows tests drive consoles, processes and accounts through Win32, and check the
-# release zip's checksum.
+# The Windows tests drive consoles, processes and accounts through noos-sys's test calls, and
+# check the release zip's checksum.
 [target.'cfg(windows)'.dev-dependencies]
+noos-sys = { workspace = true, features = ["testing"] }
 sha2.workspace = true
 windows-sys.workspace = true
 

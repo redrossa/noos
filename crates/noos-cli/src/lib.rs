@@ -90,11 +90,40 @@
 //! else. Windows has no Unix sockets, so there both commands refuse a path, and take only TCP
 //! addresses.
 //!
+//! `noos run <NODE_ID> -- <COMMAND> [ARGS...]` runs a command on a member, with no shell in
+//! between, and is that command as far as its caller can tell: the command's stdout and stderr
+//! are written to its own as they arrive, its stdin is sent to the command's, and it exits with
+//! the command's exit code, 128 + `N` for a command ended by signal `N`. On Ctrl+C or SIGTERM it
+//! stops the command and exits 130 or 143; on Windows, Ctrl+C and Ctrl+Break exit 130 and closing
+//! its console 143. Its own failures, usage errors included, print one line and exit 255 rather
+//! than 1 or 2, so they can't be mistaken for the command's exit code.
+//!
+//! `noos run <NODE_ID> --here -- <COMMAND> [ARGS...]` runs it in a copy of the current folder on
+//! the member instead of its user's home directory, without the paths a `.noosignore` in the
+//! folder matches, and brings the changes it made there back before it exits, Ctrl+C and SIGTERM
+//! included. A path that was changed here too while it ran keeps the version here, and the run's
+//! is written beside it, as `<PATH>.noos-<RUN_ID>`, with `noos: kept your <PATH>; the run's
+//! version is at <PATH>.noos-<RUN_ID>` on stderr for each.
+//!
+//! `noos run [--cpus <N>] [--memory <SIZE>] [--gpu-memory <SIZE>] -- <COMMAND> [ARGS...]`, with no
+//! node ID, runs it on a node with room for what the options ask, chosen as
+//! [`placement`] describes: this node when it fits, which runs the command itself in the current
+//! folder with this command's environment, and otherwise a member, as `noos run <NODE_ID> --here`
+//! would, trying the next one that fits when one can't be reached or doesn't accept it. When none
+//! fits, it fails with `noos: no node has room for this command`, exit 255. It says nothing about
+//! which node it chose.
+//!
+//! A member runs commands only for the nodes its owner allowed with `noos accept-runs add
+//! <NODE_ID>`, and `noos accept-runs remove <NODE_ID>` stops allowing one; both print nothing.
+//! `noos accept-runs` lists the allowed node IDs, one per line. Like `noos invite`, both commands
+//! start the node.
+//!
 //! Naming follows one rule: a subcommand is short (`noos net`), while what it reports
 //! is a *network*, spelled out in prose and in `noos_node`'s API
 //! ([`noos_node::Network`]).
 
 use std::{
+    ffi::OsString,
     io::{self, Write},
     path::PathBuf,
     process::{Command as ProcessCommand, Stdio},
@@ -103,12 +132,16 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-pub use noos_node::{Address, TcpAddress};
+pub use noos_node::{Address, TcpAddress, format_rtt, format_size};
 use noos_node::{
-    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, GpuMemory, Hardware, Invite, Node,
-    NodeId, Route, SocketName, Usage,
+    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Node, NodeId, Route,
+    RunEvent, SocketName, exposed_text, ping_line, resources_text, route_word,
 };
 use tokio::runtime::{Builder, Runtime};
+
+pub mod placement;
+
+use placement::Place;
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -140,9 +173,6 @@ const STOP_POLL: Duration = Duration::from_millis(20);
 /// spaces.
 const NET_COLUMNS: usize = "network".len() + 2;
 
-/// How wide `noos resources` pads each line's label, after the two spaces it is indented by.
-const RESOURCE_LABEL: usize = 8;
-
 /// Private distributed harness for personal assistant agents.
 //
 // Only the `///` lines above are help text: clap prints every paragraph of them in `--help`, so
@@ -160,6 +190,13 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Choose which members may run commands on this node.
+    ///
+    /// With no command, prints the members allowed to, one per line. No member may run commands
+    /// on this node until it is added, and a member that leaves or is removed from the network is
+    /// dropped.
+    #[command(disable_help_subcommand = true)]
+    AcceptRuns(AcceptRunsArgs),
     /// Offer a local socket to the members of this network.
     ///
     /// They reach it with `noos forward`. Exposing a name again replaces its path, and the
@@ -210,6 +247,24 @@ pub enum Command {
     /// A member whose hardware this node hasn't received shows unknown. It never starts a
     /// node.
     Resources,
+    /// Run a command on a member.
+    ///
+    /// Starts it there with exactly these arguments and no shell, as the user the member's node
+    /// runs as, in that user's home directory. Its output, input and exit code are this
+    /// command's. The member must allow this node first, with `noos accept-runs add`.
+    ///
+    /// With `--here`, it runs in a copy of the current folder instead, without the paths a
+    /// `.noosignore` file in it matches, and what it changes there is changed here too before
+    /// this command exits. A path that was changed here as well keeps this version, and the
+    /// run's is written beside it, as `<PATH>.noos-<RUN_ID>`.
+    ///
+    /// Without a node ID, it runs on a node with room for what `--cpus`, `--memory` and
+    /// `--gpu-memory` ask: this node, in the current folder, when it has room, and otherwise the
+    /// member with the most free memory that has room and accepts it, as with `--here`. A size is
+    /// a whole number and a unit, B, KiB, MiB, GiB or TiB, such as `16GiB`.
+    // The usage line its usage errors print too, which clap otherwise gives without the options.
+    #[command(override_usage = "noos run [OPTIONS] [NODE_ID] -- <COMMAND>...")]
+    Run(RunArgs),
     /// List the services the network offers, and which nodes offer them.
     ///
     /// Prints each name exposed anywhere in the network, this node's included, with the IDs of
@@ -305,6 +360,126 @@ pub fn is_usage_error(err: &io::Error) -> bool {
         .is_some_and(|inner| inner.downcast_ref::<UsageError>().is_some())
 }
 
+/// What `noos run` exits with for a failure of its own, rather than of the command it ran, usage
+/// errors included: a code a command rarely exits with, so the two are hard to mistake.
+pub const RUN_FAILURE: u8 = 255;
+
+/// The exit code of a command `noos run` ran, other than 0, which `noos run` exits with and
+/// prints nothing about.
+#[derive(Debug)]
+pub struct CommandExit(pub i32);
+
+impl std::fmt::Display for CommandExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the command exited with {}", self.0)
+    }
+}
+
+impl std::error::Error for CommandExit {}
+
+/// A failure of `noos run` itself, printed as `noos: <message>` and exiting [`RUN_FAILURE`].
+#[derive(Debug)]
+pub struct RunFailure(pub String);
+
+impl std::fmt::Display for RunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RunFailure {}
+
+/// The exit code of the command `noos run` ran, when `err` carries one.
+pub fn command_exit(err: &io::Error) -> Option<i32> {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<CommandExit>())
+        .map(|exit| exit.0)
+}
+
+/// Whether `err` is a [`RunFailure`], which exits [`RUN_FAILURE`].
+pub fn is_run_failure(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<RunFailure>().is_some())
+}
+
+/// The exit code of a usage error clap found in `args`, the program's arguments with the program
+/// first: [`RUN_FAILURE`] for `noos run`, and clap's own otherwise.
+pub fn usage_exit_code(args: &[OsString], clap_code: i32) -> i32 {
+    if args.get(1).is_some_and(|command| command == "run") {
+        i32::from(RUN_FAILURE)
+    } else {
+        clap_code
+    }
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct AcceptRunsArgs {
+    #[command(subcommand)]
+    pub action: Option<AcceptRunsAction>,
+}
+
+/// What `noos accept-runs` changes, if anything.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum AcceptRunsAction {
+    /// Allow a member to run commands on this node
+    Add(AcceptRunsNode),
+    /// Stop allowing a member to run commands on this node
+    Remove(AcceptRunsNode),
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct AcceptRunsNode {
+    /// Full ID of the member, as `noos net` prints it
+    #[arg(value_name = "NODE_ID", value_parser = parse_full_node_id)]
+    pub node_id: NodeId,
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct RunArgs {
+    /// Full ID of the member, as `noos net` prints it. Without it, noos chooses a node with room
+    #[arg(value_name = "NODE_ID", value_parser = parse_full_node_id)]
+    pub node_id: Option<NodeId>,
+    /// Run in a copy of the current folder, and bring its changes back
+    #[arg(long, requires = "node_id", conflicts_with_all = ["cpus", "memory", "gpu_memory"])]
+    pub here: bool,
+    /// Free threads the command needs
+    #[arg(long, value_name = "N", value_parser = placement::parse_cpus, conflicts_with = "node_id")]
+    pub cpus: Option<u64>,
+    /// Free memory the command needs
+    #[arg(long, value_name = "SIZE", value_parser = placement::parse_size, conflicts_with = "node_id")]
+    pub memory: Option<u64>,
+    /// Free memory the command needs on one GPU
+    #[arg(
+        long,
+        value_name = "SIZE",
+        value_parser = placement::parse_size,
+        conflicts_with = "node_id"
+    )]
+    pub gpu_memory: Option<u64>,
+    /// The command to run there, and its arguments
+    #[arg(
+        value_name = "COMMAND",
+        last = true,
+        required = true,
+        num_args = 1..,
+        value_parser = clap::value_parser!(OsString)
+    )]
+    pub command: Vec<OsString>,
+}
+
+/// A node ID in full, as 64 lowercase hex characters, the way `noos net` prints it: not a prefix,
+/// and not the other forms an ID can be written in.
+pub fn parse_full_node_id(input: &str) -> Result<NodeId, String> {
+    let printed = input.len() == 64
+        && input
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !printed {
+        return Err("expected the node's full ID, as `noos net` prints it".to_owned());
+    }
+    input.parse().map_err(|err: NodeError| err.to_string())
+}
+
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct UnexposeArgs {
     /// Name of the socket to stop offering
@@ -381,6 +556,7 @@ pub struct StartArgs {
 ///
 /// `out` is stdout: what a command prints that the user is meant to read or copy.
 pub trait Handler {
+    fn accept_runs(&mut self, args: &AcceptRunsArgs, out: &mut dyn Write) -> io::Result<()>;
     fn expose(&mut self, args: &ExposeArgs, out: &mut dyn Write) -> io::Result<()>;
     fn exposed(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn forward(&mut self, args: &ForwardArgs, out: &mut dyn Write) -> io::Result<()>;
@@ -391,6 +567,7 @@ pub trait Handler {
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()>;
     fn remove(&mut self, args: &RemoveArgs, out: &mut dyn Write) -> io::Result<()>;
     fn resources(&mut self, out: &mut dyn Write) -> io::Result<()>;
+    fn run(&mut self, args: &RunArgs, out: &mut dyn Write) -> io::Result<()>;
     fn services(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn start(&mut self, args: &StartArgs, out: &mut dyn Write) -> io::Result<()>;
     fn status(&mut self, out: &mut dyn Write) -> io::Result<()>;
@@ -401,6 +578,7 @@ pub trait Handler {
 /// Sends a parsed command to its handler.
 pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Result<()> {
     match cli.command {
+        Command::AcceptRuns(args) => handler.accept_runs(&args, out),
         Command::Expose(args) => handler.expose(&args, out),
         Command::Exposed => handler.exposed(out),
         Command::Forward(args) => handler.forward(&args, out),
@@ -411,6 +589,7 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
         Command::Ping(args) => handler.ping(&args, out),
         Command::Remove(args) => handler.remove(&args, out),
         Command::Resources => handler.resources(out),
+        Command::Run(args) => handler.run(&args, out),
         Command::Services => handler.services(out),
         Command::Start(args) => handler.start(&args, out),
         Command::Status => handler.status(out),
@@ -443,7 +622,9 @@ impl App {
         }
     }
 
-    /// The node this command talks to, from `NOOS_HOME` and `NOOS_NETWORK`.
+    /// The node this command talks to, from `NOOS_HOME`, `NOOS_NETWORK` and `NOOS_9P_ADDRESS`.
+    ///
+    /// A value none of them takes fails every command here, before it starts a node.
     fn config() -> io::Result<Config> {
         Config::from_env().map_err(node_error)
     }
@@ -731,7 +912,342 @@ impl App {
     }
 }
 
+impl App {
+    /// `noos run`: run `command` on the first of `nodes`, members, that takes it, through the node
+    /// in `config`, and return its exit code. A member that can't be reached or doesn't accept the
+    /// run is passed over while there is another to try; the last one's failure is the error.
+    ///
+    /// What the command writes to stdout and stderr is written to this command's as it arrives, and
+    /// what this command reads from stdin is sent to the command's, until stdin ends, which ends
+    /// the command's. On Ctrl+C or SIGTERM, or on Windows Ctrl+C, Ctrl+Break or its console
+    /// closing, this command hangs up on its node, which stops the command on the member, and
+    /// returns 130 for Ctrl+C or Ctrl+Break and 143 for the others.
+    ///
+    /// With `here` it runs in a copy of the current folder, and its changes are brought back
+    /// before this returns: a path changed here too keeps the version here, and the run's version
+    /// is written beside it, with a line on stderr for each. Ctrl+C and SIGTERM stop the command
+    /// and still bring its changes back.
+    fn run_on_member(
+        &mut self,
+        config: &Config,
+        nodes: &[NodeId],
+        here: bool,
+        command: &[OsString],
+        out: &mut dyn Write,
+    ) -> io::Result<i32> {
+        let program = command[0].to_string_lossy().into_owned();
+        let command: Vec<Vec<u8>> = command.iter().map(|arg| os_bytes(arg)).collect();
+        let folder = match here {
+            true => Some(std::env::current_dir().map_err(|_| {
+                io::Error::other(RunFailure("could not copy the current folder".to_owned()))
+            })?),
+            false => None,
+        };
+        let lost = match folder {
+            Some(_) => "the command was stopped and its changes were not brought back",
+            None => "the command was stopped",
+        };
+
+        self.runtime.block_on(async {
+            let mut signals = Signals::catch()?;
+
+            // Each node in turn, passing over one that can't be reached or doesn't accept the run
+            // while there is another to try.
+            let mut started = None;
+            for (at, node) in nodes.iter().copied().enumerate() {
+                let client = Client::connect(config).await.map_err(node_error)?;
+                let command = command.clone();
+                let starting = async {
+                    match &folder {
+                        Some(folder) => client.run_here(node, command, folder).await,
+                        None => client.run(node, command).await,
+                    }
+                };
+                let tried = tokio::select! {
+                    tried = starting => tried,
+                    code = signals.recv() => return Ok(code),
+                };
+                match tried {
+                    Ok(halves) => {
+                        started = Some((node, halves));
+                        break;
+                    }
+                    Err(err) if placement::tries_next(&err) && at + 1 < nodes.len() => continue,
+                    Err(err) => return Err(run_error(err, node, &program)),
+                }
+            }
+            let Some((node, (mut input, mut output))) = started else {
+                return Err(io::Error::other(RunFailure(NO_ROOM.to_owned())));
+            };
+            let stopper = input.stopper();
+
+            // Read in a task of their own, since a read that is cut short loses what it had read.
+            let (events_sent, mut events) = tokio::sync::mpsc::channel(16);
+            let reading = tokio::spawn(async move {
+                loop {
+                    let event = output.next().await;
+                    let last = !matches!(
+                        event,
+                        Ok(RunEvent::Stdout(_) | RunEvent::Stderr(_) | RunEvent::Kept { .. })
+                    );
+                    if events_sent.send(event).await.is_err() || last {
+                        return;
+                    }
+                }
+            });
+            // Sent from a task of its own too: a command that doesn't read its stdin makes sending
+            // wait, and the signals and the command's output mustn't.
+            let feeding = tokio::spawn(async move {
+                let mut stdin = read_stdin();
+                while let Some(bytes) = stdin.recv().await {
+                    if input.stdin(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = input.end_stdin().await;
+                // Kept until the run is over: both halves gone is a run stopped.
+                std::future::pending::<()>().await;
+            });
+            // However this ends, the halves go with their tasks, which hangs up on the node.
+            let _stop = AbortOnDrop([reading, feeding]);
+
+            // The exit code of a signal that stopped a run in a copy, which brings its changes
+            // back before it exits with it.
+            let mut stopped = None;
+            loop {
+                tokio::select! {
+                    // Once a run in a copy is stopped, what is left is bringing its changes back.
+                    code = signals.recv(), if stopped.is_none() => {
+                        if folder.is_none() {
+                            return Ok(code);
+                        }
+                        stopped = Some(code);
+                        if stopper.stop().await.is_err() {
+                            return Ok(code);
+                        }
+                    }
+                    event = events.recv() => match event {
+                        Some(Ok(RunEvent::Stdout(bytes))) => {
+                            out.write_all(&bytes)?;
+                            out.flush()?;
+                        }
+                        Some(Ok(RunEvent::Stderr(bytes))) => {
+                            let mut stderr = io::stderr().lock();
+                            stderr.write_all(&bytes)?;
+                            stderr.flush()?;
+                        }
+                        Some(Ok(RunEvent::Kept { path, beside })) => {
+                            let mut stderr = io::stderr().lock();
+                            writeln!(
+                                stderr,
+                                "noos: kept your {}; the run's version is at {}",
+                                path.display(),
+                                beside.display()
+                            )?;
+                            stderr.flush()?;
+                        }
+                        Some(Ok(RunEvent::Exited(code))) => return Ok(stopped.unwrap_or(code)),
+                        Some(Err(err @ NodeError::CouldNotBringBack { .. })) => {
+                            return Err(io::Error::other(RunFailure(err.to_string())));
+                        }
+                        Some(Ok(RunEvent::Lost)) | Some(Err(_)) | None => {
+                            return Err(io::Error::other(RunFailure(format!(
+                                "lost the connection to {node}; {lost}"
+                            ))));
+                        }
+                    },
+                }
+            }
+        })
+    }
+}
+
+impl App {
+    /// `noos run` without a node ID: run `args`' command on the first node [`placement::places`]
+    /// gives for its requirements, and return its exit code.
+    ///
+    /// This node runs it itself, in the current folder, as a child of this command with its
+    /// environment, stdin, stdout and stderr, and records nothing in `runs.log`, which is for runs
+    /// members ask for. A member runs it as `noos run <NODE_ID> --here` would, and the next one is
+    /// tried when it can't be reached or doesn't accept it. With no node to try, it fails with
+    /// [`NO_ROOM`].
+    fn run_anywhere(&mut self, args: &RunArgs, out: &mut dyn Write) -> io::Result<i32> {
+        let config = self.ensure_node()?;
+        let needs = placement::Needs {
+            cpus: args.cpus,
+            memory: args.memory,
+            gpu_memory: args.gpu_memory,
+        };
+
+        let (this_node, resources) = self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+            let this_node = client.node_id();
+            let resources = client.resources().await.map_err(node_error)?;
+            Ok::<_, io::Error>((this_node, resources))
+        })?;
+
+        let places = placement::places(&needs, &resources);
+        match places.first() {
+            None => Err(io::Error::other(RunFailure(NO_ROOM.to_owned()))),
+            Some(Place::Here) => self.run_on_this_node(this_node, &args.command),
+            Some(Place::Member(_)) => {
+                let members: Vec<NodeId> = places
+                    .iter()
+                    .filter_map(|place| match place {
+                        Place::Member(node) => Some(*node),
+                        Place::Here => None,
+                    })
+                    .collect();
+                self.run_on_member(&config, &members, true, &args.command, out)
+            }
+        }
+    }
+
+    /// Run `command` on this node, `this_node`, in the current folder, and return its exit code:
+    /// 128 + `N` for a command ended by signal `N`. On Ctrl+C or SIGTERM, or on Windows Ctrl+C,
+    /// Ctrl+Break or its console closing, it kills the command, and returns 130 or 143 as for a
+    /// member's.
+    fn run_on_this_node(&mut self, this_node: NodeId, command: &[OsString]) -> io::Result<i32> {
+        let program = command[0].to_string_lossy().into_owned();
+
+        self.runtime.block_on(async {
+            let mut signals = Signals::catch()?;
+
+            let mut child = tokio::process::Command::new(&command[0])
+                .args(&command[1..])
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|_| {
+                    io::Error::other(RunFailure(format!("{this_node} could not start {program}")))
+                })?;
+
+            tokio::select! {
+                status = child.wait() => Ok(exit_code(status?)),
+                code = signals.recv() => {
+                    let _ = child.kill().await;
+                    Ok(code)
+                }
+            }
+        })
+    }
+}
+
+/// What `noos run` says when no node has room for its command.
+const NO_ROOM: &str = "no node has room for this command";
+
+/// What a command that exited with `status` makes `noos run` exit with: its exit code, or 128 +
+/// `N` for a command ended by signal `N`.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    status.code().unwrap_or(1)
+}
+
+/// Tasks stopped when this is dropped.
+struct AbortOnDrop<const N: usize>([tokio::task::JoinHandle<()>; N]);
+
+impl<const N: usize> Drop for AbortOnDrop<N> {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+/// The bytes of a command's argument as the member gets them: exactly as given on Unix, and as
+/// UTF-8 on Windows.
+fn os_bytes(arg: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        arg.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+/// This process's stdin, read on a thread of its own as it arrives, ending with its end.
+///
+/// A thread rather than a task of the runtime, because a read of a terminal can't be cut short,
+/// and the runtime would wait for it to finish before this command could exit.
+fn read_stdin() -> tokio::sync::mpsc::Receiver<Vec<u8>> {
+    let (chunks, received) = tokio::sync::mpsc::channel(4);
+
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let mut chunk = vec![0; 32 * 1024];
+        loop {
+            match std::io::Read::read(&mut stdin, &mut chunk) {
+                Ok(0) => return,
+                Ok(read) => {
+                    if chunks.blocking_send(chunk[..read].to_vec()).is_err() {
+                        return;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                Err(_) => return,
+            }
+        }
+    });
+
+    received
+}
+
 impl Handler for App {
+    /// Print the members allowed to run commands on this node, one per line, ordered as their IDs
+    /// are written; or allow one, or stop allowing one, and print nothing. This starts a node when
+    /// none is running, like `noos invite`.
+    fn accept_runs(&mut self, args: &AcceptRunsArgs, out: &mut dyn Write) -> io::Result<()> {
+        let config = self.ensure_node()?;
+
+        let listed = self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            match &args.action {
+                None => client.accept_runs().await.map(Some),
+                Some(AcceptRunsAction::Add(member)) => {
+                    client.accept_runs_add(member.node_id).await.map(|()| None)
+                }
+                Some(AcceptRunsAction::Remove(member)) => client
+                    .accept_runs_remove(member.node_id)
+                    .await
+                    .map(|()| None),
+            }
+            .map_err(accept_runs_error)
+        })?;
+
+        for node in listed.into_iter().flatten() {
+            writeln!(out, "{node}")?;
+        }
+        Ok(())
+    }
+
+    /// Run a command on a member: see `App::run_on_member`. Exit 0 is `Ok`; any other exit code
+    /// is a [`CommandExit`], which says nothing; and every failure of `noos run` itself, whatever
+    /// it is, is a [`RunFailure`], which exits 255. A stdout that is gone, `noos run | head` say,
+    /// stops the command, and exits as every command does then.
+    fn run(&mut self, args: &RunArgs, out: &mut dyn Write) -> io::Result<()> {
+        let ran = match args.node_id {
+            Some(node) => self.ensure_node().and_then(|config| {
+                self.run_on_member(&config, &[node], args.here, &args.command, out)
+            }),
+            None => self.run_anywhere(args, out),
+        };
+        match ran {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(io::Error::other(CommandExit(code))),
+            Err(err) if is_run_failure(&err) || err.kind() == io::ErrorKind::BrokenPipe => Err(err),
+            Err(err) => Err(io::Error::other(RunFailure(err.to_string()))),
+        }
+    }
+
     /// Offer a Unix socket or a TCP address to the members of this network under a name, and
     /// print nothing.
     ///
@@ -767,15 +1283,7 @@ impl Handler for App {
             client.exposed().await.map_err(node_error)
         })?;
 
-        let width = sockets
-            .iter()
-            .map(|socket| socket.name.as_str().len())
-            .max()
-            .unwrap_or(0)
-            + 2;
-        for socket in sockets {
-            writeln!(out, "{:width$}{}", socket.name.as_str(), socket.address)?;
-        }
+        out.write_all(exposed_text(&sockets).as_bytes())?;
 
         Ok(())
     }
@@ -921,20 +1429,7 @@ impl Handler for App {
             client.ping(node).await.map_err(|err| ping_error(err, node))
         })?;
 
-        // Only a connection agreed with X25519MLKEM768 says so: a member on 0.1.14 or earlier gets
-        // the line it always had.
-        let post_quantum = if pong.post_quantum {
-            ", post-quantum"
-        } else {
-            ""
-        };
-        writeln!(
-            out,
-            "{}: {}, {}{post_quantum}",
-            node.fmt_short(),
-            format_rtt(pong.rtt),
-            route_word(pong.route),
-        )
+        out.write_all(ping_line(node, &pong).as_bytes())
     }
 
     /// Remove a member from this node's network for good, and print nothing.
@@ -972,21 +1467,7 @@ impl Handler for App {
             Ok::<_, io::Error>((this_node, resources))
         })?;
 
-        writeln!(out, "{this_node} (self)")?;
-        write_hardware(out, &resources.hardware, &resources.usage)?;
-
-        let mut members = resources.members;
-        members.sort_by_key(|member| member.node);
-        for member in members {
-            writeln!(out)?;
-            writeln!(out, "{}", member.node)?;
-            match &member.hardware {
-                Some(hardware) => write_hardware(out, hardware, &member.usage)?,
-                None => writeln!(out, "  unknown")?,
-            }
-        }
-
-        Ok(())
+        out.write_all(resources_text(this_node, &resources).as_bytes())
     }
 
     /// Print the names exposed anywhere in this node's network, one line each, ordered by name:
@@ -1112,11 +1593,12 @@ impl Signals {
         })
     }
 
-    /// Wait for the first of them.
-    async fn recv(&mut self) {
+    /// Wait for the first of them, and return what a process it ended would exit with: 130 for
+    /// Ctrl+C, SIGINT, and 143 for SIGTERM.
+    async fn recv(&mut self) -> i32 {
         tokio::select! {
-            _ = self.interrupt.recv() => (),
-            _ = self.terminate.recv() => (),
+            _ = self.interrupt.recv() => INTERRUPTED,
+            _ = self.terminate.recv() => TERMINATED,
         }
     }
 }
@@ -1143,8 +1625,9 @@ impl Signals {
         })
     }
 
-    /// Wait for the first of them.
-    async fn recv(&mut self) {
+    /// Wait for the first of them, and return what a process it ended would exit with: 130 for
+    /// Ctrl+C and Ctrl+Break, and 143 for its console closing, as for SIGTERM.
+    async fn recv(&mut self) -> i32 {
         let ctrl_c = async {
             match &mut self.ctrl_c {
                 Some(events) => drop(events.recv().await),
@@ -1165,12 +1648,18 @@ impl Signals {
         };
 
         tokio::select! {
-            () = ctrl_c => (),
-            () = ctrl_break => (),
-            () = ctrl_close => (),
+            () = ctrl_c => INTERRUPTED,
+            () = ctrl_break => INTERRUPTED,
+            () = ctrl_close => TERMINATED,
         }
     }
 }
+
+/// What `noos run` exits with on Ctrl+C: 128 + SIGINT's 2.
+const INTERRUPTED: i32 = 130;
+
+/// What `noos run` exits with on SIGTERM: 128 + its 15.
+const TERMINATED: i32 = 143;
 
 /// A connection a program made to `noos forward`, on its socket or its TCP address.
 trait LocalStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
@@ -1264,12 +1753,13 @@ impl PrivateListener {
     fn bind(path: &std::path::Path) -> io::Result<Self> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-        // SAFETY: umask only swaps this process's mask, and nothing else in this process creates
-        // files while it is swapped: the command's one thread is here.
-        let previous = unsafe { libc::umask(0o177) };
+        use rustix::{fs::Mode, process::umask};
+
+        // umask swaps this process's mask, and nothing else in this process creates files
+        // while it is swapped: the command's one thread is here.
+        let previous = umask(Mode::from_raw_mode(0o177));
         let bound = tokio::net::UnixListener::bind(path);
-        // SAFETY: as above, putting the mask back.
-        unsafe { libc::umask(previous) };
+        umask(previous);
         let listener = bound?;
 
         // The file this just bound, which nothing else can have replaced yet: if it can't be
@@ -1320,7 +1810,7 @@ async fn serve_connections(
 
     loop {
         tokio::select! {
-            () = signals.recv() => break,
+            _ = signals.recv() => break,
             accepted = listener.accept() => match accepted {
                 Ok(local) => match node {
                     Some(node) => {
@@ -1453,6 +1943,39 @@ fn sockets_error(err: NodeError) -> io::Error {
     }
 }
 
+/// The `noos run` failures of its own, said in a person's words, each as a [`RunFailure`]: this
+/// node is in no network, the node named isn't a member, can't be reached, doesn't accept runs
+/// from this node, or couldn't start `program`. Anything else keeps the node's own words.
+fn run_error(err: NodeError, node: NodeId, program: &str) -> io::Error {
+    let message = match err {
+        NodeError::NotInNetwork => "this node is not in a network".to_owned(),
+        NodeError::NotMember { .. } => format!("{node} is not a member of this network"),
+        NodeError::Unreachable { .. } | NodeError::Timeout { .. } => {
+            format!("could not reach {node}")
+        }
+        NodeError::Rejected { .. } | NodeError::DoesNotAcceptRuns { .. } => {
+            format!("{node} does not accept noos run from this node")
+        }
+        NodeError::CouldNotStart { .. } => format!("{node} could not start {program}"),
+        err => node_error(err).to_string(),
+    };
+    io::Error::other(RunFailure(message))
+}
+
+/// The `noos accept-runs` failures a person can act on, said in their words: the node to add isn't
+/// a member, or the node to remove isn't allowed. Anything else keeps the node's own words.
+fn accept_runs_error(err: NodeError) -> io::Error {
+    match err {
+        NodeError::NotMember { node } => {
+            io::Error::other(format!("{node} is not a member of this network"))
+        }
+        NodeError::NotAllowedToRun { node } => io::Error::other(format!(
+            "{node} is not allowed to run commands on this node"
+        )),
+        err => node_error(err),
+    }
+}
+
 /// The `noos ping` failures a person can act on, said in their words.
 ///
 /// Each one names the node the person asked about, in full, because that is the ID they typed and
@@ -1488,102 +2011,6 @@ fn ping_error(err: NodeError, node: NodeId) -> io::Error {
 /// `noos ping` is what changes that.
 fn link_word(link: Option<Route>) -> &'static str {
     link.map_or("-", route_word)
-}
-
-/// A round-trip time as `noos ping` prints it: milliseconds with one decimal place.
-///
-/// One decimal place keeps a link faster than a millisecond (a reused connection on one
-/// machine) from reading as `0 ms`, without implying more accuracy than the measurement has.
-pub fn format_rtt(rtt: Duration) -> String {
-    format!("{:.1} ms", rtt.as_secs_f64() * 1000.0)
-}
-
-/// A size in bytes as `noos resources` prints it: the largest of B, KiB, MiB, GiB and TiB in
-/// which it is at least 1, with one decimal, halves rounded up, and bytes with none.
-pub fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
-
-    let bytes = u128::from(bytes);
-    let mut unit = None;
-    for (power, name) in UNITS.iter().enumerate() {
-        let size = 1u128 << (10 * (power + 1));
-        if bytes >= size {
-            unit = Some((size, *name));
-        }
-    }
-
-    let Some((size, name)) = unit else {
-        return format!("{bytes} B");
-    };
-    // Tenths of the unit, with a half rounded up: (bytes * 10 / size), rounded.
-    let tenths = (bytes * 20 + size) / (size * 2);
-    format!("{}.{} {name}", tenths / 10, tenths % 10)
-}
-
-/// The lines of one block after its first: system, CPU and how busy it is, memory and how much
-/// is free, then each disk and GPU.
-///
-/// A GPU `nvidia-smi` lists, which on Linux is every one, ends with its free memory. A Mac's
-/// GPUs come from `system_profiler`, which says nothing of what is free, so their lines don't.
-fn write_hardware(out: &mut dyn Write, hardware: &Hardware, usage: &Usage) -> io::Result<()> {
-    let line = |out: &mut dyn Write, label: &str, value: &str| {
-        writeln!(out, "  {label:RESOURCE_LABEL$}{value}")
-    };
-
-    let arch = hardware.arch.as_deref().unwrap_or("unknown");
-    line(out, "system", &format!("{} {arch}", hardware.os))?;
-
-    let cpu = match &hardware.cpu {
-        Some(cpu) => match cpu.cores {
-            Some(cores) => format!("{}, {cores} cores, {} threads", cpu.model, cpu.threads),
-            None => format!("{}, {} threads", cpu.model, cpu.threads),
-        },
-        None => "unknown".to_owned(),
-    };
-    line(out, "cpu", &cpu)?;
-    let busy = usage
-        .busy
-        .map_or("unknown".to_owned(), |busy| format!("{busy}%"));
-    line(out, "busy", &busy)?;
-
-    let memory = hardware.memory.map_or("unknown".to_owned(), format_size);
-    line(out, "memory", &memory)?;
-    let free = usage.free.map_or("unknown".to_owned(), format_size);
-    line(out, "free", &free)?;
-
-    for disk in &hardware.disks {
-        line(
-            out,
-            "disk",
-            &format!("{} at {}", format_size(disk.size), disk.path),
-        )?;
-    }
-
-    let from_nvidia_smi = hardware.os == "linux";
-    for (at, gpu) in hardware.gpus.iter().enumerate() {
-        let memory = match gpu.memory {
-            GpuMemory::Bytes(bytes) => format_size(bytes),
-            GpuMemory::Shared => "shared memory".to_owned(),
-            GpuMemory::Unknown => "unknown".to_owned(),
-        };
-        let mut shown = format!("{}, {memory}", gpu.name);
-        if from_nvidia_smi {
-            let free = usage.gpus.get(at).copied().flatten();
-            let free = free.map_or("unknown".to_owned(), format_size);
-            shown.push_str(&format!(", {free} free"));
-        }
-        line(out, "gpu", &shown)?;
-    }
-
-    Ok(())
-}
-
-/// The words for a route, in the lower case of a column rather than the name of a variant.
-fn route_word(route: Route) -> &'static str {
-    match route {
-        Route::Direct => "direct",
-        Route::Relayed => "relayed",
-    }
 }
 
 /// Turn a `noos-node` error into something the CLI can print.
@@ -1644,23 +2071,13 @@ fn catch_signal(kind: SignalKind) -> io::Result<tokio::signal::unix::Signal> {
 #[cfg(windows)]
 fn spawn_detached(command: &mut ProcessCommand) -> io::Result<std::process::Child> {
     use windows_sys::Win32::{
-        Foundation::{ERROR_ACCESS_DENIED, HANDLE_FLAG_INHERIT, SetHandleInformation},
-        System::{
-            Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
-            Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS},
+        Foundation::ERROR_ACCESS_DENIED,
+        System::Threading::{
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
         },
     };
 
-    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // SAFETY: a handle this process holds, or none; one that is not there, or that cannot
-        // be changed, is one nothing can inherit through here anyway.
-        unsafe {
-            let handle = GetStdHandle(which);
-            if !handle.is_null() {
-                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
-            }
-        }
-    }
+    noos_sys::windows::detach_std_handles();
 
     let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
     match command
@@ -1675,30 +2092,23 @@ fn spawn_detached(command: &mut ProcessCommand) -> io::Result<std::process::Chil
 }
 
 /// Let Ctrl+C reach this process's handlers even if whatever started it chose to ignore it.
-///
-/// Ignoring Ctrl+C is inherited on Windows, and a process started in a new process group
-/// begins ignoring it, so a node in the foreground has to say it wants it.
 #[cfg(windows)]
 fn honour_ctrl_c() {
-    // SAFETY: no handler, FALSE: clears this process's flag to ignore Ctrl+C.
-    unsafe {
-        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
-    }
+    noos_sys::windows::honour_ctrl_c();
 }
 
 #[cfg(test)]
 mod tests {
-    use noos_node::{Cpu, Disk, Gpu};
-
-    use super::*;
+    use noos_node::{Cpu, Disk, Gpu, GpuMemory, Hardware, Usage, hardware_lines};
 
     const GIB: u64 = 1 << 30;
 
-    /// The lines [`write_hardware`] prints for `hardware` and `usage`.
+    /// The lines `noos resources` prints for `hardware` and `usage`, after a block's first.
     fn block(hardware: &Hardware, usage: &Usage) -> String {
-        let mut out = Vec::new();
-        write_hardware(&mut out, hardware, usage).expect("write to memory");
-        String::from_utf8(out).expect("UTF-8")
+        hardware_lines(Some(hardware), usage)
+            .lines()
+            .map(|line| format!("  {line}\n"))
+            .collect()
     }
 
     fn linux() -> Hardware {

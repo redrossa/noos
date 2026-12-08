@@ -1272,6 +1272,10 @@ async fn a_member_that_never_answers_costs_only_the_announcement_limit() {
             "S joined A's network: {joined:?}",
         );
 
+        // A holds a connection to B before C joins, so it tells B of C with one message on it.
+        // Reached after S's join, whose announcement to B may have run out on a busy machine.
+        reach(&a, b.id()).await;
+
         let c = TestNode::spawn().await;
         let invite_c = issue(&a).await;
         let mut client_c = c.client().await;
@@ -1308,7 +1312,45 @@ async fn a_member_that_never_answers_costs_only_the_announcement_limit() {
     .await
 }
 
+/// A node that [reached](reach) a member holds a connection to it, so what it tells that member
+/// next goes over that connection, with no dial first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_holds_a_connection_to_a_member_it_reached() {
+    bounded(async {
+        let a = spawn_changing_config(|config| config.announce_timeout = ANNOUNCE_LIMIT).await;
+        let b = TestNode::spawn().await;
+
+        let invite_b = issue(&a).await;
+        b.client().await.join(&invite_b).await.expect("B joins A");
+        reach(&a, b.id()).await;
+
+        let network_a = a.client().await.network().await.expect("network on A");
+        assert_eq!(
+            network_a
+                .member(b.id())
+                .and_then(|member| member.connection),
+            Some(Route::Direct),
+            "A holds a connection to B: {network_a:?}",
+        );
+    })
+    .await
+}
+
 // Helpers.
+
+/// `node` pings `member`, so that it holds a connection to it from then on.
+///
+/// Within [`ANNOUNCE_LIMIT`], a member that has to be dialled first has to finish a handshake, a
+/// hello and a sync, with a record write on each side, before it hears an announcement, which a
+/// busy machine doesn't always do in 200 ms. On a held connection, the announcement and its
+/// answer are all there is to wait for. The ping is bounded by the node's ping limit instead.
+async fn reach(node: &TestNode, member: NodeId) {
+    node.client()
+        .await
+        .ping(member)
+        .await
+        .expect("the node reaches its member");
+}
 
 /// A bare iroh endpoint: no data directory, no network record, no local socket. This is
 /// who a node has to decide about: someone with nothing but an identity.
@@ -2041,6 +2083,227 @@ async fn a_name_with_nothing_accepting_is_answered_could_not_connect() {
             .expect("a node offers the forward protocol");
         let (_send, _recv, answer) = open_forward(&connection, network, "web").await;
         assert!(matches!(answer, ForwardWire::CouldNotConnect), "{answer:?}");
+
+        member.close_connection(&connection).await;
+        member.close().await;
+    })
+    .await
+}
+
+/// The ALPN a member runs a command on another node on, spelled out for the same reason as the
+/// others.
+const RUN_ALPN: &[u8] = b"noos/run/1";
+
+/// The messages on the run protocol's first stream: what the dialler starts with, and the
+/// answers. After `Started`, the dialler's half of that stream carries the command's stdin, and
+/// the answerer's ends with `Ended`. The command's stdout and stderr each come on a stream the
+/// answerer opens, starting with one byte: 1 for stdout, 2 for stderr.
+#[derive(Debug, Serialize, Deserialize)]
+enum RunWire {
+    /// "Run this command": the network the dialler claims, and the program and its arguments.
+    Start {
+        network: [u8; 16],
+        command: Vec<Vec<u8>>,
+    },
+    /// "It runs."
+    Started,
+    /// "You may not run commands on me."
+    NotAllowed,
+    /// "You may, and it didn't start."
+    CouldNotStart,
+    /// "It ended, with this exit code."
+    Ended { code: i32 },
+}
+
+/// A command to run, which none of the refusals below should get as far as running.
+fn some_command() -> Vec<Vec<u8>> {
+    vec![b"noos-no-such-program".to_vec(), b"an argument".to_vec()]
+}
+
+/// The lines of the `runs.log` of the node in `config`, none when it isn't there.
+fn runs_log(config: &noos_node::Config) -> Vec<String> {
+    match std::fs::read_to_string(config.runs_log_path()) {
+        Ok(text) => text.lines().map(str::to_owned).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Send `Start` on a new stream of `connection`, claiming `network`.
+async fn start_run(
+    connection: &Connection,
+    network: NetworkId,
+    command: Vec<Vec<u8>>,
+) -> (iroh::endpoint::SendStream, iroh::endpoint::RecvStream) {
+    let (mut send, recv) = connection.open_bi().await.expect("open a stream");
+    let start = RunWire::Start {
+        network: *network.as_bytes(),
+        command,
+    };
+    write_frame(&mut send, &start).await.ok();
+    (send, recv)
+}
+
+/// A stranger that asks a node to run a command is closed on as not a member, and the node logs
+/// nothing about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_cannot_run_a_command() {
+    bounded(async {
+        let member = Peer::bind().await;
+        let (config, network, dir) = seeded_config(&[member.addr()]);
+        let node = TestNode::spawn_in(config, dir).await;
+        let stranger = Peer::bind().await;
+
+        let connection = stranger
+            .dial(node.addr(), RUN_ALPN)
+            .await
+            .expect("a node offers the run protocol to anyone who asks");
+        // The node closes on a stranger before reading anything, so the stream may already be
+        // refused by the time it is opened.
+        if let Ok((mut send, _recv)) = connection.open_bi().await {
+            let start = RunWire::Start {
+                network: *network.as_bytes(),
+                command: some_command(),
+            };
+            write_frame(&mut send, &start).await.ok();
+        }
+
+        let reason = refusal(&connection).await;
+        assert!(reason.contains("not a member"), "{reason:?}");
+        assert_eq!(runs_log(&node.config), Vec::<String>::new());
+
+        stranger.close().await;
+        member.close().await;
+    })
+    .await
+}
+
+/// A member that claims another network is refused the same way, even one this node lets run
+/// commands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_claiming_another_network_cannot_run_a_command() {
+    bounded(async {
+        let member = Peer::bind().await;
+        let (config, _network, dir) = seeded_config(&[member.addr()]);
+        let node = TestNode::spawn_in(config, dir).await;
+        node.client()
+            .await
+            .accept_runs_add(member.id())
+            .await
+            .expect("let the member run commands");
+
+        let connection = member
+            .dial(node.addr(), RUN_ALPN)
+            .await
+            .expect("a node offers the run protocol");
+        let _streams = start_run(&connection, NetworkId::generate(), some_command()).await;
+
+        let reason = refusal(&connection).await;
+        assert!(reason.contains("not a member"), "{reason:?}");
+        assert_eq!(runs_log(&node.config), Vec::<String>::new());
+
+        member.close().await;
+    })
+    .await
+}
+
+/// A member this node doesn't let run commands is answered `NotAllowed`, and the refusal is
+/// logged with the command it asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_not_allowed_is_refused_and_the_refusal_logged() {
+    bounded(async {
+        let member = Peer::bind().await;
+        let (config, network, dir) = seeded_config(&[member.addr()]);
+        let node = TestNode::spawn_in(config, dir).await;
+
+        let connection = member
+            .dial(node.addr(), RUN_ALPN)
+            .await
+            .expect("a node offers the run protocol");
+        let (_send, mut recv) = start_run(&connection, network, some_command()).await;
+        let answer: RunWire = read_frame(&mut recv).await;
+
+        assert!(matches!(answer, RunWire::NotAllowed), "{answer:?}");
+        let lines = runs_log(&node.config);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].ends_with(&format!(
+                " {} refused [\"noos-no-such-program\",\"an argument\"]",
+                member.id()
+            )),
+            "{}",
+            lines[0]
+        );
+
+        member.close_connection(&connection).await;
+        member.close().await;
+    })
+    .await
+}
+
+/// An allowed member that asks for a program the node doesn't have is answered `CouldNotStart`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_cannot_start_is_answered_could_not_start() {
+    bounded(async {
+        let member = Peer::bind().await;
+        let (config, network, dir) = seeded_config(&[member.addr()]);
+        let node = TestNode::spawn_in(config, dir).await;
+        node.client()
+            .await
+            .accept_runs_add(member.id())
+            .await
+            .expect("let the member run commands");
+
+        let connection = member
+            .dial(node.addr(), RUN_ALPN)
+            .await
+            .expect("a node offers the run protocol");
+        let (_send, mut recv) = start_run(&connection, network, some_command()).await;
+        let answer: RunWire = read_frame(&mut recv).await;
+
+        assert!(matches!(answer, RunWire::CouldNotStart), "{answer:?}");
+
+        member.close_connection(&connection).await;
+        member.close().await;
+    })
+    .await
+}
+
+/// An allowed member's command runs: it is answered `Started`, its stdout comes on a stream of its
+/// own, and `Ended` carries its exit code.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allowed_member_runs_a_command() {
+    bounded(async {
+        let member = Peer::bind().await;
+        let (config, network, dir) = seeded_config(&[member.addr()]);
+        let node = TestNode::spawn_in(config, dir).await;
+        node.client()
+            .await
+            .accept_runs_add(member.id())
+            .await
+            .expect("let the member run commands");
+
+        let connection = member
+            .dial(node.addr(), RUN_ALPN)
+            .await
+            .expect("a node offers the run protocol");
+        let command = vec![b"printf".to_vec(), b"%s".to_vec(), b"hi there".to_vec()];
+        let (mut send, mut recv) = start_run(&connection, network, command).await;
+        let answer: RunWire = read_frame(&mut recv).await;
+        assert!(matches!(answer, RunWire::Started), "{answer:?}");
+        send.finish().expect("end its stdin");
+
+        let mut outputs = Vec::new();
+        for _ in 0..2 {
+            let mut stream = connection.accept_uni().await.expect("an output stream");
+            let bytes = stream.read_to_end(1 << 16).await.expect("its bytes");
+            outputs.push(bytes);
+        }
+        outputs.sort();
+        assert_eq!(outputs, [b"\x01hi there".to_vec(), b"\x02".to_vec()]);
+
+        let ended: RunWire = read_frame(&mut recv).await;
+        assert!(matches!(ended, RunWire::Ended { code: 0 }), "{ended:?}");
 
         member.close_connection(&connection).await;
         member.close().await;

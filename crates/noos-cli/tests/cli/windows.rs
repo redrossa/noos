@@ -16,44 +16,27 @@
 //! [`console_helper`], and have it attach to the console they mean.
 
 use std::{
-    ffi::OsStr,
     fs::File,
     io,
-    os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
+    os::windows::process::CommandExt,
     path::Path,
-    process::{Command as StdCommand, Stdio},
+    process::{Child, Command as StdCommand, Stdio},
     time::{Duration, Instant},
 };
 
 use noos_node::{Config, ENV_HOME};
+use noos_sys::testing::{
+    LoggedOnUser, attach_console, elevated, pipe_server_pid, terminate, visible_windows,
+    wait_for_exit,
+};
 use windows_sys::Win32::{
-    Foundation::{
-        CloseHandle, ERROR_INVALID_HANDLE, GetLastError, HANDLE, HWND, LPARAM, WAIT_OBJECT_0,
-    },
-    Security::{
-        GetTokenInformation, ImpersonateLoggedOnUser, LOGON32_LOGON_INTERACTIVE,
-        LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, LogonUserW, RevertToSelf, TOKEN_ELEVATION,
-        TOKEN_QUERY, TokenElevation,
-    },
-    System::{
-        Console::{
-            AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleWindow,
-            SetConsoleCtrlHandler,
-        },
-        Pipes::GetNamedPipeServerProcessId,
-        Threading::{
-            CREATE_NEW_CONSOLE, DETACHED_PROCESS, GetCurrentProcess, OpenProcess, OpenProcessToken,
-            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
-        },
-    },
-    UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
-    },
+    Foundation::ERROR_INVALID_HANDLE,
+    System::Threading::{CREATE_NEW_CONSOLE, DETACHED_PROCESS},
 };
 
 use crate::common::{
-    Inviter, Noos, SAMPLE_INVITE, STRANGER_HEX, listed, network, node_id, node_running, noos,
-    wait_for_client, wait_until,
+    Inviter, Noos, SAMPLE_INVITE, STRANGER_HEX, StderrFile, listed, network, node_id, node_running,
+    noos, wait_for_client, wait_until,
 };
 
 /// The variable [`console_helper`] reads its job from: `<action> <pid>`.
@@ -81,43 +64,35 @@ fn console_helper() {
     let (action, pid) = job.split_once(' ').expect("a job is `<action> <pid>`");
     let pid: u32 = pid.parse().expect("a process ID");
 
-    // SAFETY: plain Win32 calls on a process ID and on this process's own console state.
-    unsafe {
-        let attached = AttachConsole(pid) != 0;
-        let error = GetLastError();
-        match action {
-            "has-console" => {
-                if attached {
-                    FreeConsole();
-                    std::process::exit(HAS_CONSOLE);
-                }
-                if error == ERROR_INVALID_HANDLE {
-                    std::process::exit(NO_CONSOLE);
-                }
-                panic!("could not attach to {pid}'s console: error {error}");
+    let console = attach_console(pid);
+    match action {
+        "has-console" => match console {
+            Ok(console) => {
+                drop(console);
+                std::process::exit(HAS_CONSOLE);
             }
-            "press-ctrl-c" => {
-                assert!(attached, "attach to {pid}'s console: error {error}");
-                // Ctrl+C reaches every process on a console, this one included, which ignores it.
-                SetConsoleCtrlHandler(None, 1);
-                let pressed = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0;
-                let error = GetLastError();
-                FreeConsole();
-                assert!(pressed, "press Ctrl+C: error {error}");
-                std::process::exit(0);
+            Err(err) if err.raw_os_error() == Some(ERROR_INVALID_HANDLE as i32) => {
+                std::process::exit(NO_CONSOLE);
             }
-            "close-console" => {
-                assert!(attached, "attach to {pid}'s console: error {error}");
-                let window = GetConsoleWindow();
-                assert!(!window.is_null(), "{pid}'s console has a window");
-                // What clicking the window's close button sends it.
-                let posted = PostMessageW(window, WM_CLOSE, 0, 0) != 0;
-                FreeConsole();
-                assert!(posted, "close {pid}'s console");
-                std::process::exit(0);
-            }
-            other => panic!("no such job {other:?}"),
+            Err(err) => panic!("could not attach to {pid}'s console: {err}"),
+        },
+        "press-ctrl-c" => {
+            let console = console.unwrap_or_else(|err| panic!("attach to {pid}'s console: {err}"));
+            // Ctrl+C reaches every process on a console, this one included, which ignores it.
+            let pressed = console.press_ctrl_c();
+            drop(console);
+            pressed.unwrap_or_else(|err| panic!("press Ctrl+C: {err}"));
+            std::process::exit(0);
         }
+        "close-console" => {
+            let console = console.unwrap_or_else(|err| panic!("attach to {pid}'s console: {err}"));
+            // What clicking the window's close button sends it.
+            let closed = console.close_window();
+            drop(console);
+            closed.unwrap_or_else(|err| panic!("close {pid}'s console: {err}"));
+            std::process::exit(0);
+        }
+        other => panic!("no such job {other:?}"),
     }
 }
 
@@ -161,60 +136,7 @@ fn node_pid(config: &Config) -> u32 {
         }
     };
 
-    let mut pid = 0;
-    // SAFETY: `pipe` is an open pipe handle for the length of the call.
-    let found = unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) };
-    assert!(
-        found != 0,
-        "ask the pipe for its server: {}",
-        io::Error::last_os_error()
-    );
-    pid
-}
-
-/// Wait up to `limit` for process `pid` to end. A process that is already gone has ended.
-fn wait_for_exit(pid: u32, limit: Duration) -> bool {
-    // SAFETY: a handle opened here and closed here, waited on in between.
-    unsafe {
-        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if process.is_null() {
-            return true;
-        }
-        let waited = WaitForSingleObject(process, limit.as_millis() as u32);
-        CloseHandle(process);
-        waited == WAIT_OBJECT_0
-    }
-}
-
-/// The visible top-level windows process `pid` owns.
-fn visible_windows(pid: u32) -> usize {
-    struct Search {
-        pid: u32,
-        found: usize,
-    }
-
-    unsafe extern "system" fn visit(window: HWND, search: LPARAM) -> i32 {
-        // SAFETY: `search` is the `Search` `visible_windows` passed, alive for the whole call.
-        unsafe {
-            let search = &mut *(search as *mut Search);
-            let mut owner = 0;
-            GetWindowThreadProcessId(window, &mut owner);
-            if owner == search.pid && IsWindowVisible(window) != 0 {
-                search.found += 1;
-            }
-        }
-        1
-    }
-
-    let mut search = Search { pid, found: 0 };
-    // SAFETY: `visit` only touches `search`, which outlives the call.
-    unsafe { EnumWindows(Some(visit), &mut search as *mut Search as LPARAM) };
-    search.found
-}
-
-/// A Windows string, for the Win32 calls that take one.
-fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
-    text.as_ref().encode_wide().chain([0]).collect()
+    pipe_server_pid(&pipe).unwrap_or_else(|err| panic!("ask the pipe for its server: {err}"))
 }
 
 /// Run a Windows tool and insist it worked.
@@ -240,28 +162,6 @@ fn suffix() -> String {
         hex.push_str(&format!("{byte:02x}"));
     }
     hex.chars().rev().take(8).collect()
-}
-
-/// Whether this test runs as an administrator, which adding a firewall rule or a user takes.
-fn elevated() -> bool {
-    // SAFETY: a token handle opened here and closed here, and a fixed-size struct it fills.
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut length = 0;
-        let read = GetTokenInformation(
-            token,
-            TokenElevation,
-            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut length,
-        );
-        CloseHandle(token);
-        read != 0 && elevation.TokenIsElevated != 0
-    }
 }
 
 /// Whether a test that needs an administrator can run, saying on stderr why not if it can't.
@@ -305,19 +205,7 @@ fn force_kill(pid: u32) {
         "taskkill can't run here ({}), so the node is ended with TerminateProcess",
         String::from_utf8_lossy(&output.stderr).trim(),
     );
-    // SAFETY: a handle opened here and closed here, used once in between.
-    unsafe {
-        let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        assert!(
-            !process.is_null(),
-            "open {pid}: {}",
-            io::Error::last_os_error()
-        );
-        let ended = TerminateProcess(process, 1) != 0;
-        let error = io::Error::last_os_error();
-        CloseHandle(process);
-        assert!(ended, "end {pid}: {error}");
-    }
+    terminate(pid).unwrap_or_else(|err| panic!("end {pid}: {err}"));
 }
 
 #[test]
@@ -485,13 +373,12 @@ fn start_returns_within_five_seconds_and_its_node_owns_no_window() {
     );
 }
 
-#[test]
-fn a_node_outlives_the_console_that_started_it() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let run = Noos::in_dir(&dir);
-
-    // A console of its own, as a person's console window is, running `noos start` at its
-    // prompt and staying open after it.
+/// Open a console of its own, as a person's console window is, running `run`'s `noos start` at
+/// its prompt and staying open after it.
+///
+/// The window is the console's, so what `noos start` prints there is out of the test's reach:
+/// its stderr goes to `stderr` instead, which shows the log of a node it failed to start.
+pub fn start_in_own_console(run: &Noos, stderr: &StderrFile) -> Child {
     let noos = run.std_command();
     let mut shell = StdCommand::new("cmd.exe");
     for (key, value) in noos.get_envs() {
@@ -501,11 +388,20 @@ fn a_node_outlives_the_console_that_started_it() {
         };
     }
     let program = Path::new(noos.get_program()).display().to_string();
-    let mut console = shell
-        .raw_arg(format!("/k \"\"{program}\" start\""))
+    let err = stderr.path().display().to_string();
+    shell
+        .raw_arg(format!("/k \"\"{program}\" start 2>> \"{err}\"\""))
         .creation_flags(CREATE_NEW_CONSOLE)
         .spawn()
-        .expect("open a console running `noos start`");
+        .expect("open a console running `noos start`")
+}
+
+#[test]
+fn a_node_outlives_the_console_that_started_it() {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let run = Noos::in_dir(&dir);
+    let stderr = StderrFile::new();
+    let mut console = start_in_own_console(&run, &stderr);
 
     wait_until("the node `noos start` started", || {
         node_running(run.config())
@@ -535,7 +431,9 @@ fn ctrl_c_stops_a_foreground_node_within_two_seconds() {
     let mut run = Noos::in_dir(&dir);
     run.args(["start", "--foreground"]);
 
-    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone.
+    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone. Its
+    // stderr is dropped: a foreground node is the node itself, started by nothing that could
+    // fail to start it, so it never says a node failed to start.
     let mut node = run
         .std_command()
         .creation_flags(CREATE_NEW_CONSOLE)
@@ -589,18 +487,21 @@ fn ctrl_c_stops_a_tcp_forward() {
         &format!("tcp:127.0.0.1:{port}"),
     ]);
 
-    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone.
+    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone. Its
+    // stderr goes to a file, which shows the log of a node it failed to start.
+    let stderr = StderrFile::new();
     let mut forward = run
         .std_command()
         .creation_flags(CREATE_NEW_CONSOLE)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr.stdio())
         .spawn()
         .expect("start noos forward");
-    wait_until("`noos forward` to listen", || {
-        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
-    });
+    drop(crate::tcp::first_connection(
+        addr,
+        std::net::TcpStream::connect,
+    ));
 
     assert_eq!(run_helper("press-ctrl-c", forward.id()), 0, "press Ctrl+C");
     let pressed = Instant::now();
@@ -746,7 +647,7 @@ fn a_node_whose_inbound_traffic_is_blocked_still_joins_and_pings() {
 /// A standard local account, removed when dropped, logged on so a test can act as it.
 struct OtherUser {
     name: String,
-    token: HANDLE,
+    logged_on: LoggedOnUser,
 }
 
 impl OtherUser {
@@ -755,58 +656,19 @@ impl OtherUser {
         let password = format!("Nx7!{}a", suffix());
         run_ok("net", &["user", &name, &password, "/add"]);
 
-        let mut token: HANDLE = std::ptr::null_mut();
-        let (user, domain, secret) = (wide(&name), wide("."), wide(&password));
-        let logged_on = [LOGON32_LOGON_NETWORK, LOGON32_LOGON_INTERACTIVE]
-            .into_iter()
-            .any(|kind| {
-                // SAFETY: NUL-terminated strings, and a handle out-parameter.
-                unsafe {
-                    LogonUserW(
-                        user.as_ptr(),
-                        domain.as_ptr(),
-                        secret.as_ptr(),
-                        kind,
-                        LOGON32_PROVIDER_DEFAULT,
-                        &mut token,
-                    ) != 0
-                }
-            });
-        let user = Self { name, token };
-        assert!(
-            logged_on,
-            "log on as {}: {}",
-            user.name,
-            io::Error::last_os_error()
-        );
-        user
+        let logged_on = LoggedOnUser::log_on(&name, &password)
+            .unwrap_or_else(|err| panic!("log on as {name}: {err}"));
+        Self { name, logged_on }
     }
 
     /// Open `path` for reading as this user.
     fn open(&self, path: &Path) -> io::Result<File> {
-        // SAFETY: impersonation of this thread only, undone before returning.
-        unsafe {
-            assert!(
-                ImpersonateLoggedOnUser(self.token) != 0,
-                "act as {}: {}",
-                self.name,
-                io::Error::last_os_error(),
-            );
-            let opened = File::open(path);
-            assert!(RevertToSelf() != 0, "stop acting as {}", self.name);
-            opened
-        }
+        self.logged_on.open(path)
     }
 }
 
 impl Drop for OtherUser {
     fn drop(&mut self) {
-        // SAFETY: the token LogonUserW returned, closed once.
-        unsafe {
-            if !self.token.is_null() {
-                CloseHandle(self.token);
-            }
-        }
         let _ = StdCommand::new("net")
             .args(["user", &self.name, "/delete"])
             .output();
@@ -864,4 +726,223 @@ fn another_user_cannot_open_the_node_s_private_files() {
             );
         }
     }
+}
+
+/// Ctrl+C in its console stops a `noos run`: the command on the member is stopped, and `noos run`
+/// exits 130. Windows has no SIGTERM, so Ctrl+C is the one to test here.
+#[test]
+fn ctrl_c_stops_a_run_and_exits_130() {
+    let mut pair = crate::run::Pair::start();
+    let file = pair.there_home.path().join("pid");
+    let file_arg = file.display().to_string();
+    let mut command = pair
+        .run_command(&["pid", &file_arg, "sleep", "60"])
+        .std_command();
+
+    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone.
+    let mut run = command
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start noos run");
+    wait_until("the command to start", || {
+        std::fs::read_to_string(&file).is_ok_and(|pid| !pid.is_empty())
+    });
+    let pid: u32 = std::fs::read_to_string(&file)
+        .expect("the pid")
+        .parse()
+        .expect("a process ID");
+
+    assert_eq!(run_helper("press-ctrl-c", run.id()), 0, "press Ctrl+C");
+    let pressed = Instant::now();
+
+    let status = loop {
+        if let Some(status) = run.try_wait().expect("poll noos run") {
+            break status;
+        }
+        if pressed.elapsed() > Duration::from_secs(10) {
+            let _ = run.kill();
+            panic!("noos run was still running 10 seconds after Ctrl+C");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(130), "it exits 130 on Ctrl+C");
+    assert!(
+        wait_for_exit(pid, Duration::from_secs(10)),
+        "the command on the member stopped"
+    );
+}
+
+#[test]
+fn another_user_cannot_open_the_runs_log() {
+    use noos_node::{Client, RunEvent};
+
+    if !can_administer("adding a local user") {
+        return;
+    }
+
+    let other = OtherUser::create();
+    let inviter = Inviter::spawn();
+
+    // A folder any user can read, as in `another_user_cannot_open_the_node_s_private_files`.
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+    let shared = tempfile::Builder::new()
+        .prefix("noos-shared-")
+        .tempdir_in(format!("{drive}\\"))
+        .expect("a folder at the root of the system drive");
+    run_ok(
+        "icacls",
+        &[
+            &shared.path().display().to_string(),
+            "/grant",
+            "*S-1-1-0:(OI)(CI)RX",
+        ],
+    );
+
+    // A member that keeps its state there, and lets the inviter run a command on it.
+    let mut member = Noos::with_data_dir(shared.path());
+    member
+        .args(["join", &inviter.invite().to_string()])
+        .assert()
+        .success();
+    member
+        .reset_args()
+        .args(["accept-runs", "add", &inviter.id().to_string()])
+        .assert()
+        .success();
+    let member_id = node_id(member.config());
+
+    let program = crate::common::test_run_program();
+    let command = vec![
+        program.display().to_string().into_bytes(),
+        b"exit".to_vec(),
+        b"0".to_vec(),
+    ];
+    let config = inviter.config().clone();
+    inviter.node().block_on(async {
+        let client = Client::connect(&config).await.expect("connect");
+        let (_input, mut output) = client.run(member_id, command).await.expect("run");
+        loop {
+            match output.next().await.expect("the run's events") {
+                RunEvent::Exited(code) => break assert_eq!(code, 0),
+                RunEvent::Lost => panic!("the connection was lost"),
+                _ => (),
+            }
+        }
+    });
+
+    let log = member.config().runs_log_path();
+    assert!(log.is_file(), "the member wrote {}", log.display());
+    let err = other
+        .open(&log)
+        .expect_err("runs.log is private to its owner");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+}
+
+/// The token a client attaches to the tree on a TCP address with, `9p-token`, is private to the
+/// user the node runs as, even in a data folder other users can read.
+#[test]
+fn another_user_cannot_open_the_9p_token() {
+    if !can_administer("adding a local user") {
+        return;
+    }
+
+    let other = OtherUser::create();
+
+    // A folder any user can read, as in `another_user_cannot_open_the_node_s_private_files`.
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+    let shared = tempfile::Builder::new()
+        .prefix("noos-shared-")
+        .tempdir_in(format!("{drive}\\"))
+        .expect("a folder at the root of the system drive");
+    run_ok(
+        "icacls",
+        &[
+            &shared.path().display().to_string(),
+            "/grant",
+            "*S-1-1-0:(OI)(CI)RX",
+        ],
+    );
+
+    let mut node = Noos::with_data_dir(shared.path());
+    node.env(
+        noos_node::ENV_9P_ADDRESS,
+        format!("127.0.0.1:{}", crate::tcp::free_port()),
+    );
+    node.arg("start").assert().success();
+
+    let token = node.config().tree_token_path();
+    assert!(token.is_file(), "the node wrote {}", token.display());
+    let err = other
+        .open(&token)
+        .expect_err("9p-token is private to its owner");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+}
+
+/// The copy `noos run --here` runs a command in is private to the user the member's node runs as,
+/// even in a data folder other users can read.
+#[test]
+fn another_user_cannot_open_a_runs_copy_of_a_folder() {
+    if !can_administer("adding a local user") {
+        return;
+    }
+
+    let other = OtherUser::create();
+
+    // A folder any user can read, as in `another_user_cannot_open_the_node_s_private_files`.
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+    let shared = tempfile::Builder::new()
+        .prefix("noos-shared-")
+        .tempdir_in(format!("{drive}\\"))
+        .expect("a folder at the root of the system drive");
+    run_ok(
+        "icacls",
+        &[
+            &shared.path().display().to_string(),
+            "/grant",
+            "*S-1-1-0:(OI)(CI)RX",
+        ],
+    );
+
+    // A member that keeps its state there, and lets the other node run commands on it.
+    let mut member = Noos::with_data_dir(shared.path());
+    let invite = member.arg("invite").output().expect("run noos invite");
+    assert!(invite.status.success(), "`noos invite` failed");
+    let invite = String::from_utf8_lossy(&invite.stdout)
+        .trim_end()
+        .to_owned();
+    let mut here = noos();
+    here.args(["join", &invite]).assert().success();
+    let here_id = node_id(here.config());
+    let member_id = node_id(member.config());
+    member
+        .reset_args()
+        .args(["accept-runs", "add", &here_id.to_string()])
+        .assert()
+        .success();
+
+    let dir = tempfile::tempdir().expect("a folder to run in");
+    std::fs::write(dir.path().join("a.txt"), "private").expect("a file");
+    let signals = tempfile::tempdir().expect("a folder for the go signal");
+    let go = signals.path().join("go");
+    let mut running = here
+        .current_dir(dir.path())
+        .reset_args()
+        .args(["run", &member_id.to_string(), "--here", "--"])
+        .arg(crate::common::test_run_program())
+        .args(["cwd", "out", "ready", "wait"])
+        .arg(&go)
+        .spawn();
+    let copy = std::path::PathBuf::from(running.stdout_line());
+    assert_eq!(running.stdout_line(), "ready");
+
+    let err = other
+        .open(&copy.join("a.txt"))
+        .expect_err("the copy is private to its owner");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+
+    std::fs::write(&go, "").expect("let the command end");
+    assert_eq!(running.wait().code(), Some(0));
 }

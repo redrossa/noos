@@ -7,6 +7,132 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.26](https://github.com/redrossa/noos/compare/v0.1.25...v0.1.26) - 2026-12-07
+
+### Added
+
+- serve the 9p file tree on a local tcp address ([#128](https://github.com/redrossa/noos/pull/128))
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
+## [0.1.25](https://github.com/redrossa/noos/compare/v0.1.24...v0.1.25) - 2026-12-07
+
+### Added
+
+- run commands on the network through the 9p tree's run directories ([#129](https://github.com/redrossa/noos/pull/129))
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
+## [0.1.24](https://github.com/redrossa/noos/compare/v0.1.23...v0.1.24) - 2026-12-07
+
+### Added
+
+- serve the network as a 9p file tree on noos.9p ([#117](https://github.com/redrossa/noos/pull/117))
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
+## [0.1.23](https://github.com/redrossa/noos/compare/v0.1.22...v0.1.23) - 2026-12-07
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- make three more tests that failed by chance pass every time ([#126](https://github.com/redrossa/noos/pull/126))
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
+## [0.1.22](https://github.com/redrossa/noos/compare/v0.1.21...v0.1.22) - 2026-12-06
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- make four tests that failed by chance pass every time ([#113](https://github.com/redrossa/noos/pull/113))
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
+## [0.1.21](https://github.com/redrossa/noos/compare/v0.1.20...v0.1.21) - 2026-12-06
+
+### Added
+
+- run a command on whichever node has room without a node id ([#121](https://github.com/redrossa/noos/pull/121))
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
+## [0.1.20](https://github.com/redrossa/noos/compare/v0.1.19...v0.1.20) - 2026-12-06
+
+### Added
+
+- run a command on a member in a copy of the current folder ([#116](https://github.com/redrossa/noos/pull/116))
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
+## [0.1.19](https://github.com/redrossa/noos/compare/v0.1.18...v0.1.19) - 2026-12-06
+
+### Added
+
+- run a command on a member with noos run ([#75](https://github.com/redrossa/noos/pull/75))
+
+### Fixed
+
+- wait for noos forward in tests without leaving extra connections ([#108](https://github.com/redrossa/noos/pull/108))
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- show a node's log when a test's node fails to start ([#107](https://github.com/redrossa/noos/pull/107))
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
+## [0.1.18](https://github.com/redrossa/noos/compare/v0.1.17...v0.1.18) - 2026-12-06
+
+### Other
+
+- run clippy on macos and windows too ([#103](https://github.com/redrossa/noos/pull/103))
+
+## [0.1.17](https://github.com/redrossa/noos/compare/v0.1.16...v0.1.17) - 2026-12-05
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.1.16](https://github.com/redrossa/noos/compare/v0.1.15...v0.1.16) - 2026-12-05
+
+### Added
+
+- list the network's services and forward one by name alone ([#74](https://github.com/redrossa/noos/pull/74))
+
 ## [0.1.15](https://github.com/redrossa/noos/compare/v0.1.14...v0.1.15) - 2026-12-05
 
 ### Added

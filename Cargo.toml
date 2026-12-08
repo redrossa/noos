@@ -5,15 +5,24 @@ members = ["crates/*"]
 exclude = ["vendor/netwatch"]
 
 [workspace.package]
-version = "0.1.15"
+version = "0.1.26"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/redrossa/noos"
 
+# Lints for every noos crate but noos-sys, each of which takes them with
+# `[lints] workspace = true`. noos-sys has its own: see CONTRIBUTING.md's Checks.
+[workspace.lints.rust]
+# No `unsafe` code: operating system calls nothing wraps safely are in noos-sys. `forbid`, so
+# no `allow` can turn it back on.
+unsafe_code = "forbid"
+
 [workspace.dependencies]
 assert_cmd = "2.2.2"
 clap = { version = "4.6.10", features = ["derive"] }
+# `.gitignore`'s pattern syntax, for `.noosignore`.
+ignore = "0.4.35"
 iroh = "1.5.0"
 iroh-tickets = "1.0.0"
 # The ML-KEM-768 half of the X25519MLKEM768 key exchange, in Rust alone, so every release target
@@ -22,20 +31,23 @@ ml-kem = "0.3.4"
 # Already in the tree through iroh, so pinning it here compiles nothing new. Only for the
 # handshake data a connection reports, which names the key exchange it agreed its keys with.
 noq = { version = "1.5.0", default-features = false, features = ["rustls"] }
-# Already in the tree through tokio, so pinning it here compiles nothing new. Only for the umask
-# `noos forward` creates its socket under, which std doesn't wrap.
-libc = "0.2.191"
 noos-node = { path = "crates/noos-node" }
+noos-sys = { path = "crates/noos-sys" }
 postcard = { version = "1.2.0", features = ["alloc"] }
 predicates = "3.1.4"
 # Already in the tree through iroh, so pinning it here compiles nothing new.
 rand = "0.10.4"
+# Already in the tree through tempfile. Only for what std doesn't wrap and rustix does, safely:
+# the umask `noos forward` creates its socket under, and the process group a member's `noos run`
+# command is stopped with.
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }
 # Already in the tree through iroh, so pinning it here compiles nothing new. The TLS that
 # encrypts connections, and ring's X25519, the classical half of X25519MLKEM768.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-# Already in the tree through iroh. Only the release tests use it, to check the Windows zip's checksum.
+serde_json = "1.0.157"
+# Already in the tree through iroh. The hashes `noos run --here` tells changed files by, and the
+# release tests' check of the Windows zip's checksum.
 sha2 = { version = "0.11.2", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"

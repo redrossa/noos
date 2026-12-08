@@ -15,7 +15,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// - the local node is not there ([`Error::NodeNotRunning`]), or could not be started
 ///   ([`Error::AlreadyRunning`], [`Error::DaemonFailedToStart`]);
 /// - the settings it was started from are not usable ([`Error::MissingDataDir`],
-///   [`Error::InvalidNetworkMode`], [`Error::Endpoint`]);
+///   [`Error::InvalidNetworkMode`], [`Error::InvalidTreeAddress`], [`Error::Endpoint`],
+///   [`Error::CouldNotListen`]);
 /// - the input was not a valid ID, network ID, or invite;
 /// - the local node refused because of its own state ([`Error::AlreadyInNetwork`],
 ///   [`Error::NotInNetwork`], [`Error::NotMember`]), before anything was sent;
@@ -56,6 +57,26 @@ pub enum Error {
     /// Unset means n0's relays and address lookup, so only `local` needs a name.
     #[error("invalid network mode {:?} in NOOS_NETWORK (only \"local\" is accepted)", .value)]
     InvalidNetworkMode {
+        /// The rejected value.
+        value: String,
+    },
+    /// `NOOS_9P_ADDRESS` was set to something other than a loopback address, `<HOST>:<PORT>`.
+    #[error("NOOS_9P_ADDRESS is '{value}'; it takes a loopback address such as 127.0.0.1:5640")]
+    InvalidTreeAddress {
+        /// The rejected value.
+        value: String,
+    },
+    /// A node couldn't listen on the address in `NOOS_9P_ADDRESS`: something else listens there,
+    /// say. The node doesn't start.
+    #[error("could not listen on {address}")]
+    CouldNotListen {
+        /// The address, as it was given.
+        address: crate::TreeAddress,
+    },
+    /// `NOOS_TEST_RUN_KEEP`, for tests, is set to something other than a whole number of
+    /// seconds.
+    #[error("NOOS_TEST_RUN_KEEP is '{value}'; it takes a whole number of seconds")]
+    InvalidRunKeep {
         /// The rejected value.
         value: String,
     },
@@ -240,6 +261,44 @@ pub enum Error {
         node: NodeId,
         /// The name asked for.
         name: crate::SocketName,
+    },
+    /// A run was refused by the member it was for: it doesn't allow this node to run commands on
+    /// it, doesn't count this node as a member, or runs a noos from before `noos run`.
+    #[error("{node} does not accept noos run from this node")]
+    DoesNotAcceptRuns {
+        /// The member that refused.
+        node: NodeId,
+    },
+    /// The member a run was for allows it, and couldn't start the command: there is no such
+    /// program there, say.
+    #[error("{node} could not start the command")]
+    CouldNotStart {
+        /// The member that was asked.
+        node: NodeId,
+    },
+    /// `accept-runs remove` was refused: this node doesn't allow that node to run commands on it.
+    #[error("{node} is not allowed to run commands on this node")]
+    NotAllowedToRun {
+        /// The node named.
+        node: NodeId,
+    },
+    /// A run in a copy of a folder didn't start: this path in the folder can't be read, or it is
+    /// a folder that can't be written to, so its changes couldn't be brought back. The first such
+    /// path, in byte order.
+    #[error("could not copy {}", .path.display())]
+    CouldNotCopy {
+        /// The path, absolute.
+        path: PathBuf,
+    },
+    /// A run in a copy of a folder ended, and this change it made couldn't be written back into
+    /// the folder. The changes before it, in byte order, were brought back, and none after it.
+    #[error(
+        "could not bring back {}; the changes after it were not brought back either",
+        .path.display()
+    )]
+    CouldNotBringBack {
+        /// The path, absolute.
+        path: PathBuf,
     },
     /// Reading or writing files and sockets failed.
     ///

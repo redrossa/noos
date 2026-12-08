@@ -6,7 +6,8 @@
 //!
 //! A [`Noos`] owns that directory and stops whatever node its command started before
 //! the directory goes away, including when the test fails on the way out: a test that
-//! starts a node leaves no node and no directory behind.
+//! starts a node leaves no node and no directory behind. A command that fails to start its node
+//! names that node's log, which goes with the directory, so [`show_node_log`] shows it first.
 //!
 //! The node a command talks to is either one a command started itself ([`joined_node`]) or one this
 //! process started in the same directory ([`LocalNode`], [`Inviter`]). [`seed_network`] writes the
@@ -102,6 +103,16 @@ pub struct Spec {
     /// Whether the command exits by itself. `noos forward` runs until a signal stops it, and
     /// `forward.rs` starts it, uses it, and stops it.
     pub exits: bool,
+    /// The usage line `noos <command> --help` prints, when it isn't the command's name followed by
+    /// its options and positionals: `noos run` takes its command after `--`, and `noos
+    /// accept-runs` takes commands of its own.
+    pub usage: Option<&'static str>,
+    /// The commands this command takes, as `(name, description)`, as `noos <command> --help`
+    /// lists them under `Commands:`.
+    pub subcommands: &'static [(&'static str, &'static str)],
+    /// Whether running this command well needs a member that lets this node run commands on it:
+    /// `noos run`. [`live_args`] names the inviter, which the test lets this node run on.
+    pub needs_runs: bool,
 }
 
 /// A well-formed invite code, for the tests that need clap to *accept* one.
@@ -124,6 +135,33 @@ pub const OTHER_HEX: &str = "1992d53c02cdc04566e5c0edb1ce83305cd550297953a047a44
 /// Every user-facing command. `registry_matches_specs` keeps this in sync with the real
 /// CLI, so a new command can't be added without tests noticing.
 pub const SPECS: &[Spec] = &[
+    Spec {
+        name: "accept-runs",
+        about: "Choose which members may run commands on this node",
+        long_about: "With no command, prints the members allowed to, one per line. No member may \
+                     run commands on this node until it is added, and a member that leaves or is \
+                     removed from the network is dropped.",
+        positionals: &[],
+        options: &[],
+        // The list, which is empty on a node nobody was added to.
+        sample_args: &[],
+        needs_invite: false,
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
+        usage: Some("Usage: noos accept-runs [COMMAND]"),
+        subcommands: &[
+            ("add", "Allow a member to run commands on this node"),
+            (
+                "remove",
+                "Stop allowing a member to run commands on this node",
+            ),
+        ],
+        needs_runs: false,
+    },
     Spec {
         name: "expose",
         about: "Offer a local socket to the members of this network",
@@ -149,6 +187,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: true,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "exposed",
@@ -164,6 +205,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "forward",
@@ -197,6 +241,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: true,
         exits: false,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "invite",
@@ -213,6 +260,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "join",
@@ -232,6 +282,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "leave",
@@ -249,6 +302,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "net",
@@ -264,6 +320,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "ping",
@@ -287,6 +346,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "remove",
@@ -308,6 +370,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "resources",
@@ -326,6 +391,53 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
+    },
+    Spec {
+        name: "run",
+        about: "Run a command on a member",
+        long_about: "Starts it there with exactly these arguments and no shell, as the user the \
+                     member's node runs as, in that user's home directory. Its output, input and \
+                     exit code are this command's. The member must allow this node first, with \
+                     `noos accept-runs add`.",
+        positionals: &[
+            (
+                "[NODE_ID]",
+                "Full ID of the member, as `noos net` prints it. Without it, noos chooses a \
+                 node with room",
+            ),
+            (
+                "<COMMAND>...",
+                "The command to run there, and its arguments",
+            ),
+        ],
+        options: &[
+            (
+                "--here",
+                "Run in a copy of the current folder, and bring its changes back",
+            ),
+            ("--cpus <N>", "Free threads the command needs"),
+            ("--memory <SIZE>", "Free memory the command needs"),
+            (
+                "--gpu-memory <SIZE>",
+                "Free memory the command needs on one GPU",
+            ),
+        ],
+        // [`STRANGER_HEX`] and a command: they only have to parse. Running it well needs a member
+        // that lets this node run commands on it, which `needs_runs` and `live_args` give it.
+        sample_args: &[STRANGER_HEX, "--", "noos-test-run"],
+        needs_invite: false,
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
+        usage: Some("Usage: noos run [OPTIONS] [NODE_ID] -- <COMMAND>..."),
+        subcommands: &[],
+        needs_runs: true,
     },
     Spec {
         name: "services",
@@ -344,6 +456,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "start",
@@ -363,6 +478,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "status",
@@ -380,6 +498,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "stop",
@@ -397,6 +518,9 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
     Spec {
         name: "unexpose",
@@ -413,12 +537,18 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: true,
         unix_only: false,
         exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
     },
 ];
 
 impl Spec {
     /// The usage line clap prints for this command.
     pub fn usage(&self) -> String {
+        if let Some(usage) = self.usage {
+            return usage.to_owned();
+        }
         let mut usage = format!("Usage: noos {}", self.name);
         if !self.options.is_empty() {
             usage.push_str(" [OPTIONS]");
@@ -429,6 +559,33 @@ impl Spec {
         }
         usage
     }
+
+    /// What a usage error of this command exits with: 2, as clap's do, except for `noos run`,
+    /// whose own failures all exit 255 so they can't be mistaken for the command's exit code.
+    pub fn usage_error_code(&self) -> i32 {
+        if self.name == "run" { 255 } else { 2 }
+    }
+
+    /// This command's sample arguments with `extra` added where clap reads them as this command's:
+    /// last, or before `--` for a command that takes everything after it as its own.
+    pub fn args_with(&self, extra: &'static str) -> Vec<&'static str> {
+        let mut args = vec![self.name];
+        let at = self
+            .sample_args
+            .iter()
+            .position(|arg| *arg == "--")
+            .unwrap_or(self.sample_args.len());
+        args.extend(&self.sample_args[..at]);
+        args.push(extra);
+        args.extend(&self.sample_args[at..]);
+        args
+    }
+}
+
+/// The path of `noos-test-run`, the command the tests of `noos run` run on a member: see
+/// `tests/stub/run.rs`. Cargo builds it for the tests, as it builds `noos`.
+pub fn test_run_program() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_noos-test-run"))
 }
 
 /// The `noos` binary built by cargo, ready to run as a subprocess in its own
@@ -529,9 +686,7 @@ impl Noos {
     }
 
     /// Run this command in `dir`, and every command after [`reset_args`](Self::reset_args)
-    /// too: for a command that takes a relative path.
-    // Only the Unix tests of `noos expose` and `noos forward` need it so far.
-    #[cfg(unix)]
+    /// too: for a command that takes a relative path, or works on the folder it runs in.
     pub fn current_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
         let dir = dir.into();
         self.command.current_dir(&dir);
@@ -560,7 +715,8 @@ impl Noos {
                 command.env(key, value);
             }
         }
-        command.stdin(Stdio::null()).output()
+        command.stdin(Stdio::null());
+        output_showing_node_log(&mut command)
     }
 
     pub fn args<I, S>(&mut self, args: I) -> &mut Self
@@ -595,13 +751,20 @@ impl Noos {
     }
 
     /// Run it and assert it succeeded, which is what `Assert` checks.
+    ///
+    /// Like every way to run it here, it shows the log of a node the command failed to start: see
+    /// [`show_node_log`].
     pub fn assert(&mut self) -> Assert {
-        self.command.assert()
+        let assert = self.command.assert();
+        show_node_log(&assert.get_output().stderr);
+        assert
     }
 
     /// Run it and wait, without asserting anything about the result.
     pub fn output(&mut self) -> io::Result<Output> {
-        self.command.output()
+        let output = self.command.output()?;
+        show_node_log(&output.stderr);
+        Ok(output)
     }
 
     /// Run it without waiting, and read what it prints as it prints it.
@@ -619,8 +782,8 @@ impl Noos {
             .stderr(Stdio::piped());
 
         let mut child = command.spawn().expect("spawn the noos binary");
-        let stdout = read_lines(child.stdout.take().expect("piped stdout"));
-        let stderr = read_lines(child.stderr.take().expect("piped stderr"));
+        let stdout = read_lines(child.stdout.take().expect("piped stdout"), |_| ());
+        let stderr = read_lines(child.stderr.take().expect("piped stderr"), show_node_log);
 
         Running {
             child,
@@ -807,7 +970,10 @@ impl Lines {
 }
 
 /// Read `stream` on a thread, sending each line and then `None` when it ends.
-fn read_lines<S: Read + Send + 'static>(stream: S) -> Lines {
+///
+/// Each line goes to `inspect` first, so what it does is done by the time a test has the line.
+/// The thread prints where the test that started it does, so [`show_node_log`] works there too.
+fn read_lines<S: Read + Send + 'static>(stream: S, inspect: fn(&[u8])) -> Lines {
     let (tx, rx) = mpsc::channel();
 
     thread::spawn(move || {
@@ -823,6 +989,8 @@ fn read_lines<S: Read + Send + 'static>(stream: S) -> Lines {
                 Err(_) => break,
             }
 
+            inspect(line.as_bytes());
+
             // The test stopped reading, so there is no point carrying on.
             if tx.send(Some(line.clone())).is_err() {
                 break;
@@ -832,6 +1000,104 @@ fn read_lines<S: Read + Send + 'static>(stream: S) -> Lines {
     });
 
     Lines { lines: rx }
+}
+
+/// The line a command prints when the node it started in the background never answered, up to
+/// the path of that node's log.
+const FAILED_TO_START: &str = "noos: the node failed to start; see ";
+
+/// Show the log of each node `stderr` says failed to start, where the test harness keeps this
+/// test's output.
+///
+/// The log is in the test's temporary folder, which is gone by the time anyone reads the failure,
+/// so it is read now, while the command that named it has just printed the line. The harness shows
+/// what a test printed only when the test fails, after it, so a test that passes, or that never
+/// sees such a line, shows nothing more. A missing or empty log is said to be one.
+pub fn show_node_log(stderr: &[u8]) {
+    for line in String::from_utf8_lossy(stderr).lines() {
+        if let Some(report) = node_log_report(line) {
+            eprintln!("{report}");
+        }
+    }
+}
+
+/// Run `command` and wait, for a test that runs a `noos` binary, or a script that runs one,
+/// without [`Noos`]: it shows the log of a node the command failed to start, as [`Noos::output`]
+/// does. See [`show_node_log`].
+pub fn output_showing_node_log(command: &mut StdCommand) -> io::Result<Output> {
+    let output = command.output()?;
+    show_node_log(&output.stderr);
+    Ok(output)
+}
+
+/// A file to send a command's stderr to, for a test that can't read it through a pipe: one that
+/// runs `noos start` in a console window of its own, say. Dropped, it shows the log of a node that
+/// the command said there failed to start, as [`show_node_log`] does.
+///
+/// So a test that waits for such a node and times out still shows why. Create it after the folder
+/// the node keeps its log in, so it is dropped, and reads the log, before that folder goes.
+pub struct StderrFile {
+    path: PathBuf,
+    // Holds the file, apart from the test's folder, so the two go away in their own order.
+    _dir: TempDir,
+}
+
+impl StderrFile {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().expect("a temp folder for a command's stderr");
+        let path = dir.path().join("stderr.txt");
+        std::fs::write(&path, "").expect("create the stderr file");
+        Self { path, _dir: dir }
+    }
+
+    /// Where the command writes its stderr: for a shell to redirect it to.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file as a command's stderr, which the command appends to.
+    pub fn stdio(&self) -> Stdio {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .expect("open the stderr file")
+            .into()
+    }
+}
+
+impl Drop for StderrFile {
+    fn drop(&mut self) {
+        // A test that timed out waiting for the command's node can get here before the command
+        // gives up on that node and says so, which takes it up to 5 seconds more. So a failing
+        // test waits a little for the line; a passing one doesn't wait at all.
+        let deadline = Instant::now() + READY_TIMEOUT;
+        loop {
+            let stderr = std::fs::read(&self.path).unwrap_or_default();
+            let named = String::from_utf8_lossy(&stderr).contains(FAILED_TO_START);
+            if named || !thread::panicking() || Instant::now() >= deadline {
+                show_node_log(&stderr);
+                return;
+            }
+            thread::sleep(POLL);
+        }
+    }
+}
+
+/// What [`show_node_log`] prints for one line of stderr, if it names a node that failed to start.
+fn node_log_report(line: &str) -> Option<String> {
+    let path = line.trim_end_matches('\r').strip_prefix(FAILED_TO_START)?;
+    let heading = format!("noos failed to start a node; its log at {path}");
+
+    Some(match std::fs::read(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => format!("{heading} is missing"),
+        Err(err) => format!("{heading} can't be read: {err}"),
+        Ok(log) if log.is_empty() => format!("{heading} is empty"),
+        Ok(log) => {
+            let log = String::from_utf8_lossy(&log);
+            format!("{heading} reads:\n{}", log.trim_end_matches(['\r', '\n']))
+        }
+    })
 }
 
 /// The config for a node whose state lives under `root`, in local-only mode.
@@ -1038,6 +1304,16 @@ pub fn live_args(spec: &Spec, inviter: &Inviter) -> Vec<String> {
         return vec![inviter.invite().to_string()];
     }
 
+    if spec.needs_runs {
+        return vec![
+            inviter.id().to_string(),
+            "--".to_owned(),
+            test_run_program().display().to_string(),
+            "exit".to_owned(),
+            "0".to_owned(),
+        ];
+    }
+
     if spec.needs_member {
         return vec![inviter.id().to_string()];
     }
@@ -1065,6 +1341,18 @@ pub fn joined_node(dir: &TempDir, inviter: &Inviter) -> Noos {
         "`noos join` left no node running in {:?}",
         noos.config().data_dir,
     );
+
+    noos
+}
+
+/// A `noos` run that exposed `name` at `path` in `dir`, with the node it started still running.
+///
+/// Like [`joined_node`], keep the returned value alive for as long as the commands that need that
+/// node: dropping it stops the node, and a command run while that node is still stopping finds
+/// neither it nor a data directory a new node can take.
+pub fn exposed_node(dir: &TempDir, name: &str, path: &str) -> Noos {
+    let mut noos = Noos::in_dir(dir);
+    noos.args(["expose", name, path]).assert().success();
 
     noos
 }
@@ -1164,6 +1452,19 @@ impl LocalNode {
                 .await
                 .expect("connect to the node");
             client.unexpose(&name).await.expect("unexpose a socket");
+        });
+    }
+
+    /// Let `node` run commands on this node, the way `noos accept-runs add` would ask.
+    pub fn accept_runs(&self, node: NodeId) {
+        self.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the node");
+            client
+                .accept_runs_add(node)
+                .await
+                .expect("let a member run commands");
         });
     }
 

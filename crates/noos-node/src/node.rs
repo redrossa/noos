@@ -21,6 +21,7 @@ use tokio::{
 
 use crate::{
     Config, Error, Invite, NetworkMode, NodeId, Result, SocketName,
+    accept_runs::{AcceptRuns, Adding},
     connections::Connections,
     forward::{FORWARD_ALPN, ForwardHandler},
     frame, fs,
@@ -38,6 +39,8 @@ use crate::{
     remote::{self, JoinBudget, JoinHandler},
     removals::{REMOVALS_ALPN, RemovalsHandler},
     resources::{HardwareStore, RESOURCES_ALPN, ResourcesHandler},
+    run::{RUN_ALPN, RunHandler},
+    runs_log::RunsLog,
     services::{SERVICES_ALPN, ServicesHandler, ServicesStore},
     sockets::{ExposedStore, Exposing},
     usage::{USAGE_ALPN, UsageHandler, UsageStore},
@@ -144,6 +147,71 @@ pub struct Node {
     /// The task that gives this node's names to every member, for as long as this node runs, or
     /// `None` for a node that does not share them.
     naming: Option<JoinHandle<()>>,
+    /// The 9P file tree this node serves, on Linux and macOS: see [`crate::tree`]. `None` once
+    /// [`shutdown`](Self::shutdown) has stopped it.
+    #[cfg(unix)]
+    tree: Option<TreeServer>,
+    /// The same tree on [`Config::tree_address`](crate::Config::tree_address), when it has one.
+    /// `None` without one, and once [`shutdown`](Self::shutdown) has stopped it.
+    tcp_tree: Option<TcpTreeServer>,
+}
+
+/// The task serving a node's file tree on a TCP address, and the token a client attaches with:
+/// dropping it stops the one and removes the other, so the token is there only while the tree is
+/// served.
+#[derive(Debug)]
+struct TcpTreeServer {
+    task: JoinHandle<()>,
+    token: std::path::PathBuf,
+}
+
+impl Drop for TcpTreeServer {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = fs::remove_if_present(&self.token);
+    }
+}
+
+/// A token a client of the tree on a TCP address attaches with: 16 random bytes, as 32 lowercase
+/// hex characters.
+fn tree_token() -> String {
+    use rand::Rng;
+
+    let mut bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Write `token` and a newline to `path`, which only the user this node runs as can read: a new
+/// file, private from the moment it exists. One that can't be written whole is removed.
+fn write_tree_token(path: &Path, token: &str) -> Result<()> {
+    let mut file = fs::create_private_file(path)?;
+    let written = file
+        .write_all(format!("{token}\n").as_bytes())
+        .and_then(|()| file.sync_all());
+    if let Err(err) = written {
+        drop(file);
+        let _ = fs::remove_if_present(path);
+        return Err(Error::Io(err));
+    }
+    Ok(())
+}
+
+/// The task serving a node's file tree, and its socket: dropping it stops the one and removes the
+/// other, so a start that fails after binding it leaves neither behind.
+#[cfg(unix)]
+#[derive(Debug)]
+struct TreeServer {
+    task: JoinHandle<()>,
+    socket: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for TreeServer {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = fs::remove_if_present(&self.socket);
+    }
 }
 
 /// A task stopped when this is dropped, so a start that fails partway leaves no reading of
@@ -189,6 +257,19 @@ impl Node {
         // moment must not share this directory.
         let lock = NodeLock::acquire(&config)?;
 
+        // The copies of folders that runs left when this node last stopped without deleting them:
+        // no run is left to bring their changes back.
+        crate::folder::remove_all(&config.runs_path());
+
+        // A token a node that was killed left is no one's now: only a node serving its tree on a
+        // TCP address has one, and that node writes a new one. Then the address, early, so a node
+        // that can't listen there fails before it binds anything else.
+        fs::remove_if_present(&config.tree_token_path())?;
+        let tree_listeners = match &config.tree_address {
+            Some(address) => Some(crate::ninep::bind_tcp(address).await?),
+            None => None,
+        };
+
         let secret_key = load_or_create_secret_key(&config.secret_key_path())?;
 
         // The network record is read before the socket exists, so a node that cannot
@@ -207,6 +288,10 @@ impl Node {
             config.services_path(),
             Arc::clone(&exposed),
         ));
+
+        // The members that may run commands on this node, kept in step with the network record
+        // from here on, and read like it: a node that can't read them doesn't start.
+        let accept_runs = AcceptRuns::open(config.accept_runs_path(), &network)?;
 
         // What a node reports is the machine it started on, read in the background so a slow
         // tool never holds up the start. Until the reading is done, asking for this node's
@@ -294,6 +379,19 @@ impl Node {
                 ForwardHandler::new(Arc::clone(&network), Arc::clone(&exposed)),
             );
         }
+        // A node on noos 0.1.15 or earlier has no run protocol, so one that stands in for it in a
+        // test doesn't offer it.
+        if config.share_runs {
+            router = router.accept(
+                RUN_ALPN,
+                RunHandler::new(
+                    Arc::clone(&network),
+                    Arc::clone(&accept_runs),
+                    Arc::new(RunsLog::new(config.runs_log_path())),
+                    config.runs_path(),
+                ),
+            );
+        }
         // A node on noos 0.1.15 or earlier has no services protocol, so one that stands in for it
         // in a test neither offers it nor dials it.
         let services_handler = config.share_services.then(|| {
@@ -334,6 +432,41 @@ impl Node {
         // both its own commands and other nodes. A socket file left by a node that was
         // killed is not a node, nor is any other file there: this one owns the directory
         // now, so binding clears the leftover before a new socket appears.
+        //
+        // The file tree goes just before it, so it is there once the socket answers: on its
+        // socket, and on its TCP address with the token written first.
+        let network_tree = Arc::new(crate::tree::NetworkTree {
+            this: NodeId::from(endpoint.id()),
+            endpoint: endpoint.clone(),
+            store: Arc::clone(&network),
+            hardware: Arc::clone(&hardware),
+            usage: Arc::clone(&usage),
+            exposed: Arc::clone(&exposed),
+            member: member.clone(),
+            ping_limit: config.ping_limit,
+            runs: crate::tree_runs::TreeRuns::new(config.clone(), NodeId::from(endpoint.id())),
+        });
+        #[cfg(unix)]
+        let tree = {
+            let socket = config.tree_path();
+            let listener = crate::ninep::bind(&socket)?;
+            TreeServer {
+                task: crate::ninep::serve(listener, Arc::clone(&network_tree)),
+                socket,
+            }
+        };
+        let tcp_tree = match tree_listeners {
+            Some(listeners) => {
+                let token = tree_token();
+                let path = config.tree_token_path();
+                write_tree_token(&path, &token)?;
+                Some(TcpTreeServer {
+                    task: crate::ninep::serve_tcp(listeners, network_tree, token),
+                    token: path,
+                })
+            }
+            None => None,
+        };
         let listener = Listener::bind(&config.socket_path)?;
         let (open, closed) = mpsc::channel(1);
         let requests = LocalRequests {
@@ -350,6 +483,7 @@ impl Node {
             member: member.clone(),
             removals: removals.clone(),
             exposed,
+            accept_runs,
             services,
             network: config.network,
             join_limit: config.join_limit,
@@ -391,6 +525,9 @@ impl Node {
             removing,
             measuring,
             naming,
+            #[cfg(unix)]
+            tree: Some(tree),
+            tcp_tree,
         })
     }
 
@@ -497,6 +634,10 @@ impl Node {
         })
         .await;
 
+        // Like the socket, the tree's goes before the lock does, and its token with it.
+        #[cfg(unix)]
+        drop(self.tree.take());
+        drop(self.tcp_tree.take());
         local::remove(&self.config.socket_path)?;
         self.lock.release()?;
 
@@ -537,6 +678,8 @@ struct LocalRequests {
     removals: RemovalsHandler,
     /// The sockets this node offers its members, by name.
     exposed: Arc<ExposedStore>,
+    /// The members that may run commands on this node.
+    accept_runs: Arc<AcceptRuns>,
     /// The names each member gave, and what tells the sharing that this node's changed.
     services: Arc<ServicesStore>,
     /// How this node reaches other nodes, which decides what its own address can advertise.
@@ -896,6 +1039,75 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::AcceptRuns => {
+                let nodes = requests
+                    .accept_runs
+                    .list()
+                    .into_iter()
+                    .map(|node| *EndpointId::from(node).as_bytes())
+                    .collect();
+
+                if frame::send(&mut stream, &Reply::AcceptedRuns { nodes })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Request::AcceptRunsAdd { node } => {
+                let reply = match accept_runs_add(&requests, node) {
+                    Ok(()) => Reply::AcceptRunsChanged,
+                    Err(failure) => Reply::Failed(failure),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
+            Request::AcceptRunsRemove { node } => {
+                let reply = match accept_runs_remove(&requests, node) {
+                    Ok(()) => Reply::AcceptRunsChanged,
+                    Err(failure) => Reply::Failed(failure),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
+            Request::Run { node, command } => {
+                // Running, the connection is the run's until it ends, and then there is nothing
+                // more to answer on it.
+                let refused = match run_on(&mut stream, &requests, node, command).await {
+                    Ok(()) => return,
+                    Err(failure) => failure,
+                };
+
+                if frame::send(&mut stream, &Reply::Failed(refused))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Request::RunHere {
+                node,
+                command,
+                ignore,
+            } => {
+                // As for a run, the connection is the run's once it is answered.
+                let refused = match run_here_on(&mut stream, &requests, node, command, ignore).await
+                {
+                    Ok(()) => return,
+                    Err(failure) => failure,
+                };
+
+                if frame::send(&mut stream, &Reply::Failed(refused))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
             Request::Leave => {
                 let reply = match leave(&requests).await {
                     Ok(()) => Reply::Left,
@@ -1076,6 +1288,131 @@ async fn forward_to(
         crate::forward::carry(&connection, stream, send, recv).await;
     }
     connection.close(0u32.into(), b"done");
+
+    Ok(())
+}
+
+/// The node ID `node` is the bytes of, or the failure of one that isn't.
+fn node_from(node: [u8; 32]) -> Result<NodeId, Failure> {
+    EndpointId::from_bytes(&node)
+        .map(NodeId::from)
+        .map_err(|err| Failure::Io {
+            message: format!("that is not a node id: {err}"),
+        })
+}
+
+/// Let `node` run commands on this node, refused for a node that isn't a member.
+fn accept_runs_add(requests: &LocalRequests, node: [u8; 32]) -> Result<(), Failure> {
+    let target = node_from(node)?;
+
+    match requests
+        .accept_runs
+        .add(&requests.store, target)
+        .map_err(io_failure)?
+    {
+        Adding::Added => Ok(()),
+        Adding::NotMember => Err(Failure::NotMember { node }),
+    }
+}
+
+/// Stop letting `node` run commands on this node, refused for a node that isn't allowed to.
+fn accept_runs_remove(requests: &LocalRequests, node: [u8; 32]) -> Result<(), Failure> {
+    let target = node_from(node)?;
+
+    if requests.accept_runs.remove(target).map_err(io_failure)? {
+        Ok(())
+    } else {
+        Err(Failure::NotAllowedToRun { node })
+    }
+}
+
+/// Run `command` on the member `node`, answering [`Reply::Running`] once it runs, and carry the
+/// run until it ends or either end closes. The failure, without having answered, when it can't:
+/// see [`crate::run`].
+///
+/// Refused in no network, and for a node this node doesn't list, before anyone is dialled: this
+/// node itself among them, as it is no member of its own network.
+async fn run_on(
+    stream: &mut ServerStream,
+    requests: &LocalRequests,
+    node: [u8; 32],
+    command: Vec<Vec<u8>>,
+) -> Result<(), Failure> {
+    let target = node_from(node)?;
+    let network = requests.store.network_id().ok_or(Failure::NotInNetwork)?;
+    let member = requests
+        .store
+        .member_addr(target)
+        .ok_or(Failure::NotMember { node })?;
+
+    let (connection, send, recv) = crate::run::open(
+        &requests.endpoint,
+        &requests.dialled,
+        &requests.member,
+        &member,
+        network,
+        command,
+        None,
+        requests.ping_limit,
+    )
+    .await?;
+    if frame::send(stream, &Reply::Running).await.is_ok() {
+        crate::run::carry(stream, connection, send, recv).await;
+    } else {
+        // Whoever asked is gone, which stops the command.
+        connection.close(0u32.into(), b"stopped");
+    }
+
+    Ok(())
+}
+
+/// Run `command` on the member `node` in a copy of the folder the command that asked sends, made
+/// with the `.noosignore` `ignore`: answer [`Reply::SendCopy`] once the member takes it, pass the
+/// copy on, answer [`Reply::RunningHere`] once the command runs, and carry the run as
+/// [`run_on`] does. The failure, without having answered it, when it can't: see [`crate::run`].
+async fn run_here_on(
+    stream: &mut ServerStream,
+    requests: &LocalRequests,
+    node: [u8; 32],
+    command: Vec<Vec<u8>>,
+    ignore: Vec<u8>,
+) -> Result<(), Failure> {
+    let target = node_from(node)?;
+    let network = requests.store.network_id().ok_or(Failure::NotInNetwork)?;
+    let member = requests
+        .store
+        .member_addr(target)
+        .ok_or(Failure::NotMember { node })?;
+
+    let (connection, mut send, mut recv) = crate::run::open(
+        &requests.endpoint,
+        &requests.dialled,
+        &requests.member,
+        &member,
+        network,
+        command,
+        Some(ignore),
+        requests.ping_limit,
+    )
+    .await?;
+    if frame::send(stream, &Reply::SendCopy).await.is_err() {
+        connection.close(0u32.into(), b"stopped");
+        return Ok(());
+    }
+    let run = match crate::run::relay_copy(stream, &connection, &mut send, &mut recv, node).await {
+        Ok(run) => run,
+        Err(Some(failure)) => return Err(failure),
+        Err(None) => return Ok(()),
+    };
+    if frame::send(stream, &Reply::RunningHere { run })
+        .await
+        .is_ok()
+    {
+        crate::run::carry(stream, connection, send, recv).await;
+    } else {
+        // Whoever asked is gone, which stops the command.
+        connection.close(0u32.into(), b"stopped");
+    }
 
     Ok(())
 }

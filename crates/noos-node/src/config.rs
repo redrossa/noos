@@ -2,11 +2,14 @@
 
 use std::{
     ffi::OsString,
+    fmt,
+    net::SocketAddr,
     path::{Path, PathBuf},
+    str::FromStr,
     time::Duration,
 };
 
-use crate::{Error, Result};
+use crate::{Error, Result, TcpAddress};
 
 /// Environment variable naming a node's data directory.
 ///
@@ -18,6 +21,13 @@ pub const ENV_HOME: &str = "NOOS_HOME";
 /// `local` means [`NetworkMode::LocalOnly`]; unset means [`NetworkMode::N0`]. Anything
 /// else is an error, so a typo cannot silently change how a node reaches other nodes.
 pub const ENV_NETWORK: &str = "NOOS_NETWORK";
+
+/// Environment variable naming the loopback TCP address a node also serves its 9P file tree on.
+///
+/// `<HOST>:<PORT>`, with `<HOST>` `127.0.0.1`, `[::1]` or `localhost` and `<PORT>` 1 to 65535.
+/// Unset (or empty) serves the tree on no TCP address. Anything else is an error, so a typo
+/// can't put the tree somewhere else.
+pub const ENV_9P_ADDRESS: &str = "NOOS_9P_ADDRESS";
 
 /// Environment variable naming a directory a node reads its system files inside, for tests.
 ///
@@ -34,6 +44,17 @@ pub const ENV_TEST_ROOT: &str = "NOOS_TEST_ROOT";
 /// keys with, such as `noos/member/2 X25519MLKEM768`. It exists only for tests, which check with
 /// it that every connection, whatever it carries, agreed its keys the same way.
 pub const ENV_TEST_KEY_EXCHANGES: &str = "NOOS_TEST_KEY_EXCHANGES";
+
+/// Environment variable setting how long a run started through a node's file tree keeps its
+/// directory once its command ended and none of its files is open, in whole seconds, for tests.
+///
+/// [`Config::run_keep`] is [`DEFAULT_RUN_KEEP`], 60 seconds, without it. It exists only for tests,
+/// which would otherwise wait a minute to see a run's directory go.
+pub const ENV_TEST_RUN_KEEP: &str = "NOOS_TEST_RUN_KEEP";
+
+/// How long a run started through a node's file tree keeps its directory once its command ended
+/// and none of its files is open: what [`Config::run_keep`] starts at.
+pub const DEFAULT_RUN_KEEP: Duration = Duration::from_secs(60);
 
 /// The value of [`ENV_NETWORK`] that means [`NetworkMode::LocalOnly`].
 pub const NETWORK_LOCAL: &str = "local";
@@ -375,6 +396,13 @@ pub struct Config {
     /// same on the wire. Unlike the other `share_` settings, it leaves
     /// [`post_quantum`](Self::post_quantum) on, as 0.1.15 has it.
     pub share_services: bool,
+    /// Whether this node answers members that run commands on it, on `noos/run/1`.
+    ///
+    /// `true` unless a test turns it off, which makes the node stand in for a node on noos 0.1.15
+    /// or earlier: one that doesn't answer that protocol, and is otherwise the same on the wire.
+    /// Unlike the other `share_` settings, it leaves [`post_quantum`](Self::post_quantum) on,
+    /// since 0.1.15 already agrees its keys with X25519MLKEM768.
+    pub share_runs: bool,
     /// The UDP port this node's endpoint binds, on IPv4 only.
     ///
     /// `None` unless a test sets one, which lets the system pick a port, on IPv4 and IPv6. A
@@ -395,6 +423,67 @@ pub struct Config {
     /// The file this node writes the key exchange of each of its connections to:
     /// [`ENV_TEST_KEY_EXCHANGES`], for tests. `None` writes nothing.
     pub key_exchange_log: Option<PathBuf>,
+    /// How long a run started through this node's file tree keeps its directory once its command
+    /// ended and none of its files is open: [`DEFAULT_RUN_KEEP`], or [`ENV_TEST_RUN_KEEP`] for
+    /// tests.
+    pub run_keep: Duration,
+    /// The loopback TCP address this node also serves its 9P file tree on, from
+    /// [`ENV_9P_ADDRESS`]. `None`, the default, serves it on no TCP address.
+    pub tree_address: Option<TreeAddress>,
+}
+
+/// A loopback TCP address a node serves its 9P file tree on, as [`ENV_9P_ADDRESS`] takes it:
+/// `<HOST>:<PORT>`.
+///
+/// `<HOST>` is `127.0.0.1`, `[::1]` or `localhost`, written just so, and `<PORT>` is 1 to 65535,
+/// without leading zeros, as a [`TcpAddress`]'s port. It is shown as it was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeAddress {
+    /// The address as it was given.
+    text: String,
+    /// The same address, which says what it stands for.
+    tcp: TcpAddress,
+}
+
+impl FromStr for TreeAddress {
+    type Err = Error;
+
+    /// Anything else is [`Error::InvalidTreeAddress`].
+    fn from_str(value: &str) -> Result<Self> {
+        let invalid = || Error::InvalidTreeAddress {
+            value: value.to_owned(),
+        };
+        if !["127.0.0.1:", "[::1]:", "localhost:"]
+            .iter()
+            .any(|host| value.starts_with(host))
+        {
+            return Err(invalid());
+        }
+        let tcp = format!("tcp:{value}").parse().map_err(|_| invalid())?;
+        Ok(TreeAddress {
+            text: value.to_owned(),
+            tcp,
+        })
+    }
+}
+
+impl TreeAddress {
+    /// The socket addresses it stands for, in the order to listen on them: `localhost` is
+    /// 127.0.0.1, then `::1`.
+    pub fn socket_addrs(&self) -> Vec<SocketAddr> {
+        self.tcp.socket_addrs()
+    }
+
+    /// Whether its host is `localhost`, which stands for more than one address.
+    pub fn is_localhost(&self) -> bool {
+        self.tcp.is_localhost()
+    }
+}
+
+impl fmt::Display for TreeAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 impl Config {
@@ -433,9 +522,12 @@ impl Config {
             share_usage: true,
             share_sockets: true,
             share_services: true,
+            share_runs: true,
             bind_port: None,
             post_quantum: true,
             key_exchange_log: None,
+            tree_address: None,
+            run_keep: DEFAULT_RUN_KEEP,
         }
     }
 
@@ -446,14 +538,20 @@ impl Config {
     ///   `$HOME/Library/Application Support/noos` on macOS.
     /// - [`ENV_NETWORK`]: `local` for [`NetworkMode::LocalOnly`], unset for
     ///   [`NetworkMode::N0`], anything else is [`Error::InvalidNetworkMode`].
+    /// - [`ENV_9P_ADDRESS`]: [`Config::tree_address`]. Unset (or empty) is `None`, and anything
+    ///   but a [`TreeAddress`] is [`Error::InvalidTreeAddress`].
     /// - [`ENV_TEST_ROOT`]: [`Config::test_root`], for tests. Unset (or empty) is `None`.
     /// - [`ENV_TEST_KEY_EXCHANGES`]: [`Config::key_exchange_log`], for tests. Unset (or empty)
     ///   is `None`.
+    /// - [`ENV_TEST_RUN_KEEP`]: [`Config::run_keep`] in whole seconds, for tests. Unset (or empty)
+    ///   is [`DEFAULT_RUN_KEEP`], and anything else is [`Error::InvalidRunKeep`].
     ///
     /// Nothing is created or checked here: it is paths and a mode only, and
     /// [`Node::spawn`](crate::Node::spawn) is what creates the directory.
     ///
     /// [`Error::InvalidNetworkMode`]: crate::Error::InvalidNetworkMode
+    /// [`Error::InvalidTreeAddress`]: crate::Error::InvalidTreeAddress
+    /// [`Error::InvalidRunKeep`]: crate::Error::InvalidRunKeep
     pub fn from_env() -> Result<Config> {
         Self::from_vars(|name| std::env::var(name).ok())
     }
@@ -486,13 +584,26 @@ impl Config {
             None => NetworkMode::default(),
         };
 
+        let tree_address = value(&var, ENV_9P_ADDRESS)
+            .map(|value| value.parse())
+            .transpose()?;
+
         let test_root = value(&var, ENV_TEST_ROOT).map(PathBuf::from);
         let key_exchange_log = value(&var, ENV_TEST_KEY_EXCHANGES).map(PathBuf::from);
+        let run_keep = match value(&var, ENV_TEST_RUN_KEEP) {
+            None => DEFAULT_RUN_KEEP,
+            Some(value) => match whole_seconds(&value) {
+                Some(keep) => keep,
+                None => return Err(Error::InvalidRunKeep { value }),
+            },
+        };
 
         Ok(Config {
             network,
             test_root,
             key_exchange_log,
+            tree_address,
+            run_keep,
             ..Config::new_on(platform, data_dir)
         })
     }
@@ -554,6 +665,51 @@ impl Config {
     /// behind them. JSON, mode `0600`. Its absence means no member has given any.
     pub fn services_path(&self) -> PathBuf {
         self.data_dir.join("services.json")
+    }
+
+    /// Path of the members this node lets run commands on it, `<data_dir>/accept-runs.json`.
+    ///
+    /// Each node ID `noos accept-runs add` gave, until `noos accept-runs remove` takes it out or
+    /// that member leaves or is removed from the network. JSON, mode `0600`. Its absence means no
+    /// member may run commands on this node.
+    pub fn accept_runs_path(&self) -> PathBuf {
+        self.data_dir.join("accept-runs.json")
+    }
+
+    /// Path of the record of the commands members ran on this node, `<data_dir>/runs.log`.
+    ///
+    /// One line for each run this node refused, started, or saw end. Appended to, never shortened
+    /// or deleted, and readable and writable only by the user the node runs as.
+    pub fn runs_log_path(&self) -> PathBuf {
+        self.data_dir.join("runs.log")
+    }
+
+    /// Path of the folder that holds the copies `noos run --here` runs commands in on this node,
+    /// and the changes a run on a member brings back while they come, `<data_dir>/runs`.
+    ///
+    /// Each copy or set of changes is a folder in it, deleted once the run is over. Readable only
+    /// by the user the node runs as: mode `0700`, or an access list of that user alone on Windows.
+    pub fn runs_path(&self) -> PathBuf {
+        self.data_dir.join("runs")
+    }
+
+    /// Path of the socket a node on Linux or macOS serves its 9P file tree on,
+    /// `<data_dir>/noos.9p`.
+    ///
+    /// A Unix socket, mode `0600`, there while the node runs: see the `tree` module. A node on
+    /// Windows serves no tree here, only on [`tree_address`](Self::tree_address) when it has one,
+    /// so nothing is ever at this path there.
+    pub fn tree_path(&self) -> PathBuf {
+        self.data_dir.join("noos.9p")
+    }
+
+    /// Path of the token a client attaches to the tree on a TCP address with,
+    /// `<data_dir>/9p-token`.
+    ///
+    /// 32 lowercase hex characters and a newline, new each time a node with a tree address
+    /// starts, readable only by the user the node runs as, and there only while such a node runs.
+    pub fn tree_token_path(&self) -> PathBuf {
+        self.data_dir.join("9p-token")
     }
 
     /// Create the data directory if it is not there, with mode `0700`.
@@ -634,6 +790,14 @@ fn value(var: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
     var(name).filter(|v| !v.is_empty())
 }
 
+/// `text` as a whole number of seconds, in decimal digits alone, or `None`.
+fn whole_seconds(text: &str) -> Option<Duration> {
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok().map(Duration::from_secs)
+}
+
 /// Create `path` and its parents with mode `0700`: no group and no other user may read
 /// what is inside.
 #[cfg(unix)]
@@ -651,5 +815,5 @@ fn create_data_dir(path: &Path) -> Result<()> {
 /// what is created in it inherits. See [`crate::win`].
 #[cfg(windows)]
 fn create_data_dir(path: &Path) -> Result<()> {
-    crate::win::create_dir(path).map_err(Error::Io)
+    noos_sys::windows::create_dir(path).map_err(Error::Io)
 }

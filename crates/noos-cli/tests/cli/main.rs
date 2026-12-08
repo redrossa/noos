@@ -8,8 +8,12 @@
 //! platform has: Unix signals and socket files ([`leftover`], and the tests in other modules
 //! marked `cfg(unix)`), and Windows consoles, firewall rules and accounts ([`windows`]).
 
+// `noos accept-runs`, which members may run commands on a node.
+mod accept_runs;
 mod autostart;
 mod common;
+// The dependencies' versions, which `cargo deny check` holds to RustSec's advisories.
+mod deps;
 mod dispatch;
 mod e2e;
 mod errors;
@@ -35,6 +39,10 @@ mod leave;
 #[cfg(unix)]
 mod leftover;
 mod net;
+// A 9P2000.L client, for the tests of the file tree a node serves.
+mod ninep;
+// A test whose node fails to start shows that node's log.
+mod node_log;
 // A node on an older noos, a stand-in on a Unix socket.
 #[cfg(unix)]
 mod outdated;
@@ -49,11 +57,24 @@ mod release;
 // `noos resources` reports on a node, and its tests give that node a Linux machine.
 #[cfg(target_os = "linux")]
 mod resources;
+// `noos run`, a command run on a member, and the record a node keeps of runs.
+mod run;
+// `noos run --here`, a command run on a member in a copy of the current folder.
+mod run_here;
+// `noos run` without a node ID, a command run on whichever node has room for it.
+mod run_anywhere;
+// Commands run through the 9P file tree's `run/` directories, on Linux and macOS.
+#[cfg(unix)]
+mod run_tree;
 mod smoke;
 mod start;
 mod status;
 mod stop;
 // `noos expose` and `noos forward` with TCP addresses, on every platform.
 mod tcp;
+// The 9P file tree a node serves on Linux and macOS, and doesn't on Windows.
+mod tree;
+// The same tree on a TCP address, `NOOS_9P_ADDRESS`, on every platform.
+mod tree_tcp;
 #[cfg(windows)]
 mod windows;

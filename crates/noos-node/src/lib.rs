@@ -311,6 +311,67 @@
 //! names come only from that member, and a node gives its own only to members of its network. A
 //! node on noos 0.1.15 or earlier doesn't speak the protocol and gives no names. The `services`
 //! module says how.
+//! # Running commands
+//!
+//! A member can run a command on another node, such as `nvidia-smi` on the device with the GPU
+//! ([`Client::run`]): the node it asks dials the member on a seventh iroh protocol, `noos/run/1`,
+//! and the member starts the command, with no shell, as the user its node runs as, in that user's
+//! home directory, with its node's environment. Its stdin, stdout, stderr and exit code travel
+//! over that connection, and a connection that closes before the command ends stops it, so a
+//! `noos run` stopped with Ctrl+C stops its command too.
+//!
+//! A node runs commands only for members of its network that its owner allowed, by node ID
+//! ([`Client::accept_runs_add`]), and for none until then. The list is kept in
+//! [`Config::accept_runs_path`], and a member is dropped from it as soon as it stops being a
+//! member. Every run a node refuses, starts or sees end is a line in [`Config::runs_log_path`],
+//! which only the node's user can read. A node on noos 0.1.15 or earlier doesn't speak the
+//! protocol, and is reported as not accepting runs. The `run`, `accept_runs` and `runs_log`
+//! modules say how.
+//!
+//! A command can also run in a copy of a folder on the machine that asked for it
+//! ([`Client::run_here`]), such as a project to build where the GPU is. The folder travels on the
+//! same connection before the command starts, and is kept on the member in a folder only its
+//! node's user can read, in [`Config::runs_path`]. Once the command ends, or is stopped, the
+//! changes it made there travel back, and are written into the folder, except where the folder
+//! changed too while it ran; then the version there is kept, and the run's goes beside it. The
+//! copy is deleted once the run is over. The `folder` module says how.
+//!
+//! # The network as files
+//!
+//! A node on Linux or macOS also serves its network as a tree of files, over 9P2000.L on
+//! [`Config::tree_path`], `noos.9p` in its data folder, so a program or an agent reads what
+//! `noos net`, `noos resources`, `noos ping` and `noos exposed` print with plain file reads, and
+//! runs commands with plain file writes, for instance through Linux's
+//! `mount -t 9p -o trans=unix,version=9p2000.L`:
+//!
+//! ```text
+//! version                  noos-9p-v0
+//! self                     this node's ID
+//! network                  the network's ID, or nothing in no network
+//! resources                what `noos resources` prints
+//! run/                     runs on the node noos chooses, as `noos run` without a node ID
+//!   new                    a JSON line written here starts a run, then reads its number
+//!   <N>/                   node, stdin, stdout, stderr and status of run N
+//! nodes/<NODE_ID>/         one per node `noos resources` lists
+//!   resources              its block in `noos resources`, after its first line, unindented
+//!   ping                   a member's: reading it pings the member
+//!   exposed                this node's: what `noos exposed` prints
+//!   run/                   a member's: runs on that member, as `noos run <NODE_ID>`
+//! ```
+//!
+//! What a file reads is computed when it is opened, but for a run's files, which follow its
+//! command; nothing but a `run/new` and a run's `stdin` can be written. A run's directory stays
+//! until its command has ended and none of its files has been open for [`Config::run_keep`], 60
+//! seconds. The socket is there from just before the node's own socket answers until the node
+//! stops, and only the user the node runs as can connect to it. Windows has no `noos.9p`.
+//!
+//! With [`Config::tree_address`], from `NOOS_9P_ADDRESS`, a node on any platform also serves the
+//! same tree on that loopback TCP address, for clients that can't use a Unix socket, such as every
+//! client on Windows. Any program on the machine can connect to a TCP address, so an attach there
+//! must name a token as its attach name (`aname`): 32 lowercase hex characters, new each time the
+//! node starts, in [`Config::tree_token_path`], `9p-token` in the data folder, which only the
+//! user the node runs as can read. Any other attach fails with `EACCES`. A node that can't listen
+//! on the address doesn't start. The `tree`, `tree_runs` and `ninep` modules say how.
 //!
 //! # State
 //!
@@ -350,10 +411,12 @@
 //!
 //! [iroh]: https://docs.rs/iroh
 
+mod accept_runs;
 mod client;
 mod config;
 mod connections;
 mod error;
+mod folder;
 mod forward;
 mod frame;
 mod fs;
@@ -366,18 +429,23 @@ mod membership;
 mod network;
 mod network_id;
 mod network_store;
+mod ninep;
 mod node;
 mod node_id;
+mod placement;
 mod probe;
 mod protocol;
 mod remote;
 mod removals;
 mod resources;
+mod run;
+mod runs_log;
 mod services;
 mod sockets;
+mod text;
+mod tree;
+mod tree_runs;
 mod usage;
-#[cfg(windows)]
-mod win;
 
 pub use client::{
     Client, JOIN_REQUEST_TIMEOUT, LEAVE_REQUEST_TIMEOUT, LOCAL_REQUEST_TIMEOUT,
@@ -385,8 +453,9 @@ pub use client::{
 };
 pub use config::{
     Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_IDLE_LIMIT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT,
-    DEFAULT_PING_LIMIT, ENV_HOME, ENV_NETWORK, ENV_TEST_KEY_EXCHANGES, ENV_TEST_ROOT,
-    NETWORK_LOCAL, NetworkMode, Platform,
+    DEFAULT_PING_LIMIT, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK,
+    ENV_TEST_KEY_EXCHANGES, ENV_TEST_ROOT, ENV_TEST_RUN_KEEP, NETWORK_LOCAL, NetworkMode, Platform,
+    TreeAddress,
 };
 pub use error::{Error, Result};
 pub use forward::join_streams;
@@ -396,5 +465,10 @@ pub use network::{Member, Network, Pong, Route};
 pub use network_id::NetworkId;
 pub use node::Node;
 pub use node_id::NodeId;
+pub use placement::{Needs, Place, fits, free_threads, parse_cpus, parse_size, places, tries_next};
+pub use run::{RunEvent, RunInput, RunOutput, RunStop};
 pub use services::Service;
 pub use sockets::{Address, Exposed, SocketName, TcpAddress, absolute_path};
+pub use text::{
+    exposed_text, format_rtt, format_size, hardware_lines, ping_line, resources_text, route_word,
+};

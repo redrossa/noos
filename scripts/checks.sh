@@ -12,13 +12,16 @@ set -u
 
 checks='cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
+cargo deny check
+cargo machete crates
 rumdl check .
 shellcheck install.sh scripts/*.sh
 dist generate --check
 cargo test --workspace --locked
 sh scripts/test-install.sh
 sh scripts/test-checks.sh
-sh scripts/test-gate-inputs.sh'
+sh scripts/test-gate-inputs.sh
+sh scripts/test-flaky.sh'
 
 passed=0
 failed=0

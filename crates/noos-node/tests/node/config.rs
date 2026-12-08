@@ -1,4 +1,5 @@
-//! Where a node's state comes from before it runs: `NOOS_HOME` and `NOOS_NETWORK`.
+//! Where a node's state comes from before it runs: `NOOS_HOME`, `NOOS_NETWORK` and
+//! `NOOS_9P_ADDRESS`.
 //!
 //! [`noos_node::Config::from_vars`] is [`noos_node::Config::from_env`] with the
 //! variable lookup supplied by the caller, so these tests never touch the process
@@ -6,7 +7,12 @@
 
 use std::path::PathBuf;
 
-use noos_node::{Config, ENV_HOME, ENV_NETWORK, Error, NetworkMode, Platform};
+use std::time::Duration;
+
+use noos_node::{
+    Config, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK, ENV_TEST_RUN_KEEP, Error,
+    NetworkMode, Platform,
+};
 
 /// A variable lookup over a fixed set of variables.
 ///
@@ -126,6 +132,115 @@ fn an_unrecognized_network_mode_is_reported() {
             Error::InvalidNetworkMode { value: got } => assert_eq!(got, value),
             other => panic!("expected InvalidNetworkMode for {value:?}, got {other:?}"),
         }
+    }
+}
+
+/// `NOOS_9P_ADDRESS` takes `<HOST>:<PORT>` with a loopback host, shown as it was given, and
+/// unset or empty is no address.
+#[test]
+fn a_tree_address_is_a_loopback_host_and_port() {
+    for (value, addrs) in [
+        ("127.0.0.1:5640", &["127.0.0.1:5640"][..]),
+        ("[::1]:1", &["[::1]:1"]),
+        ("localhost:65535", &["127.0.0.1:65535", "[::1]:65535"]),
+    ] {
+        let config = Config::from_vars(vars(&[
+            (ENV_HOME, "/srv/noos-home"),
+            (ENV_9P_ADDRESS, value),
+        ]))
+        .expect("a loopback address");
+        let address = config.tree_address.expect("an address");
+        assert_eq!(address.to_string(), value);
+        let expected: Vec<std::net::SocketAddr> =
+            addrs.iter().map(|addr| addr.parse().unwrap()).collect();
+        assert_eq!(address.socket_addrs(), expected);
+    }
+
+    for pairs in [
+        &[(ENV_HOME, "/srv/noos-home")][..],
+        &[(ENV_HOME, "/srv/noos-home"), (ENV_9P_ADDRESS, "")],
+    ] {
+        let config = Config::from_vars(vars(pairs)).expect("no address");
+        assert_eq!(config.tree_address, None, "{pairs:?}");
+    }
+}
+
+/// Anything else is reported with the value, in the words every command prints.
+#[test]
+fn an_invalid_tree_address_is_reported() {
+    for value in [
+        "127.0.0.1:0",
+        "127.0.0.1:05640",
+        "0.0.0.0:5640",
+        "[0:0::1]:5640",
+        "tcp:127.0.0.1:5640",
+        "localhost:5640/",
+        " localhost:5640",
+    ] {
+        let err = Config::from_vars(vars(&[
+            (ENV_HOME, "/srv/noos-home"),
+            (ENV_9P_ADDRESS, value),
+        ]))
+        .expect_err("not a tree address");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "NOOS_9P_ADDRESS is '{value}'; it takes a loopback address such as 127.0.0.1:5640"
+            )
+        );
+        match err {
+            Error::InvalidTreeAddress { value: got } => assert_eq!(got, value),
+            other => panic!("expected InvalidTreeAddress for {value:?}, got {other:?}"),
+        }
+    }
+}
+
+/// A run started through the file tree keeps its directory 60 seconds by default, and as many
+/// whole seconds as `NOOS_TEST_RUN_KEEP` says, for tests; empty is unset.
+#[test]
+fn run_keep_is_60_seconds_unless_the_test_variable_says() {
+    assert_eq!(DEFAULT_RUN_KEEP, Duration::from_secs(60));
+    for pairs in [
+        &[(ENV_HOME, "/srv/noos-home")][..],
+        &[(ENV_HOME, "/srv/noos-home"), (ENV_TEST_RUN_KEEP, "")],
+    ] {
+        let config = Config::from_vars(vars(pairs)).expect("no keep given");
+        assert_eq!(config.run_keep, DEFAULT_RUN_KEEP, "{pairs:?}");
+    }
+    assert_eq!(Config::new("/srv/noos-home").run_keep, DEFAULT_RUN_KEEP);
+
+    for (value, seconds) in [("0", 0), ("2", 2), ("3600", 3600)] {
+        let config = Config::from_vars(vars(&[
+            (ENV_HOME, "/srv/noos-home"),
+            (ENV_TEST_RUN_KEEP, value),
+        ]))
+        .expect("a whole number of seconds");
+        assert_eq!(config.run_keep, Duration::from_secs(seconds), "{value}");
+    }
+}
+
+/// A `NOOS_TEST_RUN_KEEP` that isn't a whole number of seconds is refused, and says what it takes.
+#[test]
+fn an_invalid_run_keep_is_reported() {
+    for value in [
+        "soon",
+        "-1",
+        "1.5",
+        " 2",
+        "2s",
+        "+2",
+        "99999999999999999999999",
+    ] {
+        let err = Config::from_vars(vars(&[
+            (ENV_HOME, "/srv/noos-home"),
+            (ENV_TEST_RUN_KEEP, value),
+        ]))
+        .expect_err("not a whole number of seconds");
+
+        assert_eq!(
+            err.to_string(),
+            format!("NOOS_TEST_RUN_KEEP is '{value}'; it takes a whole number of seconds")
+        );
     }
 }
 

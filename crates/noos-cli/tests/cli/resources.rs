@@ -29,7 +29,7 @@ const MODEL: &str = "Intel(R) Core(TM) i7-8850H CPU @ 2.60GHz";
 const WITHIN: Duration = Duration::from_secs(12);
 
 /// A machine for one node: a test root and a tools directory.
-struct Machine {
+pub(crate) struct Machine {
     dir: TempDir,
 }
 
@@ -49,7 +49,7 @@ impl Machine {
     /// Every CPU this test process may run on has a topology, so a node started from it can
     /// count its cores: CPU `n` is core `n % 6`. Each has the ticks [`STAT_START`] in
     /// `/proc/stat`, which stay the same until a test changes them.
-    fn full(model: &str) -> Machine {
+    pub(crate) fn full(model: &str) -> Machine {
         let machine = Machine::bare();
         machine.tool("uname", "[ \"$*\" = -m ] || exit 9\necho x86_64");
         machine.file(
@@ -86,7 +86,7 @@ impl Machine {
     /// A `/proc/stat` whose line for each CPU of a [`Machine::full`] has the ticks
     /// [`STAT_START`] plus what `added` gives for that CPU, and whose aggregate `cpu` line has
     /// their sum.
-    fn stat(&self, added: impl Fn(u32) -> [u64; 10]) {
+    pub(crate) fn stat(&self, added: impl Fn(u32) -> [u64; 10]) {
         let last = allowed_cpu_list().into_iter().max().unwrap_or(0).max(11);
         let mut lines = Vec::new();
         let mut total = [0u64; 10];
@@ -144,7 +144,7 @@ impl Machine {
     }
 
     /// Write the system file `path` (absolute, as a node names it) inside the root.
-    fn file(&self, path: &str, contents: &str) {
+    pub(crate) fn file(&self, path: &str, contents: &str) {
         let at = self.root().join(path.trim_start_matches('/'));
         fs::create_dir_all(at.parent().expect("a parent")).expect("the file's directory");
         fs::write(at, contents).expect("write a system file");
@@ -174,12 +174,12 @@ impl Machine {
     }
 
     /// Point `run`, and the node it starts, at this machine.
-    fn host<'a>(&self, run: &'a mut Noos) -> &'a mut Noos {
+    pub(crate) fn host<'a>(&self, run: &'a mut Noos) -> &'a mut Noos {
         run.env(ENV_TEST_ROOT, self.root()).env("PATH", self.bin())
     }
 
     /// Point a node this test process runs at this machine.
-    fn host_config(&self, config: &mut Config) {
+    pub(crate) fn host_config(&self, config: &mut Config) {
         config.test_root = Some(self.root());
         config.tool_path = Some(self.bin().into_os_string());
         config.announce_timeout = Duration::from_secs(1);
@@ -215,7 +215,7 @@ fn allowed_cpu_list() -> Vec<u32> {
 }
 
 /// How many CPUs this test process may run on.
-fn allowed_cpus() -> u32 {
+pub(crate) fn allowed_cpus() -> u32 {
     u32::try_from(allowed_cpu_list().len()).expect("a CPU count")
 }
 
@@ -722,12 +722,12 @@ fn help_lists_it_between_ping_and_start() {
         .map(|(name, _)| name)
         .collect();
     let at = |name: &str| names.iter().position(|n| n == name).expect(name);
-    // `remove` comes between them in the alphabet, and so does `services`.
+    // `remove` comes between them in the alphabet, and so do `run` and `services`.
     assert!(at("resources") > at("ping"), "{help}");
     assert!(at("start") > at("resources"), "{help}");
     assert!(
         help.lines()
-            .any(|line| line == "  resources  Show the hardware of every node in this network"),
+            .any(|line| line == "  resources    Show the hardware of every node in this network"),
         "{help}",
     );
 
@@ -831,14 +831,14 @@ fn a_slow_tool_does_not_hold_up_noos_start() {
 
 /// How long a node may take to first measure its usage, 10 seconds after it starts, and a
 /// little for the command.
-const MEASURED_WITHIN: Duration = Duration::from_secs(13);
+pub(crate) const MEASURED_WITHIN: Duration = Duration::from_secs(13);
 
 /// How long a member's usage may take to show on another node: its first measurement, 15
 /// seconds for it to arrive, and a little for the command.
-const MEMBER_WITHIN: Duration = Duration::from_secs(28);
+pub(crate) const MEMBER_WITHIN: Duration = Duration::from_secs(28);
 
 /// Run `noos resources` until `settled` holds for what it prints, failing after `within`.
-fn until_shown(
+pub(crate) fn until_shown(
     run: &mut Noos,
     within: Duration,
     what: &str,
