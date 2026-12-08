@@ -90,8 +90,8 @@ fn a_background_node_survives_its_session_getting_hup_and_term() {
         "a node answers after it returned"
     );
 
-    signal_session(session, "HUP");
-    signal_session(session, "TERM");
+    signal_session(session, rustix::process::Signal::HUP);
+    signal_session(session, rustix::process::Signal::TERM);
 
     let until = std::time::Instant::now() + SURVIVE;
     while std::time::Instant::now() < until {

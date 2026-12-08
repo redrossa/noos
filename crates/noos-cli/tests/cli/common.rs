@@ -1277,19 +1277,33 @@ pub fn output_in_new_session(run: &Noos) -> (u32, Output) {
 }
 
 /// Send a signal to every process of `session`, as a terminal does to its session when it
-/// closes: `pkill -<name> -s <session>`. A session with no process left is fine.
+/// closes, and as `pkill -<signal> -s <session>` does on Linux. A session with no process left is
+/// fine.
+///
+/// macOS's `pkill` has no `-s`, so this lists every process with `ps -A -o pid=` and asks each
+/// one's session with `getsid`. A process that exits on the way is not in the session any more.
 #[cfg(unix)]
-pub fn signal_session(session: u32, name: &str) {
-    let status = StdCommand::new("pkill")
-        .args([format!("-{name}"), "-s".to_owned(), session.to_string()])
-        .status()
-        .expect("run `pkill` to signal a session");
+pub fn signal_session(session: u32, signal: rustix::process::Signal) {
+    use rustix::process::{Pid, getsid, kill_process};
 
-    // 1 means no process matched.
+    let output = StdCommand::new("ps")
+        .args(["-A", "-o", "pid="])
+        .output()
+        .expect("run `ps` to list processes");
     assert!(
-        matches!(status.code(), Some(0 | 1)),
-        "`pkill -{name} -s {session}` failed: {status:?}",
+        output.status.success(),
+        "`ps -A -o pid=` failed: {output:?}"
     );
+    let session = Pid::from_raw(session.try_into().expect("a session ID")).expect("a session ID");
+
+    for pid in String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .filter_map(|pid| Pid::from_raw(pid.parse().ok()?))
+    {
+        if getsid(Some(pid)).is_ok_and(|sid| sid == session) {
+            let _ = kill_process(pid, signal);
+        }
+    }
 }
 
 /// Parses a help section such as `Commands:` into `(name, description)` rows.
