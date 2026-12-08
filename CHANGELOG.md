@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.32](https://github.com/redrossa/noos/compare/v0.1.31...v0.1.32) - 2026-12-08
+
+### Fixed
+
+- keep a background node running when its session gets sigterm ([#150](https://github.com/redrossa/noos/pull/150))
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
+## [0.1.31](https://github.com/redrossa/noos/compare/v0.1.30...v0.1.31) - 2026-12-08
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
 ## [0.1.30](https://github.com/redrossa/noos/compare/v0.1.29...v0.1.30) - 2026-12-08
 
 ### Fixed
