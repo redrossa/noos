@@ -143,8 +143,6 @@ pub mod placement;
 
 use placement::Place;
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
