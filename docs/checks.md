@@ -1,0 +1,94 @@
+# Checks
+
+These must pass before a PR merges. CI runs them on every PR, through
+`scripts/checks.sh`.
+
+```sh
+cargo fmt --check				# checks Rust formatting
+cargo clippy --all-targets --locked -- -D warnings	# lints Rust
+cargo deny check				# checks dependencies' advisories, licenses and sources
+cargo machete crates				# checks for unused dependencies
+rumdl check .					# lints Markdown
+shellcheck install.sh scripts/*.sh		# lints shell scripts
+dist generate --check				# checks release.yml is generated
+cargo test --workspace --locked			# runs all tests
+sh scripts/test-install.sh			# tests install.sh against stubs
+sh scripts/test-checks.sh			# tests checks.sh against stubs
+sh scripts/test-gate-inputs.sh		# tests the Gate workflow's inputs
+sh scripts/test-flaky.sh			# tests the Flaky workflow's scripts
+```
+
+`cargo deny check` fails on a dependency with a security advisory, a yanked
+version, a license outside `deny.toml`'s list, or a source other than
+crates.io. Advisories are published without any change to noos, so it can fail
+a PR that didn't touch dependencies, and the Advisories workflow checks `main`
+daily. Update the crate with `cargo update -p <crate>`. Only if noos isn't
+affected, add the advisory's ID to `ignore` in `deny.toml`, with the reason.
+
+`cargo machete crates` fails when a noos crate declares a dependency its code
+doesn't use, and names both. When the dependency is used in a way it can't see,
+such as only inside a macro, list it in that crate's `Cargo.toml`, with the
+reason beside it:
+
+```toml
+[package.metadata.cargo-machete]
+ignored = ["<crate>"]  # <why the check can't see it used>
+```
+
+Clippy also runs in CI on macOS and Windows, as `Clippy (macos)` and
+`Clippy (windows)`, because code built only on one platform isn't linted on
+the others. Both must pass, like `Lint and test`.
+
+Run them all with `sh scripts/checks.sh`, which runs every check even after a
+failure and ends with `checks: <N> passed, <M> failed`. To keep parallel runs
+apart and build output out of the checkout, run them in a container instead:
+
+```sh
+docker compose run --rm gate                  # all checks
+docker compose run --rm gate cargo test --workspace --locked   # one command
+docker compose -p <name> run --rm gate        # a checkout's own build output
+```
+
+The container has the tools pinned in mise.toml, mounts the checkout
+read-only, and keeps build output in a volume per project name, with one
+cargo registry shared by all. It may use 4 CPUs, or `GATE_CPUS`.
+
+To run the tests on platforms you can't run yourself, start the Gate workflow
+for a pushed commit. It runs `cargo test --workspace --locked` in a job per
+platform, named `test (<platform>)`, and the platforms default to
+`linux,macos`:
+
+```sh
+gh workflow run gate.yml -f sha=<commit> -f platforms=linux,macos,windows
+```
+
+## Flaky tests
+
+A test that fails and then passes with no change is a bug, not bad luck.
+Re-running a check may unblock a PR, but the test gets a bug report with the
+failed run's log. No test retries itself, or is ignored or removed, to hide
+it.
+
+The Flaky workflow finds them. Every night it runs the whole suite 10 times on
+`main`, on Linux, macOS and Windows, and lists every test that failed in its
+jobs' summaries, as `<test> failed in <K> of <N> runs`. A job in which a test
+failed fails, and keeps each run's output as an artifact. Run it for any
+commit, up to 50 times:
+
+```sh
+gh workflow run flaky.yml -f sha=<commit> -f runs=20
+```
+
+## Unsafe code
+
+noos's crates forbid `unsafe` code, all but `noos-sys`: `unsafe` in them fails
+to compile, and no `allow` can turn that off. Code that needs an operating
+system call that std and tokio don't wrap safely uses a dependency when the
+dependency is widely used, does only that job, and adds less code than it
+replaces, or is already in the dependency tree. Otherwise the call goes in
+`noos-sys`, behind a safe function, as small as possible, with a `// SAFETY:`
+comment saying why it's sound and a test. Calls only tests make go in its
+`testing` module, which the noos binary never has.
+
+Only the maintainer changes `noos-sys`, so that every `unsafe` call is one they
+decided on.

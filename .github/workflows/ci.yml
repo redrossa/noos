@@ -28,7 +28,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # CONTRIBUTING.md's checks, listed once in scripts/checks.sh. Every check runs, even
+      # The checks in docs/checks.md, listed once in scripts/checks.sh. Every check runs, even
       # after a failure, and the job fails if any did.
       - name: Run the checks
         run: sh scripts/checks.sh

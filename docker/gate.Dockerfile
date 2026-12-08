@@ -1,4 +1,4 @@
-# The container for CONTRIBUTING.md's checks: `docker compose run --rm gate`. See compose.yaml.
+# The container for the checks in docs/checks.md: `docker compose run --rm gate`. See compose.yaml.
 #
 # Only mise.toml is copied in, so the image rebuilds when the pinned tools change and
 # nothing else. The checkout itself is mounted read-only at /work when it runs.

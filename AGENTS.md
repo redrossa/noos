@@ -22,7 +22,7 @@
   implementations in small iterative steps
 - NEVER write `unsafe` code, and NEVER change `crates/noos-sys`. When a change
   needs an operating system call that nothing wraps safely, stop and say so.
-  See [Unsafe code](CONTRIBUTING.md#unsafe-code)
+  See [Unsafe code](docs/checks.md#unsafe-code)
 
 ## Conversing
 
