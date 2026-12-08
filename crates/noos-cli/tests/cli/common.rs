@@ -1280,11 +1280,12 @@ pub fn output_in_new_session(run: &Noos) -> (u32, Output) {
 /// closes, and as `pkill -<signal> -s <session>` does on Linux. A session with no process left is
 /// fine.
 ///
-/// macOS's `pkill` has no `-s`, so this lists every process with `ps -A -o pid=` and asks each
-/// one's session with `getsid`. A process that exits on the way is not in the session any more.
+/// macOS's `pkill` has no `-s`, so this lists every process with `ps -A -o pid=` and finds each
+/// one's session with [`session_of`]. A process that exits on the way is not in the session any
+/// more.
 #[cfg(unix)]
 pub fn signal_session(session: u32, signal: rustix::process::Signal) {
-    use rustix::process::{Pid, getsid, kill_process};
+    use rustix::process::{Pid, kill_process};
 
     let output = StdCommand::new("ps")
         .args(["-A", "-o", "pid="])
@@ -1294,16 +1295,40 @@ pub fn signal_session(session: u32, signal: rustix::process::Signal) {
         output.status.success(),
         "`ps -A -o pid=` failed: {output:?}"
     );
-    let session = Pid::from_raw(session.try_into().expect("a session ID")).expect("a session ID");
 
     for pid in String::from_utf8_lossy(&output.stdout)
         .split_whitespace()
-        .filter_map(|pid| Pid::from_raw(pid.parse().ok()?))
+        .filter_map(|pid| pid.parse::<u32>().ok())
     {
-        if getsid(Some(pid)).is_ok_and(|sid| sid == session) {
+        if session_of(pid) == Some(session)
+            && let Some(pid) = Pid::from_raw(pid.try_into().expect("a process ID"))
+        {
             let _ = kill_process(pid, signal);
         }
     }
+}
+
+/// The session process `pid` is in, or `None` if it has exited.
+///
+/// On Linux it is read from `/proc/<pid>/stat`, because `getsid` can't be asked there: Linux's
+/// kernel threads are in session 0, which rustix's `getsid` can't return as a process ID.
+#[cfg(target_os = "linux")]
+fn session_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `<pid> (<name>) <state> <ppid> <pgrp> <session> ...`, where the name may hold anything,
+    // spaces and parentheses included, so the fields are counted from its last `)`.
+    let (_, fields) = stat.rsplit_once(')')?;
+    fields.split_whitespace().nth(3)?.parse().ok()
+}
+
+/// The session process `pid` is in, or `None` if it has exited.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn session_of(pid: u32) -> Option<u32> {
+    use rustix::process::{Pid, getsid};
+
+    let pid = Pid::from_raw(pid.try_into().ok()?)?;
+    let session = getsid(Some(pid)).ok()?;
+    u32::try_from(session.as_raw_nonzero().get()).ok()
 }
 
 /// Parses a help section such as `Commands:` into `(name, description)` rows.
