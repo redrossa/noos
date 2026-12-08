@@ -701,8 +701,9 @@ impl Noos {
 
     /// Run this command under `wrapper`, such as `taskset -c 0`, and wait for it: the same
     /// program, arguments and environment, started by the wrapper.
-    // Only the Linux `noos resources` tests need it so far.
-    #[cfg(target_os = "linux")]
+    // Only the Linux `noos resources` tests and the Unix session tests of `noos start` need it so
+    // far.
+    #[cfg(unix)]
     pub fn output_under(&self, wrapper: &[&str]) -> io::Result<Output> {
         let (program, rest) = wrapper.split_first().expect("a wrapper names a program");
         let mut command = StdCommand::new(program);
@@ -1254,6 +1255,41 @@ pub fn signal(pid: u32, name: &str) {
         .expect("run `kill` to signal a test process");
 
     assert!(status.success(), "`kill -{name} {pid}` failed");
+}
+
+/// Run `noos` with `noos_args` in a session of its own, as a terminal runs its shell, and wait for
+/// it: the session's ID and the command's output, after the line with that ID.
+///
+/// `noos-test-session` starts the session and then becomes `noos`, so the session is the one the
+/// command ran in, and the test's own session is not it. See `tests/stub/session.rs`.
+#[cfg(unix)]
+pub fn output_in_new_session(run: &Noos) -> (u32, Output) {
+    let mut output = run
+        .output_under(&[env!("CARGO_BIN_EXE_noos-test-session")])
+        .expect("run noos-test-session");
+    let stdout = String::from_utf8(std::mem::take(&mut output.stdout)).expect("UTF-8 stdout");
+    let (session, rest) = stdout
+        .split_once('\n')
+        .unwrap_or_else(|| panic!("no session ID in {stdout:?}: {output:?}"));
+    let session = session.parse().expect("a session ID");
+    output.stdout = rest.as_bytes().to_vec();
+    (session, output)
+}
+
+/// Send a signal to every process of `session`, as a terminal does to its session when it
+/// closes: `pkill -<name> -s <session>`. A session with no process left is fine.
+#[cfg(unix)]
+pub fn signal_session(session: u32, name: &str) {
+    let status = StdCommand::new("pkill")
+        .args([format!("-{name}"), "-s".to_owned(), session.to_string()])
+        .status()
+        .expect("run `pkill` to signal a session");
+
+    // 1 means no process matched.
+    assert!(
+        matches!(status.code(), Some(0 | 1)),
+        "`pkill -{name} -s {session}` failed: {status:?}",
+    );
 }
 
 /// Parses a help section such as `Commands:` into `(name, description)` rows.
