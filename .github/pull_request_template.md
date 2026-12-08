@@ -33,7 +33,7 @@ A feature: show the happy path working. A bug: run the issue's steps to
 reproduce, now showing the expected behavior.
 
 Record a committed tape in demos/ with VHS, publish the GIF on the demos
-branch, and embed it here. See "Demos" in CONTRIBUTING.md.
+branch, and embed it here. See docs/demos.md.
 -->
 
 ![<name>](https://raw.githubusercontent.com/redrossa/noos/demos/pr-<number>/<name>.gif) <!-- rumdl-disable-line MD013 -->
@@ -63,5 +63,5 @@ Passing CI run: <!-- link -->
   bug, they reproduce it.
 - [ ] The demo GIF, recorded from a tape in `demos/`, shows the happy path, or
   for a bug, the steps to reproduce now giving the expected behavior.
-- [ ] All [checks](https://github.com/redrossa/noos/blob/main/CONTRIBUTING.md#checks) pass.
+- [ ] All [checks](https://github.com/redrossa/noos/blob/main/docs/checks.md) pass.
 - [ ] The PR title follows Conventional Commits.

@@ -1,12 +1,12 @@
 #!/bin/sh
-# Runs CONTRIBUTING.md's checks, in its order, from the repo root:
+# Runs the checks in docs/checks.md, in its order, from the repo root:
 #
 #   sh scripts/checks.sh
 #   docker compose run --rm gate      # the same, in a container
 #
 # Each check is announced as `== <command>`. All of them run, even after a failure, and the
 # last line counts them. Exits 1 if any failed. scripts/test-checks.sh keeps this list and
-# CONTRIBUTING.md's the same.
+# docs/checks.md's the same.
 
 set -u
 

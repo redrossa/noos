@@ -5,14 +5,14 @@ members = ["crates/*"]
 exclude = ["vendor/netwatch"]
 
 [workspace.package]
-version = "0.1.28"
+version = "0.1.29"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/redrossa/noos"
 
 # Lints for every noos crate but noos-sys, each of which takes them with
-# `[lints] workspace = true`. noos-sys has its own: see CONTRIBUTING.md's Checks.
+# `[lints] workspace = true`. noos-sys has its own: see docs/checks.md.
 [workspace.lints.rust]
 # No `unsafe` code: operating system calls nothing wraps safely are in noos-sys. `forbid`, so
 # no `allow` can turn it back on.

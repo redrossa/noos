@@ -42,7 +42,7 @@ body:
       label: Video
       description: |
         A recording of those steps showing the bug. Record a VHS tape and
-        embed its GIF, as "Bug reports" in CONTRIBUTING.md shows, or attach
+        embed its GIF, as "Bug reports" in docs/writing-issues.md shows, or attach
         a screen recording.
       placeholder: "![help-text](https://raw.githubusercontent.com/redrossa/noos/demos/issue-<number>/help-text.gif)"
     validations:
@@ -55,7 +55,7 @@ body:
       description: |
         What noos should do instead, as exact as an acceptance criterion: two
         people fixing it must build the same behavior. The spec conventions in
-        CONTRIBUTING.md apply.
+        docs/spec-conventions.md apply.
       placeholder: "`noos --help` prints the program's description, an empty line, then its usage line."
     validations:
       required: true

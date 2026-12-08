@@ -1,4 +1,4 @@
-# CONTRIBUTING.md's checks in a container:
+# The checks in docs/checks.md, in a container:
 #
 #   docker compose run --rm gate                     # all checks
 #   docker compose run --rm gate cargo test --workspace --locked   # one command

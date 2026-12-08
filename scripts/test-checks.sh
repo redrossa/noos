@@ -5,7 +5,7 @@
 #
 # checks.sh runs in a scratch copy of the repo, where scripts/test-install.sh is a stub, with
 # stub cargo, rumdl, shellcheck and dist first on PATH. Each stub logs its call and exits
-# with the code the case asks for. The list of checks must also match CONTRIBUTING.md's.
+# with the code the case asks for. The list of checks must also match docs/checks.md's.
 
 set -u
 
@@ -23,9 +23,9 @@ check() {
     printf 'FAIL: %s\n  expected: %s\n  got:      %s\n' "$1" "$3" "$2"
 }
 
-# The commands in the first code block of CONTRIBUTING.md's "Checks", without comments.
+# The commands in the first code block of docs/checks.md, without comments.
 # shellcheck disable=SC2016 # The backticks are Markdown's, not the shell's.
-expected=$(sed -n '/^## Checks/,/^## /p' "$root/CONTRIBUTING.md" |
+expected=$(sed -n '/^# Checks$/,/^## /p' "$root/docs/checks.md" |
     awk '/^```sh$/ { inside = 1; next } /^```$/ && inside { exit } inside' |
     sed 's/[[:space:]]*#.*$//' | sed '/^$/d')
 
@@ -61,7 +61,7 @@ run() {
 # All checks pass.
 run
 count=$(printf '%s\n' "$expected" | wc -l | tr -d ' ')
-check "the checks are CONTRIBUTING.md's, in its order" \
+check "the checks are docs/checks.md's, in its order" \
     "$(sed -n 's/^== //p' "$work/out")" "$expected"
 tools() { cut -d ' ' -f 1-2; }
 check "each check is run" "$(tools <"$work/calls")" "$(printf '%s\n' "$expected" | tools)"
