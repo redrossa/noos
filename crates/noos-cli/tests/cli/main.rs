@@ -12,6 +12,8 @@
 mod accept_runs;
 mod autostart;
 mod common;
+// The dependencies' versions, which `cargo deny check` holds to RustSec's advisories.
+mod deps;
 mod dispatch;
 mod e2e;
 mod errors;
