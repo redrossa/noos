@@ -45,7 +45,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["fs", "proce
 # encrypts connections, and ring's X25519, the classical half of X25519MLKEM768.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 # Already in the tree through iroh. The hashes `noos run --here` tells changed files by, and the
 # release tests' check of the Windows zip's checksum.
 sha2 = { version = "0.11.2", default-features = false }
