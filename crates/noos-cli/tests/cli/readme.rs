@@ -3,7 +3,7 @@
 //!
 //! The install commands and the links further down are checked in [`super::install`].
 
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, process::Command};
 
 /// The README's top, up to and including the `---` under the tagline, which stays as it is.
 const HEAD: &str = "\
@@ -28,9 +28,14 @@ locally run models.";
 
 const GETTING_STARTED: &str = "## Getting started\n";
 
+/// The repo root, where the README is.
+fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
 fn readme() -> String {
     // A Windows checkout may have the README with CRLF line endings.
-    fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
+    fs::read_to_string(repo().join("README.md"))
         .expect("read README.md")
         .replace("\r\n", "\n")
 }
@@ -53,5 +58,37 @@ fn readme_intro_sits_between_the_tagline_and_getting_started() {
     assert!(
         readme.starts_with(&expected),
         "README.md doesn't start with:\n{expected}"
+    );
+}
+
+/// rumdl from the PATH, or `None` after saying on stderr why the case checks nothing. mise puts
+/// it there for `scripts/checks.sh`; the Gate workflow installs only Rust, so it may be missing.
+fn rumdl() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "rumdl.exe" } else { "rumdl" };
+    let found = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|rumdl| rumdl.is_file())
+    });
+    if found.is_none() {
+        eprintln!("skipped: the Markdown lint needs rumdl, which isn't on the PATH");
+    }
+    found
+}
+
+#[test]
+fn rumdl_check_passes() {
+    let Some(rumdl) = rumdl() else { return };
+    // No cache: the checkout may be mounted read-only.
+    let output = Command::new(rumdl)
+        .args(["check", "--no-cache", "."])
+        .current_dir(repo())
+        .output()
+        .expect("run rumdl");
+    assert!(
+        output.status.success(),
+        "rumdl check . failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }
