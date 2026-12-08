@@ -286,7 +286,13 @@ fn every_command_runs_its_own_handler() {
             run_call(STRANGER_HEX, &["uname", "-a"]),
         ),
         (&["services"], Call::Services),
-        (&["start"], Call::Start(StartArgs { foreground: false })),
+        (
+            &["start"],
+            Call::Start(StartArgs {
+                foreground: false,
+                detach: false,
+            }),
+        ),
         (&["status"], Call::Status),
         (&["stop"], Call::Stop),
         (&["unexpose", "web"], unexpose("web")),
@@ -306,7 +312,27 @@ fn every_command_runs_its_own_handler() {
 fn start_receives_the_foreground_flag() {
     assert_eq!(
         calls_for(&["start", "--foreground"]),
-        [Call::Start(StartArgs { foreground: true })],
+        [Call::Start(StartArgs {
+            foreground: true,
+            detach: false,
+        })],
+    );
+}
+
+/// `--detach`, the hidden flag of the node `noos start` starts in the background, reaches the
+/// handler with `--foreground`, and is a usage error without it.
+#[test]
+fn start_receives_the_detach_flag_only_with_foreground() {
+    assert_eq!(
+        calls_for(&["start", "--foreground", "--detach"]),
+        [Call::Start(StartArgs {
+            foreground: true,
+            detach: true,
+        })],
+    );
+    assert!(
+        Cli::try_parse_from(["noos", "start", "--detach"]).is_err(),
+        "--detach without --foreground",
     );
 }
 

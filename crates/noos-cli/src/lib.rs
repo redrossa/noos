@@ -7,8 +7,8 @@
 //! them on a small tokio runtime while [`Handler`] stays synchronous. `invite`, `join`,
 //! `leave` and `remove` start the node in the background first if none is running, silently, the
 //! same way `noos start` does; `net` and `ping` only ever talk to a node that is already
-//! there. A node in the background is `noos start --foreground` with no terminal, so the
-//! two are one node run two ways.
+//! there. A node in the background is `noos start --foreground` with no terminal, and on Linux
+//! and macOS in a session of its own, so the two are one node run two ways.
 //!
 //! `noos start` and `noos stop` say nothing and exit 0 when the node ends up the way they
 //! were asked for, including when it already was: a running node for `start`, and none for
@@ -550,6 +550,11 @@ pub struct StartArgs {
     /// Run the node in this terminal instead of the background
     #[arg(long)]
     pub foreground: bool,
+    /// Only for the node `noos start` starts in the background: with `--foreground`, run the
+    /// node in a new session of its own on Linux and macOS, out of reach of the signals sent to
+    /// the session `noos start` ran in. Hidden, because it is how noos starts itself.
+    #[arg(long, hide = true, requires = "foreground")]
+    pub detach: bool,
 }
 
 /// Behavior behind each command. [`App`] is the real implementation.
@@ -650,10 +655,12 @@ impl App {
 
     /// Start `noos start --foreground` in the background and wait until its socket answers.
     ///
-    /// The child gets a process group of its own and no terminal, so it survives this
-    /// command: Ctrl+C in the shell that ran the command, or the terminal closing,
-    /// must not reach the node. On Windows that is no console at all: a console is a window
-    /// there, and Ctrl+C and closing it reach every process attached to it.
+    /// The child gets no terminal and, on Linux and macOS, a session of its own, which it starts
+    /// itself because of `--detach`, so it survives this command: Ctrl+C in the shell that ran
+    /// the command, or the terminal closing, must not reach the node. A terminal that closes
+    /// sends SIGHUP and SIGTERM to every process of its session, as a herdr pane does, so a
+    /// process group of its own is not enough. On Windows that is no console at all: a console
+    /// is a window there, and Ctrl+C and closing it reach every process attached to it.
     fn start_daemon(&mut self, config: &Config) -> io::Result<()> {
         // The directory has to exist before its log can be opened, and this is the
         // same call the daemon itself makes, with the same mode.
@@ -676,8 +683,12 @@ impl App {
         if let Ok(value) = std::env::var(ENV_NETWORK) {
             command.env(ENV_NETWORK, value);
         }
+        // `--detach` makes the child start a session of its own, and with it a process group
+        // of its own, before the node starts. It has to be the child's own call: std can't
+        // start a session for it, and a process that already leads its process group, as
+        // `process_group(0)` would make it, can't start a session.
         #[cfg(unix)]
-        command.process_group(0);
+        command.arg("--detach");
 
         #[cfg(unix)]
         let mut child = command.spawn()?;
@@ -719,8 +730,14 @@ impl Default for App {
 
 impl App {
     /// Run this node until a signal or a shutdown request stops it.
+    ///
+    /// With `detach`, it first starts a session of its own, as the node `noos start` starts in
+    /// the background does, so signals sent to the session it was started in don't reach it.
     #[cfg(unix)]
-    fn run_in_foreground(&mut self) -> io::Result<()> {
+    fn run_in_foreground(&mut self, detach: bool) -> io::Result<()> {
+        if detach {
+            rustix::process::setsid()?;
+        }
         let config = Self::config()?;
 
         self.runtime.block_on(async move {
@@ -747,8 +764,10 @@ impl App {
     /// Windows has no SIGTERM: what a console sends is a console event, and these are the
     /// ones a person makes. A console that closes ends its processes a few seconds after it
     /// says so, which is time to shut down rather than be cut off.
+    ///
+    /// `detach` changes nothing here: a node in the background already has no console.
     #[cfg(windows)]
-    fn run_in_foreground(&mut self) -> io::Result<()> {
+    fn run_in_foreground(&mut self, _detach: bool) -> io::Result<()> {
         use tokio::signal::windows::{ctrl_break, ctrl_close};
 
         let config = Self::config()?;
@@ -1505,7 +1524,7 @@ impl Handler for App {
     /// node they would have started. With `--foreground`, run it here instead.
     fn start(&mut self, args: &StartArgs, _out: &mut dyn Write) -> io::Result<()> {
         if args.foreground {
-            return self.run_in_foreground();
+            return self.run_in_foreground(args.detach);
         }
 
         self.ensure_node().map(drop)

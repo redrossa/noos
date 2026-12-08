@@ -152,7 +152,7 @@ fn every_command_that_needs_a_node_starts_one_silently() {
 
 /// The node a command starts is `noos start --foreground`, run in the background: the same
 /// program, so the node is whatever `noos` this is, and the same way of running a node a
-/// person can run in a terminal.
+/// person can run in a terminal. `--detach` only makes it start a session of its own.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_started_node_is_noos_start_in_the_foreground() {
@@ -163,7 +163,11 @@ fn a_started_node_is_noos_start_in_the_foreground() {
     let [node] = nodes.as_slice() else {
         panic!("one node runs after `noos invite`: {nodes:?}");
     };
-    assert_eq!(node.args[1..], ["start", "--foreground"], "{node:?}");
+    assert_eq!(
+        node.args[1..],
+        ["start", "--foreground", "--detach"],
+        "{node:?}"
+    );
     assert_eq!(
         std::fs::canonicalize(&node.args[0]).expect("the node's program exists"),
         std::fs::canonicalize(assert_cmd::cargo::cargo_bin!("noos")).expect("noos exists"),
