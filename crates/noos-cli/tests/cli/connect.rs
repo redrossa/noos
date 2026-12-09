@@ -1,0 +1,937 @@
+//! `noos connect <[NODE_ID:]NAME>`: its standard input and output joined to one connection to a
+//! socket a node exposes.
+//!
+//! Each test puts a server of its own behind a name a node exposes, runs `noos connect` with its
+//! standard input, output and error in pipes, and writes and reads them the way a program that
+//! runs it as its proxy command, such as `ssh`, would. The member is a node inside the test
+//! ([`Inviter`], [`LocalNode`]), or this node itself. Every address is a TCP address, so the tests
+//! run on Windows too; the Unix socket and SSH tests run on Linux and macOS.
+
+use std::{
+    io::{Read, Write},
+    process::{Child, ChildStdin, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use noos_node::{NetworkId, NodeId};
+use tempfile::TempDir;
+
+use crate::common::{
+    Inviter, LocalNode, Noos, STRANGER_HEX, joined_node, node_id, node_running, seed_network_in,
+};
+use crate::services::{Labelled, Member, listing, services, tcp, until_services};
+use crate::tcp::{Server, free_port, read_to_close, v4};
+
+/// How long a test waits for bytes to arrive.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// How long a test waits for `noos connect` to exit: well over the 2 seconds the nodes here take
+/// to give up on a member that can't be reached, and the time a node takes to start.
+const EXIT_WAIT: Duration = Duration::from_secs(30);
+
+/// A megabyte of every byte value in turn: more than any buffer on the way holds, and bytes that
+/// aren't text, such as `\r`, `\n`, `\0` and Ctrl+Z, which must pass as they are.
+fn megabyte() -> Vec<u8> {
+    (0..1 << 20).map(|i: u32| (i % 251) as u8).collect()
+}
+
+/// Every byte value once, in order.
+fn every_byte() -> Vec<u8> {
+    (0..=255).collect()
+}
+
+/// A running `noos connect`, with its standard input, output and error in pipes.
+///
+/// Its standard output is read as it arrives, on a thread of its own, so it never waits for the
+/// test to read it. Dropping it kills the process.
+struct Connect {
+    child: Child,
+    /// `None` once the test has ended it.
+    stdin: Option<ChildStdin>,
+    /// Chunks of standard output; the channel closes when it ends.
+    stdout: mpsc::Receiver<Vec<u8>>,
+    /// Standard output received and not yet taken by the test.
+    pending: Vec<u8>,
+    stderr: Option<thread::JoinHandle<Vec<u8>>>,
+}
+
+/// How a `noos connect` ended.
+#[derive(Debug)]
+struct Finished {
+    code: Option<i32>,
+    /// What it wrote to standard output that the test hadn't read yet, up to its end.
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+impl Connect {
+    /// Start `noos connect <target>` for `noos`'s node.
+    fn start(noos: &mut Noos, target: &str) -> Self {
+        noos.reset_args().args(["connect", target]);
+        let mut child = noos
+            .std_command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start noos connect");
+
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let (chunks, received) = mpsc::channel();
+        thread::spawn(move || {
+            let mut chunk = vec![0; 64 * 1024];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => {
+                        if chunks.send(chunk[..read].to_vec()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let stderr = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            bytes
+        });
+
+        Self {
+            stdin: child.stdin.take(),
+            child,
+            stdout: received,
+            pending: Vec::new(),
+            stderr: Some(stderr),
+        }
+    }
+
+    /// Write `bytes` to its standard input.
+    fn write(&mut self, bytes: &[u8]) {
+        self.stdin
+            .as_mut()
+            .expect("standard input not ended yet")
+            .write_all(bytes)
+            .expect("write to `noos connect`'s standard input");
+    }
+
+    /// End its standard input.
+    fn end_stdin(&mut self) {
+        self.stdin = None;
+    }
+
+    /// Wait for at least `len` bytes of standard output to have arrived.
+    fn fill(&mut self, len: usize) {
+        while self.pending.len() < len {
+            match self.stdout.recv_timeout(WAIT) {
+                Ok(chunk) => self.pending.extend_from_slice(&chunk),
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+                    "`noos connect` wrote {} of {len} bytes within {WAIT:?}",
+                    self.pending.len()
+                ),
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                    "`noos connect`'s standard output ended after {} of {len} bytes: {}",
+                    self.pending.len(),
+                    self.stderr_so_far()
+                ),
+            }
+        }
+    }
+
+    /// The next `len` bytes of its standard output.
+    fn read(&mut self, len: usize) -> Vec<u8> {
+        self.fill(len);
+        self.pending.drain(..len).collect()
+    }
+
+    /// The next line of its standard output, without its newline.
+    fn line(&mut self) -> String {
+        loop {
+            if let Some(at) = self.pending.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=at).collect();
+                return String::from_utf8(line[..at].to_vec()).expect("a UTF-8 line");
+            }
+            let len = self.pending.len() + 1;
+            self.fill(len);
+        }
+    }
+
+    /// Write `bytes` and read the same bytes back, as an echo server answers them.
+    fn echoes(&mut self, bytes: &[u8]) {
+        self.write(bytes);
+        assert!(
+            self.read(bytes.len()) == bytes,
+            "the bytes came back unchanged"
+        );
+    }
+
+    /// What it said on stderr, if it has exited; for a failure message.
+    fn stderr_so_far(&mut self) -> String {
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr = self
+                    .stderr
+                    .take()
+                    .map(|thread| thread.join().unwrap_or_default());
+                format!(
+                    "it exited with {status}, saying {:?}",
+                    String::from_utf8_lossy(&stderr.unwrap_or_default())
+                )
+            }
+            _ => "it is still running".to_owned(),
+        }
+    }
+
+    /// Wait for it to exit, which must come within [`EXIT_WAIT`], without ending its standard
+    /// input first if the test hasn't.
+    fn finish(&mut self) -> Finished {
+        let deadline = Instant::now() + EXIT_WAIT;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().expect("poll noos connect") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let stderr = self
+                    .stderr
+                    .take()
+                    .map(|thread| thread.join().unwrap_or_default());
+                panic!(
+                    "`noos connect` did not exit within {EXIT_WAIT:?}; it said {:?}",
+                    String::from_utf8_lossy(&stderr.unwrap_or_default())
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        let mut stdout = std::mem::take(&mut self.pending);
+        loop {
+            match self.stdout.recv_timeout(WAIT) {
+                Ok(chunk) => stdout.extend_from_slice(&chunk),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("`noos connect` exited and its standard output stayed open")
+                }
+            }
+        }
+        let stderr = self
+            .stderr
+            .take()
+            .map(|thread| thread.join().expect("read stderr"))
+            .unwrap_or_default();
+
+        Finished {
+            code: status.code(),
+            stdout,
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        }
+    }
+}
+
+impl Drop for Connect {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Expect `connect` to exit 0, having said nothing and written `rest` after what the test read.
+fn exits_0(connect: &mut Connect, rest: &[u8]) {
+    let finished = connect.finish();
+    assert_eq!(
+        finished.code,
+        Some(0),
+        "`noos connect` exited 0: {finished:?}"
+    );
+    assert_eq!(finished.stderr, "", "`noos connect` said nothing");
+    assert!(
+        finished.stdout == rest,
+        "`noos connect` wrote {} more bytes, {:?}..., where {} were expected",
+        finished.stdout.len(),
+        &finished.stdout[..finished.stdout.len().min(64)],
+        rest.len(),
+    );
+}
+
+/// Run `noos connect <target>` with its standard input left open, and expect exit 1, nothing
+/// written to standard output, and exactly `error` said.
+fn fails_with(noos: &mut Noos, target: &str, error: &str) {
+    let mut connect = Connect::start(noos, target);
+    let finished = connect.finish();
+    assert_eq!(
+        finished.code,
+        Some(1),
+        "`noos connect {target}`: {finished:?}"
+    );
+    assert_eq!(finished.stderr, error, "`noos connect {target}`");
+    assert!(
+        finished.stdout.is_empty(),
+        "`noos connect {target}` wrote nothing to standard output: {:?}",
+        finished.stdout
+    );
+}
+
+/// Run `noos <args>` and expect it to exit 0 and say nothing.
+fn succeeds(noos: &mut Noos, args: &[&str]) {
+    let output = noos
+        .reset_args()
+        .args(args)
+        .output()
+        .expect("run the noos binary");
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "`noos {}`: {output:?}",
+        args.join(" ")
+    );
+}
+
+/// This node, run by the `noos` binary, in a network with an inviter.
+///
+/// Its fields go in the order they stop: this node before its `NOOS_HOME`.
+struct TwoNodes {
+    run: Noos,
+    _home: TempDir,
+    inviter: Inviter,
+}
+
+impl TwoNodes {
+    fn start() -> Self {
+        let inviter = Inviter::spawn();
+        let home = tempfile::tempdir().expect("temp NOOS_HOME");
+        let run = joined_node(&home, &inviter);
+        Self {
+            run,
+            _home: home,
+            inviter,
+        }
+    }
+
+    fn this(&self) -> NodeId {
+        node_id(self.run.config())
+    }
+}
+
+/// `<NODE_ID>:<NAME>` for `name` on `inviter`.
+fn on(inviter: &Inviter, name: &str) -> String {
+    format!("{}:{name}", inviter.id())
+}
+
+/// Every byte read from standard input reaches a member's exposed TCP address, and every byte
+/// read from it is written to standard output, unchanged and in order, as each arrives: bytes
+/// that aren't text included, on every platform.
+#[test]
+fn bytes_pass_both_ways_unchanged() {
+    let mut nodes = TwoNodes::start();
+    let port = free_port();
+    let _server = Server::echo(v4(port));
+    nodes.inviter.node().expose_tcp("web", &tcp(port));
+
+    let mut connect = Connect::start(&mut nodes.run, &on(&nodes.inviter, "web"));
+
+    // Each answered before more is written, as a program that waits for its answer writes.
+    connect.echoes(b"hello");
+    connect.echoes(&every_byte());
+    connect.echoes(b"\r\n\n\r\x1a\0 line\r\n");
+    connect.echoes(&megabyte());
+
+    // The echo server closes once it reads the end of standard input.
+    connect.end_stdin();
+    exits_0(&mut connect, b"");
+}
+
+/// The bytes arrive at the exposed socket exactly as written, and the socket's bytes arrive on
+/// standard output exactly as it wrote them, each way on its own.
+#[test]
+fn the_exposed_end_sees_exactly_what_was_written() {
+    let mut nodes = TwoNodes::start();
+    let port = free_port();
+    let server = Server::bind(v4(port));
+    nodes.inviter.node().expose_tcp("web", &tcp(port));
+
+    let mut connect = Connect::start(&mut nodes.run, &on(&nodes.inviter, "web"));
+    let sent = every_byte();
+    connect.write(&sent);
+    let mut far = server.next();
+    let mut arrived = vec![0; sent.len()];
+    far.read_exact(&mut arrived)
+        .expect("read what was written to standard input");
+    assert_eq!(arrived, sent, "standard input arrived unchanged");
+
+    let answer: Vec<u8> = every_byte().into_iter().rev().collect();
+    far.write_all(&answer).expect("write from the exposed end");
+    assert_eq!(
+        connect.read(answer.len()),
+        answer,
+        "written to standard output"
+    );
+
+    drop(far);
+    exits_0(&mut connect, b"");
+}
+
+/// When standard input ends, the exposed socket reads its end, and what the socket sends after
+/// that is still written to standard output; `noos connect` exits 0 once the socket's side has
+/// closed and all of it is written.
+#[test]
+fn after_stdin_ends_what_the_socket_sends_is_still_written() {
+    let mut nodes = TwoNodes::start();
+    let port = free_port();
+    let server = Server::bind(v4(port));
+    nodes.inviter.node().expose_tcp("web", &tcp(port));
+
+    let mut connect = Connect::start(&mut nodes.run, &on(&nodes.inviter, "web"));
+    connect.write(b"the question");
+    connect.end_stdin();
+
+    // The socket's side sees standard input's bytes and then its end, and only then answers.
+    let mut far = server.next();
+    assert_eq!(read_to_close(&mut far), b"the question");
+    let answer = megabyte();
+    far.write_all(&answer)
+        .expect("answer after standard input ended");
+    drop(far);
+
+    exits_0(&mut connect, &answer);
+}
+
+/// When the socket's side closes first, `noos connect` writes everything it sent and exits 0,
+/// with its standard input still open.
+#[test]
+fn when_the_socket_closes_first_everything_it_sent_is_written() {
+    let mut nodes = TwoNodes::start();
+    let port = free_port();
+    let server = Server::bind(v4(port));
+    nodes.inviter.node().expose_tcp("web", &tcp(port));
+
+    let mut connect = Connect::start(&mut nodes.run, &on(&nodes.inviter, "web"));
+    connect.write(b"hi");
+    let mut far = server.next();
+    let mut arrived = [0; 2];
+    far.read_exact(&mut arrived).expect("read standard input");
+    assert_eq!(&arrived, b"hi");
+
+    let goodbye = megabyte();
+    far.write_all(&goodbye).expect("write from the exposed end");
+    drop(far);
+
+    // Standard input is still open: `finish` doesn't end it.
+    exits_0(&mut connect, &goodbye);
+}
+
+/// A node connects to a socket it exposes itself, given its own ID, in no network.
+#[test]
+fn this_nodes_own_socket_is_connected_outside_a_network() {
+    let port = free_port();
+    let _server = Server::echo(v4(port));
+    let mut run = Noos::new();
+    succeeds(&mut run, &["expose", "web", &tcp(port)]);
+    let this = node_id(run.config());
+
+    let mut connect = Connect::start(&mut run, &format!("{this}:web"));
+    connect.echoes(b"to myself");
+    connect.end_stdin();
+    exits_0(&mut connect, b"");
+}
+
+/// `noos connect` starts this node when it isn't running, as `noos forward` does.
+#[test]
+fn connect_starts_the_node() {
+    let port = free_port();
+    let _server = Labelled::serve(port, "this node");
+    let mut run = Noos::new();
+    succeeds(&mut run, &["expose", "web", &tcp(port)]);
+    let this = node_id(run.config());
+
+    for target in [format!("{this}:web"), "web".to_owned()] {
+        succeeds(&mut run, &["stop"]);
+        assert!(!node_running(run.config()));
+
+        let mut connect = Connect::start(&mut run, &target);
+        assert_eq!(connect.line(), "this node", "`noos connect {target}`");
+        connect.echoes(b"started");
+        connect.end_stdin();
+        exits_0(&mut connect, b"");
+        assert!(
+            node_running(run.config()),
+            "`noos connect {target}` started the node"
+        );
+    }
+}
+
+/// Connect to `name` with no node ID, expect the server labelled `label` to answer, then end
+/// standard input and expect exit 0.
+fn reaches(noos: &mut Noos, name: &str, label: &str) {
+    let mut connect = Connect::start(noos, name);
+    assert_eq!(
+        connect.line(),
+        label,
+        "`noos connect {name}` went to {label}"
+    );
+    connect.echoes(b"and back");
+    connect.end_stdin();
+    exits_0(&mut connect, b"");
+}
+
+/// With a name alone, a node in no network connects to a name it exposes itself.
+#[test]
+fn by_name_uses_this_node_outside_a_network() {
+    let port = free_port();
+    let _server = Labelled::serve(port, "this node");
+    let mut run = Noos::new();
+    succeeds(&mut run, &["expose", "web", &tcp(port)]);
+
+    reaches(&mut run, "web", "this node");
+}
+
+/// With a name alone, the connection goes to this node when it exposes the name, rather than to
+/// a member that does.
+#[test]
+fn by_name_uses_this_node_when_it_exposes_the_name() {
+    let mut nodes = TwoNodes::start();
+    let this = nodes.this();
+    let (ours, theirs) = (free_port(), free_port());
+    let _ours = Labelled::serve(ours, "this node");
+    let _theirs = Labelled::serve(theirs, "member");
+    nodes.inviter.node().expose_tcp("web", &tcp(theirs));
+    succeeds(&mut nodes.run, &["expose", "web", &tcp(ours)]);
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", &[this, nodes.inviter.id()])]),
+    );
+
+    reaches(&mut nodes.run, "web", "this node");
+}
+
+/// With a name alone, when this node doesn't expose it, the connection goes to the first by node
+/// ID of the members that do.
+#[test]
+fn by_name_uses_the_members_that_expose_it_by_node_id() {
+    let mut nodes = TwoNodes::start();
+    let second = Member::join(&nodes.inviter);
+    let (inviter_port, second_port) = (free_port(), free_port());
+    let _first = Labelled::serve(inviter_port, "inviter");
+    let _second = Labelled::serve(second_port, "second");
+    nodes.inviter.node().expose_tcp("web", &tcp(inviter_port));
+    second.node.expose_tcp("web", &tcp(second_port));
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", &[nodes.inviter.id(), second.id()])]),
+    );
+
+    let expected = if nodes.inviter.id() < second.id() {
+        "inviter"
+    } else {
+        "second"
+    };
+    reaches(&mut nodes.run, "web", expected);
+}
+
+/// With a name alone, a member that can't be reached is passed over for the next one that
+/// exposes the name.
+#[test]
+fn by_name_tries_the_next_member_when_one_cannot_be_reached() {
+    let inviter = Inviter::spawn();
+    let home = tempfile::tempdir().expect("temp NOOS_HOME");
+    // A node of the test's own, so it gives up on a member sooner than a person's would.
+    let node = LocalNode::in_dir_with(&home, |config| {
+        config.ping_limit = Duration::from_secs(2);
+    });
+    node.join(&inviter);
+    let mut run = Noos::in_dir(&home);
+    let mut members = vec![Member::join(&inviter), Member::join(&inviter)];
+    members.sort_by_key(Member::id);
+    let (first_port, second_port) = (free_port(), free_port());
+    let _first = Labelled::serve(first_port, "first");
+    let _second = Labelled::serve(second_port, "second");
+    members[0].node.expose_tcp("web", &tcp(first_port));
+    members[1].node.expose_tcp("web", &tcp(second_port));
+    let ids = [members[0].id(), members[1].id()];
+    until_services(&mut run, &listing(&[("web", &ids)]));
+
+    // The first by node ID goes away, and is still listed with the name it gave.
+    drop(members.remove(0));
+    assert_eq!(services(&mut run), listing(&[("web", &ids)]));
+
+    reaches(&mut run, "web", "second");
+}
+
+/// With a name alone, a member that doesn't accept the connection, because nothing listens where
+/// it exposed the name, is passed over for the next one that exposes it.
+#[test]
+fn by_name_tries_the_next_member_when_one_does_not_accept() {
+    let mut nodes = TwoNodes::start();
+    let second = Member::join(&nodes.inviter);
+    let mut members = [
+        (nodes.inviter.id(), nodes.inviter.node()),
+        (second.id(), &second.node),
+    ];
+    members.sort_by_key(|(id, _)| *id);
+    let port = free_port();
+    let _server = Labelled::serve(port, "second");
+    // Nothing listens at the first's.
+    members[0].1.expose_tcp("web", &tcp(free_port()));
+    members[1].1.expose_tcp("web", &tcp(port));
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", &[members[0].0, members[1].0])]),
+    );
+
+    reaches(&mut nodes.run, "web", "second");
+}
+
+/// With a name alone, when this node exposes it and doesn't accept the connection, a member that
+/// exposes it is tried next.
+#[test]
+fn by_name_tries_the_members_when_this_node_does_not_accept() {
+    let mut nodes = TwoNodes::start();
+    let this = nodes.this();
+    let port = free_port();
+    let _server = Labelled::serve(port, "member");
+    nodes.inviter.node().expose_tcp("web", &tcp(port));
+    // Nothing listens at this node's.
+    succeeds(&mut nodes.run, &["expose", "web", &tcp(free_port())]);
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", &[this, nodes.inviter.id()])]),
+    );
+
+    reaches(&mut nodes.run, "web", "member");
+}
+
+/// With a name alone that no node exposes, it says `noos: no node serves <NAME>`, writes nothing,
+/// and exits 1: in a network, and in none.
+#[test]
+fn a_name_no_node_exposes_is_reported() {
+    let mut nodes = TwoNodes::start();
+    fails_with(&mut nodes.run, "web", "noos: no node serves web\n");
+
+    let mut alone = Noos::new();
+    fails_with(&mut alone, "web", "noos: no node serves web\n");
+}
+
+/// With a name alone that none of the nodes that expose it accepts, it fails the same way.
+#[test]
+fn a_name_no_node_accepts_is_reported() {
+    let mut nodes = TwoNodes::start();
+    let this = nodes.this();
+    nodes.inviter.node().expose_tcp("web", &tcp(free_port()));
+    succeeds(&mut nodes.run, &["expose", "web", &tcp(free_port())]);
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", &[this, nodes.inviter.id()])]),
+    );
+
+    fails_with(&mut nodes.run, "web", "noos: no node serves web\n");
+}
+
+/// A node in no network can't connect to another node's socket.
+#[test]
+fn another_nodes_socket_in_no_network_is_refused() {
+    let mut run = Noos::new();
+    fails_with(
+        &mut run,
+        &format!("{STRANGER_HEX}:web"),
+        "noos: this node is not in a network\n",
+    );
+}
+
+/// A node can't connect to the socket of a node that isn't a member.
+#[test]
+fn a_node_that_is_not_a_member_is_refused() {
+    let mut nodes = TwoNodes::start();
+    fails_with(
+        &mut nodes.run,
+        &format!("{STRANGER_HEX}:web"),
+        &format!("noos: {STRANGER_HEX} is not a member of this network\n"),
+    );
+}
+
+/// A member whose node is gone can't be reached.
+#[test]
+fn a_member_that_cannot_be_reached_is_reported() {
+    let port = free_port();
+    let _server = Server::echo(v4(port));
+    let inviter = Inviter::spawn();
+    inviter.node().expose_tcp("web", &tcp(port));
+    let member = inviter.id();
+    let home = tempfile::tempdir().expect("temp NOOS_HOME");
+    // A node of the test's own, so it gives up on a member sooner than a person's would.
+    let node = LocalNode::in_dir_with(&home, |config| {
+        config.ping_limit = Duration::from_secs(2);
+    });
+    node.join(&inviter);
+    let mut run = Noos::in_dir(&home);
+    let target = format!("{member}:web");
+    let mut connect = Connect::start(&mut run, &target);
+    connect.echoes(b"while it is there");
+    connect.end_stdin();
+    exits_0(&mut connect, b"");
+
+    drop(inviter);
+
+    fails_with(
+        &mut run,
+        &target,
+        &format!("noos: could not reach {member}\n"),
+    );
+}
+
+/// A name the member doesn't expose is reported as such.
+#[test]
+fn a_name_the_member_does_not_expose_is_reported() {
+    let mut nodes = TwoNodes::start();
+    nodes.inviter.node().expose_tcp("web", &tcp(free_port()));
+    let member = nodes.inviter.id();
+
+    fails_with(
+        &mut nodes.run,
+        &on(&nodes.inviter, "db"),
+        &format!("noos: {member} does not expose db\n"),
+    );
+}
+
+/// A member on a release from before `noos forward` doesn't expose anything.
+#[test]
+fn a_member_on_an_older_release_does_not_expose_anything() {
+    let port = free_port();
+    let _server = Server::echo(v4(port));
+    // A node that doesn't speak the protocol, as noos 0.1.12 doesn't, though it has the name.
+    let inviter = Inviter::spawn_with(|config| config.share_sockets = false);
+    inviter.node().expose_tcp("web", &tcp(port));
+    let home = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = joined_node(&home, &inviter);
+
+    fails_with(
+        &mut run,
+        &format!("{}:web", inviter.id()),
+        &format!("noos: {} does not expose web\n", inviter.id()),
+    );
+}
+
+/// Nothing accepting connections at the address the member exposed is reported as the member not
+/// connecting.
+#[test]
+fn nothing_at_the_exposed_address_is_reported() {
+    let mut nodes = TwoNodes::start();
+    nodes.inviter.node().expose_tcp("web", &tcp(free_port()));
+
+    fails_with(
+        &mut nodes.run,
+        &on(&nodes.inviter, "web"),
+        &format!("noos: {} could not connect to web\n", nodes.inviter.id()),
+    );
+}
+
+/// A member that doesn't count this node as one of its members is reported as not a member.
+#[test]
+fn a_member_that_does_not_list_this_node_is_reported() {
+    let port = free_port();
+    let _server = Server::echo(v4(port));
+    let network = NetworkId::generate();
+    let member_home = tempfile::tempdir().expect("the member's NOOS_HOME");
+    seed_network_in(&member_home, network, &[]);
+    let member = LocalNode::in_dir(&member_home);
+    member.expose_tcp("web", &tcp(port));
+    let home = tempfile::tempdir().expect("temp NOOS_HOME");
+    seed_network_in(&home, network, &[member.addr()]);
+    let _node = LocalNode::in_dir(&home);
+    let mut run = Noos::in_dir(&home);
+
+    fails_with(
+        &mut run,
+        &format!("{}:web", member.id()),
+        &format!("noos: {} is not a member of this network\n", member.id()),
+    );
+}
+
+/// A target that isn't a full node ID, then `:`, then a valid name, or a valid name alone, is a
+/// usage error, exit 2, before a node is started.
+#[test]
+fn a_target_that_is_not_a_node_id_and_a_name_is_a_usage_error() {
+    let prefix = &STRANGER_HEX[..16];
+    for target in [
+        STRANGER_HEX.to_owned(),
+        format!("{prefix}:web"),
+        format!("{STRANGER_HEX}:Web"),
+        "Web".to_owned(),
+    ] {
+        let mut noos = Noos::new();
+        let output = noos.args(["connect", &target]).output().expect("run noos");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{target}: {stderr}");
+        assert!(stderr.starts_with("error: invalid value"), "{stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(!node_running(noos.config()), "{target}: started no node");
+    }
+}
+
+/// The same bytes both ways through a member's exposed Unix socket.
+#[cfg(unix)]
+#[test]
+fn bytes_pass_both_ways_through_a_unix_socket() {
+    let sockets = tempfile::tempdir().expect("a folder for sockets");
+    let exposed = sockets.path().join("web.sock");
+    let _server = crate::forward::Server::echo(&exposed);
+    let mut nodes = TwoNodes::start();
+    nodes.inviter.node().expose("web", &exposed);
+
+    let mut connect = Connect::start(&mut nodes.run, &on(&nodes.inviter, "web"));
+    connect.echoes(b"hello");
+    connect.echoes(&every_byte());
+    connect.echoes(&megabyte());
+    connect.end_stdin();
+    exits_0(&mut connect, b"");
+}
+
+/// An sshd of the test's own, run as this user on a loopback port, which takes one key.
+#[cfg(unix)]
+struct Sshd {
+    child: Child,
+    /// Its config, host key, and the user's key.
+    dir: TempDir,
+}
+
+#[cfg(unix)]
+impl Sshd {
+    fn start(port: u16) -> Self {
+        let dir = tempfile::tempdir().expect("a folder for sshd");
+        let path = dir.path();
+        for key in ["host_key", "user_key"] {
+            let made = std::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(path.join(key))
+                .output()
+                .expect("run ssh-keygen");
+            assert!(made.status.success(), "ssh-keygen: {made:?}");
+        }
+        std::fs::copy(path.join("user_key.pub"), path.join("authorized_keys"))
+            .expect("authorize the user's key");
+        let config = format!(
+            "ListenAddress 127.0.0.1:{port}\n\
+             HostKey {dir}/host_key\n\
+             AuthorizedKeysFile {dir}/authorized_keys\n\
+             PidFile {dir}/sshd.pid\n\
+             UsePAM no\n\
+             StrictModes no\n\
+             PasswordAuthentication no\n\
+             KbdInteractiveAuthentication no\n\
+             PubkeyAuthentication yes\n\
+             LogLevel ERROR\n",
+            dir = path.display()
+        );
+        std::fs::write(path.join("sshd_config"), config).expect("write sshd_config");
+
+        // sshd runs itself again from its own path, so it has to be absolute.
+        let child = std::process::Command::new("/usr/sbin/sshd")
+            .args(["-D", "-e", "-f"])
+            .arg(path.join("sshd_config"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start /usr/sbin/sshd");
+        let sshd = Self { child, dir };
+        crate::common::wait_until("sshd to listen", || {
+            std::net::TcpStream::connect(v4(port)).is_ok()
+        });
+        sshd
+    }
+
+    fn user_key(&self) -> std::path::PathBuf {
+        self.dir.path().join("user_key")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `ssh -o ProxyCommand='noos connect <NAME>' <USER>@<ANY_HOST>` logs in to the sshd a member
+/// exposes under `<NAME>`, and runs a command there.
+#[cfg(unix)]
+#[test]
+fn ssh_logs_in_with_noos_connect_as_its_proxy_command() {
+    let port = free_port();
+    let sshd = Sshd::start(port);
+    let inviter = Inviter::spawn();
+    inviter.node().expose_tcp("ssh", &tcp(port));
+    let home = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = joined_node(&home, &inviter);
+    // By name alone, as the example in `noos connect --help` gives it: once this node has it.
+    until_services(&mut run, &listing(&[("ssh", &[inviter.id()])]));
+
+    let user = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .expect("run id -un");
+    let user = String::from_utf8(user.stdout).expect("a UTF-8 user name");
+    // `noos` by name, as a person would write it: the one cargo built, first on PATH.
+    let noos_dir = std::path::Path::new(env!("CARGO_BIN_EXE_noos"))
+        .parent()
+        .expect("noos's folder")
+        .to_owned();
+    let path = std::env::join_paths(std::iter::once(noos_dir).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .expect("a PATH");
+
+    let mut ssh = std::process::Command::new("ssh");
+    // This node's NOOS_HOME and network, which the proxy command inherits.
+    for (key, value) in run.std_command().get_envs() {
+        if let Some(value) = value {
+            ssh.env(key, value);
+        }
+    }
+    ssh.env("PATH", path)
+        .args(["-F", "/dev/null", "-i"])
+        .arg(sshd.user_key())
+        .args([
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "LogLevel=ERROR",
+            "-o",
+            "ProxyCommand=noos connect ssh",
+        ])
+        .arg(format!("{}@any-host", user.trim()))
+        .args(["echo", "logged-in-through-noos"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = ssh.spawn().expect("run ssh");
+
+    let deadline = Instant::now() + EXIT_WAIT;
+    while child.try_wait().expect("poll ssh").is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().expect("ssh's output");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "ssh exited with {}: {stdout} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.lines().any(|line| line == "logged-in-through-noos"),
+        "the command ran on the sshd's side: {stdout}"
+    );
+}

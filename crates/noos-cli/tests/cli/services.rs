@@ -33,14 +33,14 @@ const WAIT: Duration = Duration::from_secs(10);
 /// A TCP server that says its label, then a newline, to each connection, and then echoes it.
 ///
 /// Dropping it stops it.
-struct Labelled {
+pub(crate) struct Labelled {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Labelled {
     /// A server on 127.0.0.1:`port` saying `label`.
-    fn serve(port: u16, label: &'static str) -> Self {
+    pub(crate) fn serve(port: u16, label: &'static str) -> Self {
         let addr = v4(port);
         // A port `free_port` just let go of may still be held for a moment by a process another
         // test is starting.
@@ -117,7 +117,7 @@ fn label(stream: &mut TcpStream) -> String {
 }
 
 /// `tcp:127.0.0.1:<port>`.
-fn tcp(port: u16) -> String {
+pub(crate) fn tcp(port: u16) -> String {
     format!("tcp:127.0.0.1:{port}")
 }
 
@@ -143,13 +143,13 @@ fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
 }
 
 /// What `noos services` prints.
-fn services(noos: &mut Noos) -> String {
+pub(crate) fn services(noos: &mut Noos) -> String {
     stdout_of(noos, &["services"])
 }
 
 /// `noos services`' output for `entries`, in the order given: each name padded to the longest
 /// name's length plus two, then the node IDs that expose it, ordered by node ID.
-fn listing(entries: &[(&str, &[NodeId])]) -> String {
+pub(crate) fn listing(entries: &[(&str, &[NodeId])]) -> String {
     let width = entries
         .iter()
         .map(|(name, _)| name.len())
@@ -169,7 +169,7 @@ fn listing(entries: &[(&str, &[NodeId])]) -> String {
 
 /// Wait up to 10 seconds for `noos services` to print `expected`, and fail with what it printed
 /// last if it never does.
-fn until_services(noos: &mut Noos, expected: &str) {
+pub(crate) fn until_services(noos: &mut Noos, expected: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let shown = services(noos);
@@ -222,24 +222,27 @@ impl TwoNodes {
 }
 
 /// A member that joins `inviter`'s network, in a data directory of its own.
-struct Member {
-    node: LocalNode,
+pub(crate) struct Member {
+    pub(crate) node: LocalNode,
     _home: TempDir,
 }
 
 impl Member {
-    fn join(inviter: &Inviter) -> Self {
+    pub(crate) fn join(inviter: &Inviter) -> Self {
         Self::join_with(inviter, |_| ())
     }
 
-    fn join_with(inviter: &Inviter, change: impl FnOnce(&mut noos_node::Config)) -> Self {
+    pub(crate) fn join_with(
+        inviter: &Inviter,
+        change: impl FnOnce(&mut noos_node::Config),
+    ) -> Self {
         let home = tempfile::tempdir().expect("a member's NOOS_HOME");
         let node = LocalNode::in_dir_with(&home, change);
         node.join(inviter);
         Self { node, _home: home }
     }
 
-    fn id(&self) -> NodeId {
+    pub(crate) fn id(&self) -> NodeId {
         self.node.id()
     }
 }

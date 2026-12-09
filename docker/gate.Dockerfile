@@ -5,9 +5,11 @@
 
 FROM ubuntu:24.04
 
-# A C compiler for ring (under iroh), git for cargo, and what mise's downloads need.
+# A C compiler for ring (under iroh), git for cargo, what mise's downloads need, and the ssh and
+# sshd the test of `noos connect` as SSH's proxy command logs in with.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential ca-certificates curl git xz-utils \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates curl git \
+       openssh-client openssh-server xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=jdxcode/mise:2026.11.14 /usr/local/bin/mise /usr/local/bin/mise
