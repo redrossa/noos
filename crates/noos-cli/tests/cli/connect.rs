@@ -473,6 +473,113 @@ fn when_this_nodes_own_socket_resets_the_connection_it_exits_0() {
     exits_0(&mut connect, b"");
 }
 
+/// The first connection to `listener` within [`WAIT`].
+#[cfg(unix)]
+fn accept_one(listener: &std::os::unix::net::UnixListener) -> std::os::unix::net::UnixStream {
+    listener
+        .set_nonblocking(true)
+        .expect("a listener that can time out");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).expect("a blocking stream");
+                return stream;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "a connection within {WAIT:?}");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("accept: {err}"),
+        }
+    }
+}
+
+/// Expect the other end of `far` to close within [`WAIT`], without writing to it: a write would
+/// be read by the other end, and could be what closes it.
+///
+/// A Unix socket tells the two apart: after the other end's end of writing, `far` reads its end,
+/// and only once the other end has closed is `far`'s writing closed too. A TCP connection whose
+/// other end has ended its writing says nothing more when it closes.
+#[cfg(unix)]
+fn other_end_closes(far: std::os::unix::net::UnixStream) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime to watch the connection in");
+    runtime.block_on(async {
+        far.set_nonblocking(true).expect("a nonblocking stream");
+        let far = tokio::net::UnixStream::from_std(far).expect("the stream, in tokio");
+        let closed = async {
+            loop {
+                let ready = far
+                    .ready(tokio::io::Interest::WRITABLE)
+                    .await
+                    .expect("the connection's readiness");
+                if ready.is_write_closed() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(WAIT, closed)
+            .await
+            .expect("the exposed end's connection closed");
+    });
+}
+
+/// Start `noos connect <target>` to the socket `listener` is, end its standard input, and once the
+/// exposed end has read it and its end, kill it: the exposed end's connection must close, though
+/// it never sent anything.
+#[cfg(unix)]
+fn killed_after_stdin_ends_closes(
+    noos: &mut Noos,
+    target: &str,
+    listener: &std::os::unix::net::UnixListener,
+) {
+    let mut connect = Connect::start(noos, target);
+    connect.write(b"hi");
+    connect.end_stdin();
+    let mut far = accept_one(listener);
+    far.set_read_timeout(Some(WAIT)).expect("a read timeout");
+    let mut arrived = Vec::new();
+    far.read_to_end(&mut arrived)
+        .expect("read standard input and its end");
+    assert_eq!(arrived, b"hi", "standard input and its end");
+
+    // Dropping it kills it.
+    drop(connect);
+    other_end_closes(far);
+}
+
+/// A `noos connect` that goes away after its standard input ended, as a proxy command ssh kills
+/// does, closes its connection to a member's socket, though the socket sends nothing.
+#[cfg(unix)]
+#[test]
+fn a_member_closes_the_socket_when_connect_goes_away_after_stdin_ends() {
+    let sockets = tempfile::tempdir().expect("a folder for sockets");
+    let exposed = sockets.path().join("web.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&exposed).expect("bind the socket");
+    let mut nodes = TwoNodes::start();
+    nodes.inviter.node().expose("web", &exposed);
+
+    killed_after_stdin_ends_closes(&mut nodes.run, &on(&nodes.inviter, "web"), &listener);
+}
+
+/// The same for this node's own socket.
+#[cfg(unix)]
+#[test]
+fn this_node_closes_its_socket_when_connect_goes_away_after_stdin_ends() {
+    let sockets = tempfile::tempdir().expect("a folder for sockets");
+    let exposed = sockets.path().join("web.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&exposed).expect("bind the socket");
+    let mut run = Noos::new();
+    let path = exposed.to_str().expect("a UTF-8 path");
+    succeeds(&mut run, &["expose", "web", path]);
+
+    killed_after_stdin_ends_closes(&mut run, "web", &listener);
+}
+
 /// A node connects to a socket it exposes itself, given its own ID, in no network.
 #[test]
 fn this_nodes_own_socket_is_connected_outside_a_network() {
