@@ -11,7 +11,8 @@ use std::ffi::OsString;
 
 use noos_cli::{
     AcceptRunsAction, AcceptRunsArgs, AcceptRunsNode, Address, Cli, ExposeArgs, ForwardArgs,
-    Handler, JoinArgs, PingArgs, RemoveArgs, RunArgs, StartArgs, UnexposeArgs, run,
+    Handler, JoinArgs, NameArgs, NodeArg, PingArgs, RemoveArgs, RunArgs, StartArgs, UnexposeArgs,
+    run,
 };
 
 use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_with_addr};
@@ -26,6 +27,7 @@ enum Call {
     Invite,
     Join(JoinArgs),
     Leave,
+    Name(NameArgs),
     Net,
     Ping(PingArgs),
     Remove(RemoveArgs),
@@ -48,6 +50,7 @@ impl Call {
             Call::Invite => "invite",
             Call::Join(_) => "join",
             Call::Leave => "leave",
+            Call::Name(_) => "name",
             Call::Net => "net",
             Call::Ping(_) => "ping",
             Call::Remove(_) => "remove",
@@ -106,6 +109,11 @@ impl Handler for Recorder {
 
     fn leave(&mut self, _out: &mut dyn Write) -> io::Result<()> {
         self.calls.push(Call::Leave);
+        Ok(())
+    }
+
+    fn name(&mut self, args: &NameArgs, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Name(args.clone()));
         Ok(())
     }
 
@@ -257,6 +265,14 @@ fn run_anywhere_call(
     })
 }
 
+/// The call `noos name [<name>] [--clear]` should make.
+fn name_call(name: Option<&str>, clear: bool) -> Call {
+    Call::Name(NameArgs {
+        name: name.map(str::to_owned),
+        clear,
+    })
+}
+
 fn remove(node_id: &str) -> Call {
     Call::Remove(RemoveArgs {
         node_id: node_id.parse().expect("a node id"),
@@ -277,6 +293,7 @@ fn every_command_runs_its_own_handler() {
         (&["invite"], Call::Invite),
         (&["join", SAMPLE_INVITE], join(SAMPLE_INVITE)),
         (&["leave"], Call::Leave),
+        (&["name", "forge"], name_call(Some("forge"), false)),
         (&["net"], Call::Net),
         (&["ping", STRANGER_HEX], ping(STRANGER_HEX)),
         (&["remove", STRANGER_HEX], remove(STRANGER_HEX)),
@@ -433,14 +450,79 @@ fn ping_receives_the_node_id_it_was_given() {
     }
 }
 
-/// A node ID that is not one — nonsense, and a prefix of a real ID — is refused the same way an
-/// invite that is not one is, because `noos ping` takes its argument as a node ID rather than as a
-/// string to pass on.
+/// Values that are neither a full node ID nor a node's name: not 1 to 32 lowercase letters, digits
+/// and `-`, or starting or ending with `-`, and not 64 lowercase hex characters either.
+const NOT_NODES: &[&[&str]] = &[
+    &[""],
+    &["with space"],
+    &["nöde-ünïcödé"],
+    &["Forge"],
+    &["forge_1"],
+    &["forge.local"],
+    &["forge-"],
+    &["forge:web"],
+    // 33 characters: too long for a name, too short for an ID.
+    &["abcdefghijklmnopqrstuvwxyz0123456"],
+    // 64 characters, hex, and in capitals.
+    &["AE58FF8833241AC82D6FF7611046ED67B5072D142C588D0063E942D9A75502B6"],
+    &["--", "-starts-with-dash"],
+    &["--", "--looks-like-a-flag"],
+];
+
+/// Names a node may have, which every command that takes a `<NODE_ID>` takes too: 1 to 32
+/// lowercase letters, digits and `-`, not starting or ending with `-`. A prefix of a node ID is a
+/// name like any other, not a prefix.
+const NODE_NAMES: &[&str] = &[
+    "a",
+    "0",
+    "forge",
+    "laptop-2",
+    "a--b",
+    "abc123",
+    "ae58ff8833",
+    // 32 characters, the most a name may have.
+    "abcdefghijklmnopqrstuvwxyz012345",
+];
+
+/// Something that is neither a node ID nor a name is refused the same way an invite that is not one
+/// is, because `noos ping` takes its argument as a node rather than as a string to pass on.
 #[test]
-fn ping_refuses_a_value_that_is_not_a_node_id() {
-    for tokens in TRICKY_VALUES {
+fn ping_refuses_a_value_that_is_not_a_node_id_or_a_name() {
+    for tokens in NOT_NODES {
         assert_value_refused("ping", tokens);
     }
+}
+
+/// `noos ping <NAME>` reaches the ping handler with the name, which reads back as it was given.
+#[test]
+fn ping_receives_the_name_it_was_given() {
+    for name in NODE_NAMES {
+        let calls = calls_for(&["ping", name]);
+        assert_eq!(
+            calls,
+            [Call::Ping(PingArgs {
+                node_id: NodeArg::Name(name.parse().expect("a node name")),
+            })],
+            "`noos ping {name}`"
+        );
+        let Call::Ping(args) = &calls[0] else {
+            panic!("ping should reach the ping handler: {calls:?}");
+        };
+        assert_eq!(args.node_id.to_string(), *name, "the name, round-tripped");
+    }
+}
+
+/// A full node ID is a node ID, never a name, and anything shorter is a name, never an ID.
+#[test]
+fn a_full_node_id_is_an_id_and_a_name_is_a_name() {
+    let id: NodeArg = STRANGER_HEX.parse().expect("a node ID");
+    assert_eq!(id, NodeArg::Id(STRANGER_HEX.parse().expect("a node ID")));
+
+    let name: NodeArg = STRANGER_HEX[..32].parse().expect("a name");
+    assert_eq!(
+        name,
+        NodeArg::Name(STRANGER_HEX[..32].parse().expect("a name"))
+    );
 }
 
 #[test]
@@ -456,16 +538,27 @@ fn remove_receives_the_node_id_it_was_given() {
     }
 }
 
-/// `noos remove` takes a full node ID, as `noos net` prints it, the way `noos ping` does: anything
-/// else, a prefix of a real ID included, is a usage error before a handler or a node is involved.
+/// `noos remove` takes a full node ID or a name, as `noos net` prints them, the way `noos ping`
+/// does: anything else is a usage error before a handler or a node is involved.
 #[test]
-fn remove_refuses_a_value_that_is_not_a_node_id() {
-    for tokens in TRICKY_VALUES {
+fn remove_refuses_a_value_that_is_not_a_node_id_or_a_name() {
+    for tokens in NOT_NODES {
         assert_value_refused("remove", tokens);
     }
+}
 
-    let prefix = &STRANGER_HEX[..16];
-    assert_value_refused("remove", &[prefix]);
+/// `noos remove <NAME>` reaches the remove handler with the name.
+#[test]
+fn remove_receives_the_name_it_was_given() {
+    for name in NODE_NAMES {
+        assert_eq!(
+            calls_for(&["remove", name]),
+            [Call::Remove(RemoveArgs {
+                node_id: NodeArg::Name(name.parse().expect("a node name")),
+            })],
+            "`noos remove {name}`"
+        );
+    }
 }
 
 /// Names a socket may have: 1 to 32 lowercase ASCII letters, digits and `-`, starting with a
@@ -548,21 +641,46 @@ fn forward_receives_the_node_name_and_path_it_was_given() {
     }
 }
 
-/// A target with a `:` that isn't a full node ID, as `noos net` prints it, then `:`, then a valid
-/// name, is a usage error, exit 2, and so is one without a `:` that isn't a valid name.
+/// `noos forward <NODE>:<NAME> <PATH>` takes a node's name where it takes its ID, and still tells
+/// the node from the socket's name by the `:`.
+#[test]
+fn forward_receives_a_node_name_and_a_socket_name() {
+    for node in NODE_NAMES {
+        let target = format!("{node}:web");
+        assert_eq!(
+            calls_for(&["forward", &target, "web.sock"]),
+            [Call::Forward(ForwardArgs {
+                target: noos_cli::ForwardTarget {
+                    node: Some(NodeArg::Name(node.parse().expect("a node name"))),
+                    name: "web".parse().expect("a name"),
+                },
+                address: Address::Unix("web.sock".into()),
+            })],
+            "`noos forward {target}`"
+        );
+    }
+}
+
+/// A target with a `:` that isn't a full node ID or a node's name, as `noos net` prints them, then
+/// `:`, then a valid name, is a usage error, exit 2, and so is one without a `:` that isn't a valid
+/// name.
 #[test]
 fn forward_refuses_a_target_that_is_not_a_node_id_and_a_name() {
-    let prefix = &STRANGER_HEX[..16];
     let upper = STRANGER_HEX.to_uppercase();
     let targets = [
         STRANGER_HEX.to_owned(),
         format!("{STRANGER_HEX}:"),
         format!("{STRANGER_HEX}:Web"),
         format!("{STRANGER_HEX}:web:1"),
-        format!("{prefix}:web"),
         format!("{upper}:web"),
         ":web".to_owned(),
         format!("{STRANGER_HEX} :web"),
+        "Forge:web".to_owned(),
+        "forge-:web".to_owned(),
+        "forge_1:web".to_owned(),
+        "abcdefghijklmnopqrstuvwxyz0123456:web".to_owned(),
+        "forge:".to_owned(),
+        "forge:Web".to_owned(),
     ];
 
     for target in &targets {
@@ -793,11 +911,43 @@ fn run_receives_here_before_the_command() {
     }
 }
 
-/// `noos run` takes the member's full ID, as `noos net` prints it, and a command after `--`:
-/// anything else is a usage error before a handler or a node is involved.
+/// `noos run <NAME> -- <COMMAND>` reaches the run handler with the member's name, with or without
+/// `--here`.
+#[test]
+fn run_receives_a_node_name_and_the_command() {
+    for name in NODE_NAMES {
+        let node = Some(NodeArg::Name(name.parse().expect("a node name")));
+        assert_eq!(
+            calls_for(&["run", name, "--", "uname", "-a"]),
+            [Call::Run(RunArgs {
+                node_id: node.clone(),
+                here: false,
+                cpus: None,
+                memory: None,
+                gpu_memory: None,
+                command: vec!["uname".into(), "-a".into()],
+            })],
+            "`noos run {name}`"
+        );
+        assert_eq!(
+            calls_for(&["run", "--here", name, "--", "make"]),
+            [Call::Run(RunArgs {
+                node_id: node,
+                here: true,
+                cpus: None,
+                memory: None,
+                gpu_memory: None,
+                command: vec!["make".into()],
+            })],
+            "`noos run --here {name}`"
+        );
+    }
+}
+
+/// `noos run` takes the member's full ID or name, as `noos net` prints them, and a command after
+/// `--`: anything else is a usage error before a handler or a node is involved.
 #[test]
 fn run_refuses_what_is_not_a_full_node_id_and_a_command() {
-    let prefix = &STRANGER_HEX[..16];
     let upper = STRANGER_HEX.to_uppercase();
     let refused: &[&[&str]] = &[
         &["run"],
@@ -805,9 +955,10 @@ fn run_refuses_what_is_not_a_full_node_id_and_a_command() {
         &["run", STRANGER_HEX, "--"],
         &["run", STRANGER_HEX, "uname"],
         &["run", STRANGER_HEX, "uname", "--", "-a"],
-        &["run", prefix, "--", "uname"],
         &["run", &upper, "--", "uname"],
-        &["run", "web", "--", "uname"],
+        &["run", "Forge", "--", "uname"],
+        &["run", "forge-", "--", "uname"],
+        &["run", "forge", "--cpus", "1", "--", "uname"],
         &["run", "--"],
         &["run", "uname"],
     ];
@@ -910,10 +1061,11 @@ fn run_refuses_requirements_that_are_not_valid_or_go_with_a_node_id() {
     }
 }
 
-/// `noos accept-runs` lists, `add` and `remove` each take one full node ID.
+/// `noos accept-runs` lists, `add` and `remove` each take one full node ID or name.
 #[test]
 fn accept_runs_receives_its_action_and_node_id() {
-    for id in sample_ids() {
+    let names = NODE_NAMES.iter().map(|name| name.to_string());
+    for id in sample_ids().into_iter().chain(names) {
         assert_eq!(calls_for(&["accept-runs"]), [accept_runs(None)]);
         for action in ["add", "remove"] {
             assert_eq!(
@@ -929,14 +1081,14 @@ fn accept_runs_receives_its_action_and_node_id() {
 /// is involved.
 #[test]
 fn accept_runs_refuses_anything_else() {
-    let prefix = &STRANGER_HEX[..16];
     let upper = STRANGER_HEX.to_uppercase();
     let refused: &[&[&str]] = &[
         &["accept-runs", "list"],
         &["accept-runs", STRANGER_HEX],
         &["accept-runs", "add"],
         &["accept-runs", "remove"],
-        &["accept-runs", "add", prefix],
+        &["accept-runs", "add", "Forge"],
+        &["accept-runs", "remove", "forge-"],
         &["accept-runs", "add", &upper],
         &["accept-runs", "add", STRANGER_HEX, OTHER_HEX],
         &["accept-runs", "remove", STRANGER_HEX, "extra"],
@@ -946,6 +1098,46 @@ fn accept_runs_refuses_anything_else() {
     for args in refused {
         let err = Cli::try_parse_from(std::iter::once("noos").chain(args.iter().copied()))
             .expect_err("not an accept-runs command");
+        assert_eq!(
+            err.exit_code(),
+            USAGE_ERROR,
+            "`noos {}`: {err}",
+            args.join(" ")
+        );
+    }
+}
+
+/// `noos name` reaches its handler with no name, with the name as it was given, or with
+/// `--clear`. Whether a name is valid is the handler's to say, in its own words, so a name that
+/// isn't valid reaches it too.
+#[test]
+fn name_receives_the_name_or_clear() {
+    assert_eq!(calls_for(&["name"]), [name_call(None, false)]);
+    assert_eq!(calls_for(&["name", "--clear"]), [name_call(None, true)]);
+    for name in ["forge", "laptop-2", "Forge", "my_box", "", "a-"] {
+        assert_eq!(
+            calls_for(&["name", name]),
+            [name_call(Some(name), false)],
+            "`noos name {name}`"
+        );
+    }
+    assert_eq!(
+        calls_for(&["name", "--", "-forge"]),
+        [name_call(Some("-forge"), false)]
+    );
+}
+
+/// A name and `--clear` together, or two names, are clap's usage error, exit 2.
+#[test]
+fn name_refuses_a_name_with_clear_or_two_names() {
+    for args in [
+        &["name", "forge", "--clear"][..],
+        &["name", "--clear", "forge"],
+        &["name", "forge", "laptop"],
+        &["name", "--clear", "--clear"],
+    ] {
+        let err = Cli::try_parse_from(std::iter::once("noos").chain(args.iter().copied()))
+            .expect_err("not a name command");
         assert_eq!(
             err.exit_code(),
             USAGE_ERROR,

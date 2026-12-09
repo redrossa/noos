@@ -38,6 +38,8 @@ mod leave;
 // on a named pipe, which goes away with its node, so there is no file to leave behind.
 #[cfg(unix)]
 mod leftover;
+// `noos name`, and a node's name wherever a command takes a node.
+mod name;
 mod net;
 // A 9P2000.L client, for the tests of the file tree a node serves.
 mod ninep;

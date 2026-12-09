@@ -7,9 +7,9 @@ use std::{
 };
 
 use crate::{
-    Config, Error, Exposed, Invite, Member, MemberHardware, Network, NetworkId, NodeId, Pong,
-    Resources, Result, RunInput, RunOutput, Service, SocketName, TcpAddress, Usage, absolute_path,
-    frame,
+    Config, Error, Exposed, Invite, Member, MemberHardware, NamedNode, Network, NetworkId, NodeId,
+    NodeName, Pong, Resources, Result, RunInput, RunOutput, Service, SocketName, TcpAddress, Usage,
+    absolute_path, frame,
     local::{self, ClientStream},
     probe::PROBE_LIMIT,
     protocol::{Failure, Reply, Request},
@@ -885,6 +885,35 @@ impl Client {
                 })
             })
             .collect()
+    }
+
+    /// This node's name (`noos name`), or `None` when it has none.
+    ///
+    /// Until its owner sets or clears one, that is the name its hostname gave it as it started:
+    /// see [`NodeName::from_hostname`].
+    pub async fn name(&mut self) -> Result<Option<NodeName>> {
+        todo!("ask the node for its name")
+    }
+
+    /// Give this node the name `name`, or with `None` clear its name (`noos name <NAME>`, `noos
+    /// name --clear`).
+    ///
+    /// The node keeps it across restarts, so a name set or cleared stays so and its hostname
+    /// doesn't come back, and every member learns it within 10 seconds while both run and can
+    /// reach each other, or when it next reaches this node.
+    pub async fn set_name(&mut self, name: Option<&NodeName>) -> Result<()> {
+        let _ = name;
+        todo!("set or clear the node's name")
+    }
+
+    /// The name of every node in this node's network that has one: this node's own, and each
+    /// member's as it last gave it, for every member this node lists, ordered by node ID.
+    ///
+    /// A node with no name is left out, and so is a member on noos 0.1.33 or earlier, which gives
+    /// none. A node in no network reports its own name alone. Answered without dialling anyone,
+    /// like [`Client::network`].
+    pub async fn names(&mut self) -> Result<Vec<NamedNode>> {
+        todo!("ask the node for the names in its network")
     }
 
     /// Fail with [`Error::NodeOutdated`] unless the node speaks `protocol` or later.

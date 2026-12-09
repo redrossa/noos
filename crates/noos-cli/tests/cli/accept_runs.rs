@@ -142,14 +142,15 @@ fn removing_a_node_that_is_not_allowed_fails() {
 /// Any other arguments are a usage error, exit 2, in clap's format.
 #[test]
 fn other_arguments_are_a_usage_error() {
-    let prefix = &STRANGER_HEX[..16];
+    let upper = STRANGER_HEX[..16].to_uppercase();
     let cases: &[&[&str]] = &[
         &["list"],
         &[STRANGER_HEX],
         &["add"],
         &["remove"],
-        &["add", prefix],
-        &["add", "not-a-node"],
+        &["add", &upper],
+        &["add", "not_a_node"],
+        &["remove", "-forge"],
         &["add", STRANGER_HEX, OTHER_HEX],
         &["remove", STRANGER_HEX, "extra"],
         &["--bogus"],
