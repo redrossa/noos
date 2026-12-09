@@ -552,6 +552,17 @@ impl std::fmt::Display for NodeArg {
     }
 }
 
+/// What `noos ping` and `noos remove` read a `<NODE_ID>` as: a [`NodeArg`], plus any ID
+/// [`NodeId`] itself reads, the way those two commands read an ID before nodes had names: the
+/// full ID and the base32 form iroh accepts. A name is at most 32 characters and no ID is
+/// shorter than 52, so nothing is read as both.
+fn parse_node_id_or_name(input: &str) -> Result<NodeArg, String> {
+    match NodeArg::from_str(input) {
+        Ok(node) => Ok(node),
+        Err(err) => input.parse::<NodeId>().map(NodeArg::Id).map_err(|_| err),
+    }
+}
+
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct UnexposeArgs {
     /// Name of the socket to stop offering
@@ -603,12 +614,14 @@ pub struct JoinArgs {
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct PingArgs {
     /// Full ID or name of the node to ping, as `noos net` prints them
+    #[arg(value_name = "NODE_ID", value_parser = parse_node_id_or_name)]
     pub node_id: NodeArg,
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct RemoveArgs {
     /// Full ID or name of the member to remove, as `noos net` prints them
+    #[arg(value_name = "NODE_ID", value_parser = parse_node_id_or_name)]
     pub node_id: NodeArg,
 }
 
@@ -2513,5 +2526,38 @@ mod tests {
              \x20 memory  unknown\n\
              \x20 free    unknown\n",
         );
+    }
+
+    /// `noos ping` and `noos remove` read every ID [`NodeId`] reads, as they did before nodes had
+    /// names: the full ID, and the base32 form iroh accepts, in either case. A name is at most 32
+    /// characters, so nothing is read as both.
+    #[test]
+    fn ping_and_remove_read_the_ids_node_id_reads() {
+        use super::{NodeArg, parse_node_id_or_name};
+
+        let hex = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let base32 = "vzmp7cbteqnmqllp65qrarxnm62qoliufrmi2add5fbntj2vak3a";
+
+        for input in [hex, base32, &base32.to_uppercase()] {
+            let node = parse_node_id_or_name(input).expect("an ID `NodeId` reads");
+            assert_eq!(
+                node,
+                NodeArg::Id(
+                    input
+                        .parse::<noos_node::NodeId>()
+                        .expect("the ID as `NodeId` reads it")
+                ),
+                "`{input}`"
+            );
+        }
+
+        // A name is still a name, and 64 characters in capitals are neither an ID `NodeId` reads
+        // nor a name, as they never were.
+        assert_eq!(
+            parse_node_id_or_name("forge").expect("a name"),
+            NodeArg::Name("forge".parse::<noos_node::NodeName>().expect("a node name"))
+        );
+        assert!(parse_node_id_or_name(&hex.to_uppercase()).is_err());
+        assert!(parse_node_id_or_name("forge-").is_err());
     }
 }
