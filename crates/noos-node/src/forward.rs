@@ -389,7 +389,9 @@ pub(crate) async fn carry_half(
                         return;
                     }
                 }
-                Err(_) => return,
+                // The socket's side reset the connection rather than ending it, as Windows may
+                // close one: it closed all the same, after every byte read so far.
+                Err(_) => break,
             }
         }
         let _ = send.finish();
@@ -447,10 +449,10 @@ where
         let mut chunk = vec![0; CHUNK];
         loop {
             match source.read(&mut chunk).await {
-                Ok(0) => {
-                    let _ = frame::send(&mut command_write, &protocol::ConnectOutput::Closed).await;
-                    return;
-                }
+                // A reset is `source`'s side closing too: this node's own socket reset, as
+                // Windows may close one, or a member's stream reset by its side.
+                Ok(0) => return closed(&mut command_write).await,
+                Err(err) if is_reset(&err) => return closed(&mut command_write).await,
                 Ok(read) => {
                     // A read can be over a frame's worth, so it goes in frames the node's
                     // framing holds, in order.
@@ -472,6 +474,20 @@ where
         }
         () = output => (),
     }
+}
+
+/// Tell a `noos connect` command, on `command_write`, that the socket's side has closed.
+async fn closed<W: AsyncWrite + Unpin>(command_write: &mut W) {
+    let _ = frame::send(command_write, &protocol::ConnectOutput::Closed).await;
+}
+
+/// Whether `err` is a connection reset rather than ended: a close all the same, without the
+/// end of the bytes. A lost connection to a member is not, and fails the join.
+fn is_reset(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+    )
 }
 
 /// Carry bytes between `a` and `b`, both ways, until either end closes; then the bytes that end
