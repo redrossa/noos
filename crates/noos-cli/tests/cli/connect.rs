@@ -787,92 +787,184 @@ fn bytes_pass_both_ways_through_a_unix_socket() {
     exits_0(&mut connect, b"");
 }
 
-/// An sshd of the test's own, run as this user on a loopback port, which takes one key.
+/// The member's sshd: an SSH server of the test's own, in Rust, on a loopback port.
+///
+/// The gate's image has no OpenSSH, so russh, an SSH library, plays both sshd and ssh. It takes
+/// one user key, and runs `echo <WORDS>` by sending `<WORDS>` back with exit status 0. Dropping it
+/// stops it.
 #[cfg(unix)]
 struct Sshd {
-    child: Child,
-    /// Its config, host key, and the user's key.
-    dir: TempDir,
+    runtime: tokio::runtime::Runtime,
+    port: u16,
+}
+
+/// The key the user logs in with, made from a fixed seed: the test needs one, not a secret one.
+#[cfg(unix)]
+fn user_key() -> russh::keys::PrivateKey {
+    russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]).into()
 }
 
 #[cfg(unix)]
 impl Sshd {
-    fn start(port: u16) -> Self {
-        let dir = tempfile::tempdir().expect("a folder for sshd");
-        let path = dir.path();
-        for key in ["host_key", "user_key"] {
-            let made = std::process::Command::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-                .arg(path.join(key))
-                .output()
-                .expect("run ssh-keygen");
-            assert!(made.status.success(), "ssh-keygen: {made:?}");
-        }
-        std::fs::copy(path.join("user_key.pub"), path.join("authorized_keys"))
-            .expect("authorize the user's key");
-        let config = format!(
-            "ListenAddress 127.0.0.1:{port}\n\
-             HostKey {dir}/host_key\n\
-             AuthorizedKeysFile {dir}/authorized_keys\n\
-             PidFile {dir}/sshd.pid\n\
-             UsePAM no\n\
-             StrictModes no\n\
-             PasswordAuthentication no\n\
-             KbdInteractiveAuthentication no\n\
-             PubkeyAuthentication yes\n\
-             LogLevel ERROR\n",
-            dir = path.display()
-        );
-        std::fs::write(path.join("sshd_config"), config).expect("write sshd_config");
-
-        // sshd runs itself again from its own path, so it has to be absolute.
-        let child = std::process::Command::new("/usr/sbin/sshd")
-            .args(["-D", "-e", "-f"])
-            .arg(path.join("sshd_config"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start /usr/sbin/sshd");
-        let sshd = Self { child, dir };
-        crate::common::wait_until("sshd to listen", || {
-            std::net::TcpStream::connect(v4(port)).is_ok()
+    fn start() -> Self {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime for sshd");
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind(v4(0)))
+            .expect("bind sshd");
+        let port = listener.local_addr().expect("sshd's address").port();
+        let config = std::sync::Arc::new(russh::server::Config {
+            keys: vec![russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[1; 32]).into()],
+            ..Default::default()
         });
-        sshd
-    }
-
-    fn user_key(&self) -> std::path::PathBuf {
-        self.dir.path().join("user_key")
+        runtime.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = SshdSession {
+                    user_key: user_key().public_key().clone(),
+                };
+                if let Ok(session) =
+                    russh::server::run_stream(config.clone(), stream, handler).await
+                {
+                    tokio::spawn(session);
+                }
+            }
+        });
+        Self { runtime, port }
     }
 }
 
+/// One connection to [`Sshd`].
 #[cfg(unix)]
-impl Drop for Sshd {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+struct SshdSession {
+    user_key: russh::keys::PublicKey,
+}
+
+#[cfg(unix)]
+impl russh::server::Handler for SshdSession {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        Ok(if key.public_key.key_data() == self.user_key.key_data() {
+            russh::server::Auth::Accept
+        } else {
+            russh::server::Auth::reject()
+        })
     }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: russh::ChannelId,
+        data: &[u8],
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        let Some(words) = data.strip_prefix(b"echo ") else {
+            session.channel_failure(channel)?;
+            return Ok(());
+        };
+        session.channel_success(channel)?;
+        session.data(channel, [words, b"\n"].concat())?;
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)?;
+        Ok(())
+    }
+}
+
+/// The ssh side: it trusts any host key, as `StrictHostKeyChecking=no` does.
+#[cfg(unix)]
+struct SshClient;
+
+#[cfg(unix)]
+impl russh::client::Handler for SshClient {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+/// What `ssh -o ProxyCommand='noos connect <NAME>' <USER>@<ANY_HOST> <COMMAND>` does with its
+/// proxy command: run it with the shell, speak SSH over its standard input and output, log in
+/// with the user's key and run the command. Returns what the command wrote and its exit status,
+/// and the proxy command's exit code once ssh has disconnected.
+#[cfg(unix)]
+async fn ssh_through(
+    proxy: &mut std::process::Command,
+    user: &str,
+    command: &str,
+) -> (Vec<u8>, Option<u32>, Option<i32>) {
+    let mut proxy =
+        tokio::process::Command::from(std::mem::replace(proxy, std::process::Command::new("true")));
+    let mut child = proxy
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("run the proxy command");
+    let stream = tokio::io::join(
+        child.stdout.take().expect("its stdout"),
+        child.stdin.take().expect("its stdin"),
+    );
+    let config = std::sync::Arc::new(russh::client::Config::default());
+    let mut ssh = russh::client::connect_stream(config, stream, SshClient)
+        .await
+        .expect("an SSH session through the proxy command");
+    let key = russh::keys::PrivateKeyWithHashAlg::new(std::sync::Arc::new(user_key()), None);
+    let auth = ssh
+        .authenticate_publickey(user, key)
+        .await
+        .expect("authenticate");
+    assert!(auth.success(), "the sshd took the user's key");
+
+    let mut channel = ssh.channel_open_session().await.expect("open a session");
+    channel.exec(true, command).await.expect("run the command");
+    let mut output = Vec::new();
+    let mut status = None;
+    while let Some(message) = channel.wait().await {
+        match message {
+            russh::ChannelMsg::Data { data } => output.extend_from_slice(&data),
+            russh::ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+            _ => {}
+        }
+    }
+    ssh.disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await
+        .expect("disconnect");
+    drop(ssh);
+    let exit = child.wait().await.expect("the proxy command's exit");
+    (output, status, exit.code())
 }
 
 /// `ssh -o ProxyCommand='noos connect <NAME>' <USER>@<ANY_HOST>` logs in to the sshd a member
-/// exposes under `<NAME>`, and runs a command there.
+/// exposes under `<NAME>`, and runs a command there. The proxy command is run as ssh runs it, by
+/// name with the shell; an SSH client in Rust stands in for ssh (see [`Sshd`]).
 #[cfg(unix)]
 #[test]
 fn ssh_logs_in_with_noos_connect_as_its_proxy_command() {
-    let port = free_port();
-    let sshd = Sshd::start(port);
+    let sshd = Sshd::start();
     let inviter = Inviter::spawn();
-    inviter.node().expose_tcp("ssh", &tcp(port));
+    inviter.node().expose_tcp("ssh", &tcp(sshd.port));
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = joined_node(&home, &inviter);
     // By name alone, as the example in `noos connect --help` gives it: once this node has it.
     until_services(&mut run, &listing(&[("ssh", &[inviter.id()])]));
 
-    let user = std::process::Command::new("id")
-        .arg("-un")
-        .output()
-        .expect("run id -un");
-    let user = String::from_utf8(user.stdout).expect("a UTF-8 user name");
     // `noos` by name, as a person would write it: the one cargo built, first on PATH.
     let noos_dir = std::path::Path::new(env!("CARGO_BIN_EXE_noos"))
         .parent()
@@ -882,56 +974,34 @@ fn ssh_logs_in_with_noos_connect_as_its_proxy_command() {
         &std::env::var_os("PATH").unwrap_or_default(),
     )))
     .expect("a PATH");
-
-    let mut ssh = std::process::Command::new("ssh");
+    // As ssh runs a proxy command: `exec` it with the shell.
+    let mut proxy = std::process::Command::new("sh");
     // This node's NOOS_HOME and network, which the proxy command inherits.
     for (key, value) in run.std_command().get_envs() {
         if let Some(value) = value {
-            ssh.env(key, value);
+            proxy.env(key, value);
         }
     }
-    ssh.env("PATH", path)
-        .args(["-F", "/dev/null", "-i"])
-        .arg(sshd.user_key())
-        .args([
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "LogLevel=ERROR",
-            "-o",
-            "ProxyCommand=noos connect ssh",
-        ])
-        .arg(format!("{}@any-host", user.trim()))
-        .args(["echo", "logged-in-through-noos"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = ssh.spawn().expect("run ssh");
+    proxy
+        .env("PATH", path)
+        .args(["-c", "exec noos connect ssh"])
+        .stderr(Stdio::null());
 
-    let deadline = Instant::now() + EXIT_WAIT;
-    while child.try_wait().expect("poll ssh").is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let output = child.wait_with_output().expect("ssh's output");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "ssh exited with {}: {stdout} {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
+    let (output, status, proxy_exit) = sshd
+        .runtime
+        .block_on(async {
+            tokio::time::timeout(
+                EXIT_WAIT,
+                ssh_through(&mut proxy, "user", "echo logged-in-through-noos"),
+            )
+            .await
+        })
+        .expect("ssh to finish in time");
+    let output = String::from_utf8_lossy(&output);
+    assert_eq!(
+        output, "logged-in-through-noos\n",
+        "the command ran on the sshd's side"
     );
-    assert!(
-        stdout.lines().any(|line| line == "logged-in-through-noos"),
-        "the command ran on the sshd's side: {stdout}"
-    );
+    assert_eq!(status, Some(0), "the command's exit status");
+    assert_eq!(proxy_exit, Some(0), "noos connect exits 0 once ssh is done");
 }

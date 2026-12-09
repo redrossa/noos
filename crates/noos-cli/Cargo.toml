@@ -85,6 +85,11 @@ predicates.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
+# SSH's client and server, for the test of `noos connect` as SSH's proxy command, which runs on
+# Linux and macOS.
+[target.'cfg(unix)'.dev-dependencies]
+russh.workspace = true
+
 # The Windows tests drive consoles, processes and accounts through noos-sys's test calls, and
 # check the release zip's checksum.
 [target.'cfg(windows)'.dev-dependencies]
