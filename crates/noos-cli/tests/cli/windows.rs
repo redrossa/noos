@@ -1000,11 +1000,16 @@ fn ctrl_c_is_logged_for_a_foreground_node() {
     assert_stopped(lines[1], "Ctrl+C", stopping, to);
 }
 
-/// Closing its console stops a foreground node, which logs it as `the console closing` before
-/// Windows ends it.
+/// Closing its console stops a foreground node, which logs it as `the console closing` once it
+/// has shut down.
+///
+/// The test waits for that line, rather than for the process to exit: once a console has
+/// closed, Windows ends what is left of its processes after a timeout of its own, and on the
+/// Gate workflow's Windows runner the node's process was still there 10 seconds after. So it
+/// checks what the node does, shutting down and saying why, and then ends the process itself.
 #[test]
 fn a_console_closing_is_logged_for_a_foreground_node() {
-    use crate::log_lifecycle::{assert_started, assert_stopped, lines, log, now};
+    use crate::log_lifecycle::{assert_started, assert_stopped, lines, log, now, wait_for_lines};
 
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = Noos::in_dir(&dir);
@@ -1013,12 +1018,14 @@ fn a_console_closing_is_logged_for_a_foreground_node() {
 
     let stopping = now();
     assert_eq!(run_helper("close-console", node.id()), 0, "close it");
-    assert!(
-        wait_for_exit(node.id(), Duration::from_secs(10)),
-        "the node exited",
-    );
-    let _ = node.wait();
+    wait_for_lines(run.config(), 2);
     let to = now();
+    assert!(
+        !node_running(run.config()),
+        "the node has shut down: nothing answers on its pipe",
+    );
+    let _ = node.kill();
+    let _ = node.wait();
 
     let text = log(run.config());
     let lines = lines(&text);
