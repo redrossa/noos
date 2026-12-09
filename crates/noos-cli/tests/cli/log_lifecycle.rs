@@ -435,6 +435,74 @@ fn a_killed_node_leaves_only_its_started_line() {
     assert_started(lines[0], from, to);
 }
 
+// Written before anyone can see the node: the started line before it answers, and the stopped
+// line before it lets go of its data folder.
+
+/// The started line is in the log by the time `noos start` returns, which it does once the node
+/// answers: no waiting for it.
+#[test]
+fn the_started_line_is_there_when_noos_start_returns() {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+
+    let from = now();
+    run.arg("start").assert().success();
+    let to = now();
+
+    let text = log(run.config());
+    let lines = lines(&text);
+    assert_eq!(lines.len(), 1, "the started line is there: {text:?}");
+    assert_started(lines[0], from, to);
+}
+
+/// A node in the foreground has written its started line by the time it first answers.
+#[test]
+fn a_foreground_node_has_logged_its_start_once_it_answers() {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut node = Noos::in_dir(&dir);
+
+    let from = now();
+    let _running = node.args(FOREGROUND).spawn();
+    node.client();
+    let to = now();
+
+    let text = log(node.config());
+    let lines = lines(&text);
+    assert_eq!(lines.len(), 1, "the started line is there: {text:?}");
+    assert_started(lines[0], from, to);
+}
+
+/// The stopped line is in the log by the time `noos stop` returns, so restarting a node at once
+/// keeps its lines in order: the old node's stopped line comes before the new one's started line.
+#[test]
+fn a_restart_logs_the_stop_before_the_next_start() {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+
+    let from = now();
+    run.arg("start").assert().success();
+    let stopping = now();
+    run.reset_args().arg("stop").assert().success();
+    let stopped = now();
+
+    let text = log(run.config());
+    let lines_after_stop = lines(&text).len();
+    assert_eq!(
+        lines_after_stop, 2,
+        "both lines once `noos stop` returns: {text:?}"
+    );
+
+    run.reset_args().arg("start").assert().success();
+    let to = now();
+
+    let text = log(run.config());
+    let lines = lines(&text);
+    assert_eq!(lines.len(), 3, "three lines: {text:?}");
+    assert_started(lines[0], from, stopping);
+    assert_stopped(lines[1], "noos stop", stopping, stopped);
+    assert_started(lines[2], stopped, to);
+}
+
 // Only appended to.
 
 /// The log keeps what it held, and each node that runs in the folder adds its two lines after,
