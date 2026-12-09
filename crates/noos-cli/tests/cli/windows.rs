@@ -946,3 +946,301 @@ fn another_user_cannot_open_a_runs_copy_of_a_folder() {
     std::fs::write(&go, "").expect("let the command end");
     assert_eq!(running.wait().code(), Some(0));
 }
+
+/// Start `run`'s foreground node in a console of its own, as in a person's console window, so a
+/// console event there reaches it alone, and wait until it has written its `started` line. Its
+/// output is dropped: a foreground node prints nothing, which `log_lifecycle` checks.
+fn foreground_in_own_console(run: &mut Noos) -> Child {
+    run.args(["start", "--foreground"]);
+    let node = run
+        .std_command()
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start a foreground node");
+    wait_for_client(run.config());
+    crate::log_lifecycle::wait_for_lines(run.config(), 1);
+    node
+}
+
+/// Wait up to 10 seconds for `node` to exit, and check it exited 0.
+fn exits_0(node: &mut Child) {
+    assert!(
+        wait_for_exit(node.id(), Duration::from_secs(10)),
+        "the node exited",
+    );
+    let status = node.wait().expect("wait for the node");
+    assert_eq!(status.code(), Some(0), "it exits 0");
+}
+
+/// Ctrl+C in its console stops a foreground node, which logs it as `Ctrl+C`.
+#[test]
+fn ctrl_c_is_logged_for_a_foreground_node() {
+    use crate::log_lifecycle::{assert_started, assert_stopped, lines, log, now};
+
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+    let from = now();
+    let mut node = foreground_in_own_console(&mut run);
+
+    let stopping = now();
+    assert_eq!(run_helper("press-ctrl-c", node.id()), 0, "press Ctrl+C");
+    exits_0(&mut node);
+    let to = now();
+
+    let text = log(run.config());
+    let lines = lines(&text);
+    assert_eq!(lines.len(), 2, "two lines: {text:?}");
+    assert_started(lines[0], from, stopping);
+    assert_stopped(lines[1], "Ctrl+C", stopping, to);
+}
+
+/// A foreground node running in a pseudoconsole, the kind of console Windows Terminal gives each
+/// of its tabs, with this test as its terminal: what the test types reaches the console as a
+/// person's keys would, and dropping `console` closes it as closing the tab does.
+struct PseudoconsoleNode {
+    console: portable_pty::PtyPair,
+    node: Box<dyn portable_pty::Child + Send + Sync>,
+    /// The console's input, shared with the thread that answers what it asks the terminal.
+    input: std::sync::Arc<std::sync::Mutex<Box<dyn io::Write + Send>>>,
+}
+
+impl PseudoconsoleNode {
+    /// Start `run`'s foreground node in a pseudoconsole of its own, and wait until it has written
+    /// its `started` line.
+    fn start(run: &mut Noos) -> PseudoconsoleNode {
+        use std::{
+            io::Read,
+            sync::{Arc, Mutex},
+        };
+
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+        run.args(["start", "--foreground"]);
+        let noos = run.std_command();
+        let mut command = CommandBuilder::new(noos.get_program());
+        command.args(noos.get_args());
+        for (key, value) in noos.get_envs() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            }
+        }
+
+        let console = native_pty_system()
+            .openpty(PtySize::default())
+            .expect("open a pseudoconsole");
+        let node = console
+            .slave
+            .spawn_command(command)
+            .expect("start a foreground node in it");
+
+        // A thread is the terminal's screen: the console asks it where its cursor is, and waits
+        // for the answer, and it can't close until what it wrote has been read.
+        let mut output = console.master.try_clone_reader().expect("read the console");
+        let input = Arc::new(Mutex::new(
+            console.master.take_writer().expect("write to the console"),
+        ));
+        let answers = Arc::clone(&input);
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(read) = Read::read(&mut output, &mut buf) {
+                if read == 0 {
+                    break;
+                }
+                if buf[..read].windows(4).any(|bytes| bytes == b"\x1b[6n") {
+                    let mut input = answers.lock().unwrap_or_else(|err| err.into_inner());
+                    let _ = io::Write::write_all(&mut *input, b"\x1b[1;1R");
+                    let _ = io::Write::flush(&mut *input);
+                }
+            }
+        });
+
+        wait_for_client(run.config());
+        crate::log_lifecycle::wait_for_lines(run.config(), 1);
+        PseudoconsoleNode {
+            console,
+            node,
+            input,
+        }
+    }
+
+    /// Type `keys` into the console.
+    fn type_keys(&self, keys: &[u8]) {
+        let mut input = self.input.lock().unwrap_or_else(|err| err.into_inner());
+        io::Write::write_all(&mut *input, keys).expect("type into the console");
+        io::Write::flush(&mut *input).expect("type into the console");
+    }
+
+    /// Close the console, on a thread the test doesn't wait for, since closing a pseudoconsole
+    /// may wait for its processes to exit, and return the node's process, which the test ends.
+    fn close(self) -> Box<dyn portable_pty::Child + Send + Sync> {
+        let console = self.console;
+        std::thread::spawn(move || drop(console));
+        self.node
+    }
+
+    /// End the node's process, if it is still there, and close the console.
+    fn end(mut self) {
+        let _ = portable_pty::ChildKiller::kill(&mut *self.node);
+        drop(self.close());
+    }
+}
+
+/// Wait up to 10 seconds for `config`'s log to have its `stopped` line, and return the log. When
+/// it doesn't come, fail saying what `node` was doing instead: whether its process ended, and
+/// with what, and whether it still answered on its pipe, which it stops doing as it shuts down.
+fn wait_for_stopped_line(
+    config: &Config,
+    node: &mut (dyn portable_pty::Child + Send + Sync),
+) -> String {
+    use crate::log_lifecycle::log;
+
+    let written = |text: &str| text.ends_with('\n') && text.lines().count() >= 2;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut exited = None;
+    while !written(&log(config)) && Instant::now() < deadline {
+        if exited.is_none() {
+            exited = portable_pty::Child::try_wait(&mut *node).expect("poll the node");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let text = log(config);
+    if !written(&text) {
+        let answering = node_running(config);
+        let exited = exited.or_else(|| portable_pty::Child::try_wait(&mut *node).ok().flatten());
+        let _ = portable_pty::ChildKiller::kill(&mut *node);
+        let process = match exited {
+            Some(status) => format!("exited with {:#x}", status.exit_code()),
+            None => "was still running".to_owned(),
+        };
+        let pipe = if answering {
+            "still answered"
+        } else {
+            "no longer answered"
+        };
+        panic!(
+            "no stopped line within 10 seconds: the node {process}, and it {pipe} on its pipe. \
+             node.log: {text:?}"
+        );
+    }
+    text
+}
+
+/// Ctrl+Break in its console stops a foreground node, which logs it as `Ctrl+Break`.
+///
+/// The test types it as Windows Terminal does, as a win32-input-mode key: Ctrl held with
+/// `VK_CANCEL`, the key Ctrl+Break makes, down and then up. That is a key the console reads, as
+/// it reads a person's, so it raises the Ctrl+Break event itself.
+#[test]
+fn ctrl_break_is_logged_for_a_foreground_node() {
+    use crate::log_lifecycle::{assert_started, assert_stopped, lines, now};
+
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+    let from = now();
+    let mut node = PseudoconsoleNode::start(&mut run);
+
+    // `ESC [ Vk ; Sc ; Uc ; Kd ; Cs ; Rc _`: VK_CANCEL (3), the scan code of Break (70), no
+    // character, key down then up, LEFT_CTRL_PRESSED (8), once.
+    let stopping = now();
+    node.type_keys(b"\x1b[3;70;0;1;8;1_\x1b[3;70;0;0;8;1_");
+    let text = wait_for_stopped_line(run.config(), &mut *node.node);
+    let to = now();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = portable_pty::Child::try_wait(&mut *node.node).expect("poll") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    node.end();
+
+    let lines = lines(&text);
+    assert_eq!(lines.len(), 2, "two lines: {text:?}");
+    assert_started(lines[0], from, stopping);
+    assert_stopped(lines[1], "Ctrl+Break", stopping, to);
+    let status = status.expect("the node exits within 10 seconds of Ctrl+Break");
+    assert_eq!(status.exit_code(), 0, "it exits 0");
+}
+
+/// Closing its console stops a foreground node, which logs it as `the console closing` once it
+/// has shut down.
+///
+/// The test closes a pseudoconsole as closing a Windows Terminal tab does, which sends the node
+/// the same event as a console window's close button. That button can't be pressed on the Gate
+/// workflow's Windows runner: the message that presses it there reached no node, which went on
+/// answering on its pipe.
+///
+/// The test waits for the line, not for the process to exit: once a console has closed, Windows
+/// ends what is left of its processes on a timeout of its own, so the test ends it itself.
+#[test]
+fn a_console_closing_is_logged_for_a_foreground_node() {
+    use crate::log_lifecycle::{assert_started, assert_stopped, lines, now};
+
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+    let from = now();
+    let node = PseudoconsoleNode::start(&mut run);
+
+    let stopping = now();
+    let mut node = node.close();
+    let text = wait_for_stopped_line(run.config(), &mut *node);
+    let to = now();
+    assert!(
+        !node_running(run.config()),
+        "the node has shut down: nothing answers on its pipe",
+    );
+    let _ = portable_pty::ChildKiller::kill(&mut *node);
+
+    let lines = lines(&text);
+    assert_eq!(lines.len(), 2, "two lines: {text:?}");
+    assert_started(lines[0], from, stopping);
+    assert_stopped(lines[1], "the console closing", stopping, to);
+}
+
+/// The log a foreground node creates in a folder other users can read keeps the access list a
+/// background node's gets: no other user can open it.
+#[test]
+fn another_user_cannot_open_a_foreground_node_s_log() {
+    if !can_administer("adding a local user") {
+        return;
+    }
+
+    let other = OtherUser::create();
+
+    // A folder any user can read, as in `another_user_cannot_open_the_node_s_private_files`.
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+    let shared = tempfile::Builder::new()
+        .prefix("noos-shared-")
+        .tempdir_in(format!("{drive}\\"))
+        .expect("a folder at the root of the system drive");
+    run_ok(
+        "icacls",
+        &[
+            &shared.path().display().to_string(),
+            "/grant",
+            "*S-1-1-0:(OI)(CI)RX",
+        ],
+    );
+
+    let mut run = Noos::with_data_dir(shared.path());
+    let mut running = run.args(["start", "--foreground"]).spawn();
+    wait_for_client(run.config());
+    crate::log_lifecycle::wait_for_lines(run.config(), 1);
+
+    let log = run.config().log_path();
+    let err = other
+        .open(&log)
+        .expect_err("node.log is private to its owner");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+
+    run.stop_node();
+    assert!(running.wait().success(), "the node exits 0");
+}
