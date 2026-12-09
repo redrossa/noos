@@ -367,12 +367,12 @@ pub(crate) async fn carry_half(
                     }
                 }
                 // The dialler finished its stream: the socket reads its end, and still has
-                // bytes to send, so this ends only by staying here until the socket's side
-                // closes, which ends the carry.
+                // bytes to send, so this ends only when the dialler goes away, which ends the
+                // carry and closes the socket, or the socket's side closes first.
                 Ok(None) => {
                     let _ = socket_write.shutdown().await;
-                    std::future::pending::<()>().await;
-                    unreachable!("the carry ends with the socket's side")
+                    let _ = connection.closed().await;
+                    return;
                 }
                 Err(_) => return,
             }
@@ -401,8 +401,8 @@ pub(crate) async fn carry_half(
 
     tokio::select! {
         _ = inward => {
-            // The connection was lost before the dialler finished its stream: there is
-            // nothing left to carry.
+            // The dialler went away, before or after it finished its stream: there is
+            // nothing left to carry, and the socket is closed.
         }
         () = outward => (),
     }
@@ -432,13 +432,16 @@ where
                         return;
                     }
                 }
-                // The command's standard input ended: `sink` reads its end, and still has
-                // bytes to send, so this ends only by staying here until `source`'s side
-                // closes, which ends the carry.
+                // The command's standard input ended: `sink` reads its end, and `source` still
+                // has bytes to send, so this ends only when the command hangs up, which ends the
+                // carry, or `source`'s side closes first. Nothing more is passed on until then.
                 Ok(Some(protocol::ConnectInput::End)) => {
                     let _ = sink.shutdown().await;
-                    std::future::pending::<()>().await;
-                    unreachable!("the carry ends with `source`'s side")
+                    while let Ok(Some(_)) =
+                        frame::recv::<_, protocol::ConnectInput>(&mut command_read).await
+                    {
+                    }
+                    return;
                 }
                 Ok(None) | Err(_) => return,
             }
