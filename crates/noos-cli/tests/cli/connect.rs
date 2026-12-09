@@ -422,6 +422,57 @@ fn when_the_socket_closes_first_everything_it_sent_is_written() {
     exits_0(&mut connect, &goodbye);
 }
 
+/// Close `stream` by resetting it, as a program that closes with bytes unread does, and as
+/// Windows may close a connection: with `SO_LINGER` at 0, the close is a reset, not an end.
+fn reset(stream: std::net::TcpStream) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .expect("a runtime to reset the connection in");
+    let _entered = runtime.enter();
+    stream.set_nonblocking(true).expect("a nonblocking stream");
+    let stream = tokio::net::TcpStream::from_std(stream).expect("the stream, in tokio");
+    stream.set_zero_linger().expect("SO_LINGER 0");
+    drop(stream);
+}
+
+/// A member's socket whose side resets the connection, rather than ending it, has closed all the
+/// same: `noos connect` exits 0, with its standard input still open.
+#[test]
+fn when_a_members_socket_resets_the_connection_it_exits_0() {
+    let mut nodes = TwoNodes::start();
+    let port = free_port();
+    let server = Server::bind(v4(port));
+    nodes.inviter.node().expose_tcp("web", &tcp(port));
+
+    let mut connect = Connect::start(&mut nodes.run, &on(&nodes.inviter, "web"));
+    connect.write(b"hi");
+    let mut far = server.next();
+    let mut arrived = [0; 2];
+    far.read_exact(&mut arrived).expect("read standard input");
+    reset(far);
+
+    exits_0(&mut connect, b"");
+}
+
+/// The same for this node's own socket.
+#[test]
+fn when_this_nodes_own_socket_resets_the_connection_it_exits_0() {
+    let port = free_port();
+    let server = Server::bind(v4(port));
+    let mut run = Noos::new();
+    succeeds(&mut run, &["expose", "web", &tcp(port)]);
+
+    let mut connect = Connect::start(&mut run, "web");
+    connect.write(b"hi");
+    let mut far = server.next();
+    let mut arrived = [0; 2];
+    far.read_exact(&mut arrived).expect("read standard input");
+    reset(far);
+
+    exits_0(&mut connect, b"");
+}
+
 /// A node connects to a socket it exposes itself, given its own ID, in no network.
 #[test]
 fn this_nodes_own_socket_is_connected_outside_a_network() {
