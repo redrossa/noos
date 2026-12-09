@@ -214,6 +214,27 @@ impl Drop for TreeServer {
     }
 }
 
+/// A file a start made, removed when this is dropped unless it is kept: so a start that fails
+/// after making it, before anything else takes it over, leaves it behind no more than one that
+/// fails before.
+#[derive(Debug)]
+struct RemoveOnDrop(Option<std::path::PathBuf>);
+
+impl RemoveOnDrop {
+    /// The file's path, which is no longer removed here.
+    fn keep(mut self) -> std::path::PathBuf {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_if_present(&path);
+        }
+    }
+}
+
 /// A task stopped when this is dropped, so a start that fails partway leaves no reading of
 /// the machine, nor the tools it runs, behind.
 #[derive(Debug)]
@@ -250,6 +271,15 @@ impl Node {
     /// [`Error::Io`]: crate::Error::Io
     /// [`Error::Endpoint`]: crate::Error::Endpoint
     pub async fn spawn(config: Config) -> Result<Node> {
+        Self::spawn_then(config, || ()).await
+    }
+
+    /// [`spawn`](Self::spawn) a node, calling `started` once it has started: after every step
+    /// that could fail its start, and before it answers anyone, on its socket or its file tree.
+    ///
+    /// So `started` runs only for a node that starts, and has returned by the time anything can
+    /// see the node. The CLI writes the `started` line of `node.log` there.
+    pub async fn spawn_then(config: Config, started: impl FnOnce()) -> Result<Node> {
         // Private to the owner, because it holds the secret key.
         config.create_data_dir()?;
 
@@ -446,28 +476,40 @@ impl Node {
             ping_limit: config.ping_limit,
             runs: crate::tree_runs::TreeRuns::new(config.clone(), NodeId::from(endpoint.id())),
         });
+        //
+        // Everything is bound before anything is served, so that every step that could fail the
+        // start is behind it when `started` runs, and nothing answers until it has.
         #[cfg(unix)]
-        let tree = {
+        let tree_socket = {
             let socket = config.tree_path();
             let listener = crate::ninep::bind(&socket)?;
-            TreeServer {
-                task: crate::ninep::serve(listener, Arc::clone(&network_tree)),
-                socket,
-            }
+            (RemoveOnDrop(Some(socket)), listener)
         };
-        let tcp_tree = match tree_listeners {
+        let tcp_tree_listeners = match tree_listeners {
             Some(listeners) => {
                 let token = tree_token();
                 let path = config.tree_token_path();
                 write_tree_token(&path, &token)?;
-                Some(TcpTreeServer {
-                    task: crate::ninep::serve_tcp(listeners, network_tree, token),
-                    token: path,
-                })
+                Some((listeners, token, RemoveOnDrop(Some(path))))
             }
             None => None,
         };
         let listener = Listener::bind(&config.socket_path)?;
+
+        started();
+
+        #[cfg(unix)]
+        let tree = {
+            let (socket, listener) = tree_socket;
+            TreeServer {
+                task: crate::ninep::serve(listener, Arc::clone(&network_tree)),
+                socket: socket.keep(),
+            }
+        };
+        let tcp_tree = tcp_tree_listeners.map(|(listeners, token, path)| TcpTreeServer {
+            task: crate::ninep::serve_tcp(listeners, network_tree, token),
+            token: path.keep(),
+        });
         let (open, closed) = mpsc::channel(1);
         let requests = LocalRequests {
             endpoint: endpoint.clone(),
@@ -593,7 +635,18 @@ impl Node {
     /// [`spawn`](Self::spawn) with the same [`Config`] keeps the same ID and the same
     /// network. The invite this node might still have accepted goes with it: a code lives
     /// only in this run's memory.
-    pub async fn shutdown(mut self) -> Result<()> {
+    pub async fn shutdown(self) -> Result<()> {
+        self.shutdown_then(|| ()).await
+    }
+
+    /// [`shutdown`](Self::shutdown) this node, calling `stopped` once it has shut down: it
+    /// answers no one, on its socket, its file tree or to other nodes, but still holds the
+    /// lock on its data directory.
+    ///
+    /// So `stopped` has returned before the next node can start in this directory, and before
+    /// `noos stop`, which waits for the lock, returns. The CLI writes the `stopped` line of
+    /// `node.log` there.
+    pub async fn shutdown_then(mut self, stopped: impl FnOnce()) -> Result<()> {
         // Wake anything waiting on shutdown_requested, and stop the local socket
         // server from accepting another request.
         let _ = self.shutdown_tx.send(true);
@@ -638,7 +691,11 @@ impl Node {
         #[cfg(unix)]
         drop(self.tree.take());
         drop(self.tcp_tree.take());
-        local::remove(&self.config.socket_path)?;
+        // A socket file that can't be removed is left for the next node to clear, as one a
+        // killed node leaves: this node has stopped all the same.
+        let removed = local::remove(&self.config.socket_path);
+        stopped();
+        removed?;
         self.lock.release()?;
 
         Ok(())

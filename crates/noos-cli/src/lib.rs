@@ -745,16 +745,16 @@ impl App {
         let config = Self::config()?;
 
         self.runtime.block_on(async move {
-            let node = Node::spawn(config.clone()).await.map_err(node_error)?;
+            // The started line is written once the node has started, before it answers anyone,
+            // so it is there by the time `noos start` returns. A failed start writes none.
+            let node = Node::spawn_then(config.clone(), || node_log::append_started(&config))
+                .await
+                .map_err(node_error)?;
 
             let mut sigterm = catch_signal(SignalKind::terminate())?;
             // SIGHUP is caught and then dropped, so closing the terminal that
             // auto-started this node does not kill it.
             let _sighup = catch_signal(SignalKind::hangup())?;
-
-            // The node has started: only from here does the log say so. A failed start above
-            // wrote neither line, as one that will never come should not.
-            node_log::append_started(&config);
 
             let reason = tokio::select! {
                 _ = node.shutdown_requested() => StopReason::NoosStop,
@@ -762,11 +762,12 @@ impl App {
                 _ = sigterm.recv() => StopReason::Sigterm,
             };
 
-            // The stopped line comes after the node has shut down, which is after it let go of
-            // its data folder, so `noos stop` may return before the line is there.
-            let shutdown = node.shutdown().await;
-            node_log::append_stopped(&config, reason);
-            shutdown.map_err(node_error)
+            // The stopped line comes once the node has shut down, before it lets go of its data
+            // folder, so it is there by the time `noos stop` returns and before the next node's
+            // started line.
+            node.shutdown_then(|| node_log::append_stopped(&config, reason))
+                .await
+                .map_err(node_error)
         })
     }
 
@@ -789,13 +790,16 @@ impl App {
         let config = Self::config()?;
 
         self.runtime.block_on(async move {
-            let node = Node::spawn(config.clone()).await.map_err(node_error)?;
+            // The started line is written once the node has started, before it answers anyone,
+            // so it is there by the time `noos start` returns. A failed start writes none.
+            let node = Node::spawn_then(config.clone(), || node_log::append_started(&config))
+                .await
+                .map_err(node_error)?;
 
             honour_ctrl_c();
-            // Listened for before the started line, so a node that says it started already
-            // hears each of these. A node with no console, which is every node started in the
-            // background, gets none of them, so one that cannot be listened for is one that
-            // never comes.
+            // Listened for at once, rather than when the node first waits for them. A node with
+            // no console, which is every node started in the background, gets none of them, so
+            // one that cannot be listened for is one that never comes.
             let (ctrl_c, ctrl_break, ctrl_close) =
                 (ctrl_c().ok(), ctrl_break().ok(), ctrl_close().ok());
             let ctrl_c = async move {
@@ -817,10 +821,6 @@ impl App {
                 }
             };
 
-            // The node has started: only from here does the log say so. A failed start above
-            // wrote neither line, as one that will never come should not.
-            node_log::append_started(&config);
-
             let reason = tokio::select! {
                 _ = node.shutdown_requested() => StopReason::NoosStop,
                 _ = ctrl_c => StopReason::CtrlC,
@@ -828,11 +828,12 @@ impl App {
                 _ = ctrl_close => StopReason::ConsoleClosing,
             };
 
-            // The stopped line comes after the node has shut down, which is after it let go of
-            // its data folder, so `noos stop` may return before the line is there.
-            let shutdown = node.shutdown().await;
-            node_log::append_stopped(&config, reason);
-            shutdown.map_err(node_error)
+            // The stopped line comes once the node has shut down, before it lets go of its data
+            // folder, so it is there by the time `noos stop` returns and before the next node's
+            // started line.
+            node.shutdown_then(|| node_log::append_stopped(&config, reason))
+                .await
+                .map_err(node_error)
         })
     }
 }

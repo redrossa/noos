@@ -2,9 +2,11 @@
 //! `noos: started at <TIME>, noos <VERSION>` once it has started, and `noos: stopped at <TIME> by
 //! <REASON>` once it has shut down, each ending with a newline. See `noos_cli::node_log`.
 //!
-//! A node writes its `stopped` line after it has shut down, which is after it let go of its data
-//! folder, so `noos stop` may return before the line is there: a test of a node in the background
-//! waits for the line, and a test of a node in the foreground waits for its process to exit.
+//! A node writes its `started` line before it answers anyone, and its `stopped` line before it
+//! lets go of its data folder, so each is there once `noos start` or `noos stop` returns, which
+//! the tests under "Written before anyone can see the node" check. Most other tests wait for the
+//! line anyway, or for a foreground node's process to exit, which a signal gives no command to
+//! wait for.
 //!
 //! `<TIME>` is checked against the clock read just before and just after what the line records,
 //! in whole seconds, so no test depends on how long a node takes.
