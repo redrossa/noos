@@ -10,7 +10,7 @@ use std::{
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
-    endpoint::{PortmapperConfig, presets},
+    endpoint::{Connection, PortmapperConfig, RecvStream, SendStream, presets},
     protocol::Router,
 };
 use tokio::{
@@ -23,7 +23,7 @@ use crate::{
     Config, Error, Invite, NetworkMode, NodeId, Result, SocketName,
     accept_runs::{AcceptRuns, Adding},
     connections::Connections,
-    forward::{FORWARD_ALPN, ForwardHandler},
+    forward::{CONNECT_ALPN, FORWARD_ALPN, ForwardHandler},
     frame, fs,
     invite::InviteSlot,
     key_exchange::{self, Dialled, KeyExchangeLog},
@@ -42,7 +42,7 @@ use crate::{
     run::{RUN_ALPN, RunHandler},
     runs_log::RunsLog,
     services::{SERVICES_ALPN, ServicesHandler, ServicesStore},
-    sockets::{ExposedStore, Exposing},
+    sockets::{Duplex, ExposedStore, Exposing},
     usage::{USAGE_ALPN, UsageHandler, UsageStore},
 };
 
@@ -372,11 +372,15 @@ impl Node {
             router = router.accept(REMOVALS_ALPN, removals.clone());
         }
         // A node on noos 0.1.12 or earlier has no forward protocol, so one that stands in for it
-        // in a test doesn't offer it.
+        // in a test doesn't offer it. `noos/forward/2`, which `noos connect` dials, goes with it.
         if config.share_sockets {
             router = router.accept(
                 FORWARD_ALPN,
-                ForwardHandler::new(Arc::clone(&network), Arc::clone(&exposed)),
+                ForwardHandler::new(Arc::clone(&network), Arc::clone(&exposed), FORWARD_ALPN),
+            );
+            router = router.accept(
+                CONNECT_ALPN,
+                ForwardHandler::new(Arc::clone(&network), Arc::clone(&exposed), CONNECT_ALPN),
             );
         }
         // A node on noos 0.1.15 or earlier has no run protocol, so one that stands in for it in a
@@ -1039,6 +1043,21 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::Connect { node, name } => {
+                // Joined, the connection carries the command's frames until the socket's side
+                // has closed, and then there is nothing more to answer on it.
+                let refused = match connect_to(&mut stream, &requests, node, &name).await {
+                    Ok(()) => return,
+                    Err(failure) => failure,
+                };
+
+                if frame::send(&mut stream, &Reply::Failed(refused))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
             Request::AcceptRuns => {
                 let nodes = requests
                     .accept_runs
@@ -1239,6 +1258,82 @@ async fn forward_to(
     node: [u8; 32],
     name: &str,
 ) -> Result<(), Failure> {
+    match join_target(requests, node, name, FORWARD_ALPN).await? {
+        Joined::Own(socket) => {
+            if frame::send(stream, &Reply::Forwarding).await.is_ok() {
+                crate::forward::join_streams(stream, socket).await;
+            }
+        }
+        Joined::Member {
+            connection,
+            send,
+            recv,
+        } => {
+            if frame::send(stream, &Reply::Forwarding).await.is_ok() {
+                crate::forward::carry(&connection, stream, send, recv).await;
+            }
+            connection.close(0u32.into(), b"done");
+        }
+    }
+    Ok(())
+}
+
+/// Join `stream`, a `noos connect` command's connection, to a new connection to the socket `node`
+/// exposes as `name`, answering [`Reply::Forwarding`] first, and carry the command's frames until
+/// the socket's side has closed. The failure, without having answered, when it can't: see
+/// [`crate::forward`].
+///
+/// This node's own socket is connected to here; another node's is reached through
+/// `noos/forward/2`, and only for a member of this node's network.
+async fn connect_to(
+    stream: &mut ServerStream,
+    requests: &LocalRequests,
+    node: [u8; 32],
+    name: &str,
+) -> Result<(), Failure> {
+    match join_target(requests, node, name, CONNECT_ALPN).await? {
+        Joined::Own(socket) => {
+            let (source, sink) = tokio::io::split(socket);
+            if frame::send(stream, &Reply::Forwarding).await.is_ok() {
+                crate::forward::carry_connect(stream, source, sink).await;
+            }
+        }
+        Joined::Member {
+            connection,
+            send,
+            recv,
+        } => {
+            if frame::send(stream, &Reply::Forwarding).await.is_ok() {
+                crate::forward::carry_connect(stream, recv, send).await;
+            }
+            connection.close(0u32.into(), b"done");
+        }
+    }
+    Ok(())
+}
+
+/// What `noos forward` and `noos connect` join a connection to: this node's own exposed socket,
+/// or a member's, opened on `alpn`.
+enum Joined {
+    /// This node's own socket.
+    Own(Box<dyn Duplex>),
+    /// A member's socket, on the connection and the stream on it.
+    Member {
+        connection: Connection,
+        send: SendStream,
+        recv: RecvStream,
+    },
+}
+
+/// The connection `node` exposes `name` on, for `noos forward` or `noos connect`: this node's own
+/// socket when it is this node, and otherwise a member's, reached on `alpn` and only for a member
+/// of this node's network. The failure when it can't be made.
+async fn join_target(
+    requests: &LocalRequests,
+    node: [u8; 32],
+    name: &str,
+    alpn: &[u8],
+) -> Result<Joined, Failure> {
     use crate::sockets::Refusal;
 
     let target = EndpointId::from_bytes(&node)
@@ -1262,10 +1357,7 @@ async fn forward_to(
                     name: name.to_owned(),
                 },
             })?;
-        if frame::send(stream, &Reply::Forwarding).await.is_ok() {
-            crate::forward::join_streams(stream, socket).await;
-        }
-        return Ok(());
+        return Ok(Joined::Own(socket));
     }
 
     let network = requests.store.network_id().ok_or(Failure::NotInNetwork)?;
@@ -1282,14 +1374,14 @@ async fn forward_to(
         network,
         name,
         requests.ping_limit,
+        alpn,
     )
     .await?;
-    if frame::send(stream, &Reply::Forwarding).await.is_ok() {
-        crate::forward::carry(&connection, stream, send, recv).await;
-    }
-    connection.close(0u32.into(), b"done");
-
-    Ok(())
+    Ok(Joined::Member {
+        connection,
+        send,
+        recv,
+    })
 }
 
 /// The node ID `node` is the bytes of, or the failure of one that isn't.

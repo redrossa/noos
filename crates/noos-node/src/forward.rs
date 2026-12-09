@@ -35,6 +35,16 @@
 //! dialler that isn't a member of the answerer's network, or claims another network, is closed
 //! on with a reason before the answerer looks at the name, as the other protocols do.
 //!
+//! # `noos connect`
+//!
+//! `noos connect` joins a command's standard input and output to a socket the same way, on its
+//! own ALPN, `noos/forward/2`, apart from `noos/forward/1` so that a node which doesn't speak it
+//! refuses the dial and nothing else changes for it: the bytes go the same way, but the dialler's
+//! end of standard input ends only what it sends — the socket's side reads its end, while what it
+//! still sends goes on to the command — and the command is told, with a last frame on its local
+//! connection, when the socket's side has closed. `noos forward` keeps `noos/forward/1` for its
+//! own connections, whose closing is as [above](self#closing).
+//!
 //! # Telling a member that doesn't speak it from one that isn't there
 //!
 //! Both fail the dial. So before it dials `noos/forward/1`, a node reaches the member the way a
@@ -66,14 +76,21 @@ use tokio::{
 use crate::{
     NetworkId, NodeId, frame,
     key_exchange::{self, Dialled},
+    local::ServerStream,
     network_store::NetworkStore,
-    protocol::Failure,
+    protocol::{self, Failure},
     remote,
     sockets::{Duplex, ExposedStore, Refusal},
 };
 
-/// The ALPN a member forwards an exposed socket on.
+/// The ALPN a member forwards an exposed socket on, for `noos forward`'s connections: the
+/// socket's bytes go both ways until either end closes, and then both are closed.
 pub(crate) const FORWARD_ALPN: &[u8] = b"noos/forward/1";
+
+/// The ALPN a member forwards an exposed socket on, for `noos connect`'s: the dialler's end of
+/// standard input ends only what it sends, so the socket's side reads its end while what it
+/// still sends goes on to the command. See [the module](self#noos-connect).
+pub(crate) const CONNECT_ALPN: &[u8] = b"noos/forward/2";
 
 /// How long an answerer waits for the dialler's `Open`.
 const OPEN_LIMIT: Duration = Duration::from_secs(10);
@@ -111,17 +128,24 @@ enum ForwardMessage {
     CouldNotConnect,
 }
 
-/// `noos/forward/1`, as the answerer: members of this node's network only, and only to the
-/// sockets this node exposes.
+/// `noos/forward/1` and `noos/forward/2`, as the answerer: members of this node's network only,
+/// and only to the sockets this node exposes.
 #[derive(Debug, Clone)]
 pub(crate) struct ForwardHandler {
     network: Arc<NetworkStore>,
     exposed: Arc<ExposedStore>,
+    /// Whether the dialler's end ends only what it sends, as [`CONNECT_ALPN`] says, and the
+    /// whole join ends with it on [`FORWARD_ALPN`].
+    half: bool,
 }
 
 impl ForwardHandler {
-    pub(crate) fn new(network: Arc<NetworkStore>, exposed: Arc<ExposedStore>) -> Self {
-        Self { network, exposed }
+    pub(crate) fn new(network: Arc<NetworkStore>, exposed: Arc<ExposedStore>, alpn: &[u8]) -> Self {
+        Self {
+            network,
+            exposed,
+            half: alpn == CONNECT_ALPN,
+        }
     }
 }
 
@@ -161,7 +185,9 @@ impl ProtocolHandler for ForwardHandler {
 }
 
 impl ForwardHandler {
-    /// Say the connection is joined to `socket`, and carry its bytes until either end closes.
+    /// Say the connection is joined to `socket`, and carry its bytes until either end closes:
+    /// with [`carry`], as [`FORWARD_ALPN`] says, and with [`carry_half`], as [`CONNECT_ALPN`]
+    /// says, ending only what the dialler sends when the dialler's stream ends.
     async fn connected(
         &self,
         connection: &Connection,
@@ -175,7 +201,11 @@ impl ForwardHandler {
         {
             return;
         }
-        carry(connection, socket, send, recv).await;
+        if self.half {
+            carry_half(connection, socket, send, recv).await;
+        } else {
+            carry(connection, socket, send, recv).await;
+        }
         connection.close(CLOSE_DONE, b"done");
     }
 }
@@ -198,6 +228,7 @@ async fn refuse(connection: &Connection, mut send: SendStream, refusal: Refusal)
 ///
 /// `member` is the address this node's record holds for it. Everything up to the answer is
 /// bounded by `limit`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn open(
     endpoint: &Endpoint,
     dialled: &Dialled,
@@ -206,6 +237,7 @@ pub(crate) async fn open(
     network: NetworkId,
     name: &str,
     limit: Duration,
+    alpn: &[u8],
 ) -> Result<(Connection, SendStream, RecvStream), Failure> {
     let node = *member.id.as_bytes();
     let deadline = Instant::now() + limit;
@@ -231,7 +263,7 @@ pub(crate) async fn open(
     // It is there, so a dial it refuses is a protocol it doesn't speak.
     let connection = match timeout_at(
         deadline,
-        key_exchange::connect(endpoint, dialled, member.clone(), FORWARD_ALPN),
+        key_exchange::connect(endpoint, dialled, member.clone(), alpn),
     )
     .await
     {
@@ -309,6 +341,156 @@ pub(crate) async fn carry<S>(
         () = outward => (),
         () = inward => (),
     }
+}
+
+/// Carry bytes between a dialler's connection on [`CONNECT_ALPN`] and the socket it is joined
+/// to, with the dialler's end ending only what it sends: what the dialler sends goes to the
+/// socket, and its end the socket reads as its own end, while what the socket sends goes on to
+/// the dialler until the socket's side closes. That is `noos connect`'s half of the join; on
+/// [`FORWARD_ALPN`], [`carry`] does it, closing the socket with the first end to close.
+pub(crate) async fn carry_half(
+    connection: &Connection,
+    socket: Box<dyn Duplex>,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) {
+    let (mut socket_read, mut socket_write) = tokio::io::split(socket);
+
+    // The dialler's bytes to the socket, and its end the end the socket reads.
+    let inward = async {
+        let mut chunk = vec![0; CHUNK];
+        loop {
+            match recv.read(&mut chunk).await {
+                Ok(Some(read)) => {
+                    if socket_write.write_all(&chunk[..read]).await.is_err() {
+                        return;
+                    }
+                }
+                // The dialler finished its stream: the socket reads its end, and still has
+                // bytes to send, so this ends only when the dialler goes away, which ends the
+                // carry and closes the socket, or the socket's side closes first.
+                Ok(None) => {
+                    let _ = socket_write.shutdown().await;
+                    let _ = connection.closed().await;
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    };
+    // What the socket sends to the dialler, and its end the end of the carry.
+    let outward = async {
+        let mut chunk = vec![0; CHUNK];
+        loop {
+            match socket_read.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(read) => {
+                    if send.write_all(&chunk[..read]).await.is_err() {
+                        return;
+                    }
+                }
+                // The socket's side reset the connection rather than ending it, as Windows may
+                // close one: it closed all the same, after every byte read so far.
+                Err(_) => break,
+            }
+        }
+        let _ = send.finish();
+        // The far end closes the connection once it has passed on every byte of this stream.
+        let _ = connection.closed().await;
+    };
+
+    tokio::select! {
+        _ = inward => {
+            // The dialler went away, before or after it finished its stream: there is
+            // nothing left to carry, and the socket is closed.
+        }
+        () = outward => (),
+    }
+}
+
+/// Carry bytes between the framed connection a `noos connect` command is on and the join's two
+/// halves, `source` to read and `sink` to write, for `noos connect` to this node's own socket or
+/// to a member's: the command's standard input goes to `sink`, and its end the end `sink` reads
+/// while what it still sends goes on; what `source` sends goes to the command, until `source`'s
+/// side closes, which the command is told with a last frame.
+///
+/// The carry ends when `source`'s side closes or the command hangs up; the caller closes what
+/// the join is on afterwards.
+pub(crate) async fn carry_connect<R, W>(stream: &mut ServerStream, mut source: R, mut sink: W)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let (mut command_read, mut command_write) = tokio::io::split(&mut *stream);
+
+    // What the command sends: its standard input to `sink`, and its end the end `sink` reads.
+    let input = async {
+        loop {
+            match frame::recv(&mut command_read).await {
+                Ok(Some(protocol::ConnectInput::Bytes(bytes))) => {
+                    if sink.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+                // The command's standard input ended: `sink` reads its end, and `source` still
+                // has bytes to send, so this ends only when the command hangs up, which ends the
+                // carry, or `source`'s side closes first. Nothing more is passed on until then.
+                Ok(Some(protocol::ConnectInput::End)) => {
+                    let _ = sink.shutdown().await;
+                    while let Ok(Some(_)) =
+                        frame::recv::<_, protocol::ConnectInput>(&mut command_read).await
+                    {
+                    }
+                    return;
+                }
+                Ok(None) | Err(_) => return,
+            }
+        }
+    };
+    // What `source` sends: to the command, until its side closes, which the command is told.
+    let output = async {
+        let mut chunk = vec![0; CHUNK];
+        loop {
+            match source.read(&mut chunk).await {
+                // A reset is `source`'s side closing too: this node's own socket reset, as
+                // Windows may close one, or a member's stream reset by its side.
+                Ok(0) => return closed(&mut command_write).await,
+                Err(err) if is_reset(&err) => return closed(&mut command_write).await,
+                Ok(read) => {
+                    // A read can be over a frame's worth, so it goes in frames the node's
+                    // framing holds, in order.
+                    for part in chunk[..read].chunks(frame::MAX_PAYLOAD) {
+                        let sent = protocol::ConnectOutput::Bytes(part.to_vec());
+                        if frame::send(&mut command_write, &sent).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    };
+
+    tokio::select! {
+        () = input => {
+            // The command hung up: there is nothing left to carry.
+        }
+        () = output => (),
+    }
+}
+
+/// Tell a `noos connect` command, on `command_write`, that the socket's side has closed.
+async fn closed<W: AsyncWrite + Unpin>(command_write: &mut W) {
+    let _ = frame::send(command_write, &protocol::ConnectOutput::Closed).await;
+}
+
+/// Whether `err` is a connection reset rather than ended: a close all the same, without the
+/// end of the bytes. A lost connection to a member is not, and fails the join.
+fn is_reset(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+    )
 }
 
 /// Carry bytes between `a` and `b`, both ways, until either end closes; then the bytes that end
