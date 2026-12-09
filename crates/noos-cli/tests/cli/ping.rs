@@ -198,19 +198,20 @@ fn a_member_that_answers_nothing_did_not_answer() {
         .stderr(format!("noos: {member} did not answer\n"));
 }
 
-/// An argument that is not a node ID never reaches a node: clap refuses it while checking the value,
-/// which is before this command would have needed a node at all.
+/// An argument that is neither a node ID nor a node's name never reaches a node: clap refuses it
+/// while checking the value, which is before this command would have needed a node at all.
 ///
-/// A short prefix of a real ID is refused with the same words as nonsense. A ping is a request to one
-/// node, and a prefix names whichever nodes start with those characters.
+/// A short prefix of a real ID in capitals is refused with the same words as nonsense. In lowercase
+/// it is a name, not a prefix: a ping is a request to one node, and a prefix names whichever nodes
+/// start with those characters.
 #[test]
 fn a_value_that_is_not_a_node_id_is_a_usage_error() {
-    let prefix = &STRANGER_HEX[..10];
+    let prefix = STRANGER_HEX[..10].to_uppercase();
 
     for args in [
-        vec!["ping", "abc123"],
-        vec!["ping", "not-a-node-id"],
-        vec!["ping", prefix],
+        vec!["ping", "Abc123"],
+        vec!["ping", "not_a_node_id"],
+        vec!["ping", &prefix],
         vec!["ping", ""],
         vec!["ping", "with space"],
         vec!["ping", "nöde-ünïcödé"],

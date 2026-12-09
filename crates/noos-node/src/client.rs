@@ -7,9 +7,9 @@ use std::{
 };
 
 use crate::{
-    Config, Error, Exposed, Invite, Member, MemberHardware, Network, NetworkId, NodeId, Pong,
-    Resources, Result, RunInput, RunOutput, Service, SocketName, TcpAddress, Usage, absolute_path,
-    frame,
+    Config, Error, Exposed, Invite, Member, MemberHardware, NamedNode, Network, NetworkId, NodeId,
+    NodeName, Pong, Resources, Result, RunInput, RunOutput, Service, SocketName, TcpAddress, Usage,
+    absolute_path, frame,
     local::{self, ClientStream},
     probe::PROBE_LIMIT,
     protocol::{Failure, Reply, Request},
@@ -887,6 +887,70 @@ impl Client {
             .collect()
     }
 
+    /// This node's name (`noos name`), or `None` when it has none.
+    ///
+    /// Until its owner sets or clears one, that is the name its hostname gave it as it started:
+    /// see [`NodeName::from_hostname`].
+    pub async fn name(&mut self) -> Result<Option<NodeName>> {
+        let named = self.names().await?;
+
+        Ok(named
+            .into_iter()
+            .find(|named| named.node == self.node)
+            .map(|named| named.name))
+    }
+
+    /// Give this node the name `name`, or with `None` clear its name (`noos name <NAME>`, `noos
+    /// name --clear`).
+    ///
+    /// The node keeps it across restarts, so a name set or cleared stays so and its hostname
+    /// doesn't come back, and every member learns it within 10 seconds while both run and can
+    /// reach each other, or when it next reaches this node.
+    pub async fn set_name(&mut self, name: Option<&NodeName>) -> Result<()> {
+        self.speaks(NAMES_PROTOCOL)?;
+
+        let asked = Request::SetName {
+            name: name.map(|name| name.to_string()),
+        };
+        match request(&mut self.stream, &self.socket_path, asked).await? {
+            Reply::NameSet => Ok(()),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered SetName with {reply:?}"
+            ))),
+        }
+    }
+
+    /// The name of every node in this node's network that has one: this node's own, and each
+    /// member's as it last gave it, for every member this node lists, ordered by node ID.
+    ///
+    /// A node with no name is left out, and so is a member on noos 0.1.33 or earlier, which gives
+    /// none. A node in no network reports its own name alone. Answered without dialling anyone,
+    /// like [`Client::network`].
+    pub async fn names(&mut self) -> Result<Vec<NamedNode>> {
+        self.speaks(NAMES_PROTOCOL)?;
+
+        let nodes = match request(&mut self.stream, &self.socket_path, Request::Names).await? {
+            Reply::Names { nodes } => nodes,
+            reply => {
+                return Err(invalid_answer_str(format!(
+                    "the node answered Names with {reply:?}"
+                )));
+            }
+        };
+
+        nodes
+            .into_iter()
+            .map(|reported| {
+                let node = node_id(&reported.node, "Names")?;
+                let name = reported.name.parse().map_err(|err: Error| {
+                    invalid_answer_str(format!("the node reported a bad name: {err}"))
+                })?;
+                Ok(NamedNode { node, name })
+            })
+            .collect()
+    }
+
     /// Fail with [`Error::NodeOutdated`] unless the node speaks `protocol` or later.
     fn speaks(&self, protocol: u32) -> Result<()> {
         if self.protocol < protocol {
@@ -917,6 +981,9 @@ const RUNS_PROTOCOL: u32 = 13;
 
 /// The first protocol version a node answers [`Request::RunHere`] in.
 const HERE_PROTOCOL: u32 = 14;
+
+/// The first protocol version a node answers [`Request::Names`] and [`Request::SetName`] in.
+const NAMES_PROTOCOL: u32 = 15;
 
 /// How long a [`Client::resources`] request is allowed for: a node that just started may
 /// still be reading its machine, which takes at most 20 seconds, before it can answer.

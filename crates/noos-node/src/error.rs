@@ -222,6 +222,16 @@ pub enum Error {
         /// The rejected string.
         input: String,
     },
+    /// A string was not a node name: 1 to 32 lowercase ASCII letters, digits and `-`, not starting
+    /// or ending with `-`. What `noos name <NAME>` prints for a name that isn't valid.
+    #[error(
+        "'{input}' is not a valid name; it takes 1 to 32 lowercase letters, digits and -, not \
+         starting or ending with -"
+    )]
+    InvalidNodeName {
+        /// The rejected string.
+        input: String,
+    },
     /// A string starting with `tcp:` was not a TCP address of the form `tcp:<HOST>:<PORT>`.
     #[error(
         "invalid address {:?}: use tcp:<HOST>:<PORT>, with <HOST> an IPv4 address, an IPv6 address in brackets or localhost, and <PORT> 1 to 65535",

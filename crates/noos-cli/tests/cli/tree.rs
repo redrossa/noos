@@ -459,6 +459,33 @@ fn every_write_fails_with_eacces() {
     assert_eq!(client.read_text("version").unwrap(), "noos-9p-v0\n");
 }
 
+/// Names change nothing in the tree: `nodes/` is still named by node ID, `self` still reads this
+/// node's ID, and a node's name is no path in it.
+#[cfg(unix)]
+#[test]
+fn nodes_are_still_named_by_node_id_when_they_have_names() {
+    let inviter = Inviter::spawn_with(|config| config.test_hostname = Some("desktop".to_owned()));
+    let home = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut noos = Noos::in_dir(&home);
+    noos.env(noos_node::ENV_TEST_HOSTNAME, "laptop");
+    stdout_of(&mut noos, &["join", &inviter.invite().to_string()]);
+    let this = node_id(noos.config());
+    wait_until("this node to know both names", || {
+        let net = stdout_of(&mut noos, &["net"]);
+        net.contains(&format!("{this}  laptop\n")) && net.ends_with("  desktop\n")
+    });
+
+    let mut client = tree(noos.config());
+    assert_eq!(client.list("").unwrap(), ROOT);
+    assert_eq!(client.read_text("self").unwrap(), format!("{this}\n"));
+    let mut nodes = vec![this.to_string(), inviter.id().to_string()];
+    nodes.sort();
+    assert_eq!(client.list("nodes").unwrap(), nodes);
+    for path in ["nodes/laptop", "nodes/desktop", "laptop", "desktop"] {
+        assert_errno(client.walk(path), ENOENT, path);
+    }
+}
+
 /// A path that doesn't exist fails with `ENOENT`, wherever it stops existing.
 #[cfg(unix)]
 #[test]

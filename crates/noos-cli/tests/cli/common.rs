@@ -220,8 +220,8 @@ pub const SPECS: &[Spec] = &[
         positionals: &[
             (
                 "<[NODE_ID:]NAME>",
-                "Full ID of the member, as `noos net` prints it, and the name it exposes. The ID \
-                 may be left out to use any node that exposes the name",
+                "Full ID or name of the member, as `noos net` prints them, and the name it \
+                 exposes. The ID may be left out to use any node that exposes the name",
             ),
             (
                 "<PATH>",
@@ -307,6 +307,31 @@ pub const SPECS: &[Spec] = &[
         needs_runs: false,
     },
     Spec {
+        name: "name",
+        about: "Show or set this node's name",
+        long_about: "With no name, prints this node's name, or nothing when it has none. Until a \
+                     name is set or cleared, a node's name comes from its hostname. Commands that \
+                     take a node ID also take its name.",
+        positionals: &[(
+            "[NAME]",
+            "Name to give this node: 1 to 32 lowercase letters, digits and -",
+        )],
+        options: &[("--clear", "Remove this node's name")],
+        // A name to set: `noos name` alone would read the extra argument the usage tests add as
+        // the name.
+        sample_args: &["forge"],
+        needs_invite: false,
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
+        usage: None,
+        subcommands: &[],
+        needs_runs: false,
+    },
+    Spec {
         name: "net",
         about: "Show this node's network and the members in it",
         long_about: "",
@@ -332,7 +357,7 @@ pub const SPECS: &[Spec] = &[
                      with a post-quantum key exchange.",
         positionals: &[(
             "<NODE_ID>",
-            "Full ID of the node to ping, as `noos net` prints it",
+            "Full ID or name of the node to ping, as `noos net` prints them",
         )],
         options: &[],
         // A node ID parses and belongs to no node any test runs: `noos ping` refuses a value
@@ -357,7 +382,7 @@ pub const SPECS: &[Spec] = &[
                      works: the other members learn of it from any member that knows of it.",
         positionals: &[(
             "<NODE_ID>",
-            "Full ID of the member to remove, as `noos net` prints it",
+            "Full ID or name of the member to remove, as `noos net` prints them",
         )],
         options: &[],
         // Like `noos ping`: the sample only has to parse, and running it well needs a member of
@@ -405,8 +430,8 @@ pub const SPECS: &[Spec] = &[
         positionals: &[
             (
                 "[NODE_ID]",
-                "Full ID of the member, as `noos net` prints it. Without it, noos chooses a \
-                 node with room",
+                "Full ID or name of the member, as `noos net` prints them. Without it, noos \
+                 chooses a node with room",
             ),
             (
                 "<COMMAND>...",
@@ -1551,6 +1576,39 @@ impl LocalNode {
                 .await
                 .expect("connect to the node");
             client.services().await.expect("list the services")
+        })
+    }
+
+    /// Give this node the name `name`, or clear its name, the way `noos name` would ask.
+    pub fn set_name(&self, name: Option<&str>) {
+        let name: Option<noos_node::NodeName> =
+            name.map(|name| name.parse().expect("a valid name"));
+
+        self.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the node");
+            client
+                .set_name(name.as_ref())
+                .await
+                .expect("set the node's name");
+        });
+    }
+
+    /// The names this node knows, its own included, as `(node, name)` ordered by node ID, the way
+    /// `noos net` asks for them.
+    pub fn names(&self) -> Vec<(NodeId, String)> {
+        self.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the node");
+            client
+                .names()
+                .await
+                .expect("list the names")
+                .into_iter()
+                .map(|named| (named.node, named.name.as_str().to_owned()))
+                .collect()
         })
     }
 
