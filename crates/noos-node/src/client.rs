@@ -12,11 +12,14 @@ use crate::{
     frame,
     local::{self, ClientStream},
     probe::PROBE_LIMIT,
-    protocol::{Failure, Reply, Request},
+    protocol::{self, Failure, Reply, Request},
     sockets::address_from_text,
 };
 use iroh::EndpointId;
-use tokio::time::{Duration, timeout};
+use tokio::{
+    io::{ReadHalf, WriteHalf},
+    time::{Duration, timeout},
+};
 
 /// How long a request to the local node may take before it is given up on.
 ///
@@ -676,6 +679,42 @@ impl Client {
         }
     }
 
+    /// Join this connection to a new connection to the socket `node` exposes as `name`, and
+    /// return the two halves of the join (`noos connect`): one to send the socket its standard
+    /// input, one to read what it sends.
+    ///
+    /// `node` may be this node, in a network or not. It fails as [`Client::forward`] does, for
+    /// the same cases and with the same errors.
+    pub async fn proxy(
+        mut self,
+        node: NodeId,
+        name: &SocketName,
+    ) -> Result<(ConnectInput, ConnectOutput)> {
+        self.speaks(CONNECT_PROTOCOL)?;
+
+        let asked = Request::Connect {
+            node: *EndpointId::from(node).as_bytes(),
+            name: name.to_string(),
+        };
+        match request_within(
+            &mut self.stream,
+            &self.socket_path,
+            asked,
+            PING_REQUEST_TIMEOUT,
+        )
+        .await?
+        {
+            Reply::Forwarding => {
+                let (reader, writer) = tokio::io::split(self.stream);
+                Ok((ConnectInput { writer }, ConnectOutput { reader }))
+            }
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered Forwarding with {reply:?}"
+            ))),
+        }
+    }
+
     /// Run `command`, the program and its arguments as bytes, on the member `node` (`noos run`),
     /// and return the two halves of the run: one to send the command its standard input, one to
     /// read what it does.
@@ -917,6 +956,71 @@ const RUNS_PROTOCOL: u32 = 13;
 
 /// The first protocol version a node answers [`Request::RunHere`] in.
 const HERE_PROTOCOL: u32 = 14;
+
+/// The first protocol version a node answers [`Request::Connect`] in.
+const CONNECT_PROTOCOL: u32 = 15;
+
+/// The half of a `noos connect` join that sends the socket its standard input. Dropping it, with
+/// its [`ConnectOutput`], ends the join.
+#[derive(Debug)]
+pub struct ConnectInput {
+    writer: WriteHalf<ClientStream>,
+}
+
+/// The half of a `noos connect` join that reports what the socket sends.
+#[derive(Debug)]
+pub struct ConnectOutput {
+    reader: ReadHalf<ClientStream>,
+}
+
+/// What a `noos connect`'s socket sends, as [`ConnectOutput::next`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectEvent {
+    /// Bytes the socket sent.
+    Bytes(Vec<u8>),
+    /// The socket's side closed, after every byte it sent.
+    Closed,
+}
+
+/// How much of the standard input goes in one piece: well within a frame, so a piece fits one.
+const CONNECT_CHUNK: usize = 32 * 1024;
+
+impl ConnectInput {
+    /// Send `bytes` to the socket, in pieces the node's frames hold, as the standard input gave
+    /// them.
+    pub async fn send(&mut self, bytes: &[u8]) -> Result<()> {
+        for chunk in bytes.chunks(CONNECT_CHUNK) {
+            frame::send(
+                &mut self.writer,
+                &protocol::ConnectInput::Bytes(chunk.to_vec()),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Say standard input ended: the socket's side reads its end, and goes on sending what it
+    /// has while the command still reads.
+    pub async fn end(&mut self) -> Result<()> {
+        frame::send(&mut self.writer, &protocol::ConnectInput::End).await
+    }
+}
+
+impl ConnectOutput {
+    /// What the socket sent next. After [`ConnectEvent::Closed`], nothing more comes.
+    ///
+    /// Fails when the node hung up before the socket's side closed: the join ended without its
+    /// end, and there is nothing more to read.
+    pub async fn next(&mut self) -> Result<ConnectEvent> {
+        match frame::recv(&mut self.reader).await? {
+            Some(protocol::ConnectOutput::Bytes(bytes)) => Ok(ConnectEvent::Bytes(bytes)),
+            Some(protocol::ConnectOutput::Closed) => Ok(ConnectEvent::Closed),
+            None => Err(Error::Io(io::Error::other(
+                "the connection to the socket closed",
+            ))),
+        }
+    }
+}
 
 /// How long a [`Client::resources`] request is allowed for: a node that just started may
 /// still be reading its machine, which takes at most 20 seconds, before it can answer.

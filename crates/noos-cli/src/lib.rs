@@ -142,8 +142,8 @@ use std::{
 use clap::{Args, Parser, Subcommand};
 pub use noos_node::{Address, TcpAddress, format_rtt, format_size};
 use noos_node::{
-    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Node, NodeId, Route,
-    RunEvent, SocketName, exposed_text, ping_line, resources_text, route_word,
+    Client, Config, ConnectEvent, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Node, NodeId,
+    Route, RunEvent, SocketName, exposed_text, ping_line, resources_text, route_word,
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -203,9 +203,17 @@ pub enum Command {
     /// dropped.
     #[command(disable_help_subcommand = true)]
     AcceptRuns(AcceptRunsArgs),
-    // TODO(#154): its help, the `///` lines `noos --help` and `noos connect --help` print, as
-    // help.rs and the `connect` entry of the tests' command table give it: a one-line
-    // description, a paragraph, and the SSH `ProxyCommand` example.
+    /// Join standard input and output to a member's exposed socket.
+    ///
+    /// Opens one connection to the socket, copies standard input to it and what it sends to
+    /// standard output, and exits once the socket's side has closed. The member may be this
+    /// node. Without a node ID, it goes to a node that exposes the name: this node if it does,
+    /// otherwise the members that do, by node ID, trying the next when one can't be reached or
+    /// doesn't accept it.
+    ///
+    /// For example, as SSH's proxy command, to log in to an sshd a member exposes as `ssh`:
+    ///
+    /// ssh -o ProxyCommand='noos connect ssh' me@any-host
     Connect(ConnectArgs),
     /// Offer a local socket to the members of this network.
     ///
@@ -1293,8 +1301,74 @@ impl Handler for App {
     /// error for the same case: with a node ID, `forward_error`'s, and the network checks
     /// `serve_forward` makes for another node, `this node is not in a network` and `<NODE_ID> is
     /// not a member of this network`; with a name alone, `no node serves <NAME>`.
-    fn connect(&mut self, _args: &ConnectArgs, _out: &mut dyn Write) -> io::Result<()> {
-        todo!("join stdin and stdout to the socket `noos forward` would join a connection to")
+    fn connect(&mut self, args: &ConnectArgs, out: &mut dyn Write) -> io::Result<()> {
+        let config = self.ensure_node()?;
+        let target = args.target.clone();
+
+        self.runtime.block_on(async {
+            let nodes = connect_targets(&config, &target).await?;
+
+            // Each node in turn, passing over one that can't be reached or doesn't accept the
+            // connection while there is another to try, as `noos forward` does; with a node
+            // ID there is one node to try, and its failure is the error.
+            let mut joined = None;
+            for (at, node) in nodes.iter().copied().enumerate() {
+                let tried = async {
+                    let client = Client::connect(&config).await.map_err(node_error)?;
+                    client.proxy(node, &target.name).await
+                };
+                match tried.await {
+                    Ok(halves) => {
+                        joined = Some(halves);
+                        break;
+                    }
+                    Err(_err) if target.node.is_none() && at + 1 < nodes.len() => continue,
+                    Err(err) => {
+                        return Err(match target.node {
+                            Some(_) => forward_error(err, node, &target.name),
+                            None => io::Error::other(format!("no node serves {}", target.name)),
+                        });
+                    }
+                }
+            }
+            let Some((mut input, mut output)) = joined else {
+                return Err(io::Error::other(format!("no node serves {}", target.name)));
+            };
+
+            // This command's standard input goes to the socket as it arrives, and its end
+            // ends the socket's reading of it, while what the socket sends is written to
+            // `out` below, until the socket's side closes.
+            let mut stdin = read_stdin();
+            let feeding = tokio::spawn(async move {
+                while let Some(bytes) = stdin.recv().await {
+                    if input.send(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = input.end().await;
+            });
+
+            let mut result = Ok(());
+            loop {
+                match output.next().await {
+                    Ok(ConnectEvent::Bytes(bytes)) => {
+                        if let Err(err) = out.write_all(&bytes).and_then(|()| out.flush()) {
+                            result = Err(err);
+                            break;
+                        }
+                    }
+                    Ok(ConnectEvent::Closed) => break,
+                    Err(err) => {
+                        result = Err(node_error(err));
+                        break;
+                    }
+                }
+            }
+            // However this ends, the standard input is no longer sent anywhere.
+            feeding.abort();
+
+            result
+        })
     }
 
     /// Run a command on a member: see `App::run_on_member`. Exit 0 is `Ok`; any other exit code
@@ -1968,6 +2042,44 @@ async fn join_any(local: Box<dyn LocalStream>, config: Config, name: SocketName)
 
     drop(local);
     eprintln!("noos: no node serves {name}");
+}
+
+/// The nodes `noos connect <target>` tries, in order: the given node's, which may be this
+/// node; or with no node ID, this node first when it exposes the name, and otherwise the
+/// members that do, by node ID. As `noos forward` chooses them for one connection, and with
+/// the same checks for another node's: this node in a network, and the node a member.
+async fn connect_targets(config: &Config, target: &ForwardTarget) -> io::Result<Vec<NodeId>> {
+    let mut client = Client::connect(config).await.map_err(node_error)?;
+    let this = client.node_id();
+
+    match target.node {
+        Some(node) if node != this => {
+            let network = client.network().await.map_err(node_error)?;
+            if network.network.is_none() {
+                return Err(io::Error::other("this node is not in a network"));
+            }
+            if !network.is_member(node) {
+                return Err(io::Error::other(format!(
+                    "{node} is not a member of this network"
+                )));
+            }
+            Ok(vec![node])
+        }
+        Some(node) => Ok(vec![node]),
+        None => {
+            let services = client.services().await.map_err(node_error)?;
+            let mut nodes = services
+                .into_iter()
+                .find(|service| service.name == target.name)
+                .map(|service| service.nodes)
+                .unwrap_or_default();
+            if let Some(at) = nodes.iter().position(|node| *node == this) {
+                nodes.remove(at);
+                nodes.insert(0, this);
+            }
+            Ok(nodes)
+        }
+    }
 }
 
 /// Why a connection through `noos forward` couldn't be joined, in a person's words.

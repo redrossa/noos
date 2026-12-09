@@ -22,6 +22,10 @@ use crate::{Error, Result};
 /// answer, so it is refused before anything is allocated.
 const MAX_FRAME_LEN: u32 = 64 * 1024;
 
+/// The most bytes a message's body can carry and still fit [`MAX_FRAME_LEN`]. A message's
+/// encoding adds a few bytes of its own on top of its bytes, and this leaves room for them.
+pub(crate) const MAX_PAYLOAD: usize = MAX_FRAME_LEN as usize - 16;
+
 /// Write one frame: the length of the encoded message, then the message.
 pub(crate) async fn send<W, M>(writer: &mut W, message: &M) -> Result<()>
 where
