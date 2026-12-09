@@ -142,6 +142,7 @@ use tokio::runtime::{Builder, Runtime};
 pub mod node_log;
 pub mod placement;
 
+use node_log::StopReason;
 use placement::Place;
 
 #[cfg(windows)]
@@ -732,6 +733,10 @@ impl App {
     ///
     /// With `detach`, it first starts a session of its own, as the node `noos start` starts in
     /// the background does, so signals sent to the session it was started in don't reach it.
+    ///
+    /// Its log, `node.log` in the data folder, says when it started and why it stopped: see
+    /// [`node_log`]. A start that fails writes neither line, and a node killed with no chance
+    /// to shut down leaves its `started` line alone.
     #[cfg(unix)]
     fn run_in_foreground(&mut self, detach: bool) -> io::Result<()> {
         if detach {
@@ -740,20 +745,28 @@ impl App {
         let config = Self::config()?;
 
         self.runtime.block_on(async move {
-            let node = Node::spawn(config).await.map_err(node_error)?;
+            let node = Node::spawn(config.clone()).await.map_err(node_error)?;
 
             let mut sigterm = catch_signal(SignalKind::terminate())?;
             // SIGHUP is caught and then dropped, so closing the terminal that
             // auto-started this node does not kill it.
             let _sighup = catch_signal(SignalKind::hangup())?;
 
-            tokio::select! {
-                _ = node.shutdown_requested() => (),
-                _ = tokio::signal::ctrl_c() => (),
-                _ = sigterm.recv() => (),
-            }
+            // The node has started: only from here does the log say so. A failed start above
+            // wrote neither line, as one that will never come should not.
+            node_log::append_started(&config);
 
-            node.shutdown().await.map_err(node_error)
+            let reason = tokio::select! {
+                _ = node.shutdown_requested() => StopReason::NoosStop,
+                _ = tokio::signal::ctrl_c() => StopReason::CtrlC,
+                _ = sigterm.recv() => StopReason::Sigterm,
+            };
+
+            // The stopped line comes after the node has shut down, which is after it let go of
+            // its data folder, so `noos stop` may return before the line is there.
+            let shutdown = node.shutdown().await;
+            node_log::append_stopped(&config, reason);
+            shutdown.map_err(node_error)
         })
     }
 
@@ -765,6 +778,10 @@ impl App {
     /// says so, which is time to shut down rather than be cut off.
     ///
     /// `detach` changes nothing here: a node in the background already has no console.
+    ///
+    /// Its log, `node.log` in the data folder, says when it started and why it stopped: see
+    /// [`node_log`]. A start that fails writes neither line, and a node killed with no chance
+    /// to shut down leaves its `started` line alone.
     #[cfg(windows)]
     fn run_in_foreground(&mut self, _detach: bool) -> io::Result<()> {
         use tokio::signal::windows::{ctrl_break, ctrl_close};
@@ -772,7 +789,7 @@ impl App {
         let config = Self::config()?;
 
         self.runtime.block_on(async move {
-            let node = Node::spawn(config).await.map_err(node_error)?;
+            let node = Node::spawn(config.clone()).await.map_err(node_error)?;
 
             honour_ctrl_c();
             // A node with no console, which is every node started in the background, gets
@@ -795,14 +812,22 @@ impl App {
                 }
             };
 
-            tokio::select! {
-                _ = node.shutdown_requested() => (),
-                _ = ctrl_c => (),
-                _ = ctrl_break => (),
-                _ = ctrl_close => (),
-            }
+            // The node has started: only from here does the log say so. A failed start above
+            // wrote neither line, as one that will never come should not.
+            node_log::append_started(&config);
 
-            node.shutdown().await.map_err(node_error)
+            let reason = tokio::select! {
+                _ = node.shutdown_requested() => StopReason::NoosStop,
+                _ = ctrl_c => StopReason::CtrlC,
+                _ = ctrl_break => StopReason::CtrlBreak,
+                _ = ctrl_close => StopReason::ConsoleClosing,
+            };
+
+            // The stopped line comes after the node has shut down, which is after it let go of
+            // its data folder, so `noos stop` may return before the line is there.
+            let shutdown = node.shutdown().await;
+            node_log::append_stopped(&config, reason);
+            shutdown.map_err(node_error)
         })
     }
 }
