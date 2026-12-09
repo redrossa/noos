@@ -959,7 +959,7 @@ impl App {
 
         match matches.as_slice() {
             [node] => Ok(*node),
-            nodes if nodes.is_empty() => Err(unknown(name.as_str(), in_network)),
+            [] => Err(unknown(name.as_str(), in_network)),
             nodes => {
                 let nodes: Vec<String> = nodes.iter().map(NodeId::to_string).collect();
                 Err(io::Error::new(
