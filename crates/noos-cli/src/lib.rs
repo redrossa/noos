@@ -784,7 +784,7 @@ impl App {
     /// to shut down leaves its `started` line alone.
     #[cfg(windows)]
     fn run_in_foreground(&mut self, _detach: bool) -> io::Result<()> {
-        use tokio::signal::windows::{ctrl_break, ctrl_close};
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
 
         let config = Self::config()?;
 
@@ -792,23 +792,28 @@ impl App {
             let node = Node::spawn(config.clone()).await.map_err(node_error)?;
 
             honour_ctrl_c();
-            // A node with no console, which is every node started in the background, gets
-            // none of these, so one that cannot be listened for is one that never comes.
-            let ctrl_c = async {
-                if tokio::signal::ctrl_c().await.is_err() {
-                    std::future::pending::<()>().await;
+            // Listened for before the started line, so a node that says it started already
+            // hears each of these. A node with no console, which is every node started in the
+            // background, gets none of them, so one that cannot be listened for is one that
+            // never comes.
+            let (ctrl_c, ctrl_break, ctrl_close) =
+                (ctrl_c().ok(), ctrl_break().ok(), ctrl_close().ok());
+            let ctrl_c = async move {
+                match ctrl_c {
+                    Some(mut events) => drop(events.recv().await),
+                    None => std::future::pending().await,
                 }
             };
-            let ctrl_break = async {
-                match ctrl_break() {
-                    Ok(mut events) => drop(events.recv().await),
-                    Err(_) => std::future::pending().await,
+            let ctrl_break = async move {
+                match ctrl_break {
+                    Some(mut events) => drop(events.recv().await),
+                    None => std::future::pending().await,
                 }
             };
-            let ctrl_close = async {
-                match ctrl_close() {
-                    Ok(mut events) => drop(events.recv().await),
-                    Err(_) => std::future::pending().await,
+            let ctrl_close = async move {
+                match ctrl_close {
+                    Some(mut events) => drop(events.recv().await),
+                    None => std::future::pending().await,
                 }
             };
 
