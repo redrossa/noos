@@ -615,6 +615,7 @@ impl Config {
 
         let test_root = value(&var, ENV_TEST_ROOT).map(PathBuf::from);
         let key_exchange_log = value(&var, ENV_TEST_KEY_EXCHANGES).map(PathBuf::from);
+        let test_hostname = value(&var, ENV_TEST_HOSTNAME);
         let run_keep = match value(&var, ENV_TEST_RUN_KEEP) {
             None => DEFAULT_RUN_KEEP,
             Some(value) => match whole_seconds(&value) {
@@ -627,6 +628,7 @@ impl Config {
             network,
             test_root,
             key_exchange_log,
+            test_hostname,
             tree_address,
             run_keep,
             ..Config::new_on(platform, data_dir)
@@ -699,6 +701,17 @@ impl Config {
     /// member may run commands on this node.
     pub fn accept_runs_path(&self) -> PathBuf {
         self.data_dir.join("accept-runs.json")
+    }
+
+    /// Path of this node's name, `<data_dir>/name.json`.
+    ///
+    /// The name its owner set with `noos name <NAME>`, or the mark that its owner cleared it with
+    /// `noos name --clear`, so the name stays across restarts and the hostname doesn't come back.
+    /// JSON, mode `0600`. Its absence means the owner never set or cleared one, and the node takes
+    /// its name from its hostname as it starts: see
+    /// [`NodeName::from_hostname`](crate::NodeName::from_hostname).
+    pub fn name_path(&self) -> PathBuf {
+        self.data_dir.join("name.json")
     }
 
     /// Path of the record of the commands members ran on this node, `<data_dir>/runs.log`.

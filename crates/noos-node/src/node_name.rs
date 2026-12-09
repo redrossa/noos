@@ -50,8 +50,24 @@ impl NodeName {
     /// its leading and trailing `-` removed. So `My_Laptop.local` is `my-laptop-local`, and a
     /// hostname of `...`, or an empty one, gives no name.
     pub fn from_hostname(hostname: &str) -> Option<NodeName> {
-        let _ = hostname;
-        todo!("make a node name out of a hostname")
+        let made: String = hostname
+            .to_lowercase()
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' {
+                    ch
+                } else {
+                    '-'
+                }
+            })
+            .take(Self::MAX_LEN)
+            .collect();
+        let trimmed = made.trim_matches('-');
+        if trimmed.is_empty() {
+            return None;
+        }
+        // A hostname is made of the characters a name takes, so what is left reads as one.
+        trimmed.parse().ok()
     }
 }
 
@@ -61,8 +77,21 @@ impl FromStr for NodeName {
     /// 1 to [`MAX_LEN`](Self::MAX_LEN) lowercase ASCII letters, digits and `-`, not starting or
     /// ending with `-`; anything else is [`Error::InvalidNodeName`].
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let _ = input;
-        todo!("check a node name")
+        let invalid = || Error::InvalidNodeName {
+            input: input.to_owned(),
+        };
+        let len = input.chars().count();
+        if input.is_empty()
+            || len > Self::MAX_LEN
+            || !input
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            || input.starts_with('-')
+            || input.ends_with('-')
+        {
+            return Err(invalid());
+        }
+        Ok(NodeName(input.to_owned()))
     }
 }
 
@@ -79,4 +108,25 @@ pub struct NamedNode {
     pub node: NodeId,
     /// Its name.
     pub name: NodeName,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hostname is made a name by the rule the module gives, and the edges of the rule hold.
+    #[test]
+    fn a_hostname_is_made_a_name_and_a_name_reads_back() {
+        assert_eq!(
+            NodeName::from_hostname("My_Laptop.local").map(|name| name.to_string()),
+            Some("my-laptop-local".to_owned())
+        );
+        assert_eq!(NodeName::from_hostname("..."), None);
+
+        assert_eq!("forge".parse::<NodeName>().unwrap().as_str(), "forge");
+        assert!(matches!(
+            "Forge".parse::<NodeName>(),
+            Err(Error::InvalidNodeName { input }) if input == "Forge"
+        ));
+    }
 }

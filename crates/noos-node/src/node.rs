@@ -29,12 +29,13 @@ use crate::{
     key_exchange::{self, Dialled, KeyExchangeLog},
     local::{self, Listener, ServerStream},
     lock::NodeLock,
+    names::{self, NamesHandler, NamesStore},
     network_store::NetworkStore,
     network_store::Removal,
     probe::{Meter, Os, Probe},
     protocol::{
-        Failure, PROTOCOL_VERSION, Reply, ReportedHardware, ReportedMember, ReportedService,
-        ReportedSocket, ReportedUsage, Request,
+        Failure, PROTOCOL_VERSION, Reply, ReportedHardware, ReportedMember, ReportedNode,
+        ReportedService, ReportedSocket, ReportedUsage, Request,
     },
     remote::{self, JoinBudget, JoinHandler},
     removals::{REMOVALS_ALPN, RemovalsHandler},
@@ -147,6 +148,9 @@ pub struct Node {
     /// The task that gives this node's names to every member, for as long as this node runs, or
     /// `None` for a node that does not share them.
     naming: Option<JoinHandle<()>>,
+    /// The task that gives this node's name to every member and takes theirs, for as long as
+    /// this node runs, or `None` for a node that does not share names.
+    named: Option<JoinHandle<()>>,
     /// The 9P file tree this node serves, on Linux and macOS: see [`crate::tree`]. `None` once
     /// [`shutdown`](Self::shutdown) has stopped it.
     #[cfg(unix)]
@@ -289,6 +293,14 @@ impl Node {
             Arc::clone(&exposed),
         ));
 
+        // This node's name, from the file its owner set or cleared it in, or from the hostname
+        // it has as it starts, and what each member last gave it.
+        let hostname = match &config.test_hostname {
+            Some(hostname) => Some(hostname.clone()),
+            None => names::machine_hostname(),
+        };
+        let names = Arc::new(NamesStore::open(config.name_path(), hostname));
+
         // The members that may run commands on this node, kept in step with the network record
         // from here on, and read like it: a node that can't read them doesn't start.
         let accept_runs = AcceptRuns::open(config.accept_runs_path(), &network)?;
@@ -405,6 +417,19 @@ impl Node {
         if let Some(handler) = &services_handler {
             router = router.accept(SERVICES_ALPN, handler.clone());
         }
+        // A node on noos 0.1.33 or earlier has no names protocol, so one that stands in for it
+        // in a test neither offers it nor dials it.
+        let names_handler = config.share_names.then(|| {
+            NamesHandler::new(
+                Arc::clone(&network),
+                Arc::clone(&names),
+                endpoint.clone(),
+                dialled.clone(),
+            )
+        });
+        if let Some(handler) = &names_handler {
+            router = router.accept(names::NAMES_ALPN, handler.clone());
+        }
         // A node on noos 0.1.11 or earlier has no usage protocol, so one that stands in for it in
         // a test neither offers it nor dials it.
         let usage_handler = meter.map(|meter| {
@@ -485,6 +510,7 @@ impl Node {
             exposed,
             accept_runs,
             services,
+            names,
             network: config.network,
             join_limit: config.join_limit,
             ping_limit: config.ping_limit,
@@ -508,6 +534,7 @@ impl Node {
             .then(|| tokio::spawn(removals.share()));
         let measuring = usage_handler.map(|(handler, meter)| tokio::spawn(handler.share(meter)));
         let naming = services_handler.map(|handler| tokio::spawn(handler.share()));
+        let named = names_handler.map(|handler| tokio::spawn(handler.share()));
 
         Ok(Node {
             config,
@@ -525,6 +552,7 @@ impl Node {
             removing,
             measuring,
             naming,
+            named,
             #[cfg(unix)]
             tree: Some(tree),
             tcp_tree,
@@ -612,6 +640,9 @@ impl Node {
         if let Some(naming) = &self.naming {
             naming.abort();
         }
+        if let Some(named) = &self.named {
+            named.abort();
+        }
 
         // Every connection from a command closes with the task answering it, which ends on
         // the flag above. A Windows pipe is there until its last handle closes, and the next
@@ -682,6 +713,8 @@ struct LocalRequests {
     accept_runs: Arc<AcceptRuns>,
     /// The names each member gave, and what tells the sharing that this node's changed.
     services: Arc<ServicesStore>,
+    /// This node's name, and what each member last gave it.
+    names: Arc<NamesStore>,
     /// How this node reaches other nodes, which decides what its own address can advertise.
     network: NetworkMode,
     join_limit: Duration,
@@ -1108,6 +1141,52 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::Names => {
+                // Like the services, straight from what this node holds: nothing is dialled.
+                let this = NodeId::from(requests.endpoint.id());
+                let nodes = requests
+                    .names
+                    .report(&requests.store, this)
+                    .into_iter()
+                    .map(|named| ReportedNode {
+                        node: *EndpointId::from(named.node).as_bytes(),
+                        name: named.name.to_string(),
+                    })
+                    .collect();
+
+                if frame::send(&mut stream, &Reply::Names { nodes })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Request::SetName { name } => {
+                let parsed = match name.as_deref() {
+                    Some(text) => text.parse::<crate::NodeName>().map(Some),
+                    None => Ok(None),
+                };
+                let name = match parsed {
+                    Ok(name) => name,
+                    Err(err) => {
+                        let reply = Reply::Failed(io_failure(err));
+
+                        if frame::send(&mut stream, &reply).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+
+                let reply = match requests.names.set(name) {
+                    Ok(()) => Reply::NameSet,
+                    Err(err) => Reply::Failed(io_failure(err)),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
             Request::Leave => {
                 let reply = match leave(&requests).await {
                     Ok(()) => Reply::Left,
@@ -1158,6 +1237,7 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
     requests.hardware.forget_all();
     requests.usage.forget_all();
     requests.services.forget_all();
+    requests.names.forget_received();
 
     Ok(())
 }

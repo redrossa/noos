@@ -434,6 +434,7 @@ mod key_exchange;
 mod local;
 mod lock;
 mod membership;
+mod names;
 mod network;
 mod network_id;
 mod network_store;
