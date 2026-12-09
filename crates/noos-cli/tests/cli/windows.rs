@@ -1007,9 +1007,10 @@ fn ctrl_c_is_logged_for_a_foreground_node() {
 /// closed, Windows ends what is left of its processes after a timeout of its own, and on the
 /// Gate workflow's Windows runner the node's process was still there 10 seconds after. So it
 /// checks what the node does, shutting down and saying why, and then ends the process itself.
+/// When the line doesn't come, it says what the node was doing instead.
 #[test]
 fn a_console_closing_is_logged_for_a_foreground_node() {
-    use crate::log_lifecycle::{assert_started, assert_stopped, lines, log, now, wait_for_lines};
+    use crate::log_lifecycle::{assert_started, assert_stopped, lines, log, now};
 
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = Noos::in_dir(&dir);
@@ -1018,8 +1019,41 @@ fn a_console_closing_is_logged_for_a_foreground_node() {
 
     let stopping = now();
     assert_eq!(run_helper("close-console", node.id()), 0, "close it");
-    wait_for_lines(run.config(), 2);
+    let written = |text: &str| text.ends_with('\n') && text.lines().count() >= 2;
+
+    // Waiting by hand rather than with `wait_for_lines`, to say what the node was doing when
+    // the line did not come: whether its process ended, and with what, and whether it still
+    // answered on its pipe, which it stops doing as it shuts down.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut exited = None;
+    while !written(&log(run.config())) && Instant::now() < deadline {
+        if exited.is_none() {
+            exited = node.try_wait().expect("poll the node");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let to = now();
+    let text = log(run.config());
+    if !written(&text) {
+        let answering = node_running(run.config());
+        let exited = exited.or_else(|| node.try_wait().ok().flatten());
+        let _ = node.kill();
+        let _ = node.wait();
+        let process = match exited.and_then(|status| status.code()) {
+            Some(code) => format!("exited with {code:#x}"),
+            None if exited.is_some() => "exited".to_owned(),
+            None => "was still running".to_owned(),
+        };
+        let pipe = if answering {
+            "still answered"
+        } else {
+            "no longer answered"
+        };
+        panic!(
+            "no stopped line 10 seconds after its console closed: the node {process}, and it \
+             {pipe} on its pipe. node.log: {text:?}"
+        );
+    }
     assert!(
         !node_running(run.config()),
         "the node has shut down: nothing answers on its pipe",
