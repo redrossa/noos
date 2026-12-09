@@ -962,10 +962,13 @@ impl App {
             nodes if nodes.is_empty() => Err(unknown(name.as_str(), in_network)),
             nodes => {
                 let nodes: Vec<String> = nodes.iter().map(NodeId::to_string).collect();
-                Err(io::Error::other(format!(
-                    "'{name}' names more than one node: {}",
-                    nodes.join(", ")
-                )))
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    AmbiguousNode(format!(
+                        "'{name}' names more than one node: {}",
+                        nodes.join(", ")
+                    )),
+                ))
             }
         }
     }
@@ -1400,7 +1403,10 @@ impl Handler for App {
         match ran {
             Ok(0) => Ok(()),
             Ok(code) => Err(io::Error::other(CommandExit(code))),
+            // An ambiguous name exits 1, not 255: it is refused before the run, like every
+            // command's, rather than said as a failure of this one.
             Err(err) if is_run_failure(&err) || err.kind() == io::ErrorKind::BrokenPipe => Err(err),
+            Err(err) if is_ambiguous_node(&err) => Err(err),
             Err(err) => Err(io::Error::other(RunFailure(err.to_string()))),
         }
     }
@@ -2232,6 +2238,25 @@ fn not_a_member_error(name: &str, in_network: bool) -> io::Error {
     } else {
         io::Error::other("this node is not in a network")
     }
+}
+
+/// A name more than one node in the network has, which `resolve_node` refuses with. `noos run`
+/// lets it through unwrapped: it exits 1, like every command's, rather than 255 as its own.
+#[derive(Debug)]
+struct AmbiguousNode(String);
+
+impl std::fmt::Display for AmbiguousNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AmbiguousNode {}
+
+/// Whether `err` is an [`AmbiguousNode`], which exits 1.
+fn is_ambiguous_node(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<AmbiguousNode>().is_some())
 }
 
 /// Turn a `noos-node` error into something the CLI can print.
