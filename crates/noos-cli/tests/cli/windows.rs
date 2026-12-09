@@ -1003,32 +1003,79 @@ fn ctrl_c_is_logged_for_a_foreground_node() {
 /// Closing its console stops a foreground node, which logs it as `the console closing` once it
 /// has shut down.
 ///
-/// The test waits for that line, rather than for the process to exit: once a console has
-/// closed, Windows ends what is left of its processes after a timeout of its own, and on the
-/// Gate workflow's Windows runner the node's process was still there 10 seconds after. So it
-/// checks what the node does, shutting down and saying why, and then ends the process itself.
-/// When the line doesn't come, it says what the node was doing instead.
+/// The console is a pseudoconsole, the kind Windows Terminal gives each of its tabs, and the test
+/// closes it as closing the tab does, which sends the node the same event as a console window's
+/// close button. That button can't be pressed on the Gate workflow's Windows runner: the message
+/// that presses it there reached no node, which went on answering on its pipe.
+///
+/// The test waits for the line, not for the process to exit: once a console has closed, Windows
+/// ends what is left of its processes on a timeout of its own, so the test ends it itself.
 #[test]
 fn a_console_closing_is_logged_for_a_foreground_node() {
-    use crate::log_lifecycle::{assert_started, assert_stopped, lines, log, now};
+    use std::io::{Read, Write};
+
+    use portable_pty::{
+        Child as PtyChild, ChildKiller, CommandBuilder, PtySize, native_pty_system,
+    };
+
+    use crate::log_lifecycle::{assert_started, assert_stopped, lines, log, now, wait_for_lines};
 
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = Noos::in_dir(&dir);
-    let from = now();
-    let mut node = foreground_in_own_console(&mut run);
+    run.args(["start", "--foreground"]);
+    let noos = run.std_command();
+    let mut command = CommandBuilder::new(noos.get_program());
+    command.args(noos.get_args());
+    for (key, value) in noos.get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        }
+    }
 
+    let from = now();
+    let console = native_pty_system()
+        .openpty(PtySize::default())
+        .expect("open a pseudoconsole");
+    let mut node = console
+        .slave
+        .spawn_command(command)
+        .expect("start a foreground node in it");
+
+    // This thread is the terminal: the console asks it where its cursor is, and waits for the
+    // answer, and it can't close until what it wrote has been read.
+    let mut output = console.master.try_clone_reader().expect("read the console");
+    let mut input = console.master.take_writer().expect("write to the console");
+    std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok(read) = Read::read(&mut output, &mut buf) {
+            if read == 0 {
+                break;
+            }
+            if buf[..read].windows(4).any(|bytes| bytes == b"\x1b[6n") {
+                let _ = Write::write_all(&mut input, b"\x1b[1;1R");
+                let _ = Write::flush(&mut input);
+            }
+        }
+    });
+
+    wait_for_client(run.config());
+    wait_for_lines(run.config(), 1);
+
+    // Closing a pseudoconsole may wait for its processes to exit, so it closes on a thread of its
+    // own, which the test doesn't wait for.
     let stopping = now();
-    assert_eq!(run_helper("close-console", node.id()), 0, "close it");
-    let written = |text: &str| text.ends_with('\n') && text.lines().count() >= 2;
+    std::thread::spawn(move || drop(console));
 
     // Waiting by hand rather than with `wait_for_lines`, to say what the node was doing when
     // the line did not come: whether its process ended, and with what, and whether it still
     // answered on its pipe, which it stops doing as it shuts down.
+    let written = |text: &str| text.ends_with('\n') && text.lines().count() >= 2;
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut exited = None;
     while !written(&log(run.config())) && Instant::now() < deadline {
         if exited.is_none() {
-            exited = node.try_wait().expect("poll the node");
+            exited = PtyChild::try_wait(&mut *node).expect("poll the node");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1036,12 +1083,10 @@ fn a_console_closing_is_logged_for_a_foreground_node() {
     let text = log(run.config());
     if !written(&text) {
         let answering = node_running(run.config());
-        let exited = exited.or_else(|| node.try_wait().ok().flatten());
-        let _ = node.kill();
-        let _ = node.wait();
-        let process = match exited.and_then(|status| status.code()) {
-            Some(code) => format!("exited with {code:#x}"),
-            None if exited.is_some() => "exited".to_owned(),
+        let exited = exited.or_else(|| PtyChild::try_wait(&mut *node).ok().flatten());
+        let _ = ChildKiller::kill(&mut *node);
+        let process = match exited {
+            Some(status) => format!("exited with {:#x}", status.exit_code()),
             None => "was still running".to_owned(),
         };
         let pipe = if answering {
@@ -1058,10 +1103,8 @@ fn a_console_closing_is_logged_for_a_foreground_node() {
         !node_running(run.config()),
         "the node has shut down: nothing answers on its pipe",
     );
-    let _ = node.kill();
-    let _ = node.wait();
+    let _ = ChildKiller::kill(&mut *node);
 
-    let text = log(run.config());
     let lines = lines(&text);
     assert_eq!(lines.len(), 2, "two lines: {text:?}");
     assert_started(lines[0], from, stopping);
