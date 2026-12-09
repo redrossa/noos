@@ -139,6 +139,7 @@ use noos_node::{
 };
 use tokio::runtime::{Builder, Runtime};
 
+pub mod node_log;
 pub mod placement;
 
 use placement::Place;

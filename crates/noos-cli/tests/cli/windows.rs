@@ -946,3 +946,123 @@ fn another_user_cannot_open_a_runs_copy_of_a_folder() {
     std::fs::write(&go, "").expect("let the command end");
     assert_eq!(running.wait().code(), Some(0));
 }
+
+/// Start `run`'s foreground node in a console of its own, as in a person's console window, so a
+/// console event there reaches it alone, and wait until it has written its `started` line. Its
+/// output is dropped: a foreground node prints nothing, which `log_lifecycle` checks.
+fn foreground_in_own_console(run: &mut Noos) -> Child {
+    run.args(["start", "--foreground"]);
+    let node = run
+        .std_command()
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start a foreground node");
+    wait_for_client(run.config());
+    crate::log_lifecycle::wait_for_lines(run.config(), 1);
+    node
+}
+
+/// Wait up to 10 seconds for `node` to exit, and check it exited 0.
+fn exits_0(node: &mut Child) {
+    assert!(
+        wait_for_exit(node.id(), Duration::from_secs(10)),
+        "the node exited",
+    );
+    let status = node.wait().expect("wait for the node");
+    assert_eq!(status.code(), Some(0), "it exits 0");
+}
+
+/// Ctrl+C in its console stops a foreground node, which logs it as `Ctrl+C`.
+///
+/// Ctrl+Break is logged as `Ctrl+Break` the same way, but no test here can press it: only Ctrl+C
+/// has a call in `noos_sys::testing`, which only the maintainer changes.
+#[test]
+fn ctrl_c_is_logged_for_a_foreground_node() {
+    use crate::log_lifecycle::{assert_started, assert_stopped, lines, log, now};
+
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+    let from = now();
+    let mut node = foreground_in_own_console(&mut run);
+
+    let stopping = now();
+    assert_eq!(run_helper("press-ctrl-c", node.id()), 0, "press Ctrl+C");
+    exits_0(&mut node);
+    let to = now();
+
+    let text = log(run.config());
+    let lines = lines(&text);
+    assert_eq!(lines.len(), 2, "two lines: {text:?}");
+    assert_started(lines[0], from, stopping);
+    assert_stopped(lines[1], "Ctrl+C", stopping, to);
+}
+
+/// Closing its console stops a foreground node, which logs it as `the console closing` before
+/// Windows ends it.
+#[test]
+fn a_console_closing_is_logged_for_a_foreground_node() {
+    use crate::log_lifecycle::{assert_started, assert_stopped, lines, log, now};
+
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+    let from = now();
+    let mut node = foreground_in_own_console(&mut run);
+
+    let stopping = now();
+    assert_eq!(run_helper("close-console", node.id()), 0, "close it");
+    assert!(
+        wait_for_exit(node.id(), Duration::from_secs(10)),
+        "the node exited",
+    );
+    let _ = node.wait();
+    let to = now();
+
+    let text = log(run.config());
+    let lines = lines(&text);
+    assert_eq!(lines.len(), 2, "two lines: {text:?}");
+    assert_started(lines[0], from, stopping);
+    assert_stopped(lines[1], "the console closing", stopping, to);
+}
+
+/// The log a foreground node creates in a folder other users can read keeps the access list a
+/// background node's gets: no other user can open it.
+#[test]
+fn another_user_cannot_open_a_foreground_node_s_log() {
+    if !can_administer("adding a local user") {
+        return;
+    }
+
+    let other = OtherUser::create();
+
+    // A folder any user can read, as in `another_user_cannot_open_the_node_s_private_files`.
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+    let shared = tempfile::Builder::new()
+        .prefix("noos-shared-")
+        .tempdir_in(format!("{drive}\\"))
+        .expect("a folder at the root of the system drive");
+    run_ok(
+        "icacls",
+        &[
+            &shared.path().display().to_string(),
+            "/grant",
+            "*S-1-1-0:(OI)(CI)RX",
+        ],
+    );
+
+    let mut run = Noos::with_data_dir(shared.path());
+    let mut running = run.args(["start", "--foreground"]).spawn();
+    wait_for_client(run.config());
+    crate::log_lifecycle::wait_for_lines(run.config(), 1);
+
+    let log = run.config().log_path();
+    let err = other
+        .open(&log)
+        .expect_err("node.log is private to its owner");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+
+    run.stop_node();
+    assert!(running.wait().success(), "the node exits 0");
+}
