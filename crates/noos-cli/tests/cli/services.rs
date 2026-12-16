@@ -148,7 +148,8 @@ pub(crate) fn services(noos: &mut Noos) -> String {
 }
 
 /// `noos services`' output for `entries`, in the order given: each name padded to the longest
-/// name's length plus two, then the node IDs that expose it, ordered by node ID.
+/// name's length plus two, then the node ID that exposes it, or the IDs of several, ordered by
+/// node ID.
 pub(crate) fn listing(entries: &[(&str, &[NodeId])]) -> String {
     let width = entries
         .iter()
@@ -350,10 +351,10 @@ fn names_are_given_without_their_paths_or_addresses() {
 }
 
 /// `noos services` prints one line per name exposed anywhere in the network, this node's
-/// included, ordered by name: the name, padded to the longest name's length plus two, then the
-/// IDs of the nodes that expose it, separated by single spaces and ordered by node ID.
+/// included, ordered by name: the name, padded to the longest name's length plus two, then the ID
+/// of the node that exposes it, the one that exposed it last.
 #[test]
-fn services_lists_each_name_with_the_nodes_that_expose_it() {
+fn services_lists_each_name_with_the_node_that_exposed_it_last() {
     let mut nodes = TwoNodes::start();
     let second = Member::join(&nodes.inviter);
     let this = nodes.this();
@@ -365,8 +366,10 @@ fn services_lists_each_name_with_the_nodes_that_expose_it() {
 
     stdout_of(&mut nodes.run, &["expose", "web", &address]);
     stdout_of(&mut nodes.run, &["expose", "api", &address]);
+    thread::sleep(Duration::from_millis(5));
     nodes.inviter.node().expose_tcp("web", &address);
     nodes.inviter.node().expose_tcp("db", &address);
+    thread::sleep(Duration::from_millis(5));
     second.node.expose_tcp("web", &address);
     second.node.expose_tcp("a-much-longer-name", &address);
 
@@ -376,7 +379,7 @@ fn services_lists_each_name_with_the_nodes_that_expose_it() {
             ("a-much-longer-name", &[second.id()]),
             ("api", &[this]),
             ("db", &[first]),
-            ("web", &[this, first, second.id()]),
+            ("web", &[second.id()]),
         ]),
     );
 }
@@ -479,25 +482,76 @@ fn forward_by_name_carries_bytes_and_prints_nothing() {
     stop_quietly(running);
 }
 
-/// A connection goes to this node when it exposes the name, rather than to a member that does.
+/// A connection goes to the node that exposed the name last, this node or a member.
 #[test]
-fn forward_by_name_uses_this_node_when_it_exposes_the_name() {
+fn forward_by_name_uses_the_node_that_exposed_the_name_last() {
     let mut nodes = TwoNodes::start();
     let this = nodes.this();
     let (ours, theirs) = (free_port(), free_port());
     let _ours = Labelled::serve(ours, "this node");
     let _theirs = Labelled::serve(theirs, "member");
     nodes.inviter.node().expose_tcp("web", &tcp(theirs));
+    until_services(&mut nodes.run, &listing(&[("web", &[nodes.inviter.id()])]));
     stdout_of(&mut nodes.run, &["expose", "web", &tcp(ours)]);
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", &[this, nodes.inviter.id()])]),
-    );
+    until_services(&mut nodes.run, &listing(&[("web", &[this])]));
 
-    let (running, mut stream) = forward_name(&mut nodes.run, "web", free_port());
-
+    let local = free_port();
+    let (running, mut stream) = forward_name(&mut nodes.run, "web", local);
     assert_eq!(label(&mut stream), "this node");
     drop(stream);
+
+    nodes.inviter.node().expose_tcp("web", &tcp(theirs));
+    until_services(&mut nodes.run, &listing(&[("web", &[nodes.inviter.id()])]));
+    let mut stream = connect(v4(local));
+    assert_eq!(label(&mut stream), "member");
+    drop(stream);
+    stop_quietly(running);
+}
+
+/// Exposing a name a member exposes takes it over, printing nothing: every member lists only
+/// this node for it.
+#[test]
+fn exposing_a_name_a_member_exposes_takes_it_over_and_prints_nothing() {
+    let mut nodes = TwoNodes::start();
+    let this = nodes.this();
+    let member = nodes.inviter.id();
+    nodes.inviter.node().expose_tcp("web", &tcp(free_port()));
+    until_services(&mut nodes.run, &listing(&[("web", &[member])]));
+
+    assert_eq!(
+        stdout_of(&mut nodes.run, &["expose", "web", &tcp(free_port())]),
+        ""
+    );
+
+    until_services(&mut nodes.run, &listing(&[("web", &[this])]));
+    wait_until("the member to list only this node's web", || {
+        lists(nodes.inviter.node(), "web", this) && !lists(nodes.inviter.node(), "web", member)
+    });
+}
+
+/// A connection already open to the node a name was taken from stays open, while new ones go to
+/// the node that took it.
+#[test]
+fn a_connection_open_to_the_node_a_name_was_taken_from_stays_open() {
+    let mut nodes = TwoNodes::start();
+    let this = nodes.this();
+    let (ours, theirs) = (free_port(), free_port());
+    let _ours = Labelled::serve(ours, "this node");
+    let _theirs = Labelled::serve(theirs, "member");
+    nodes.inviter.node().expose_tcp("web", &tcp(theirs));
+    until_services(&mut nodes.run, &listing(&[("web", &[nodes.inviter.id()])]));
+    let local = free_port();
+    let (running, mut open) = forward_name(&mut nodes.run, "web", local);
+    assert_eq!(label(&mut open), "member");
+
+    stdout_of(&mut nodes.run, &["expose", "web", &tcp(ours)]);
+    until_services(&mut nodes.run, &listing(&[("web", &[this])]));
+
+    echoes(&mut open, b"still open");
+    let mut new = connect(v4(local));
+    assert_eq!(label(&mut new), "this node");
+    echoes(&mut open, b"and still open");
+    drop((open, new));
     stop_quietly(running);
 }
 
@@ -517,37 +571,10 @@ fn forward_by_name_uses_this_node_outside_a_network() {
     stop_quietly(running);
 }
 
-/// When this node doesn't expose the name, a connection goes to the members that do, by node ID:
-/// the first of them.
+/// When the node that exposes the name can't be reached, the connection is closed without any
+/// bytes and `noos: no node serves <NAME>` printed.
 #[test]
-fn forward_by_name_uses_the_members_that_expose_it_by_node_id() {
-    let mut nodes = TwoNodes::start();
-    let second = Member::join(&nodes.inviter);
-    let (inviter_port, second_port) = (free_port(), free_port());
-    let _first = Labelled::serve(inviter_port, "inviter");
-    let _second = Labelled::serve(second_port, "second");
-    nodes.inviter.node().expose_tcp("web", &tcp(inviter_port));
-    second.node.expose_tcp("web", &tcp(second_port));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", &[nodes.inviter.id(), second.id()])]),
-    );
-
-    let (running, mut stream) = forward_name(&mut nodes.run, "web", free_port());
-
-    let expected = if nodes.inviter.id() < second.id() {
-        "inviter"
-    } else {
-        "second"
-    };
-    assert_eq!(label(&mut stream), expected);
-    drop(stream);
-    stop_quietly(running);
-}
-
-/// A member that can't be reached is skipped for the next one that exposes the name.
-#[test]
-fn forward_by_name_tries_the_next_member_when_one_cannot_be_reached() {
+fn forward_by_name_reports_the_node_that_exposes_it_when_it_cannot_be_reached() {
     let inviter = Inviter::spawn();
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
     // A node of the test's own, so it gives up on a member sooner than a person's would.
@@ -556,76 +583,20 @@ fn forward_by_name_tries_the_next_member_when_one_cannot_be_reached() {
     });
     node.join(&inviter);
     let mut run = Noos::in_dir(&home);
-    let mut members = vec![Member::join(&inviter), Member::join(&inviter)];
-    members.sort_by_key(Member::id);
-    let (first_port, second_port) = (free_port(), free_port());
-    let _first = Labelled::serve(first_port, "first");
-    let _second = Labelled::serve(second_port, "second");
-    members[0].node.expose_tcp("web", &tcp(first_port));
-    members[1].node.expose_tcp("web", &tcp(second_port));
-    let ids = [members[0].id(), members[1].id()];
-    until_services(&mut run, &listing(&[("web", &ids)]));
-
-    // The first by node ID goes away, and is still listed with the name it gave.
-    drop(members.remove(0));
-    assert_eq!(services(&mut run), listing(&[("web", &ids)]));
-
-    let (running, mut stream) = forward_name(&mut run, "web", free_port());
-
-    assert_eq!(label(&mut stream), "second");
-    drop(stream);
-    stop_quietly(running);
-}
-
-/// A member that doesn't accept the connection, because nothing listens where it exposed the
-/// name, is skipped for the next one that exposes it.
-#[test]
-fn forward_by_name_tries_the_next_member_when_one_does_not_accept() {
-    let mut nodes = TwoNodes::start();
-    let second = Member::join(&nodes.inviter);
-    let mut members = [
-        (nodes.inviter.id(), nodes.inviter.node()),
-        (second.id(), &second.node),
-    ];
-    members.sort_by_key(|(id, _)| *id);
-    let port = free_port();
-    let _server = Labelled::serve(port, "second");
-    // Nothing listens at the first's.
-    members[0].1.expose_tcp("web", &tcp(free_port()));
-    members[1].1.expose_tcp("web", &tcp(port));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", &[members[0].0, members[1].0])]),
-    );
-
-    let (running, mut stream) = forward_name(&mut nodes.run, "web", free_port());
-
-    assert_eq!(label(&mut stream), "second");
-    drop(stream);
-    stop_quietly(running);
-}
-
-/// When this node exposes the name and doesn't accept the connection, a member that exposes it
-/// is tried next.
-#[test]
-fn forward_by_name_tries_the_members_when_this_node_does_not_accept() {
-    let mut nodes = TwoNodes::start();
-    let this = nodes.this();
+    let member = Member::join(&inviter);
     let port = free_port();
     let _server = Labelled::serve(port, "member");
-    nodes.inviter.node().expose_tcp("web", &tcp(port));
-    // Nothing listens at this node's.
-    stdout_of(&mut nodes.run, &["expose", "web", &tcp(free_port())]);
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", &[this, nodes.inviter.id()])]),
-    );
+    member.node.expose_tcp("web", &tcp(port));
+    let gone = member.id();
+    until_services(&mut run, &listing(&[("web", &[gone])]));
 
-    let (running, mut stream) = forward_name(&mut nodes.run, "web", free_port());
+    // It goes away, and is still listed with the name it gave.
+    drop(member);
+    assert_eq!(services(&mut run), listing(&[("web", &[gone])]));
 
-    assert_eq!(label(&mut stream), "member");
-    drop(stream);
-    stop_quietly(running);
+    let (mut running, first) = forward_name(&mut run, "web", free_port());
+
+    refused(&mut running, first, "noos: no node serves web");
 }
 
 /// When no node exposes the name, each connection is closed without any bytes, `noos forward`
@@ -641,18 +612,45 @@ fn a_connection_no_node_serves_is_closed_and_reported() {
     refused(&mut running, connect(v4(local)), "noos: no node serves web");
 }
 
-/// When none of the nodes that expose the name accepts the connection, it is closed and reported
+/// Members on the previous release that expose the same name, and no newer member, are all
+/// listed, and a connection tries them in turn by node ID, passing over one that doesn't accept
+/// it, as before.
+#[test]
+fn forward_by_name_tries_each_previous_release_member_in_turn() {
+    let mut nodes = TwoNodes::start();
+    let old = |inviter: &Inviter| {
+        Member::join_with(inviter, |config| config.share_exposure_times = false)
+    };
+    let mut members = [old(&nodes.inviter), old(&nodes.inviter)];
+    members.sort_by_key(Member::id);
+    let port = free_port();
+    let _server = Labelled::serve(port, "second");
+    // Nothing listens at the first's.
+    members[0].node.expose_tcp("web", &tcp(free_port()));
+    members[1].node.expose_tcp("web", &tcp(port));
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", &[members[0].id(), members[1].id()])]),
+    );
+
+    let (running, mut stream) = forward_name(&mut nodes.run, "web", free_port());
+
+    assert_eq!(label(&mut stream), "second");
+    drop(stream);
+    stop_quietly(running);
+}
+
+/// When the node that exposes the name doesn't accept the connection, it is closed and reported
 /// the same way.
 #[test]
 fn a_connection_no_node_accepts_is_closed_and_reported() {
     let mut nodes = TwoNodes::start();
     let this = nodes.this();
     nodes.inviter.node().expose_tcp("web", &tcp(free_port()));
+    until_services(&mut nodes.run, &listing(&[("web", &[nodes.inviter.id()])]));
+    // Nothing listens at this node's, which takes the name over.
     stdout_of(&mut nodes.run, &["expose", "web", &tcp(free_port())]);
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", &[this, nodes.inviter.id()])]),
-    );
+    until_services(&mut nodes.run, &listing(&[("web", &[this])]));
 
     let (mut running, first) = forward_name(&mut nodes.run, "web", free_port());
 

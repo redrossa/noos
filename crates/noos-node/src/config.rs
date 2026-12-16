@@ -418,6 +418,14 @@ pub struct Config {
     /// the same on the wire. Like [`share_runs`](Self::share_runs), it leaves
     /// [`post_quantum`](Self::post_quantum) on, as 0.1.33 has it.
     pub share_names: bool,
+    /// Whether this node gives its members when it exposed and unexposed each name, and takes
+    /// theirs, so the name exposed last, wherever it was, is the one the network uses.
+    ///
+    /// `true` unless a test turns it off, which makes the node stand in for a node on noos 0.1.37
+    /// or earlier: one that gives its names without those times, ignores the times its members
+    /// give, and lists every node that exposes a name. Like [`share_runs`](Self::share_runs), it
+    /// leaves [`post_quantum`](Self::post_quantum) on, as 0.1.37 has it.
+    pub share_exposure_times: bool,
     /// The UDP port this node's endpoint binds, on IPv4 only.
     ///
     /// `None` unless a test sets one, which lets the system pick a port, on IPv4 and IPv6. A
@@ -451,6 +459,10 @@ pub struct Config {
     /// Only a node whose owner hasn't set or cleared its name takes it from the hostname: see
     /// [`NodeName::from_hostname`](crate::NodeName::from_hostname).
     pub test_hostname: Option<String>,
+    /// The time this node gives as when it exposed or unexposed a name, in milliseconds since the
+    /// Unix epoch, instead of its clock's: for tests, which can't set the clock. `None`, the
+    /// default, reads the clock.
+    pub test_exposed_at: Option<u64>,
 }
 
 /// A loopback TCP address a node serves its 9P file tree on, as [`ENV_9P_ADDRESS`] takes it:
@@ -545,12 +557,14 @@ impl Config {
             share_services: true,
             share_runs: true,
             share_names: true,
+            share_exposure_times: true,
             bind_port: None,
             post_quantum: true,
             key_exchange_log: None,
             tree_address: None,
             run_keep: DEFAULT_RUN_KEEP,
             test_hostname: None,
+            test_exposed_at: None,
         }
     }
 

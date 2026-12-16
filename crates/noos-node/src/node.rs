@@ -316,11 +316,16 @@ impl Node {
 
         // The names this node offers its sockets under, which a node that can't read them
         // doesn't start without, as with its network record.
-        let exposed = Arc::new(ExposedStore::open(config.exposed_path(), &config.data_dir)?);
+        let exposed = Arc::new(
+            ExposedStore::open(config.exposed_path(), &config.data_dir)?
+                .clocked(config.test_exposed_at),
+        );
         // The names each member gave, beside this node's own.
         let services = Arc::new(ServicesStore::open(
             config.services_path(),
             Arc::clone(&exposed),
+            NodeId::from(secret_key.public()),
+            config.share_exposure_times,
         ));
 
         // This node's name, from the file its owner set or cleared it in, or from the hostname
@@ -1096,10 +1101,9 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
             }
             Request::Services => {
                 // Like the resources, straight from what this node holds: nothing is dialled.
-                let this = NodeId::from(requests.endpoint.id());
                 let services = requests
                     .services
-                    .report(&requests.store, this)
+                    .report(&requests.store)
                     .into_iter()
                     .map(|service| ReportedService {
                         name: service.name.to_string(),
