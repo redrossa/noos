@@ -94,6 +94,9 @@ impl fmt::Display for NetworkName {
 pub(crate) struct NameChange {
     /// When the change was made: see [`next_stamp`].
     pub(crate) stamp: u64,
+    /// What the clock of the member that made it read when it made it, in milliseconds since the
+    /// Unix epoch.
+    pub(crate) clock: u64,
     /// The member that made it, which decides between changes with the same stamp.
     pub(crate) by: NodeId,
     /// The name it set, or `None` for a clear.
@@ -136,6 +139,22 @@ impl NameChange {
 /// from a member, is `newest_seen`: `now_ms`, or `newest_seen + 1` when that is higher.
 pub(crate) fn next_stamp(now_ms: u64, newest_seen: u64) -> u64 {
     now_ms.max(newest_seen.saturating_add(1))
+}
+
+/// The change `by` makes when it sets the name to `name`, or clears it with `None`, while its clock
+/// reads `now_ms` and the highest stamp it has seen is `newest_seen`.
+pub(crate) fn stamped(
+    now_ms: u64,
+    newest_seen: u64,
+    by: NodeId,
+    name: Option<NetworkName>,
+) -> NameChange {
+    NameChange {
+        stamp: next_stamp(now_ms, newest_seen),
+        clock: now_ms,
+        by,
+        name,
+    }
 }
 
 // # Sharing it
@@ -237,6 +256,7 @@ enum NetworkNameMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WireChange {
     stamp: u64,
+    clock: u64,
     by: [u8; 32],
     name: Option<String>,
 }
@@ -245,6 +265,7 @@ impl From<&NameChange> for WireChange {
     fn from(change: &NameChange) -> Self {
         Self {
             stamp: change.stamp,
+            clock: change.clock,
             by: *EndpointId::from(change.by).as_bytes(),
             name: change.name.as_ref().map(NetworkName::to_string),
         }
@@ -265,6 +286,7 @@ impl TryFrom<WireChange> for NameChange {
             .map_err(|_| ())?;
         Ok(NameChange {
             stamp: wire.stamp,
+            clock: wire.clock,
             by,
             name,
         })
@@ -294,6 +316,18 @@ struct Kept {
     given: HashMap<NodeId, u64>,
     /// Counts the changes to the network's name in this run, made here or taken from a member.
     generation: u64,
+}
+
+/// What a node does with a member's request.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Request {
+    /// Refuse it: the dialler isn't a member of the network it claims, or this node isn't in it.
+    NotMember,
+    /// Hang up without an answer: the dialler's change couldn't be kept, so the exchange isn't
+    /// over.
+    NotKept,
+    /// Answer with this change, or none.
+    Answer(Option<NameChange>),
 }
 
 /// The file holding the change a node holds for its network.
@@ -341,11 +375,7 @@ impl NetworkNameStore {
 
         let mut kept = self.lock();
         let newest = kept.change.as_ref().map(|(_, c)| c.stamp).unwrap_or(0);
-        let change = NameChange {
-            stamp: next_stamp(now_ms(), newest),
-            by: self.this,
-            name,
-        };
+        let change = stamped(now_ms(), newest, self.this, name);
         write_file(&self.path, network, &change)?;
 
         kept.change = Some((network, change));
@@ -394,12 +424,14 @@ impl NetworkNameStore {
     pub(crate) fn take_answer(
         &self,
         member: NodeId,
+        network: NetworkId,
         join: Change,
         generation: u64,
         change: Option<NameChange>,
     ) -> Option<()> {
         // Still a member, by the same join, now that it has answered: a node removed while the
         // exchange was in flight still thinks it is in the network, so it answers.
+        let _ = network;
         if self.network.membership(member) != Some(join) {
             return None;
         }
@@ -418,6 +450,41 @@ impl NetworkNameStore {
         self.mark_given(member, generation);
 
         Some(())
+    }
+
+    /// What to give `member`, a member by `join` of `network`, in an exchange this node starts: the
+    /// generation and the change it holds for `network`.
+    pub(crate) fn outgoing(
+        &self,
+        network: NetworkId,
+        member: NodeId,
+        join: Change,
+    ) -> Option<(u64, Option<NameChange>)> {
+        let _ = (network, member, join);
+        Some(self.current_and_generation())
+    }
+
+    /// Take `member`'s request, made as a member of `network` and giving `incoming`, the change it
+    /// holds: what to answer it.
+    pub(crate) fn take_request(
+        &self,
+        network: NetworkId,
+        member: NodeId,
+        incoming: Option<NameChange>,
+    ) -> Request {
+        let same_network = self.network.network_id() == Some(network);
+        if !same_network || self.network.membership(member).is_none() {
+            return Request::NotMember;
+        }
+        if let Some(change) = incoming
+            && self.merge(change).is_err()
+        {
+            return Request::NotKept;
+        }
+
+        let (generation, change) = self.current_and_generation();
+        self.mark_given(member, generation);
+        Request::Answer(change)
     }
 
     /// Forget the change this node holds and everything kept about the exchange: what leaving
@@ -576,7 +643,7 @@ impl NetworkNameHandler {
     /// The dialler's half of [the protocol](self#sharing-it).
     async fn give(&self, connection: &Connection, network: NetworkId, join: Change) -> Option<()> {
         let member = NodeId::from(connection.remote_id());
-        let (generation, change) = self.names.current_and_generation();
+        let (generation, change) = self.names.outgoing(network, member, join)?;
 
         let (mut send, mut recv) = connection.open_bi().await.ok()?;
         let message = NetworkNameMessage::NetworkName {
@@ -590,7 +657,8 @@ impl NetworkNameHandler {
             return None;
         };
         let change = change.and_then(|change| NameChange::try_from(change).ok());
-        self.names.take_answer(member, join, generation, change)
+        self.names
+            .take_answer(member, network, join, generation, change)
     }
 
     /// The answerer's half of [the protocol](self#sharing-it).
@@ -608,22 +676,29 @@ impl NetworkNameHandler {
             return Ok(());
         };
 
-        let same_network = self.network.network_id() == Some(NetworkId::from_bytes(network));
-        if !same_network || self.network.membership(remote).is_none() {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
-            return Ok(());
-        }
-        if let Some(wire) = change
-            && let Ok(change) = NameChange::try_from(wire)
-            && self.names.merge(change).is_err()
-        {
+        let network = NetworkId::from_bytes(network);
+        let incoming = match change.map(NameChange::try_from) {
+            None => None,
+            Some(Ok(change)) => Some(change),
+            // A change that isn't one is nothing to keep, so the exchange isn't over.
+            Some(Err(())) => {
+                connection.close(CLOSE_DONE, b"not kept");
+                return Ok(());
+            }
+        };
+        let change = match self.names.take_request(network, remote, incoming) {
+            Request::NotMember => {
+                connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+                return Ok(());
+            }
             // The dialler's change wasn't kept, so the exchange isn't over: no answer, so the
-            // dialler tries again, and the member isn't marked as given, so this node dials it.
-            connection.close(CLOSE_DONE, b"not kept");
-            return Ok(());
-        }
-
-        let (generation, change) = self.names.current_and_generation();
+            // dialler tries again.
+            Request::NotKept => {
+                connection.close(CLOSE_DONE, b"not kept");
+                return Ok(());
+            }
+            Request::Answer(change) => change,
+        };
         frame::send(
             &mut send,
             &NetworkNameMessage::Answer {
@@ -633,7 +708,6 @@ impl NetworkNameHandler {
         .await
         .map_err(AcceptError::from_err)?;
         send.finish()?;
-        self.names.mark_given(remote, generation);
 
         Ok(())
     }
@@ -730,6 +804,7 @@ mod tests {
     fn change(stamp: u64, by: NodeId, name: Option<&str>) -> NameChange {
         NameChange {
             stamp,
+            clock: stamp,
             by,
             // Made directly, so these tests are of the merge alone, not of reading a name.
             name: name.map(|name| NetworkName(name.to_owned())),
@@ -868,8 +943,10 @@ mod tests {
 
         // Removed while the exchange is in flight.
         store.network.remove(member).expect("remove the member");
+        let network = store.network.network_id().expect("in a network");
         let answered = store.take_answer(
             member,
+            network,
             join,
             generation,
             Some(change(5, member, Some("alpha"))),
@@ -892,7 +969,14 @@ mod tests {
         let join = store.network.membership(member).expect("a member");
         let answer = change(5, member, Some("alpha"));
 
-        let answered = store.take_answer(member, join, store.generation(), Some(answer.clone()));
+        let network = store.network.network_id().expect("in a network");
+        let answered = store.take_answer(
+            member,
+            network,
+            join,
+            store.generation(),
+            Some(answer.clone()),
+        );
 
         assert_eq!(answered, Some(()));
         assert_eq!(store.held(), Some(answer.clone()), "in memory");
