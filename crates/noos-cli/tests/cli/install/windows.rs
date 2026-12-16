@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-use super::{ZIP, install_ps1, ps_quote};
+use super::{ZIP, install_ps1, ps_quote, registry::fake_keys};
 use crate::common::{node_id, node_running, output_showing_node_log, shutdown_node};
 
 const TARGET: &str = "x86_64-pc-windows-msvc";
@@ -517,25 +517,7 @@ impl World {
             "$NoosTestPathFails = ${}\n",
             if self.path_fails { "true" } else { "false" }
         ));
-        for (name, value) in [("User", &self.user_path), ("Machine", &self.machine_path)] {
-            let key = format!("{}\\{name}", self.registry);
-            script.push_str(&format!(
-                "$null = Microsoft.PowerShell.Management\\New-Item -Path {} -Force\n",
-                ps_quote(&key)
-            ));
-            if let Some(value) = value {
-                let kind = if name == "User" {
-                    self.user_kind.as_deref().unwrap_or("ExpandString")
-                } else {
-                    "ExpandString"
-                };
-                script.push_str(&format!(
-                    "$null = New-ItemProperty -Path {} -Name Path -PropertyType {kind} -Value {}\n",
-                    ps_quote(&key),
-                    ps_quote(value)
-                ));
-            }
-        }
+        // The fake keys are made before PowerShell starts, by `create_keys`.
         script.push_str("$NoosTestWeb = @{}\n");
         for (index, (url, reply)) in self.web.iter().enumerate() {
             let entry = match reply {
@@ -653,6 +635,9 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
 
     fn run_as(&mut self, shell: Shell, mode: Mode) -> Run {
         let _ = fs::remove_file(self.root().join("registry.txt"));
+        if mode == Mode::Iex {
+            self.create_keys();
+        }
         let output = {
             let _turn = Turn::take();
             output_showing_node_log(&mut self.command(shell, mode)).expect("run PowerShell")
@@ -674,6 +659,72 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
             code: output.status.code(),
             stdout: text(&output.stdout),
             stderr: text(&output.stderr),
+        }
+    }
+
+    /// The fake keys, as `reg.exe` names them: `HKCU\Software\...`.
+    fn reg_key(&self) -> String {
+        self.registry.replace("HKCU:", "HKCU")
+    }
+
+    /// Makes the fake user and machine `Environment` keys, `<registry>\User` and
+    /// `<registry>\Machine`, as a run in `Iex` mode starts with them.
+    ///
+    /// Each holds a `Path` value when `user_path` or `machine_path` is set, and no value
+    /// otherwise. The user's `Path` is of kind `user_kind` (`ExpandString`, a `REG_EXPAND_SZ`, or
+    /// `String`, a `REG_SZ`), `ExpandString` when that is unset, and the machine's is an
+    /// `ExpandString`. Values are written as given, with `%...%` not expanded, and may be empty.
+    /// Keys an earlier run left are replaced, so neither holds any other value or subkey; keys
+    /// beside them under `registry` are left alone.
+    ///
+    /// It runs before PowerShell starts, and opens or creates keys by their names only: it never
+    /// lists the subkeys of `HKCU\Software`, nor of any key above `registry`. The setup used to
+    /// make them with PowerShell's `New-Item`, whose registry provider lists keys around the one
+    /// it makes, and failed with `No more data is available` when another case deleted its own
+    /// key under `HKCU\Software` in the middle of that list. So no PowerShell registry cmdlet
+    /// makes them, and nothing is retried. Panics, naming the key, when one can't be written.
+    fn create_keys(&self) {
+        let keys = fake_keys(
+            &self.registry,
+            self.user_path.as_deref(),
+            self.user_kind.as_deref(),
+            self.machine_path.as_deref(),
+        );
+        for key in keys {
+            // `reg` opens and creates keys by their full names. Deleting the key goes through its
+            // own subkeys, not the ones beside it. When it fails, the key must not be there.
+            let deleted = Command::new("reg")
+                .args(key.delete_args())
+                .output()
+                .expect("run reg");
+            if !deleted.status.success() {
+                let found = Command::new("reg")
+                    .args(["query", &key.name])
+                    .output()
+                    .expect("run reg");
+                assert!(
+                    !found.status.success(),
+                    "delete the fake key {} an earlier run left: {deleted:?}",
+                    key.name
+                );
+            }
+            let added = Command::new("reg")
+                .args(key.add_args())
+                .output()
+                .expect("run reg");
+            assert!(
+                added.status.success(),
+                "make the fake key {}: {added:?}",
+                key.name
+            );
+            if let Some(args) = key.clear_args() {
+                let cleared = Command::new("reg").args(args).output().expect("run reg");
+                assert!(
+                    cleared.status.success(),
+                    "clear the (Default) value of the fake key {}: {cleared:?}",
+                    key.name
+                );
+            }
         }
     }
 
@@ -703,8 +754,9 @@ impl Drop for World {
     fn drop(&mut self) {
         // A node a case left running, and the fake registry keys a failed run left.
         let _ = shutdown_node(&self.config());
-        let key = self.registry.replace("HKCU:", "HKCU");
-        let _ = Command::new("reg").args(["delete", &key, "/f"]).output();
+        let _ = Command::new("reg")
+            .args(["delete", &self.reg_key(), "/f"])
+            .output();
         // Every program the case left in its folder, such as the noos.exe it installed or put
         // in a zip, is a copy of one cargo built. Not while a failed case unwinds, which this
         // would abort.
@@ -2114,6 +2166,256 @@ fn dry_run_prints_the_plan_and_changes_nothing() {
         assert_old_node_untouched(&world);
         assert!(world.stub_runs().is_empty(), "no noos was run");
     }
+}
+
+// --- The fake registry keys ----------------------------------------------------------------------
+//
+// `checksum_matches_ignoring_case_and_what_follows_it` failed by chance on Windows: its setup's
+// `New-Item` under `HKCU:\Software` failed with `No more data is available`. Every case in `Iex`
+// mode made its fake keys that way, so these check `World::create_keys`, which makes them
+// instead.
+
+/// The values of a registry key, as `reg query` reports them: `(name, type, data)`, with types
+/// such as `REG_EXPAND_SZ`, or `None` when the key can't be read.
+fn reg_values(key: &str) -> Option<Vec<(String, String, String)>> {
+    let output = Command::new("reg")
+        .args(["query", key])
+        .output()
+        .expect("run reg");
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    Some(
+        text.lines()
+            .filter(|line| line.starts_with("    "))
+            .map(|line| {
+                let mut parts = line.trim_start().splitn(3, "    ");
+                let mut next = || parts.next().unwrap_or_default().to_owned();
+                (next(), next(), next())
+            })
+            .collect(),
+    )
+}
+
+/// The subkeys of a registry key, by their full names as `reg query` reports them.
+fn reg_subkeys(key: &str) -> Vec<String> {
+    let output = Command::new("reg")
+        .args(["query", key])
+        .output()
+        .expect("run reg");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| line.starts_with("HKEY_"))
+        .skip(1)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn reg_add(args: &[&str]) {
+    let output = Command::new("reg")
+        .arg("add")
+        .args(args)
+        .arg("/f")
+        .output()
+        .expect("run reg");
+    assert!(output.status.success(), "reg add {args:?}: {output:?}");
+}
+
+/// `(name, type, data)` of one value, as [`reg_values`] reports it.
+fn value(name: &str, kind: &str, data: &str) -> (String, String, String) {
+    (name.to_owned(), kind.to_owned(), data.to_owned())
+}
+
+#[test]
+fn fake_keys_hold_the_paths_a_run_starts_with() {
+    let world = World::new();
+    world.create_keys();
+    let key = world.reg_key();
+    assert_eq!(
+        reg_values(&format!(r"{key}\User")),
+        Some(vec![value("Path", "REG_EXPAND_SZ", USER_PATH)]),
+        "the user's PATH, not expanded"
+    );
+    assert_eq!(
+        reg_values(&format!(r"{key}\Machine")),
+        Some(vec![value("Path", "REG_EXPAND_SZ", MACHINE_PATH)]),
+        "the machine's PATH, not expanded"
+    );
+
+    let mut world = World::new();
+    world.user_path = Some(r"C:\tools;%NOOS_TEST_ROOT%\bin".to_owned());
+    world.user_kind = Some("String".to_owned());
+    world.machine_path = Some(String::new());
+    world.create_keys();
+    let key = world.reg_key();
+    assert_eq!(
+        reg_values(&format!(r"{key}\User")),
+        Some(vec![value(
+            "Path",
+            "REG_SZ",
+            r"C:\tools;%NOOS_TEST_ROOT%\bin"
+        )]),
+        "a user's PATH of kind String"
+    );
+    assert_eq!(
+        reg_values(&format!(r"{key}\Machine")),
+        Some(vec![value("Path", "REG_EXPAND_SZ", "")]),
+        "an empty machine PATH"
+    );
+
+    let mut world = World::new();
+    world.user_path = Some(String::new());
+    world.user_kind = None;
+    world.machine_path = None;
+    world.create_keys();
+    let key = world.reg_key();
+    assert_eq!(
+        reg_values(&format!(r"{key}\User")),
+        Some(vec![value("Path", "REG_EXPAND_SZ", "")]),
+        "an empty user's PATH, of the default kind"
+    );
+    assert_eq!(
+        reg_values(&format!(r"{key}\Machine")),
+        Some(vec![]),
+        "a machine key with no PATH"
+    );
+
+    let mut world = World::new();
+    world.user_path = None;
+    world.user_kind = None;
+    world.create_keys();
+    let key = world.reg_key();
+    assert_eq!(
+        reg_values(&format!(r"{key}\User")),
+        Some(vec![]),
+        "a user key with no PATH"
+    );
+    assert_eq!(
+        reg_values(&format!(r"{key}\Machine")),
+        Some(vec![value("Path", "REG_EXPAND_SZ", MACHINE_PATH)])
+    );
+}
+
+#[test]
+fn fake_keys_replace_those_an_earlier_run_left() {
+    let mut world = World::new();
+    world.create_keys();
+    let key = world.reg_key();
+    reg_add(&[&format!(r"{key}\User"), "/v", "Left", "/d", "by a run"]);
+    reg_add(&[&format!(r"{key}\Machine\Left")]);
+    reg_add(&[&format!(r"{key}\Beside"), "/v", "Kept", "/d", "beside"]);
+
+    world.user_path = None;
+    world.user_kind = None;
+    world.machine_path = Some(r"C:\machine".to_owned());
+    world.create_keys();
+    assert_eq!(
+        reg_values(&format!(r"{key}\User")),
+        Some(vec![]),
+        "the user key holds no value"
+    );
+    assert_eq!(
+        reg_values(&format!(r"{key}\Machine")),
+        Some(vec![value("Path", "REG_EXPAND_SZ", r"C:\machine")]),
+        "the machine key holds the new PATH"
+    );
+    assert_eq!(
+        reg_subkeys(&format!(r"{key}\Machine")),
+        Vec::<String>::new(),
+        "the machine key holds no subkey"
+    );
+    assert_eq!(
+        reg_values(&format!(r"{key}\Beside")),
+        Some(vec![value("Kept", "REG_SZ", "beside")]),
+        "a key beside them is left alone"
+    );
+}
+
+/// A key under `HKCU\Software` whose subkeys the user may not list, until dropped, when it goes
+/// with everything under it.
+struct Unlistable(String);
+
+impl Unlistable {
+    fn new() -> Self {
+        let name = format!(r"Software\noos-test-unlistable-{}", std::process::id());
+        let _ = Command::new("reg")
+            .args(["delete", &format!(r"HKCU\{name}"), "/f"])
+            .output();
+        let made = powershell(&format!(
+            "[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey({}).Close(); {}",
+            ps_quote(&name),
+            Self::rule(&name, "AddAccessRule")
+        ));
+        assert!(made.status.success(), "made {name} unlistable: {made:?}");
+        Self(name)
+    }
+
+    /// PowerShell that calls `change` on the key's rules with the rule that denies the user
+    /// listing its subkeys, which applies to the key alone and not to the keys under it.
+    fn rule(name: &str, change: &str) -> String {
+        format!(
+            "$rule = [Security.AccessControl.RegistryAccessRule]::new(\
+             [Security.Principal.WindowsIdentity]::GetCurrent().User, 'EnumerateSubKeys', 'Deny'); \
+             $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey({}, \
+             'ReadWriteSubTree', 'ChangePermissions, ReadPermissions'); \
+             $acl = $key.GetAccessControl(); $null = $acl.{change}($rule); \
+             $key.SetAccessControl($acl); $key.Close()",
+            ps_quote(name)
+        )
+    }
+}
+
+impl Drop for Unlistable {
+    fn drop(&mut self) {
+        // Not asserted: a failed case may be unwinding.
+        let _ = powershell(&Self::rule(&self.0, "RemoveAccessRule"));
+        let _ = Command::new("reg")
+            .args(["delete", &format!(r"HKCU\{}", self.0), "/f"])
+            .output();
+    }
+}
+
+/// Runs `script` in Windows PowerShell, stopping at its first error.
+fn powershell(script: &str) -> Output {
+    Command::new(Shell::Desktop.program())
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!("$ErrorActionPreference = 'Stop'; {script}"))
+        .output()
+        .expect("run PowerShell")
+}
+
+/// The setup's `New-Item` listed the keys beside the one it made, which another case deleting
+/// its own key could cut short. Under a key no one may list, any such listing fails every time,
+/// not by chance.
+#[test]
+fn fake_keys_are_made_without_listing_the_keys_around_them() {
+    let parent = Unlistable::new();
+    assert_eq!(
+        reg_values(&format!(r"HKCU\{}", parent.0)),
+        None,
+        "the parent's subkeys can't be listed"
+    );
+    let mut world = World::new();
+    world.registry = format!(r"HKCU:\{}\case", parent.0);
+    world.create_keys();
+    let key = world.reg_key();
+    assert_eq!(
+        reg_values(&format!(r"{key}\User")),
+        Some(vec![value("Path", "REG_EXPAND_SZ", USER_PATH)])
+    );
+    assert_eq!(
+        reg_values(&format!(r"{key}\Machine")),
+        Some(vec![value("Path", "REG_EXPAND_SZ", MACHINE_PATH)])
+    );
+    // Made again over the keys it left, as a second run does.
+    world.create_keys();
+    assert_eq!(
+        reg_values(&format!(r"{key}\User")),
+        Some(vec![value("Path", "REG_EXPAND_SZ", USER_PATH)])
+    );
+    drop(world);
 }
 
 // --- The tests' own programs ---------------------------------------------------------------------
