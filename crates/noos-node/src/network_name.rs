@@ -189,6 +189,7 @@ use tokio::{
 use crate::{
     Error, NetworkId, NodeId, Result, frame, fs,
     key_exchange::{self, Dialled},
+    membership::Change,
     network_store::NetworkStore,
 };
 
@@ -384,6 +385,35 @@ impl NetworkNameStore {
         Ok(true)
     }
 
+    /// Take `member`'s answer, `change`, to an exchange this node started at `generation` with
+    /// `member` a member by `join`: keep the change when it is newer, and note the member as
+    /// exchanged with. `None` when the exchange isn't over, so the member is dialled again.
+    pub(crate) fn take_answer(
+        &self,
+        member: NodeId,
+        join: Change,
+        generation: u64,
+        change: Option<NameChange>,
+    ) -> Option<()> {
+        let _ = join;
+        if let Some(change) = change {
+            match self.merge(change) {
+                // What was merged is newer than the generation read above, so this member is
+                // exchanged with again at the new one.
+                Ok(true) => return Some(()),
+                Ok(false) => {}
+                // Not kept, so not exchanged: the member is dialled again after a while.
+                Err(_) => return None,
+            }
+        }
+
+        // Still a member, now that it has answered.
+        self.network.membership(member)?;
+        self.mark_given(member, generation);
+
+        Some(())
+    }
+
     /// Forget the change this node holds and everything kept about the exchange: what leaving
     /// does.
     pub(crate) fn forget(&self) {
@@ -496,7 +526,7 @@ impl NetworkNameHandler {
 
             let now = Instant::now();
             let generation = self.names.generation();
-            for (addr, _join) in members {
+            for (addr, join) in members {
                 let member = NodeId::from(addr.id);
                 let waiting = not_before.get(&member).is_some_and(|at| *at > now);
                 if waiting || dialling.contains(&member) || self.names.given(member, generation) {
@@ -506,7 +536,7 @@ impl NetworkNameHandler {
                 dialling.insert(member);
                 let me = self.clone();
                 attempts.spawn(async move {
-                    let exchanged = timeout(EXCHANGE_LIMIT, me.exchange(addr))
+                    let exchanged = timeout(EXCHANGE_LIMIT, me.exchange(addr, join))
                         .await
                         .is_ok_and(|done| done.is_some());
                     (member, exchanged)
@@ -522,22 +552,23 @@ impl NetworkNameHandler {
         }
     }
 
-    /// Dial `member` and exchange the network's name with it. `None` when that didn't finish.
-    async fn exchange(&self, member: EndpointAddr) -> Option<()> {
+    /// Dial `member`, a member by `join`, and exchange the network's name with it. `None` when
+    /// that didn't finish.
+    async fn exchange(&self, member: EndpointAddr, join: Change) -> Option<()> {
         let network = self.network.network_id()?;
 
         let connection =
             key_exchange::connect(&self.endpoint, &self.dialled, member, NETWORK_NAME_ALPN)
                 .await
                 .ok()?;
-        let done = self.give(&connection, network).await;
+        let done = self.give(&connection, network, join).await;
         connection.close(CLOSE_DONE, b"done");
 
         done
     }
 
     /// The dialler's half of [the protocol](self#sharing-it).
-    async fn give(&self, connection: &Connection, network: NetworkId) -> Option<()> {
+    async fn give(&self, connection: &Connection, network: NetworkId, join: Change) -> Option<()> {
         let member = NodeId::from(connection.remote_id());
         let (generation, change) = self.names.current_and_generation();
 
@@ -552,22 +583,8 @@ impl NetworkNameHandler {
         let Some(NetworkNameMessage::Answer { change }) = frame::recv(&mut recv).await.ok()? else {
             return None;
         };
-        if let Some(change) = change.and_then(|change| NameChange::try_from(change).ok()) {
-            match self.names.merge(change) {
-                // What was merged is newer than the generation read above, so this member is
-                // exchanged with again at the new one.
-                Ok(true) => return Some(()),
-                Ok(false) => {}
-                // Not kept, so not exchanged: the member is dialled again after a while.
-                Err(_) => return None,
-            }
-        }
-
-        // Still a member, now that it has answered.
-        self.network.membership(member)?;
-        self.names.mark_given(member, generation);
-
-        Some(())
+        let change = change.and_then(|change| NameChange::try_from(change).ok());
+        self.names.take_answer(member, join, generation, change)
     }
 
     /// The answerer's half of [the protocol](self#sharing-it).
@@ -779,7 +796,7 @@ mod tests {
     fn store_in_network(dir: &Path, path: PathBuf, this: NodeId) -> NetworkNameStore {
         let network =
             Arc::new(NetworkStore::open(dir.join("network.json"), this).expect("open a record"));
-        let member = node(7);
+        let member = node(MEMBER);
         network
             .record_join(
                 NetworkId::generate(),
@@ -826,6 +843,58 @@ mod tests {
                 "round {round}: on disk"
             );
         }
+    }
+
+    /// The member every store [`store_in_network`] makes lists.
+    const MEMBER: u8 = 7;
+
+    /// A member that answers with a change after it was removed, which it doesn't know yet, has
+    /// its change dropped: not kept, not saved, and the member not counted as exchanged with.
+    #[test]
+    fn a_change_from_a_node_no_longer_a_member_is_not_kept() {
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let path = dir.path().join("network-name.json");
+        let store = store_in_network(dir.path(), path.clone(), low);
+        let member = node(MEMBER);
+        let join = store.network.membership(member).expect("a member");
+        let generation = store.generation();
+
+        // Removed while the exchange is in flight.
+        store.network.remove(member).expect("remove the member");
+        let answered = store.take_answer(
+            member,
+            join,
+            generation,
+            Some(change(5, member, Some("alpha"))),
+        );
+
+        assert_eq!(answered, None, "the exchange isn't over");
+        assert_eq!(store.held(), None, "in memory");
+        assert_eq!(read_file(&path), None, "on disk");
+        assert!(!store.given(member, generation), "not exchanged with");
+    }
+
+    /// A member that answers by the join it was dialled for has its newer change kept.
+    #[test]
+    fn a_change_from_a_member_is_kept() {
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let path = dir.path().join("network-name.json");
+        let store = store_in_network(dir.path(), path.clone(), low);
+        let member = node(MEMBER);
+        let join = store.network.membership(member).expect("a member");
+        let answer = change(5, member, Some("alpha"));
+
+        let answered = store.take_answer(member, join, store.generation(), Some(answer.clone()));
+
+        assert_eq!(answered, Some(()));
+        assert_eq!(store.held(), Some(answer.clone()), "in memory");
+        assert_eq!(
+            read_file(&path).map(|(_, change)| change),
+            Some(answer),
+            "on disk"
+        );
     }
 
     /// A change that can't be saved is reported, and leaves the node holding what it held, at the
