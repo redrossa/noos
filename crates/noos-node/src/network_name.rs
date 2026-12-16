@@ -23,14 +23,22 @@
 //! # Changes made apart
 //!
 //! Members that can't reach each other may each set or clear the name. Every member ends with the
-//! change made last, so each change carries a [`NameChange::stamp`], and of two changes the one
-//! with the higher stamp wins; of two with the same stamp, the one made by the greater node ID
-//! ([`NameChange::newer`]). A clear is a change like any other, with no name.
+//! change made last, so each change carries a [`NameChange::stamp`] and a [`NameChange::clock`],
+//! and of two changes the one with the higher stamp wins; of two with the same stamp, the one
+//! whose clock read later; of two made at the same time as well, the one made by the greater node
+//! ID ([`NameChange::newer`]). A clear is a change like any other, with no name.
 //!
-//! A stamp is the time the change was made, in milliseconds since the Unix epoch by the clock of
-//! the node that made it, except that it is always above every stamp that node has seen
-//! ([`next_stamp`]). So a change made later wins between nodes whose clocks agree, and a change
-//! made by a node that had already seen another one wins over it, even when its clock is behind.
+//! The clock is the time the change was made, in milliseconds since the Unix epoch by the clock of
+//! the node that made it. The stamp is the same, except that it is always above every stamp that
+//! node has seen ([`next_stamp`]), so a change made by a node that had already seen another one
+//! wins over it, even when its clock is behind. Two nodes whose clocks are behind the same stamp
+//! they saw stamp their changes alike, one above it, and the clock decides between them:
+//!
+//! ```text
+//! A and B both saw a change stamped 5000, from a clock ahead of theirs
+//! A, at 3000: stamp 5001, clock 3000    B, apart, at 4000: stamp 5001, clock 4000
+//! they meet  ->  both have B's, made later, whichever node ID is greater
+//! ```
 //!
 //! ```text
 //! A: "alpha" @1000 by A       B, offline, later: "beta" @2000 by B
@@ -105,8 +113,9 @@ pub(crate) struct NameChange {
 
 impl NameChange {
     /// Of `self` and `other`, the change every member ends with: the one with the higher stamp,
-    /// and of two with the same stamp, the one made by the greater node ID. The same answer
-    /// whichever of the two is `self`.
+    /// of two with the same stamp the one whose maker's clock read later, and of two with the same
+    /// clock as well, the one made by the greater node ID. The same answer whichever of the two is
+    /// `self`.
     ///
     /// Two changes with the same stamp and the same node can't be made, since a node stamps each
     /// change above the last; the merge still picks one the same way everywhere, the greater by
@@ -114,7 +123,7 @@ impl NameChange {
     pub(crate) fn newer(self, other: NameChange) -> NameChange {
         use std::cmp::Ordering;
 
-        match self.stamp.cmp(&other.stamp) {
+        match (self.stamp, self.clock).cmp(&(other.stamp, other.clock)) {
             Ordering::Greater => self,
             Ordering::Less => other,
             Ordering::Equal => match self.by.cmp(&other.by) {
