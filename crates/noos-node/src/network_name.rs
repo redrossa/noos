@@ -560,9 +560,7 @@ impl NetworkNameHandler {
         }
 
         // Still a member, now that it has answered.
-        if self.network.membership(member).is_none() {
-            return None;
-        }
+        self.network.membership(member)?;
         self.names.mark_given(member, generation);
 
         Some(())
