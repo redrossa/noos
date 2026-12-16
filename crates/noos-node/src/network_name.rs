@@ -330,15 +330,14 @@ impl NetworkNameStore {
 
     /// Give this node's network the name `name`, or clear its name with `None`, as a change
     /// stamped by this node's clock, and note it so every member is exchanged with again.
+    ///
+    /// The lock is held from reading the newest stamp to keeping the change, the file written in
+    /// between, so a change merged at the same time can't slip in under it.
     pub(crate) fn set(&self, name: Option<NetworkName>) -> Result<()> {
         let network = self.in_network()?;
 
-        let newest = self
-            .lock()
-            .change
-            .as_ref()
-            .map(|(_, c)| c.stamp)
-            .unwrap_or(0);
+        let mut kept = self.lock();
+        let newest = kept.change.as_ref().map(|(_, c)| c.stamp).unwrap_or(0);
         let change = NameChange {
             stamp: next_stamp(now_ms(), newest),
             by: self.this,
@@ -346,7 +345,6 @@ impl NetworkNameStore {
         };
         write_file(&self.path, network, &change)?;
 
-        let mut kept = self.lock();
         kept.change = Some((network, change));
         kept.generation += 1;
         drop(kept);
@@ -358,12 +356,17 @@ impl NetworkNameStore {
     /// Keep `incoming` when it is newer than the change this node holds, and note it when it
     /// replaced it. Whether it replaced it, or the error saving it gave, in which case nothing
     /// changed.
+    ///
+    /// Comparing, saving and keeping happen under one lock: two members that dial this node at
+    /// once each bring a change, and without it the older could be saved, or kept, after the
+    /// newer, and the two writes would share one temp file.
     pub(crate) fn merge(&self, incoming: NameChange) -> Result<bool> {
         let Some(network) = self.network.network_id() else {
             return Ok(false);
         };
 
-        let replaces = match self.lock().change.as_ref().map(|(_, held)| held) {
+        let mut kept = self.lock();
+        let replaces = match kept.change.as_ref().map(|(_, held)| held) {
             Some(held) => incoming.clone().newer(held.clone()) != *held,
             None => true,
         };
@@ -373,7 +376,6 @@ impl NetworkNameStore {
 
         write_file(&self.path, network, &incoming)?;
 
-        let mut kept = self.lock();
         kept.change = Some((network, incoming));
         kept.generation += 1;
         drop(kept);
@@ -385,9 +387,9 @@ impl NetworkNameStore {
     /// Forget the change this node holds and everything kept about the exchange: what leaving
     /// does.
     pub(crate) fn forget(&self) {
-        let _ = fs::remove_if_present(&self.path);
-
+        // Under the lock, so a change merged at the same time isn't saved again after it.
         let mut kept = self.lock();
+        let _ = fs::remove_if_present(&self.path);
         kept.change = None;
         kept.given.clear();
         drop(kept);
@@ -550,13 +552,15 @@ impl NetworkNameHandler {
         let Some(NetworkNameMessage::Answer { change }) = frame::recv(&mut recv).await.ok()? else {
             return None;
         };
-        if let Some(change) = change
-            && NameChange::try_from(change)
-                .is_ok_and(|change| self.names.merge(change).unwrap_or(false))
-        {
-            // What was merged is newer than the generation read above, so this member is
-            // exchanged with again at the new one.
-            return Some(());
+        if let Some(change) = change.and_then(|change| NameChange::try_from(change).ok()) {
+            match self.names.merge(change) {
+                // What was merged is newer than the generation read above, so this member is
+                // exchanged with again at the new one.
+                Ok(true) => return Some(()),
+                Ok(false) => {}
+                // Not kept, so not exchanged: the member is dialled again after a while.
+                Err(_) => return None,
+            }
         }
 
         // Still a member, now that it has answered.
@@ -588,8 +592,12 @@ impl NetworkNameHandler {
         }
         if let Some(wire) = change
             && let Ok(change) = NameChange::try_from(wire)
+            && self.names.merge(change).is_err()
         {
-            let _ = self.names.merge(change);
+            // The dialler's change wasn't kept, so the exchange isn't over: no answer, so the
+            // dialler tries again, and the member isn't marked as given, so this node dials it.
+            connection.close(CLOSE_DONE, b"not kept");
+            return Ok(());
         }
 
         let (generation, change) = self.names.current_and_generation();
