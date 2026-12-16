@@ -12,7 +12,11 @@
 mod accept_runs;
 mod autostart;
 mod common;
-// The dependencies' versions, which `cargo deny check` holds to RustSec's advisories.
+// `noos connect`, standard input and output joined to a member's exposed socket, and SSH's proxy
+// command through it on Linux and macOS.
+mod connect;
+// The dependencies' versions, which `cargo deny check` holds to RustSec's advisories and
+// to crates.io's yanked versions.
 mod deps;
 mod dispatch;
 mod e2e;

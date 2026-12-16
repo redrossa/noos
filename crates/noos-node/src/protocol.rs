@@ -17,12 +17,17 @@
 //! [`Request::Resources`], [`Request::Remove`], [`Request::Usage`], [`Request::Expose`],
 //! [`Request::Unexpose`], [`Request::Exposed`], [`Request::Forward`], [`Request::ExposeTcp`],
 //! [`Request::PingWithKeyExchange`], [`Request::Services`], [`Request::AcceptRuns`],
-//! [`Request::AcceptRunsAdd`], [`Request::AcceptRunsRemove`], [`Request::Run`] and
-//! [`Request::RunHere`] exist today.
+//! [`Request::AcceptRunsAdd`], [`Request::AcceptRunsRemove`], [`Request::Run`],
+//! [`Request::RunHere`] and [`Request::Connect`] exist today.
 //!
 //! [`Request::Forward`] is the one request after which a connection stops carrying frames: once
 //! the node answers [`Reply::Forwarding`], the connection carries the bytes of the socket it was
 //! joined to, both ways, until either end closes.
+//!
+//! [`Request::Connect`] is answered [`Reply::Forwarding`] too, and after it the connection
+//! carries [`ConnectInput`] and [`ConnectOutput`] frames: a command's standard input and output
+//! joined to a socket, with the command's end of standard input ending only what it sends, while
+//! the socket still sends what it has.
 //!
 //! [`Request::Run`] is the one after which a connection carries other frames: once the node
 //! answers [`Reply::Running`], the command sends [`RunInput`] frames and the node [`RunOutput`]
@@ -53,7 +58,10 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///
 /// # Versions
 ///
-/// - **14**, today: [`Request::RunHere`], [`Reply::SendCopy`], [`Reply::RunningHere`],
+/// - **15**, today: [`Request::Connect`] was added, after the last variant, answered with the
+///   existing [`Reply::Forwarding`], after which the connection carries [`ConnectInput`] and
+///   [`ConnectOutput`] frames. [`Request::Forward`] keeps its own continuation.
+/// - **14**: [`Request::RunHere`], [`Reply::SendCopy`], [`Reply::RunningHere`],
 ///   [`RunInput::Item`], [`RunInput::Stop`] and [`RunOutput::Item`] were added, each after the last
 ///   variant, so nothing older moved.
 /// - **13**: [`Request::AcceptRuns`], [`Request::AcceptRunsAdd`],
@@ -94,7 +102,7 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 14;
+pub(crate) const PROTOCOL_VERSION: u32 = 15;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -248,6 +256,18 @@ pub(crate) enum Request {
         /// The folder's `.noosignore`, empty when it has none.
         ignore: Vec<u8>,
     },
+    /// Join this connection to a new connection to the socket `node` exposes as `name`, for
+    /// `noos connect`, which joins its standard input and output to the join.
+    ///
+    /// `node` may be this node. Answered with [`Reply::Forwarding`], after which the connection
+    /// carries [`ConnectInput`] and [`ConnectOutput`] frames, or refused with the failures
+    /// [`Request::Forward`] is.
+    Connect {
+        /// The node, as the 32 bytes of its node ID.
+        node: [u8; 32],
+        /// The name it exposes.
+        name: String,
+    },
 }
 
 /// What a command sends a node during a run, after [`Reply::Running`].
@@ -281,6 +301,26 @@ pub(crate) enum RunOutput {
     StdinCredit(u32),
     /// A piece of the changes a [`Request::RunHere`] made, before [`RunOutput::Exited`].
     Item(crate::folder::Item),
+}
+
+/// What a command sends a node during a connect, after [`Reply::Forwarding`].
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum ConnectInput {
+    /// Bytes for the socket, as this command's standard input gave them.
+    Bytes(Vec<u8>),
+    /// This command's standard input ended: the socket's side reads its end, and goes on sending
+    /// what it has while the command still reads.
+    End,
+}
+
+/// What a node sends a command during a connect, after [`Reply::Forwarding`].
+/// [`ConnectOutput::Closed`] is the last.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum ConnectOutput {
+    /// Bytes the socket sent.
+    Bytes(Vec<u8>),
+    /// The socket's side closed, after every byte it sent.
+    Closed,
 }
 
 /// A reply from [`Node`](crate::Node) to [`Client`](crate::Client).
@@ -369,7 +409,8 @@ pub(crate) enum Reply {
         sockets: Vec<ReportedSocket>,
     },
     /// A [`Request::Forward`] is joined: from here on, the connection carries the socket's
-    /// bytes, and no more frames.
+    /// bytes, and no more frames. A [`Request::Connect`] is joined too, and from here on the
+    /// connection carries [`ConnectInput`] and [`ConnectOutput`] frames.
     Forwarding,
     /// A member answered a [`Request::PingWithKeyExchange`]: [`Reply::Pong`], and the key
     /// exchange of the connection it travelled on.
