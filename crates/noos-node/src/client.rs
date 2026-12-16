@@ -920,8 +920,7 @@ impl Client {
                     .collect::<Result<_>>()?;
                 Ok(Service {
                     name: socket_name(&service.name)?,
-                    // TODO(#169): the port the node reports for the name.
-                    port: None,
+                    port: service.port,
                     nodes,
                 })
             })

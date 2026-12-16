@@ -1866,9 +1866,10 @@ impl Handler for App {
     }
 
     /// Print the names exposed anywhere in this node's network, one line each, ordered by name:
-    /// the name, padded to the longest name's length plus two, then the ID of the node that
-    /// exposes it, or the IDs of several, ordered by node ID, as only members on noos 0.1.37 or
-    /// earlier leave them. Nothing at all when there are none.
+    /// the name, padded to the longest name's length plus two, then its port, or `-` when it has
+    /// none, padded to the longest of those plus two, then the ID of the node that exposes it, or
+    /// the IDs of several, ordered by node ID, as only members on noos 0.1.37 or earlier leave
+    /// them. Nothing at all when there are none.
     ///
     /// Like `noos exposed`, this starts a node when none is running: a node's own names, and the
     /// names its members last gave it, are kept across restarts, so it has them to list.
@@ -1881,15 +1882,29 @@ impl Handler for App {
             client.services().await.map_err(node_error)
         })?;
 
+        let port_text =
+            |port: Option<u16>| port.map_or_else(|| "-".to_owned(), |port| port.to_string());
         let width = services
             .iter()
             .map(|service| service.name.as_str().len())
             .max()
             .unwrap_or(0)
             + 2;
+        let port_width = services
+            .iter()
+            .map(|service| port_text(service.port).len())
+            .max()
+            .unwrap_or(0)
+            + 2;
         for service in services {
             let nodes: Vec<String> = service.nodes.iter().map(NodeId::to_string).collect();
-            writeln!(out, "{:width$}{}", service.name.as_str(), nodes.join(" "))?;
+            writeln!(
+                out,
+                "{:width$}{:port_width$}{}",
+                service.name.as_str(),
+                port_text(service.port),
+                nodes.join(" ")
+            )?;
         }
 
         Ok(())

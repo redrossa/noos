@@ -486,6 +486,8 @@ pub(crate) struct ReportedNode {
 pub(crate) struct ReportedService {
     /// The name.
     pub(crate) name: String,
+    /// The `<PORT>` of the TCP address it is exposed at, when it is exposed at one.
+    pub(crate) port: Option<u16>,
     /// The nodes that expose it, as the 32 bytes of each node ID, ordered by node ID.
     pub(crate) nodes: Vec<[u8; 32]>,
 }

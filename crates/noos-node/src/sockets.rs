@@ -170,6 +170,11 @@ impl FromStr for TcpAddress {
 }
 
 impl TcpAddress {
+    /// The `<PORT>` of the address.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Whether its host is a loopback address a program on this machine connects to: `127.0.0.1`,
     /// `::1` however it is written, or `localhost`.
     pub fn is_loopback(&self) -> bool {
@@ -472,6 +477,19 @@ impl ExposedStore {
             .map(|(name, held)| Exposed {
                 name: name.clone(),
                 address: held.address.clone(),
+            })
+            .collect()
+    }
+
+    /// The port of the TCP address each exposed name is at, `None` for a Unix socket's path,
+    /// ordered by name.
+    pub(crate) fn ports(&self) -> BTreeMap<SocketName, u16> {
+        self.lock()
+            .exposed
+            .iter()
+            .filter_map(|(name, held)| match &held.address {
+                Address::Tcp(tcp) => Some((name.clone(), tcp.port())),
+                Address::Unix(_) => None,
             })
             .collect()
     }
