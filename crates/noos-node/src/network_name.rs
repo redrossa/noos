@@ -69,8 +69,21 @@ impl FromStr for NetworkName {
     /// ending with `-`, exactly as [`NodeName`](crate::NodeName) reads a name; anything else is
     /// [`Error::InvalidNetworkName`] with `input` as it was given.
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let _ = input;
-        todo!("read a network name as a node name is read")
+        let invalid = || Error::InvalidNetworkName {
+            input: input.to_owned(),
+        };
+        let len = input.chars().count();
+        if input.is_empty()
+            || len > Self::MAX_LEN
+            || !input
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            || input.starts_with('-')
+            || input.ends_with('-')
+        {
+            return Err(invalid());
+        }
+        Ok(NetworkName(input.to_owned()))
     }
 }
 
@@ -81,10 +94,6 @@ impl fmt::Display for NetworkName {
 }
 
 /// One setting or clearing of a network's name, as the member that made it recorded it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used once members share the network's name")
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NameChange {
     /// When the change was made: see [`next_stamp`].
@@ -95,10 +104,6 @@ pub(crate) struct NameChange {
     pub(crate) name: Option<NetworkName>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used once members share the network's name")
-)]
 impl NameChange {
     /// Of `self` and `other`, the change every member ends with: the one with the higher stamp,
     /// and of two with the same stamp, the one made by the greater node ID. The same answer
@@ -108,21 +113,33 @@ impl NameChange {
     /// change above the last; the merge still picks one the same way everywhere, the greater by
     /// [`NetworkName`]'s order, with a clear below any name.
     pub(crate) fn newer(self, other: NameChange) -> NameChange {
-        let _ = other;
-        todo!("pick the change with the higher stamp, then the greater node ID")
+        use std::cmp::Ordering;
+
+        match self.stamp.cmp(&other.stamp) {
+            Ordering::Greater => self,
+            Ordering::Less => other,
+            Ordering::Equal => match self.by.cmp(&other.by) {
+                Ordering::Greater => self,
+                Ordering::Less => other,
+                // Two changes with the same stamp and the same node can't be made; the merge
+                // still picks one the same way everywhere, the greater name, a clear below any.
+                Ordering::Equal => {
+                    if self.name >= other.name {
+                        self
+                    } else {
+                        other
+                    }
+                }
+            },
+        }
     }
 }
 
 /// The stamp a node gives a change it makes when its clock reads `now_ms`, in milliseconds since
 /// the Unix epoch, and the highest stamp it has seen, of its own changes and every change it took
 /// from a member, is `newest_seen`: `now_ms`, or `newest_seen + 1` when that is higher.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used once members share the network's name")
-)]
 pub(crate) fn next_stamp(now_ms: u64, newest_seen: u64) -> u64 {
-    let _ = (now_ms, newest_seen);
-    todo!("the clock, kept above every stamp seen")
+    now_ms.max(newest_seen.saturating_add(1))
 }
 
 #[cfg(test)]
