@@ -292,6 +292,9 @@ fn installer_stub_keeps_its_state_logs_and_fails_as_told() {
     );
 }
 
+// The fake registry keys the Windows cases run with, planned and checked on every platform.
+mod registry;
+
 #[cfg(unix)]
 mod unix;
 
