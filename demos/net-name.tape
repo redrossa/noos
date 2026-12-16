@@ -34,7 +34,7 @@ Type "laptop net name" Sleep 300ms Enter Sleep 1s
 # And any member may change it: laptop renames the network, and `noos net` ends its network row
 # with the new name.
 Type "laptop net name basalt" Sleep 300ms Enter Sleep 3s
-Type "desktop net" Sleep 300ms Enter Sleep 1s
+Type "desktop net" Sleep 300ms Enter Sleep 3s
 
 Hide
 Type `laptop stop; desktop stop; rm -rf "$D"` Enter
