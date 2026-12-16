@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
+    time::timeout,
 };
 
 use crate::{
@@ -53,6 +54,10 @@ const LAST_ADDRESS: u32 = 0x7f_ff_ff_fe;
 
 /// How often a node looks for names to give addresses to, and for listeners to start or stop.
 const TICK: Duration = Duration::from_secs(1);
+
+/// How long one attempt to listen on an address and port may take: a bind on a loopback address
+/// is instant, so this is only there for a system that stalls.
+const BIND_LIMIT: Duration = Duration::from_secs(1);
 
 /// The shape of [`Config::dns_path`](crate::Config::dns_path).
 const FILE_VERSION: u32 = 1;
@@ -228,11 +233,56 @@ impl DnsServing {
 
     /// Give the names no address yet one, and bring the listeners into step with what is listed
     /// while DNS is on: see [the module](self).
-    pub(crate) fn refresh(&self) {
+    pub(crate) async fn refresh(&self) {
+        let wanting = self.retire_and_want();
+
+        // One it can't bind is tried again the next round, until it can. The listening happens
+        // outside the lock, so a slow bind holds up no one else; two rounds at once bind the
+        // same address and port only one of them can, the other finding it taken.
+        for (name, address, port) in wanting {
+            let bound = timeout(BIND_LIMIT, TcpListener::bind((address, port))).await;
+            let listener = match bound {
+                Ok(Ok(listener)) => listener,
+                _ => continue,
+            };
+            let (stop, stopped) = watch::channel(false);
+            let me = self.clone();
+            tokio::spawn(me.accept_loop(name.clone(), listener, stopped));
+            self.serving.lock().expect("dns serving lock").0.insert(
+                name,
+                Served {
+                    address,
+                    port,
+                    stop,
+                },
+            );
+        }
+    }
+
+    /// Give every name the report lists the address it took, stop the listeners of the names
+    /// no longer listed, or of DNS off, and say which names listed have no listener yet.
+    fn retire_and_want(&self) -> Vec<(SocketName, Ipv4Addr, u16)> {
         let report = self.services.report(&self.network);
-        let names: Vec<SocketName> = report.iter().map(|service| service.name.clone()).collect();
+
+        // The names with no address yet, in the order the node first learned them: for this
+        // node's own, the time it exposed them at, which the file says; for a member's, when
+        // it was learned, which no file says, so they come before names exposed after they
+        // were. Names several learn at once take their addresses in this order.
+        let exposed: BTreeMap<SocketName, u64> = self.exposed.times().0.into_iter().collect();
+        let mut fresh: Vec<(u64, SocketName)> = report
+            .iter()
+            .map(|service| service.name.clone())
+            .filter(|name| self.store.address(name).is_none())
+            .map(|name| {
+                let at = exposed.get(&name).copied().unwrap_or(0);
+                (at, name)
+            })
+            .collect();
+        fresh.sort();
         // Best effort: a name that can't be kept given an address waits for the next round.
-        let _ = self.store.assign(&names);
+        let _ = self
+            .store
+            .assign(&fresh.into_iter().map(|(_, name)| name).collect::<Vec<_>>());
 
         let mut desired: BTreeMap<SocketName, (Ipv4Addr, u16)> = BTreeMap::new();
         if self.store.on() {
@@ -245,7 +295,8 @@ impl DnsServing {
             }
         }
 
-        let mut serving = self.serving.lock().expect("dns serving lock"); // Names no longer listed, or DNS off: stop their listeners. Connections already open
+        let mut serving = self.serving.lock().expect("dns serving lock");
+        // Names no longer listed, or DNS off: stop their listeners. Connections already open
         // are on tasks of their own and stay open.
         serving.0.retain(|name, served| {
             let kept = desired
@@ -256,33 +307,11 @@ impl DnsServing {
             }
             kept
         });
-
-        // Names listed and not served yet: listen on their address and port. One it can't bind
-        // is tried again the next round, until it can.
-        for (name, (address, port)) in desired {
-            if serving.0.contains_key(&name) {
-                continue;
-            }
-            let listener = match std::net::TcpListener::bind((address, port)) {
-                Ok(listener) => listener,
-                Err(_) => continue,
-            };
-            let listener = match TcpListener::from_std(listener) {
-                Ok(listener) => listener,
-                Err(_) => continue,
-            };
-            let (stop, stopped) = watch::channel(false);
-            let me = self.clone();
-            tokio::spawn(me.accept_loop(name.clone(), listener, stopped));
-            serving.0.insert(
-                name,
-                Served {
-                    address,
-                    port,
-                    stop,
-                },
-            );
-        }
+        desired
+            .into_iter()
+            .filter(|(name, _)| !serving.0.contains_key(name))
+            .map(|(name, (address, port))| (name, address, port))
+            .collect()
     }
 
     /// What `noos dns` shows, after a [`refresh`](Self::refresh): see [`Client::dns`](crate::Client::dns).
@@ -320,7 +349,7 @@ impl DnsServing {
     /// Refresh until this node is stopping, so a name is served within a second of appearing.
     pub(crate) async fn run(self) {
         loop {
-            self.refresh();
+            self.refresh().await;
             tokio::time::sleep(TICK).await;
         }
     }

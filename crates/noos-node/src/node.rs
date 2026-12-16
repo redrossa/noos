@@ -1301,7 +1301,7 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                 // Like the services, straight from what this node holds: nothing is dialled.
                 // Refreshed first, so a name this node learned since the last round already
                 // has its address.
-                requests.dns_serving.refresh();
+                requests.dns_serving.refresh().await;
                 let dns = requests.dns_serving.report();
                 let reply = Reply::Dns {
                     on: dns.on,
