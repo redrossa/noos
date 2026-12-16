@@ -10,8 +10,9 @@ use clap::error::ErrorKind;
 use std::ffi::OsString;
 
 use noos_cli::{
-    AcceptRunsAction, AcceptRunsArgs, AcceptRunsNode, Address, Cli, ExposeArgs, ForwardArgs,
-    Handler, JoinArgs, PingArgs, RemoveArgs, RunArgs, StartArgs, UnexposeArgs, run,
+    AcceptRunsAction, AcceptRunsArgs, AcceptRunsNode, Address, Cli, ConnectArgs, ExposeArgs,
+    ForwardArgs, ForwardTarget, Handler, JoinArgs, PingArgs, RemoveArgs, RunArgs, StartArgs,
+    UnexposeArgs, run,
 };
 
 use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_with_addr};
@@ -20,6 +21,7 @@ use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_w
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
     AcceptRuns(AcceptRunsArgs),
+    Connect(ConnectArgs),
     Expose(ExposeArgs),
     Exposed,
     Forward(ForwardArgs),
@@ -42,6 +44,7 @@ impl Call {
     fn command_name(&self) -> &'static str {
         match self {
             Call::AcceptRuns(_) => "accept-runs",
+            Call::Connect(_) => "connect",
             Call::Expose(_) => "expose",
             Call::Exposed => "exposed",
             Call::Forward(_) => "forward",
@@ -71,6 +74,11 @@ struct Recorder {
 impl Handler for Recorder {
     fn accept_runs(&mut self, args: &AcceptRunsArgs, _out: &mut dyn Write) -> io::Result<()> {
         self.calls.push(Call::AcceptRuns(args.clone()));
+        Ok(())
+    }
+
+    fn connect(&mut self, args: &ConnectArgs, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Connect(args.clone()));
         Ok(())
     }
 
@@ -194,6 +202,16 @@ fn forward(node_id: &str, name: &str, path: &str) -> Call {
     })
 }
 
+/// The call `noos connect <target>` should make: `node` is `None` for a name alone.
+fn connect(node_id: Option<&str>, name: &str) -> Call {
+    Call::Connect(ConnectArgs {
+        target: ForwardTarget {
+            node: node_id.map(|id| id.parse().expect("a node id")),
+            name: name.parse().expect("a name"),
+        },
+    })
+}
+
 fn unexpose(name: &str) -> Call {
     Call::Unexpose(UnexposeArgs {
         name: name.parse().expect("a name"),
@@ -268,6 +286,7 @@ fn every_command_runs_its_own_handler() {
     let target = format!("{STRANGER_HEX}:web");
     let cases = [
         (&["accept-runs"][..], accept_runs(None)),
+        (&["connect", &target], connect(Some(STRANGER_HEX), "web")),
         (&["expose", "web", "web.sock"], expose("web", "web.sock")),
         (&["exposed"], Call::Exposed),
         (
@@ -601,6 +620,61 @@ fn forward_refuses_a_name_alone_that_is_not_valid() {
         let mut args = tokens.to_vec();
         args.push("web.sock");
         assert_value_refused_named("forward", &args, &name);
+    }
+}
+
+/// `noos connect <NODE_ID>:<NAME>` reaches the connect handler with the node and the name, as
+/// `noos forward` takes them.
+#[test]
+fn connect_receives_the_node_and_name_it_was_given() {
+    for id in sample_ids() {
+        for name in GOOD_NAMES {
+            let target = format!("{id}:{name}");
+            assert_eq!(
+                calls_for(&["connect", &target]),
+                [connect(Some(&id), name)],
+                "`noos connect {target}`"
+            );
+        }
+    }
+}
+
+/// `noos connect <NAME>`, with no node ID, reaches the connect handler with the name alone.
+#[test]
+fn connect_receives_a_name_without_a_node_id() {
+    for name in GOOD_NAMES {
+        assert_eq!(
+            calls_for(&["connect", name]),
+            [connect(None, name)],
+            "`noos connect {name}`"
+        );
+    }
+}
+
+/// A target `noos forward` refuses, `noos connect` refuses too, as a usage error, exit 2, naming
+/// it: with a `:`, anything but a full node ID, as `noos net` prints it, then `:`, then a valid
+/// name; without one, anything but a valid name.
+#[test]
+fn connect_refuses_a_target_that_is_not_a_node_id_and_a_name() {
+    let prefix = &STRANGER_HEX[..16];
+    let upper = STRANGER_HEX.to_uppercase();
+    let targets = [
+        STRANGER_HEX.to_owned(),
+        format!("{STRANGER_HEX}:"),
+        format!("{STRANGER_HEX}:Web"),
+        format!("{STRANGER_HEX}:web:1"),
+        format!("{prefix}:web"),
+        format!("{upper}:web"),
+        ":web".to_owned(),
+        format!("{STRANGER_HEX} :web"),
+    ];
+    for target in &targets {
+        assert_value_refused_named("connect", &[target], target);
+    }
+
+    for tokens in BAD_NAMES {
+        let name = value_of(tokens);
+        assert_value_refused_named("connect", tokens, &name);
     }
 }
 

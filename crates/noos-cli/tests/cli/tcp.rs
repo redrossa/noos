@@ -82,7 +82,7 @@ pub(crate) struct Server {
 
 impl Server {
     /// A server at `addr` that hands each connection to [`Server::next`].
-    fn bind(addr: SocketAddr) -> Self {
+    pub(crate) fn bind(addr: SocketAddr) -> Self {
         Self::serve(addr, false)
     }
 
@@ -146,7 +146,7 @@ impl Server {
     }
 
     /// The next connection made to this server.
-    fn next(&self) -> TcpStream {
+    pub(crate) fn next(&self) -> TcpStream {
         let stream = self
             .accepted
             .recv_timeout(WAIT)
