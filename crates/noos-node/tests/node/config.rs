@@ -9,9 +9,11 @@ use std::path::PathBuf;
 
 use std::time::Duration;
 
+use std::net::Ipv4Addr;
+
 use noos_node::{
-    Config, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK, ENV_TEST_HOSTNAME,
-    ENV_TEST_RUN_KEEP, Error, NetworkMode, Platform,
+    Config, DEFAULT_DNS_ADDRESSES, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK,
+    ENV_TEST_DNS_ADDRESSES, ENV_TEST_HOSTNAME, ENV_TEST_RUN_KEEP, Error, NetworkMode, Platform,
 };
 
 /// A variable lookup over a fixed set of variables.
@@ -265,6 +267,76 @@ fn an_invalid_run_keep_is_reported() {
             err.to_string(),
             format!("NOOS_TEST_RUN_KEEP is '{value}'; it takes a whole number of seconds")
         );
+    }
+}
+
+/// A node counts the addresses it serves the network's services on up from `127.77.0.1`, and from
+/// the IPv4 loopback address `NOOS_TEST_DNS_ADDRESSES` names, for tests; empty is unset.
+#[test]
+fn dns_addresses_start_at_127_77_0_1_unless_the_test_variable_says() {
+    assert_eq!(ENV_TEST_DNS_ADDRESSES, "NOOS_TEST_DNS_ADDRESSES");
+    assert_eq!(DEFAULT_DNS_ADDRESSES, Ipv4Addr::new(127, 77, 0, 1));
+    assert_eq!(
+        Config::new("/srv/noos-home").dns_addresses,
+        DEFAULT_DNS_ADDRESSES
+    );
+    for pairs in [
+        &[(ENV_HOME, "/srv/noos-home")][..],
+        &[(ENV_HOME, "/srv/noos-home"), (ENV_TEST_DNS_ADDRESSES, "")],
+    ] {
+        let config = Config::from_vars(vars(pairs)).expect("no address given");
+        assert_eq!(config.dns_addresses, DEFAULT_DNS_ADDRESSES, "{pairs:?}");
+    }
+
+    for (value, address) in [
+        ("127.0.0.1", Ipv4Addr::new(127, 0, 0, 1)),
+        ("127.77.0.254", Ipv4Addr::new(127, 77, 0, 254)),
+        ("127.200.3.4", Ipv4Addr::new(127, 200, 3, 4)),
+    ] {
+        let config = Config::from_vars(vars(&[
+            (ENV_HOME, "/srv/noos-home"),
+            (ENV_TEST_DNS_ADDRESSES, value),
+        ]))
+        .expect("an IPv4 loopback address");
+        assert_eq!(config.dns_addresses, address, "{value}");
+    }
+}
+
+/// A `NOOS_TEST_DNS_ADDRESSES` that isn't an IPv4 loopback address is refused, and says what it
+/// takes.
+#[test]
+fn an_invalid_dns_addresses_is_reported() {
+    for value in [
+        "localhost",
+        "10.0.0.1",
+        "0.0.0.0",
+        "128.0.0.1",
+        "127.0.0",
+        "127.0.0.1.1",
+        "127.0.0.256",
+        "::1",
+        "::ffff:127.0.0.1",
+        "127.0.0.1:80",
+        " 127.0.0.1",
+        "127.0.0.1 ",
+    ] {
+        let err = Config::from_vars(vars(&[
+            (ENV_HOME, "/srv/noos-home"),
+            (ENV_TEST_DNS_ADDRESSES, value),
+        ]))
+        .expect_err("not an IPv4 loopback address");
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "NOOS_TEST_DNS_ADDRESSES is '{value}'; it takes an IPv4 loopback address such as \
+                 127.77.0.1"
+            )
+        );
+        match err {
+            Error::InvalidDnsAddresses { value: got } => assert_eq!(got, value),
+            other => panic!("expected InvalidDnsAddresses for {value:?}, got {other:?}"),
+        }
     }
 }
 
