@@ -105,6 +105,11 @@ use crate::{
 pub struct Service {
     /// The name.
     pub name: SocketName,
+    /// The `<PORT>` of the TCP address it is exposed at, `tcp:<HOST>:<PORT>`, on the node listed
+    /// for it: see [who has a name](self#who-has-a-name). `None` when that node exposes it at a
+    /// Unix socket's path, whatever the path holds, and when only members on noos 0.1.37 or
+    /// earlier, which give no ports, expose it. Members learn the port, never the host or path.
+    pub port: Option<u16>,
     /// The node that exposes it, this node or a member: see [who has a name](self#who-has-a-name).
     /// Only when members on noos 0.1.37 or earlier alone expose it, each of them, ordered by node
     /// ID.
@@ -408,7 +413,12 @@ impl ServicesStore {
 
         services
             .into_iter()
-            .map(|(name, nodes)| Service { name, nodes })
+            // TODO(#169): the port of the address the listed node exposes the name at.
+            .map(|(name, nodes)| Service {
+                name,
+                port: None,
+                nodes,
+            })
             .collect()
     }
 

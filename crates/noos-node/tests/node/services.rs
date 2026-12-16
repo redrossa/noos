@@ -38,22 +38,26 @@ struct TimesWire {
 }
 
 /// One event: `node` exposed `name`, or unexposed it, `at` milliseconds since the Unix epoch by
-/// its clock.
+/// its clock. An exposed name's `port` is the `<PORT>` of the TCP address `node` exposed it at,
+/// `tcp:<HOST>:<PORT>`, and is `None` for a Unix socket's path; an unexposed name has none. Never
+/// the host or the path.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct EventWire {
     name: String,
     at: u64,
     node: [u8; 32],
     exposed: bool,
+    port: Option<u16>,
 }
 
 /// An event on the wire.
-fn event(name: &str, at: u64, node: NodeId, exposed: bool) -> EventWire {
+fn event(name: &str, at: u64, node: NodeId, exposed: bool, port: Option<u16>) -> EventWire {
     EventWire {
         name: name.to_owned(),
         at,
         node: *iroh::EndpointId::from(node).as_bytes(),
         exposed,
+        port,
     }
 }
 
@@ -61,14 +65,29 @@ fn name(text: &str) -> SocketName {
     text.parse().expect("a valid name")
 }
 
-/// Expose `text` on `node`, at a TCP address nothing need listen on.
+/// Expose `text` on `node`, at a TCP address nothing need listen on, whose port is 1.
 async fn expose(node: &TestNode, text: &str) {
-    let address: TcpAddress = "tcp:127.0.0.1:1".parse().expect("a TCP address");
+    expose_at(node, text, "tcp:127.0.0.1:1").await;
+}
+
+/// Expose `text` on `node` at the TCP address `address`, `tcp:<HOST>:<PORT>`.
+async fn expose_at(node: &TestNode, text: &str, address: &str) {
+    let address: TcpAddress = address.parse().expect("a TCP address");
     node.client()
         .await
         .expose_tcp(&name(text), &address)
         .await
         .expect("expose a name");
+}
+
+/// Expose `text` on `node` at the Unix socket path `path`. Nothing need be there.
+#[cfg(unix)]
+async fn expose_path(node: &TestNode, text: &str, path: &std::path::Path) {
+    node.client()
+        .await
+        .expose(&name(text), path)
+        .await
+        .expect("expose a name at a path");
 }
 
 async fn services(node: &TestNode) -> Vec<Service> {
@@ -203,6 +222,40 @@ fn exposing(services: &[Service], text: &str) -> Vec<NodeId> {
         .unwrap_or_default()
 }
 
+/// The port `services` lists for `text`, and the nodes, or `None` when it doesn't list `text`.
+fn listed_with_port(services: &[Service], text: &str) -> Option<(Option<u16>, Vec<NodeId>)> {
+    services
+        .iter()
+        .find(|service| service.name.as_str() == text)
+        .map(|service| (service.port, service.nodes.clone()))
+}
+
+/// Wait until `node` lists `text` with the port `port`, as exposed by exactly `expected`, in node
+/// ID order, and fail with what it lists if that doesn't happen within [`SETTLE_TIMEOUT`].
+async fn until_listed_with_port(
+    node: &TestNode,
+    text: &str,
+    port: Option<u16>,
+    expected: &[NodeId],
+    what: &str,
+) {
+    let mut expected = expected.to_vec();
+    expected.sort();
+    let wanted = Some((port, expected));
+    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+    loop {
+        let listed = services(node).await;
+        if listed_with_port(&listed, text) == wanted {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: after {SETTLE_TIMEOUT:?} the node lists {listed:?}, not {text} with {wanted:?}",
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A node that isn't in the network is refused before it is given anything, and the names it
 /// gave are never listed.
 #[tokio::test(flavor = "multi_thread")]
@@ -284,6 +337,9 @@ async fn a_member_that_gives_its_names_is_given_this_nodes() {
         assert_eq!(exposing(&listed, "api"), [a.id()], "{listed:?}");
         let names: Vec<&str> = listed.iter().map(|service| service.name.as_str()).collect();
         assert_eq!(names, ["api", "db", "web"], "ordered by name");
+        // And with no times, no ports: the member's `db` has none, this node's names have theirs.
+        let ports: Vec<Option<u16>> = listed.iter().map(|service| service.port).collect();
+        assert_eq!(ports, [Some(1), None, Some(1)], "{listed:?}");
 
         member.close().await;
     })
@@ -330,9 +386,9 @@ async fn a_member_is_given_when_each_name_was_exposed_and_unexposed() {
             times,
             Some(TimesWire {
                 events: vec![
-                    event("api", 1_000, a.id(), true),
-                    event("old", 1_000, a.id(), false),
-                    event("web", 1_000, a.id(), true),
+                    event("api", 1_000, a.id(), true, Some(1)),
+                    event("old", 1_000, a.id(), false, None),
+                    event("web", 1_000, a.id(), true, Some(1)),
                 ],
             })
         );
@@ -367,7 +423,7 @@ async fn a_member_that_gives_a_later_time_for_a_name_takes_it_over() {
                 names: vec!["web".to_owned()],
             },
             &TimesWire {
-                events: vec![event("web", 2_000, member.id(), true)],
+                events: vec![event("web", 2_000, member.id(), true, Some(8080))],
             },
         )
         .await;
@@ -379,6 +435,11 @@ async fn a_member_that_gives_a_later_time_for_a_name_takes_it_over() {
         let listed = services(&a).await;
         assert_eq!(exposing(&listed, "web"), [member.id()], "{listed:?}");
         assert_eq!(exposing(&listed, "api"), [a.id()], "{listed:?}");
+        assert_eq!(
+            listed_with_port(&listed, "web"),
+            Some((Some(8080), vec![member.id()])),
+            "with the member's port: {listed:?}"
+        );
 
         member.close().await;
     })
@@ -661,6 +722,310 @@ async fn previous_release_members_with_the_same_name_are_all_listed() {
         expose(&second, "web").await;
 
         until_exposing(&a, "web", &[first.id(), second.id()], "A lists both").await;
+    })
+    .await
+}
+
+/// A name exposed at a TCP address, `tcp:<HOST>:<PORT>`, has that `<PORT>` as its port, whatever
+/// the host. One exposed at a Unix socket's path has none, even a path that looks like a TCP
+/// address. Exposing a name again replaces its port along with its address.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_has_the_port_of_its_tcp_address_and_none_at_a_path() {
+    bounded(async {
+        let a = TestNode::spawn().await;
+        expose_at(&a, "web", "tcp:127.0.0.1:6789").await;
+        expose_at(&a, "api", "tcp:[::1]:443").await;
+        expose_at(&a, "dev", "tcp:localhost:65535").await;
+        expose_at(&a, "far", "tcp:203.0.113.77:1").await;
+
+        let listed = services(&a).await;
+        let ports: Vec<(&str, Option<u16>)> = listed
+            .iter()
+            .map(|service| (service.name.as_str(), service.port))
+            .collect();
+        assert_eq!(
+            ports,
+            [
+                ("api", Some(443)),
+                ("dev", Some(65535)),
+                ("far", Some(1)),
+                ("web", Some(6789)),
+            ],
+            "{listed:?}"
+        );
+
+        expose_at(&a, "web", "tcp:127.0.0.1:7000").await;
+        let listed = services(&a).await;
+        assert_eq!(
+            listed_with_port(&listed, "web"),
+            Some((Some(7000), vec![a.id()])),
+            "exposed again: {listed:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            expose_path(&a, "web", &dir.path().join("tcp:127.0.0.1:6000")).await;
+            expose_path(&a, "db", &dir.path().join("db-5432.sock")).await;
+            let listed = services(&a).await;
+            assert_eq!(
+                listed_with_port(&listed, "web"),
+                Some((None, vec![a.id()])),
+                "exposed again at a path: {listed:?}"
+            );
+            assert_eq!(
+                listed_with_port(&listed, "db"),
+                Some((None, vec![a.id()])),
+                "{listed:?}"
+            );
+
+            expose_at(&a, "web", "tcp:127.0.0.1:8000").await;
+            let listed = services(&a).await;
+            assert_eq!(
+                listed_with_port(&listed, "web"),
+                Some((Some(8000), vec![a.id()])),
+                "exposed at a TCP address again: {listed:?}"
+            );
+        }
+    })
+    .await
+}
+
+/// Every member learns the port of each name another member exposes, and each change to it: a
+/// name exposed again at another port, at a path, and taken over by a node with a port of its
+/// own.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_member_learns_each_names_port_and_each_change_to_it() {
+    bounded(async {
+        let a = TestNode::spawn().await;
+        let b = TestNode::spawn().await;
+        let c = TestNode::spawn().await;
+        join(&b, &a).await;
+        join(&c, &a).await;
+
+        expose_at(&a, "web", "tcp:127.0.0.1:6789").await;
+        for (node, what) in [(&b, "B"), (&c, "C")] {
+            until_listed_with_port(node, "web", Some(6789), &[a.id()], &format!("{what}: 6789"))
+                .await;
+        }
+
+        expose_at(&a, "web", "tcp:[::1]:7000").await;
+        for (node, what) in [(&b, "B"), (&c, "C")] {
+            until_listed_with_port(node, "web", Some(7000), &[a.id()], &format!("{what}: 7000"))
+                .await;
+        }
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            expose_path(&a, "web", &dir.path().join("web-7001.sock")).await;
+            for (node, what) in [(&b, "B"), (&c, "C")] {
+                until_listed_with_port(node, "web", None, &[a.id()], &format!("{what}: a path"))
+                    .await;
+            }
+        }
+
+        expose_at(&b, "web", "tcp:localhost:9000").await;
+        for (node, what) in [(&a, "A"), (&b, "B"), (&c, "C")] {
+            until_listed_with_port(node, "web", Some(9000), &[b.id()], &format!("{what}: B's"))
+                .await;
+        }
+
+        expose_at(&c, "api", "tcp:127.0.0.1:8443").await;
+        for (node, what) in [(&a, "A"), (&b, "B")] {
+            until_listed_with_port(
+                node,
+                "api",
+                Some(8443),
+                &[c.id()],
+                &format!("{what}: C's api"),
+            )
+            .await;
+        }
+    })
+    .await
+}
+
+/// What a member is given for each name holds its port, and nothing else of where it is: the
+/// answer is exactly the names and the events, each exposed name's with its port, and not the
+/// host of a TCP address or a Unix socket's path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_is_given_each_names_port_and_not_its_host_or_path() {
+    bounded(async {
+        let member = Peer::bind().await;
+        let (mut config, network, dir) = seeded_config(&[member.addr()]);
+        config.test_exposed_at = Some(1_000);
+        let a = TestNode::spawn_in(config, dir).await;
+        expose_at(&a, "web", "tcp:203.0.113.77:6789").await;
+        expose_at(&a, "api", "tcp:[2001:db8::4d]:8443").await;
+        expose_at(&a, "old", "tcp:198.51.100.9:22").await;
+        unexpose(&a, "old").await;
+        #[cfg(unix)]
+        let place = tempfile::tempdir().expect("a temp dir");
+        #[cfg(unix)]
+        expose_path(&a, "db", &place.path().join("their-secret-place.sock")).await;
+
+        let connection = member
+            .dial(a.addr(), SERVICES_ALPN)
+            .await
+            .expect("a member may open the services protocol");
+        let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
+        write_frame(
+            &mut send,
+            &ServicesWire::Names {
+                network: *network.as_bytes(),
+                names: vec![],
+            },
+        )
+        .await
+        .expect("give names");
+        send.finish().expect("finish the stream");
+
+        let mut len = [0u8; 4];
+        recv.read_exact(&mut len)
+            .await
+            .expect("read a frame length");
+        let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+        recv.read_exact(&mut body).await.expect("read a frame");
+        connection.close(0u32.into(), b"done");
+
+        let (answer, rest): (ServicesWire, _) =
+            postcard::take_from_bytes(&body).expect("decode the answer");
+        let (times, rest): (TimesWire, _) =
+            postcard::take_from_bytes(rest).expect("decode what follows it");
+        assert!(rest.is_empty(), "nothing else in the frame: {rest:?}");
+
+        let ServicesWire::Answer { names } = answer else {
+            panic!("a member's names are answered with this node's");
+        };
+        let mut expected_names = vec!["api", "web"];
+        let mut expected_events = vec![
+            event("api", 1_000, a.id(), true, Some(8443)),
+            event("old", 1_000, a.id(), false, None),
+            event("web", 1_000, a.id(), true, Some(6789)),
+        ];
+        if cfg!(unix) {
+            expected_names.insert(1, "db");
+            expected_events.insert(1, event("db", 1_000, a.id(), true, None));
+        }
+        assert_eq!(names, expected_names);
+        assert_eq!(
+            times,
+            TimesWire {
+                events: expected_events
+            }
+        );
+
+        for secret in [
+            "203.0.113.77",
+            "2001:db8",
+            "198.51.100.9",
+            "their-secret-place",
+        ] {
+            assert!(
+                !body
+                    .windows(secret.len())
+                    .any(|bytes| bytes == secret.as_bytes()),
+                "the answer holds {secret}"
+            );
+        }
+
+        member.close().await;
+    })
+    .await
+}
+
+/// A port a member gives for a name it exposes is listed with that name, and a name it exposes at
+/// a path, with no port, is listed with none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_a_member_gives_is_listed_with_its_name() {
+    bounded(async {
+        let member = Peer::bind().await;
+        let (config, network, dir) = seeded_config(&[member.addr()]);
+        let a = TestNode::spawn_in(config, dir).await;
+
+        let connection = member
+            .dial(a.addr(), SERVICES_ALPN)
+            .await
+            .expect("a member may open the services protocol");
+        let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
+        write_frame_with(
+            &mut send,
+            &ServicesWire::Names {
+                network: *network.as_bytes(),
+                names: vec!["db".to_owned(), "web".to_owned()],
+            },
+            &TimesWire {
+                events: vec![
+                    event("db", 2_000, member.id(), true, None),
+                    event("web", 2_000, member.id(), true, Some(6789)),
+                ],
+            },
+        )
+        .await;
+        send.finish().expect("finish the stream");
+        let _: ServicesWire = read_frame(&mut recv).await;
+        connection.close(0u32.into(), b"done");
+
+        until_listed_with_port(&a, "web", Some(6789), &[member.id()], "the member's web").await;
+        let listed = services(&a).await;
+        assert_eq!(
+            listed_with_port(&listed, "db"),
+            Some((None, vec![member.id()])),
+            "{listed:?}"
+        );
+
+        member.close().await;
+    })
+    .await
+}
+
+/// A member on the previous release gives its names without ports, so they are listed with none,
+/// while a name a member on this release exposes is listed with its port, also one it takes from
+/// the older member, until it unexposes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_previous_release_members_names_are_listed_without_ports() {
+    bounded(async {
+        let a = TestNode::spawn().await;
+        let b = TestNode::spawn().await;
+        let old = node_with(|config| config.share_exposure_times = false).await;
+        join(&b, &a).await;
+        join(&old, &a).await;
+        expose_at(&old, "db", "tcp:127.0.0.1:5432").await;
+        expose_at(&old, "web", "tcp:127.0.0.1:7001").await;
+        for (node, what) in [(&a, "A"), (&b, "B")] {
+            until_listed_with_port(node, "db", None, &[old.id()], &format!("{what}: old db")).await;
+            until_listed_with_port(node, "web", None, &[old.id()], &format!("{what}: old web"))
+                .await;
+        }
+
+        expose_at(&b, "web", "tcp:127.0.0.1:7002").await;
+        for (node, what) in [(&a, "A"), (&b, "B")] {
+            until_listed_with_port(
+                node,
+                "web",
+                Some(7002),
+                &[b.id()],
+                &format!("{what}: B's web"),
+            )
+            .await;
+        }
+        let listed = services(&a).await;
+        assert_eq!(
+            listed_with_port(&listed, "db"),
+            Some((None, vec![old.id()])),
+            "{listed:?}"
+        );
+
+        unexpose(&b, "web").await;
+        until_listed_with_port(
+            &a,
+            "web",
+            None,
+            &[old.id()],
+            "A: the old member's web again",
+        )
+        .await;
     })
     .await
 }
