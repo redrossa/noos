@@ -1802,7 +1802,13 @@ impl Handler for App {
             let names = client.names().await.map_err(node_error)?;
             // Only a node in a network has one to show; a node in none says so below.
             let network_name = if network.network.is_some() {
-                client.network_name().await.map_err(node_error)?
+                match client.network_name().await {
+                    Ok(name) => name,
+                    // A node on noos 0.1.37 or earlier has no network names: its networks show
+                    // without one, as they did before.
+                    Err(NodeError::NodeOutdated { .. }) => None,
+                    Err(err) => return Err(node_error(err)),
+                }
             } else {
                 None
             };
