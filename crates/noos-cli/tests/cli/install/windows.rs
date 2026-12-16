@@ -684,7 +684,40 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
     /// key under `HKCU\Software` in the middle of that list. So no PowerShell registry cmdlet
     /// makes them, and nothing is retried. Panics, naming the key, when one can't be written.
     fn create_keys(&self) {
-        todo!("make the fake keys under {} by name", self.registry)
+        let user_kind = match self.user_kind.as_deref().unwrap_or("ExpandString") {
+            "ExpandString" => "REG_EXPAND_SZ",
+            "String" => "REG_SZ",
+            kind => panic!("no fake user PATH of kind {kind}"),
+        };
+        for (name, value, kind) in [
+            ("User", &self.user_path, user_kind),
+            ("Machine", &self.machine_path, "REG_EXPAND_SZ"),
+        ] {
+            let key = format!(r"{}\{name}", self.reg_key());
+            // `reg` opens and creates keys by their full names. Deleting the key goes through its
+            // own subkeys, not the ones beside it. When it fails, the key must not be there.
+            let deleted = Command::new("reg")
+                .args(["delete", &key, "/f"])
+                .output()
+                .expect("run reg");
+            if !deleted.status.success() {
+                let found = Command::new("reg")
+                    .args(["query", &key])
+                    .output()
+                    .expect("run reg");
+                assert!(
+                    !found.status.success(),
+                    "delete the fake key {key} an earlier run left: {deleted:?}"
+                );
+            }
+            let mut add = Command::new("reg");
+            add.args(["add", &key]);
+            if let Some(value) = value {
+                add.args(["/v", "Path", "/t", kind, "/d", value]);
+            }
+            let added = add.arg("/f").output().expect("run reg");
+            assert!(added.status.success(), "make the fake key {key}: {added:?}");
+        }
     }
 
     /// The node config of this case's `NOOS_HOME`.
