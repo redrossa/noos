@@ -20,13 +20,19 @@ impl FakeKey {
     /// The arguments of the `reg` run that makes this key, with its `Path` value when it has one,
     /// by the key's full name, overwriting without asking.
     pub(super) fn add_args(&self) -> Vec<String> {
-        todo!("the reg add arguments for {}", self.name)
+        let mut args = vec!["add".to_owned(), self.name.clone()];
+        if let Some((kind, data)) = &self.path {
+            args.extend(["/v", "Path", "/t", kind].map(str::to_owned));
+            args.extend(["/d".to_owned(), data.clone()]);
+        }
+        args.push("/f".to_owned());
+        args
     }
 
     /// The arguments of the `reg` run that deletes this key and everything under it, by the key's
     /// full name, without asking.
     pub(super) fn delete_args(&self) -> Vec<String> {
-        todo!("the reg delete arguments for {}", self.name)
+        vec!["delete".to_owned(), self.name.clone(), "/f".to_owned()]
     }
 }
 
@@ -44,8 +50,20 @@ pub(super) fn fake_keys(
     user_kind: Option<&str>,
     machine_path: Option<&str>,
 ) -> [FakeKey; 2] {
-    let _ = (user_path, user_kind, machine_path);
-    todo!("the fake keys under {registry}")
+    let user_kind = match user_kind.unwrap_or("ExpandString") {
+        "ExpandString" => "REG_EXPAND_SZ",
+        "String" => "REG_SZ",
+        kind => panic!("no fake user PATH of kind {kind}"),
+    };
+    let registry = registry.replace("HKCU:", "HKCU");
+    let key = |name: &str, path: Option<&str>, kind| FakeKey {
+        name: format!(r"{registry}\{name}"),
+        path: path.map(|data| (kind, data.to_owned())),
+    };
+    [
+        key("User", user_path, user_kind),
+        key("Machine", machine_path, "REG_EXPAND_SZ"),
+    ]
 }
 
 fn args(list: &[&str]) -> Vec<String> {

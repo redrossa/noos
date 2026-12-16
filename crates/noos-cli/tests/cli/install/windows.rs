@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-use super::{ZIP, install_ps1, ps_quote};
+use super::{ZIP, install_ps1, ps_quote, registry::fake_keys};
 use crate::common::{node_id, node_running, output_showing_node_log, shutdown_node};
 
 const TARGET: &str = "x86_64-pc-windows-msvc";
@@ -684,39 +684,39 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
     /// key under `HKCU\Software` in the middle of that list. So no PowerShell registry cmdlet
     /// makes them, and nothing is retried. Panics, naming the key, when one can't be written.
     fn create_keys(&self) {
-        let user_kind = match self.user_kind.as_deref().unwrap_or("ExpandString") {
-            "ExpandString" => "REG_EXPAND_SZ",
-            "String" => "REG_SZ",
-            kind => panic!("no fake user PATH of kind {kind}"),
-        };
-        for (name, value, kind) in [
-            ("User", &self.user_path, user_kind),
-            ("Machine", &self.machine_path, "REG_EXPAND_SZ"),
-        ] {
-            let key = format!(r"{}\{name}", self.reg_key());
+        let keys = fake_keys(
+            &self.registry,
+            self.user_path.as_deref(),
+            self.user_kind.as_deref(),
+            self.machine_path.as_deref(),
+        );
+        for key in keys {
             // `reg` opens and creates keys by their full names. Deleting the key goes through its
             // own subkeys, not the ones beside it. When it fails, the key must not be there.
             let deleted = Command::new("reg")
-                .args(["delete", &key, "/f"])
+                .args(key.delete_args())
                 .output()
                 .expect("run reg");
             if !deleted.status.success() {
                 let found = Command::new("reg")
-                    .args(["query", &key])
+                    .args(["query", &key.name])
                     .output()
                     .expect("run reg");
                 assert!(
                     !found.status.success(),
-                    "delete the fake key {key} an earlier run left: {deleted:?}"
+                    "delete the fake key {} an earlier run left: {deleted:?}",
+                    key.name
                 );
             }
-            let mut add = Command::new("reg");
-            add.args(["add", &key]);
-            if let Some(value) = value {
-                add.args(["/v", "Path", "/t", kind, "/d", value]);
-            }
-            let added = add.arg("/f").output().expect("run reg");
-            assert!(added.status.success(), "make the fake key {key}: {added:?}");
+            let added = Command::new("reg")
+                .args(key.add_args())
+                .output()
+                .expect("run reg");
+            assert!(
+                added.status.success(),
+                "make the fake key {}: {added:?}",
+                key.name
+            );
         }
     }
 
