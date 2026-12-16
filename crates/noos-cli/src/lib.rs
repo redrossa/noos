@@ -82,14 +82,16 @@
 //! `noos forward`'s error for the same case, with nothing written to standard output, and exit 1.
 //! Like `noos forward`, it starts the node.
 //!
-//! `noos forward <NAME> <PATH>`, with no node ID, serves whichever node exposes the name as each
-//! connection arrives: this node when it does, and otherwise the members that do, by node ID,
-//! passing over one that can't be reached or doesn't accept the connection. One that none takes
-//! is closed without any bytes, and `noos: no node serves <NAME>` printed, and it starts even when
-//! no node exposes the name yet. A name never has a `:`, which is how the two forms are told
-//! apart. `noos services` lists every name exposed in the network, this node's included, with the
-//! IDs of the nodes that expose it, from the names each member last gave this node; like
-//! `noos exposed`, it starts the node.
+//! `noos forward <NAME> <PATH>`, with no node ID, serves the node that exposes the name as each
+//! connection arrives, which may be this node. A name is exposed on one node at a time, the one
+//! that exposed it last, so exposing a name a member exposes takes it over. Only members on noos
+//! 0.1.37 or earlier, which don't give it up, can leave a name with several nodes, tried in turn
+//! by node ID. A connection the node can't be reached for, or that it doesn't accept, is closed
+//! without any bytes, and `noos: no node serves <NAME>` printed, and it starts even when no node
+//! exposes the name yet. A name never has a `:`, which is how the two forms are told apart.
+//! `noos services` lists every name exposed in the network, this node's included, with the ID of
+//! the node that exposes it, from the names each member last gave this node; like `noos exposed`,
+//! it starts the node.
 //!
 //! Wherever they take a `<PATH>`, `noos expose` and `noos forward` also take a TCP address,
 //! `tcp:<HOST>:<PORT>`; text starting with `tcp:` that isn't one is clap's usage error. `noos
@@ -219,9 +221,8 @@ pub enum Command {
     ///
     /// Opens one connection to the socket, copies standard input to it and what it sends to
     /// standard output, and exits once the socket's side has closed. The member may be this
-    /// node. Without a node ID, it goes to a node that exposes the name: this node if it does,
-    /// otherwise the members that do, by node ID, trying the next when one can't be reached or
-    /// doesn't accept it.
+    /// node. Without a node ID, it goes to the node that exposes the name, which may be this
+    /// node.
     ///
     /// For example, as SSH's proxy command, to log in to an sshd a member exposes as `ssh`:
     ///
@@ -230,7 +231,8 @@ pub enum Command {
     /// Offer a local socket to the members of this network.
     ///
     /// They reach it with `noos forward`. Exposing a name again replaces its path, and the
-    /// names are kept across restarts. Nothing is printed when it works.
+    /// names are kept across restarts. Exposing a name a member exposes takes it over from that
+    /// member. Nothing is printed when it works.
     Expose(ExposeArgs),
     /// List the sockets this node offers.
     Exposed,
@@ -238,9 +240,8 @@ pub enum Command {
     ///
     /// Runs until Ctrl+C or SIGTERM, then removes the socket it made or stops listening. Each
     /// connection to it is joined to a new connection to the socket the member exposes. The
-    /// member may be this node. Without a node ID, each connection goes to a node that exposes
-    /// the name: this node if it does, otherwise the members that do, by node ID, trying the next
-    /// when one can't be reached or doesn't accept it.
+    /// member may be this node. Without a node ID, each connection goes to the node that exposes
+    /// the name, which may be this node.
     Forward(ForwardArgs),
     /// Print a one-time code another node can use to join this node's network.
     ///
@@ -1507,8 +1508,8 @@ impl Handler for App {
     ///
     /// It must start this node when none is running, like `noos forward`, and choose the socket as
     /// `noos forward` chooses it for one connection: the given node's, which may be this node; or
-    /// with no node ID, this node's when it exposes the name, otherwise the members' that do, by
-    /// node ID, trying the next when one can't be reached or doesn't accept the connection. Every
+    /// with no node ID, the node's that exposes the name, or with several, as only members on
+    /// noos 0.1.37 or earlier leave them, each in turn until one accepts the connection. Every
     /// byte read from standard input is written to the socket, and every byte the socket sends to
     /// `out`, unchanged and in order, as raw bytes on every platform. When standard input ends, it
     /// stops writing to the socket, so the socket's side reads its end, and keeps copying what the
@@ -1804,7 +1805,7 @@ impl Handler for App {
             let network_name = if network.network.is_some() {
                 match client.network_name().await {
                     Ok(name) => name,
-                    // A node on noos 0.1.37 or earlier has no network names: its networks show
+                    // A node on noos 0.1.39 or earlier has no network names: its networks show
                     // without one, as they did before.
                     Err(NodeError::NodeOutdated { .. }) => None,
                     Err(err) => return Err(node_error(err)),
@@ -1960,8 +1961,10 @@ impl Handler for App {
     }
 
     /// Print the names exposed anywhere in this node's network, one line each, ordered by name:
-    /// the name, padded to the longest name's length plus two, then the IDs of the nodes that
-    /// expose it, ordered by node ID. Nothing at all when there are none.
+    /// the name, padded to the longest name's length plus two, then its port, or `-` when it has
+    /// none, padded to the longest of those plus two, then the ID of the node that exposes it, or
+    /// the IDs of several, ordered by node ID, as only members on noos 0.1.37 or earlier leave
+    /// them. Nothing at all when there are none.
     ///
     /// Like `noos exposed`, this starts a node when none is running: a node's own names, and the
     /// names its members last gave it, are kept across restarts, so it has them to list.
@@ -1974,15 +1977,29 @@ impl Handler for App {
             client.services().await.map_err(node_error)
         })?;
 
+        let port_text =
+            |port: Option<u16>| port.map_or_else(|| "-".to_owned(), |port| port.to_string());
         let width = services
             .iter()
             .map(|service| service.name.as_str().len())
             .max()
             .unwrap_or(0)
             + 2;
+        let port_width = services
+            .iter()
+            .map(|service| port_text(service.port).len())
+            .max()
+            .unwrap_or(0)
+            + 2;
         for service in services {
             let nodes: Vec<String> = service.nodes.iter().map(NodeId::to_string).collect();
-            writeln!(out, "{:width$}{}", service.name.as_str(), nodes.join(" "))?;
+            writeln!(
+                out,
+                "{:width$}{:port_width$}{}",
+                service.name.as_str(),
+                port_text(service.port),
+                nodes.join(" ")
+            )?;
         }
 
         Ok(())
@@ -2346,25 +2363,20 @@ async fn join_connection(
 /// Join `local` to the socket a node exposes as `name`, and carry its bytes until either end
 /// closes; or close it without any, and say why on stderr.
 ///
-/// The nodes are the ones that expose `name` as this connection arrives: this node first when it
-/// does, then the members that do, by node ID. Each is tried in turn until one accepts the
-/// connection, so one that can't be reached, or doesn't accept it, is passed over. When none does,
-/// or none exposes the name, that is `no node serves <NAME>`.
+/// The node is the one that exposes `name` as this connection arrives, which may be this node, or
+/// with several, as only members on noos 0.1.37 or earlier leave them, each in turn by node ID
+/// until one accepts the connection. When none does, or none exposes the name, that is
+/// `no node serves <NAME>`.
 async fn join_any(local: Box<dyn LocalStream>, config: Config, name: SocketName) {
     let nodes = async {
         let mut client = Client::connect(&config).await?;
-        let this = client.node_id();
         let services = client.services().await?;
 
-        let mut nodes = services
+        let nodes = services
             .into_iter()
             .find(|service| service.name == name)
             .map(|service| service.nodes)
             .unwrap_or_default();
-        if let Some(at) = nodes.iter().position(|node| *node == this) {
-            nodes.remove(at);
-            nodes.insert(0, this);
-        }
         Ok::<_, NodeError>(nodes)
     };
     let nodes = match nodes.await {
@@ -2392,9 +2404,10 @@ async fn join_any(local: Box<dyn LocalStream>, config: Config, name: SocketName)
 }
 
 /// The nodes `noos connect <target>` tries, in order: the given node's, which may be this
-/// node; or with no node ID, this node first when it exposes the name, and otherwise the
-/// members that do, by node ID. As `noos forward` chooses them for one connection, and with
-/// the same checks for another node's: this node in a network, and the node a member.
+/// node; or with no node ID, the node that exposes the name, or the several that do, by node ID,
+/// as only members on noos 0.1.37 or earlier leave them. As `noos forward` chooses them for one
+/// connection, and with the same checks for another node's: this node in a network, and the node
+/// a member.
 async fn connect_targets(
     config: &Config,
     node: Option<NodeId>,
@@ -2419,15 +2432,11 @@ async fn connect_targets(
         Some(node) => Ok(vec![node]),
         None => {
             let services = client.services().await.map_err(node_error)?;
-            let mut nodes = services
+            let nodes = services
                 .into_iter()
                 .find(|service| &service.name == name)
                 .map(|service| service.nodes)
                 .unwrap_or_default();
-            if let Some(at) = nodes.iter().position(|node| *node == this) {
-                nodes.remove(at);
-                nodes.insert(0, this);
-            }
             Ok(nodes)
         }
     }

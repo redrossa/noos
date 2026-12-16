@@ -320,11 +320,16 @@ impl Node {
 
         // The names this node offers its sockets under, which a node that can't read them
         // doesn't start without, as with its network record.
-        let exposed = Arc::new(ExposedStore::open(config.exposed_path(), &config.data_dir)?);
+        let exposed = Arc::new(
+            ExposedStore::open(config.exposed_path(), &config.data_dir)?
+                .clocked(config.test_exposed_at),
+        );
         // The names each member gave, beside this node's own.
         let services = Arc::new(ServicesStore::open(
             config.services_path(),
             Arc::clone(&exposed),
+            NodeId::from(secret_key.public()),
+            config.share_exposure_times,
         ));
 
         // This node's name, from the file its owner set or cleared it in, or from the hostname
@@ -476,7 +481,7 @@ impl Node {
         if let Some(handler) = &names_handler {
             router = router.accept(names::NAMES_ALPN, handler.clone());
         }
-        // A node on noos 0.1.37 or earlier has no network name protocol, so one that stands in
+        // A node on noos 0.1.39 or earlier has no network name protocol, so one that stands in
         // for it in a test neither offers it nor dials it.
         let network_name_handler = config.share_network_name.then(|| {
             NetworkNameHandler::new(
@@ -1129,13 +1134,13 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
             }
             Request::Services => {
                 // Like the resources, straight from what this node holds: nothing is dialled.
-                let this = NodeId::from(requests.endpoint.id());
                 let services = requests
                     .services
-                    .report(&requests.store, this)
+                    .report(&requests.store)
                     .into_iter()
                     .map(|service| ReportedService {
                         name: service.name.to_string(),
+                        port: service.port,
                         nodes: service
                             .nodes
                             .into_iter()

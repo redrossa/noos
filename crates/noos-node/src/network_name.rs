@@ -17,7 +17,7 @@
 //! Every member learns the name, and each change to it, within 10 seconds while both run and can
 //! reach each other. A member that was offline, and a node that joins the network, learn it when
 //! they next reach any member that has it, not only the member that made the change: a member
-//! passes on the name it has. A member on noos 0.1.37 or earlier neither learns it nor passes it
+//! passes on the name it has. A member on noos 0.1.39 or earlier neither learns it nor passes it
 //! on, and nothing else changes for it.
 //!
 //! # Changes made apart
@@ -140,7 +140,7 @@ pub(crate) fn next_stamp(now_ms: u64, newest_seen: u64) -> u64 {
 
 // # Sharing it
 //
-// `noos/netname/1`, apart from the other protocols so that a node on noos 0.1.37 or earlier,
+// `noos/netname/1`, apart from the other protocols so that a node on noos 0.1.39 or earlier,
 // which doesn't speak it, simply refuses the dial and nothing else changes for it:
 //
 // ```text

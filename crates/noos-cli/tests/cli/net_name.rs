@@ -3,7 +3,7 @@
 //!
 //! This node is the `noos` binary's; the members are nodes inside the test ([`Inviter`],
 //! [`LocalNode`]). A member with [`noos_node::Config::share_network_name`] off stands in for a
-//! node on noos 0.1.37, which has no network names. Every address here is a TCP address or none,
+//! node on noos 0.1.39, which has no network names. Every address here is a TCP address or none,
 //! so the tests run on Windows too.
 
 use std::{process::Output, thread, time::Duration};
@@ -535,7 +535,7 @@ fn help_lists_and_describes_net_name() {
     assert!(!node_running(run.config()), "help started a node");
 }
 
-/// A member on the previous release, 0.1.37, which has no network names, still joins a named
+/// A member on the previous release, 0.1.39, which has no network names, still joins a named
 /// network with a code `noos invite` printed, is listed by `noos net`, and pings and is pinged;
 /// the name still reaches the members on this release.
 #[test]

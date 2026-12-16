@@ -349,7 +349,7 @@
 //! A network has a short name too, such as `reno`, which every member shares and `noos net` shows
 //! ([`NetworkName`]). It has none until a member sets one, and any member may set or clear it.
 //! Every member passes on the name it has to the members it reaches, and of changes made apart,
-//! every member ends with the one made last. A node on noos 0.1.37 or earlier neither learns it
+//! every member ends with the one made last. A node on noos 0.1.39 or earlier neither learns it
 //! nor passes it on. The `network_name` module says how.
 //!
 //! # The network as files

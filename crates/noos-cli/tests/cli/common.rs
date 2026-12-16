@@ -168,9 +168,8 @@ pub const SPECS: &[Spec] = &[
         about: "Join standard input and output to a member's exposed socket",
         long_about: "Opens one connection to the socket, copies standard input to it and what it \
                      sends to standard output, and exits once the socket's side has closed. The \
-                     member may be this node. Without a node ID, it goes to a node that exposes the \
-                     name: this node if it does, otherwise the members that do, by node ID, trying \
-                     the next when one can't be reached or doesn't accept it.",
+                     member may be this node. Without a node ID, it goes to the node that exposes the \
+                     name, which may be this node.",
         positionals: &[(
             "<[NODE_ID:]NAME>",
             "Full ID of the member, as `noos net` prints it, and the name it exposes. The ID may be \
@@ -194,7 +193,8 @@ pub const SPECS: &[Spec] = &[
         name: "expose",
         about: "Offer a local socket to the members of this network",
         long_about: "They reach it with `noos forward`. Exposing a name again replaces its path, \
-                     and the names are kept across restarts. Nothing is printed when it works.",
+                     and the names are kept across restarts. Exposing a name a member exposes takes \
+                     it over from that member. Nothing is printed when it works.",
         positionals: &[
             (
                 "<NAME>",
@@ -242,9 +242,8 @@ pub const SPECS: &[Spec] = &[
         about: "Serve a member's exposed socket at a local path",
         long_about: "Runs until Ctrl+C or SIGTERM, then removes the socket it made or stops \
                      listening. Each connection to it is joined to a new connection to the socket the member \
-                     exposes. The member may be this node. Without a node ID, each connection goes to a \
-                     node that exposes the name: this node if it does, otherwise the members that do, \
-                     by node ID, trying the next when one can't be reached or doesn't accept it.",
+                     exposes. The member may be this node. Without a node ID, each connection goes to the \
+                     node that exposes the name, which may be this node.",
         positionals: &[
             (
                 "<[NODE_ID:]NAME>",
