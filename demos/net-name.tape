@@ -1,9 +1,9 @@
 # Two nodes on this machine form a network, and every member shares its name.
 #
 # Record from the repo root, after `cargo build -p noos-cli`:
-#   mise x -- vhs demos/net_name.tape
+#   mise x -- vhs demos/net-name.tape
 
-Output demos/net_name.gif
+Output demos/net-name.gif
 
 Set Shell "bash"
 Set FontSize 18
