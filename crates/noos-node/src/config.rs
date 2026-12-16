@@ -723,6 +723,17 @@ impl Config {
         self.data_dir.join("name.json")
     }
 
+    /// Path of this node's network's name, `<data_dir>/network-name.json`.
+    ///
+    /// The latest change to the name of the network this node is in, with the network's ID it
+    /// was made for, so it stays across restarts while the node is in that network and is never
+    /// given to another: leaving removes the file, and a network joined after has its own change
+    /// or none. JSON, mode `0600`. Its absence means the network has no name yet, or none was
+    /// learned.
+    pub fn network_name_path(&self) -> PathBuf {
+        self.data_dir.join("network-name.json")
+    }
+
     /// Path of the record of the commands members ran on this node, `<data_dir>/runs.log`.
     ///
     /// One line for each run this node refused, started, or saw end. Appended to, never shortened

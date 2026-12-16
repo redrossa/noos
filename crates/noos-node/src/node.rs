@@ -30,6 +30,7 @@ use crate::{
     local::{self, Listener, ServerStream},
     lock::NodeLock,
     names::{self, NamesHandler, NamesStore},
+    network_name::{NETWORK_NAME_ALPN, NetworkNameHandler, NetworkNameStore},
     network_store::NetworkStore,
     network_store::Removal,
     probe::{Meter, Os, Probe},
@@ -151,6 +152,9 @@ pub struct Node {
     /// The task that gives this node's name to every member and takes theirs, for as long as
     /// this node runs, or `None` for a node that does not share names.
     named: Option<JoinHandle<()>>,
+    /// The task that gives this node's network's name to every member and takes theirs, for as
+    /// long as this node runs, or `None` for a node that does not share it.
+    net_named: Option<JoinHandle<()>>,
     /// The 9P file tree this node serves, on Linux and macOS: see [`crate::tree`]. `None` once
     /// [`shutdown`](Self::shutdown) has stopped it.
     #[cfg(unix)]
@@ -331,6 +335,14 @@ impl Node {
         };
         let names = Arc::new(NamesStore::open(config.name_path(), hostname));
 
+        // The latest change to the name of the network this node is in, from the file a member
+        // set or cleared it in, for that same network and no other.
+        let network_name = Arc::new(NetworkNameStore::open(
+            config.network_name_path(),
+            NodeId::from(secret_key.public()),
+            Arc::clone(&network),
+        ));
+
         // The members that may run commands on this node, kept in step with the network record
         // from here on, and read like it: a node that can't read them doesn't start.
         let accept_runs = AcceptRuns::open(config.accept_runs_path(), &network)?;
@@ -464,6 +476,19 @@ impl Node {
         if let Some(handler) = &names_handler {
             router = router.accept(names::NAMES_ALPN, handler.clone());
         }
+        // A node on noos 0.1.37 or earlier has no network name protocol, so one that stands in
+        // for it in a test neither offers it nor dials it.
+        let network_name_handler = config.share_network_name.then(|| {
+            NetworkNameHandler::new(
+                Arc::clone(&network),
+                Arc::clone(&network_name),
+                endpoint.clone(),
+                dialled.clone(),
+            )
+        });
+        if let Some(handler) = &network_name_handler {
+            router = router.accept(NETWORK_NAME_ALPN, handler.clone());
+        }
         // A node on noos 0.1.11 or earlier has no usage protocol, so one that stands in for it in
         // a test neither offers it nor dials it.
         let usage_handler = meter.map(|meter| {
@@ -557,6 +582,7 @@ impl Node {
             accept_runs,
             services,
             names,
+            network_name,
             network: config.network,
             join_limit: config.join_limit,
             ping_limit: config.ping_limit,
@@ -581,6 +607,7 @@ impl Node {
         let measuring = usage_handler.map(|(handler, meter)| tokio::spawn(handler.share(meter)));
         let naming = services_handler.map(|handler| tokio::spawn(handler.share()));
         let named = names_handler.map(|handler| tokio::spawn(handler.share()));
+        let net_named = network_name_handler.map(|handler| tokio::spawn(handler.share()));
 
         Ok(Node {
             config,
@@ -599,6 +626,7 @@ impl Node {
             measuring,
             naming,
             named,
+            net_named,
             #[cfg(unix)]
             tree: Some(tree),
             tcp_tree,
@@ -700,6 +728,9 @@ impl Node {
         if let Some(named) = &self.named {
             named.abort();
         }
+        if let Some(net_named) = &self.net_named {
+            net_named.abort();
+        }
 
         // Every connection from a command closes with the task answering it, which ends on
         // the flag above. A Windows pipe is there until its last handle closes, and the next
@@ -776,6 +807,8 @@ struct LocalRequests {
     services: Arc<ServicesStore>,
     /// This node's name, and what each member last gave it.
     names: Arc<NamesStore>,
+    /// The latest change to this node's network's name.
+    network_name: Arc<NetworkNameStore>,
     /// How this node reaches other nodes, which decides what its own address can advertise.
     network: NetworkMode,
     join_limit: Duration,
@@ -1263,6 +1296,47 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::NetworkName => {
+                // Like the network, straight from what this node holds: nothing is dialled.
+                let reply = match requests.network_name.current() {
+                    Ok(name) => Reply::NetworkName {
+                        name: name.map(|name| name.to_string()),
+                    },
+                    Err(Error::NotInNetwork) => Reply::Failed(Failure::NotInNetwork),
+                    Err(err) => Reply::Failed(io_failure(err)),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
+            Request::SetNetworkName { name } => {
+                let parsed = match name.as_deref() {
+                    Some(text) => text.parse::<crate::NetworkName>().map(Some),
+                    None => Ok(None),
+                };
+                let name = match parsed {
+                    Ok(name) => name,
+                    Err(err) => {
+                        let reply = Reply::Failed(io_failure(err));
+
+                        if frame::send(&mut stream, &reply).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+
+                let reply = match requests.network_name.set(name) {
+                    Ok(()) => Reply::NetworkNameSet,
+                    Err(Error::NotInNetwork) => Reply::Failed(Failure::NotInNetwork),
+                    Err(err) => Reply::Failed(io_failure(err)),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
             Request::Leave => {
                 let reply = match leave(&requests).await {
                     Ok(()) => Reply::Left,
@@ -1314,6 +1388,8 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
     requests.usage.forget_all();
     requests.services.forget_all();
     requests.names.forget_received();
+    // The name belongs to the network this node left: the new one it joins has its own or none.
+    requests.network_name.forget();
 
     Ok(())
 }

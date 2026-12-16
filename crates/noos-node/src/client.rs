@@ -997,7 +997,21 @@ impl Client {
     ///
     /// Fails with [`Error::NotInNetwork`] when the node is in no network.
     pub async fn network_name(&mut self) -> Result<Option<NetworkName>> {
-        todo!("ask the node for its network's name")
+        self.speaks(NETWORK_NAME_PROTOCOL)?;
+
+        match request(&mut self.stream, &self.socket_path, Request::NetworkName).await? {
+            Reply::NetworkName { name } => match name {
+                Some(text) => text.parse().map(Some).map_err(|err: Error| {
+                    invalid_answer_str(format!("the node reported a bad network name: {err}"))
+                }),
+                None => Ok(None),
+            },
+            Reply::Failed(Failure::NotInNetwork) => Err(Error::NotInNetwork),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered NetworkName with {reply:?}"
+            ))),
+        }
     }
 
     /// Give this node's network the name `name`, or with `None` clear its name (`noos net name
@@ -1009,8 +1023,18 @@ impl Client {
     ///
     /// Fails with [`Error::NotInNetwork`] when the node is in no network, and changes nothing.
     pub async fn set_network_name(&mut self, name: Option<&NetworkName>) -> Result<()> {
-        let _ = name;
-        todo!("ask the node to set or clear its network's name")
+        self.speaks(NETWORK_NAME_PROTOCOL)?;
+
+        let asked = Request::SetNetworkName {
+            name: name.map(|name| name.to_string()),
+        };
+        match request(&mut self.stream, &self.socket_path, asked).await? {
+            Reply::NetworkNameSet => Ok(()),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered SetNetworkName with {reply:?}"
+            ))),
+        }
     }
 
     /// Fail with [`Error::NodeOutdated`] unless the node speaks `protocol` or later.
@@ -1111,6 +1135,10 @@ impl ConnectOutput {
 
 /// The first protocol version a node answers [`Request::Names`] and [`Request::SetName`] in.
 const NAMES_PROTOCOL: u32 = 16;
+
+/// The first protocol version a node answers [`Request::NetworkName`] and
+/// [`Request::SetNetworkName`] in.
+const NETWORK_NAME_PROTOCOL: u32 = 17;
 
 /// How long a [`Client::resources`] request is allowed for: a node that just started may
 /// still be reading its machine, which takes at most 20 seconds, before it can answer.

@@ -18,7 +18,8 @@
 //! [`Request::Unexpose`], [`Request::Exposed`], [`Request::Forward`], [`Request::ExposeTcp`],
 //! [`Request::PingWithKeyExchange`], [`Request::Services`], [`Request::AcceptRuns`],
 //! [`Request::AcceptRunsAdd`], [`Request::AcceptRunsRemove`], [`Request::Run`],
-//! [`Request::RunHere`], [`Request::Connect`], [`Request::Names`] and [`Request::SetName`] exist today.
+//! [`Request::RunHere`], [`Request::Connect`], [`Request::Names`], [`Request::SetName`], [`Request::NetworkName`] and
+//! [`Request::SetNetworkName`] exist today.
 //!
 //! [`Request::Forward`] is the one request after which a connection stops carrying frames: once
 //! the node answers [`Reply::Forwarding`], the connection carries the bytes of the socket it was
@@ -58,7 +59,10 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///
 /// # Versions
 ///
-/// - **16**, today: [`Request::Names`], [`Request::SetName`], [`Reply::Names`] and
+/// - **17**, today: [`Request::NetworkName`], [`Request::SetNetworkName`],
+///   [`Reply::NetworkName`] and [`Reply::NetworkNameSet`] were added, each after the last
+///   variant, so nothing older moved.
+/// - **16**: [`Request::Names`], [`Request::SetName`], [`Reply::Names`] and
 ///   [`Reply::NameSet`] were added, each after the last variant, so nothing older moved.
 /// - **15**: [`Request::Connect`] was added, after the last variant, answered with the
 ///   existing [`Reply::Forwarding`], after which the connection carries [`ConnectInput`] and
@@ -104,7 +108,7 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 16;
+pub(crate) const PROTOCOL_VERSION: u32 = 17;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -282,6 +286,20 @@ pub(crate) enum Request {
     /// reach each other, or when it next reaches this node. Answered [`Reply::NameSet`].
     SetName {
         /// The name, as [`NodeName`](crate::NodeName) reads it, or `None` to clear it.
+        name: Option<String>,
+    },
+    /// What is this node's network's name?
+    ///
+    /// Read-only, like [`Request::Network`]: nothing is dialled to answer it. Refused with
+    /// [`Failure::NotInNetwork`] when this node is in no network.
+    NetworkName,
+    /// Give this node's network the name `name`, or clear its name with `None`.
+    ///
+    /// The node records the change with a new stamp, keeps it across restarts, and gives it to
+    /// every member it reaches, each of which passes it on. Answered [`Reply::NetworkNameSet`],
+    /// or refused with [`Failure::NotInNetwork`] in no network, changing nothing.
+    SetNetworkName {
+        /// The name, as [`NetworkName`](crate::NetworkName) reads it, or `None` to clear it.
         name: Option<String>,
     },
 }
@@ -470,6 +488,14 @@ pub(crate) enum Reply {
     },
     /// A [`Request::SetName`] is done: the name is kept, and the members are being told.
     NameSet,
+    /// What this node's network's name is, as it has it stored: the latest change to it, made
+    /// here or taken from a member, or `None` when the network has no name.
+    NetworkName {
+        /// The name, as [`NetworkName`](crate::NetworkName) reads it, or `None` for none.
+        name: Option<String>,
+    },
+    /// A [`Request::SetNetworkName`] is done: the change is kept, and the members are being told.
+    NetworkNameSet,
 }
 
 /// One named node in a [`Reply::Names`].

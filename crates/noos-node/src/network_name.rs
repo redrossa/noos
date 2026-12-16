@@ -43,10 +43,6 @@
 //! to. Leaving forgets it, and a node that then joins another network takes that network's name,
 //! or none: the name it had is never given to the new network.
 
-use std::{fmt, str::FromStr};
-
-use crate::{Error, NodeId, Result};
-
 /// A network's name: 1 to [`MAX_LEN`](Self::MAX_LEN) lowercase ASCII letters, digits and `-`, not
 /// starting or ending with `-`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -140,6 +136,549 @@ impl NameChange {
 /// from a member, is `newest_seen`: `now_ms`, or `newest_seen + 1` when that is higher.
 pub(crate) fn next_stamp(now_ms: u64, newest_seen: u64) -> u64 {
     now_ms.max(newest_seen.saturating_add(1))
+}
+
+// # Sharing it
+//
+// `noos/netname/1`, apart from the other protocols so that a node on noos 0.1.37 or earlier,
+// which doesn't speak it, simply refuses the dial and nothing else changes for it:
+//
+// ```text
+// dialler                                answerer
+// NetworkName { network, change }   ->   merges it with what it holds, then
+//                                  <-   Answer { change }
+// ```
+//
+// An answerer that isn't a member of the network the dialler claims closes with a reason and
+// sends nothing.
+//
+// One exchange covers both directions, and every change a node makes or takes bumps a
+// generation: a node dials every member it hasn't exchanged with at the current generation, so
+// a change reaches every member within a few exchanges, and a member that was offline or joins
+// is dialled like any other. A member that can't be reached is tried again every [`RETRY`],
+// every [`TICK`] at most.
+//
+// # What is kept
+//
+// The change a node holds lives in [`Config::network_name_path`](crate::Config::network_name_path),
+// with the network it was made for, and is read back only while the node is in that network:
+// leaving removes it, and a network joined after has its own or none.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    io::Write,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId,
+    endpoint::{Connection, VarInt},
+    protocol::{AcceptError, ProtocolHandler},
+};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::Notify,
+    task::JoinSet,
+    time::{Instant, timeout},
+};
+
+use crate::{
+    Error, NetworkId, NodeId, Result, frame, fs,
+    key_exchange::{self, Dialled},
+    network_store::NetworkStore,
+};
+
+/// The ALPN members exchange the network's name on.
+pub(crate) const NETWORK_NAME_ALPN: &[u8] = b"noos/netname/1";
+
+/// How often a node looks for members it hasn't exchanged the network's name with at the current
+/// generation, when nothing wakes it sooner.
+const TICK: Duration = Duration::from_secs(1);
+
+/// How long a node waits before dialling again a member it couldn't exchange the name with.
+const RETRY: Duration = Duration::from_secs(2);
+
+/// How long one exchange may take, the dial included: what a member that isn't there costs.
+const EXCHANGE_LIMIT: Duration = Duration::from_secs(4);
+
+/// Why a node closed a network name connection: the dialler is not a member of its network.
+const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
+
+/// The reason sent with [`CLOSE_NOT_MEMBER`].
+const NOT_MEMBER_REASON: &[u8] = b"not a member of this node's network";
+
+/// Why a node hung up on an exchange: it is over.
+const CLOSE_DONE: VarInt = VarInt::from_u32(0);
+
+/// The shape of [`Config::network_name_path`](crate::Config::network_name_path).
+const FILE_VERSION: u32 = 1;
+
+/// A message on `noos/netname/1`.
+#[derive(Debug, Serialize, Deserialize)]
+enum NetworkNameMessage {
+    /// What the dialler sends: the network it claims to be a member of, and the change it holds
+    /// for it, or none.
+    NetworkName {
+        network: [u8; NetworkId::LEN],
+        change: Option<WireChange>,
+    },
+    /// The answerer's change, merged with the dialler's, once it has kept the dialler's.
+    Answer { change: Option<WireChange> },
+}
+
+/// A [`NameChange`] as it travels or is stored: a stamp, the member that made it, and the name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireChange {
+    stamp: u64,
+    by: [u8; 32],
+    name: Option<String>,
+}
+
+impl From<&NameChange> for WireChange {
+    fn from(change: &NameChange) -> Self {
+        Self {
+            stamp: change.stamp,
+            by: *EndpointId::from(change.by).as_bytes(),
+            name: change.name.as_ref().map(NetworkName::to_string),
+        }
+    }
+}
+
+impl TryFrom<WireChange> for NameChange {
+    type Error = ();
+
+    /// A change whose name isn't a name, or whose node ID isn't an ID, is nothing to merge.
+    fn try_from(wire: WireChange) -> Result<Self, Self::Error> {
+        let name = match &wire.name {
+            Some(text) => Some(text.parse().map_err(|_| ())?),
+            None => None,
+        };
+        let by = EndpointId::from_bytes(&wire.by)
+            .map(NodeId::from)
+            .map_err(|_| ())?;
+        Ok(NameChange {
+            stamp: wire.stamp,
+            by,
+            name,
+        })
+    }
+}
+
+/// The change a node holds for its network, and which members it has exchanged it with.
+#[derive(Debug)]
+pub(crate) struct NetworkNameStore {
+    /// `<data_dir>/network-name.json`: the change this node holds, with the network it's for.
+    path: PathBuf,
+    /// This node, which stamps the changes it makes.
+    this: NodeId,
+    /// The network record, whose ID the kept change belongs to.
+    network: Arc<NetworkStore>,
+    kept: Mutex<Kept>,
+    /// Woken when the change changes, so every member is exchanged with again.
+    changed: Notify,
+}
+
+#[derive(Debug, Default)]
+struct Kept {
+    /// The change this node holds, under the network ID it was made for, or `None`.
+    change: Option<(NetworkId, NameChange)>,
+    /// Which member was last exchanged with at which generation, in this run. Not saved: a node
+    /// that starts again exchanges with every member.
+    given: HashMap<NodeId, u64>,
+    /// Counts the changes to the network's name in this run, made here or taken from a member.
+    generation: u64,
+}
+
+/// The file holding the change a node holds for its network.
+#[derive(Serialize, Deserialize)]
+struct StoredFile {
+    version: u32,
+    network: [u8; NetworkId::LEN],
+    change: WireChange,
+}
+
+impl NetworkNameStore {
+    /// The store for a node whose record is `network`: the change the file at `path` holds, when
+    /// it is for the network this node is in.
+    pub(crate) fn open(path: PathBuf, this: NodeId, network: Arc<NetworkStore>) -> Self {
+        let _ = fs::remove_if_present(&temp_path(&path));
+        let change = read_file(&path).filter(|(id, _)| network.network_id() == Some(*id));
+
+        NetworkNameStore {
+            path,
+            this,
+            network,
+            kept: Mutex::new(Kept {
+                change,
+                ..Kept::default()
+            }),
+            changed: Notify::new(),
+        }
+    }
+
+    /// This node's network's name, or `None` when it has none.
+    ///
+    /// Fails with [`Error::NotInNetwork`] when the node is in no network.
+    pub(crate) fn current(&self) -> Result<Option<NetworkName>> {
+        self.in_network()?;
+        Ok(self.held().and_then(|change| change.name))
+    }
+
+    /// Give this node's network the name `name`, or clear its name with `None`, as a change
+    /// stamped by this node's clock, and note it so every member is exchanged with again.
+    pub(crate) fn set(&self, name: Option<NetworkName>) -> Result<()> {
+        let network = self.in_network()?;
+
+        let newest = self
+            .lock()
+            .change
+            .as_ref()
+            .map(|(_, c)| c.stamp)
+            .unwrap_or(0);
+        let change = NameChange {
+            stamp: next_stamp(now_ms(), newest),
+            by: self.this,
+            name,
+        };
+        write_file(&self.path, network, &change)?;
+
+        let mut kept = self.lock();
+        kept.change = Some((network, change));
+        kept.generation += 1;
+        drop(kept);
+        self.changed.notify_waiters();
+
+        Ok(())
+    }
+
+    /// Keep `incoming` when it is newer than the change this node holds, and note it when it
+    /// replaced it. Whether it replaced it.
+    pub(crate) fn merge(&self, incoming: NameChange) -> bool {
+        let Some(network) = self.network.network_id() else {
+            return false;
+        };
+
+        let replaces = match self.lock().change.as_ref().map(|(_, held)| held) {
+            Some(held) => incoming.clone().newer(held.clone()) != *held,
+            None => true,
+        };
+        if !replaces {
+            return false;
+        }
+
+        if write_file(&self.path, network, &incoming).is_err() {
+            return false;
+        }
+
+        let mut kept = self.lock();
+        kept.change = Some((network, incoming));
+        kept.generation += 1;
+        drop(kept);
+        self.changed.notify_waiters();
+
+        true
+    }
+
+    /// Forget the change this node holds and everything kept about the exchange: what leaving
+    /// does.
+    pub(crate) fn forget(&self) {
+        let _ = fs::remove_if_present(&self.path);
+
+        let mut kept = self.lock();
+        kept.change = None;
+        kept.given.clear();
+        drop(kept);
+        self.changed.notify_waiters();
+    }
+
+    /// The change this node holds for the network it is in, if any.
+    fn held(&self) -> Option<NameChange> {
+        let kept = self.lock();
+        let (id, change) = kept.change.as_ref()?;
+        (self.network.network_id() == Some(*id)).then(|| change.clone())
+    }
+
+    /// The change this node holds and the generation they are at least as new as, for the share
+    /// loop: the generation is read with it, so a change in between is exchanged again.
+    pub(crate) fn current_and_generation(&self) -> (u64, Option<NameChange>) {
+        let kept = self.lock();
+        let change = kept
+            .change
+            .as_ref()
+            .filter(|(id, _)| self.network.network_id() == Some(*id))
+            .map(|(_, change)| change.clone());
+        (kept.generation, change)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    /// Whether `member` has been exchanged with at `generation`.
+    pub(crate) fn given(&self, member: NodeId, generation: u64) -> bool {
+        self.lock().given.get(&member) == Some(&generation)
+    }
+
+    pub(crate) fn mark_given(&self, member: NodeId, generation: u64) {
+        let mut kept = self.lock();
+        let given = kept.given.entry(member).or_default();
+        *given = (*given).max(generation);
+    }
+
+    /// The network this node is in, or [`Error::NotInNetwork`].
+    fn in_network(&self) -> Result<NetworkId> {
+        self.network.network_id().ok_or(Error::NotInNetwork)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Kept> {
+        self.kept.lock().expect("network name store lock")
+    }
+}
+
+/// `noos/netname/1`, both ways: it answers members that give it their network's name change,
+/// and it is what gives this node's to its members.
+#[derive(Debug, Clone)]
+pub(crate) struct NetworkNameHandler {
+    network: Arc<NetworkStore>,
+    names: Arc<NetworkNameStore>,
+    endpoint: Endpoint,
+    /// The members `endpoint` has dialled: see [`key_exchange::connect`].
+    dialled: Dialled,
+}
+
+impl NetworkNameHandler {
+    pub(crate) fn new(
+        network: Arc<NetworkStore>,
+        names: Arc<NetworkNameStore>,
+        endpoint: Endpoint,
+        dialled: Dialled,
+    ) -> Self {
+        Self {
+            network,
+            names,
+            endpoint,
+            dialled,
+        }
+    }
+
+    /// Exchange the network's name with every member it hasn't exchanged the current one with,
+    /// for as long as this node runs.
+    pub(crate) async fn share(self) {
+        let mut attempts: JoinSet<(NodeId, bool)> = JoinSet::new();
+        let mut dialling: HashSet<NodeId> = HashSet::new();
+        let mut not_before: HashMap<NodeId, Instant> = HashMap::new();
+
+        loop {
+            while let Some(done) = attempts.try_join_next() {
+                match done {
+                    Ok((member, exchanged)) => {
+                        dialling.remove(&member);
+                        if !exchanged {
+                            not_before.insert(member, Instant::now() + RETRY);
+                        }
+                    }
+                    Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                    Err(_) => {}
+                }
+            }
+
+            let members = self.network.members_with_joins();
+            not_before.retain(|member, _| {
+                members
+                    .iter()
+                    .any(|(addr, _)| NodeId::from(addr.id) == *member)
+            });
+
+            let now = Instant::now();
+            let generation = self.names.generation();
+            for (addr, _join) in members {
+                let member = NodeId::from(addr.id);
+                let waiting = not_before.get(&member).is_some_and(|at| *at > now);
+                if waiting || dialling.contains(&member) || self.names.given(member, generation) {
+                    continue;
+                }
+
+                dialling.insert(member);
+                let me = self.clone();
+                attempts.spawn(async move {
+                    let exchanged = timeout(EXCHANGE_LIMIT, me.exchange(addr))
+                        .await
+                        .is_ok_and(|done| done.is_some());
+                    (member, exchanged)
+                });
+            }
+
+            // An exchange that ends is seen at the next tick, and a change to the name straight
+            // away.
+            tokio::select! {
+                () = tokio::time::sleep(TICK) => (),
+                () = self.names.changed.notified() => (),
+            }
+        }
+    }
+
+    /// Dial `member` and exchange the network's name with it. `None` when that didn't finish.
+    async fn exchange(&self, member: EndpointAddr) -> Option<()> {
+        let network = self.network.network_id()?;
+
+        let connection =
+            key_exchange::connect(&self.endpoint, &self.dialled, member, NETWORK_NAME_ALPN)
+                .await
+                .ok()?;
+        let done = self.give(&connection, network).await;
+        connection.close(CLOSE_DONE, b"done");
+
+        done
+    }
+
+    /// The dialler's half of [the protocol](self#sharing-it).
+    async fn give(&self, connection: &Connection, network: NetworkId) -> Option<()> {
+        let member = NodeId::from(connection.remote_id());
+        let (generation, change) = self.names.current_and_generation();
+
+        let (mut send, mut recv) = connection.open_bi().await.ok()?;
+        let message = NetworkNameMessage::NetworkName {
+            network: *network.as_bytes(),
+            change: change.as_ref().map(WireChange::from),
+        };
+        frame::send(&mut send, &message).await.ok()?;
+        send.finish().ok()?;
+
+        let Some(NetworkNameMessage::Answer { change }) = frame::recv(&mut recv).await.ok()? else {
+            return None;
+        };
+        if let Some(change) = change
+            && NameChange::try_from(change).is_ok_and(|change| self.names.merge(change))
+        {
+            // What was merged is newer than the generation read above, so this member is
+            // exchanged with again at the new one.
+            return Some(());
+        }
+
+        // Still a member, now that it has answered.
+        if self.network.membership(member).is_none() {
+            return None;
+        }
+        self.names.mark_given(member, generation);
+
+        Some(())
+    }
+
+    /// The answerer's half of [the protocol](self#sharing-it).
+    async fn answer(&self, connection: &Connection) -> Result<(), AcceptError> {
+        let remote = NodeId::from(connection.remote_id());
+
+        let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+            return Ok(());
+        };
+        let message = frame::recv(&mut recv)
+            .await
+            .map_err(AcceptError::from_err)?;
+        let Some(NetworkNameMessage::NetworkName { network, change }) = message else {
+            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+            return Ok(());
+        };
+
+        let same_network = self.network.network_id() == Some(NetworkId::from_bytes(network));
+        if !same_network || self.network.membership(remote).is_none() {
+            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+            return Ok(());
+        }
+        if let Some(wire) = change
+            && let Ok(change) = NameChange::try_from(wire)
+        {
+            self.names.merge(change);
+        }
+
+        let (generation, change) = self.names.current_and_generation();
+        frame::send(
+            &mut send,
+            &NetworkNameMessage::Answer {
+                change: change.as_ref().map(WireChange::from),
+            },
+        )
+        .await
+        .map_err(AcceptError::from_err)?;
+        send.finish()?;
+        self.names.mark_given(remote, generation);
+
+        Ok(())
+    }
+}
+
+impl ProtocolHandler for NetworkNameHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let answered = timeout(EXCHANGE_LIMIT, self.answer(&connection)).await;
+        if let Ok(Err(err)) = answered {
+            return Err(err);
+        }
+
+        // Held until the dialler hangs up, which it does once it has the answer: closing first
+        // is how an answer that was sent turns into one that never arrived.
+        let _ = timeout(EXCHANGE_LIMIT, connection.closed()).await;
+
+        Ok(())
+    }
+}
+
+/// The clock, in milliseconds since the Unix epoch, or 0 when it is before it.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// What the file at `path` holds: the change and the network it is for, or `None` when there is
+/// no file, it can't be read, or its name isn't a name.
+fn read_file(path: &Path) -> Option<(NetworkId, NameChange)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let stored: StoredFile = serde_json::from_str(&text).ok()?;
+    if stored.version != FILE_VERSION {
+        return None;
+    }
+
+    let change = NameChange::try_from(stored.change).ok()?;
+    Some((NetworkId::from_bytes(stored.network), change))
+}
+
+/// Save the change to `path` the way the other files are saved: a private temp file, synced,
+/// renamed over the old one.
+fn write_file(path: &Path, network: NetworkId, change: &NameChange) -> Result<()> {
+    let stored = StoredFile {
+        version: FILE_VERSION,
+        network: *network.as_bytes(),
+        change: WireChange::from(change),
+    };
+    let bytes = serde_json::to_vec_pretty(&stored).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} could not be encoded: {err}", path.display()),
+        ))
+    })?;
+
+    let temp = temp_path(path);
+    fs::remove_if_present(&temp)?;
+    let mut file = fs::create_private_file(&temp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    std::fs::rename(&temp, path)?;
+    if let Some(dir) = path.parent() {
+        fs::sync_dir(dir)?;
+    }
+
+    Ok(())
+}
+
+/// The file a half-finished write leaves behind.
+fn temp_path(path: &Path) -> PathBuf {
+    path.with_extension("json.tmp")
 }
 
 #[cfg(test)]
