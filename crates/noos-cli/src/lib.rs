@@ -151,8 +151,9 @@ use std::{
 use clap::{Args, Parser, Subcommand};
 pub use noos_node::{Address, TcpAddress, format_rtt, format_size};
 use noos_node::{
-    Client, Config, ConnectEvent, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Node, NodeId,
-    NodeName, Route, RunEvent, SocketName, exposed_text, ping_line, resources_text, route_word,
+    Client, Config, ConnectEvent, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, NetworkName,
+    Node, NodeId, NodeName, Route, RunEvent, SocketName, exposed_text, ping_line, resources_text,
+    route_word,
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -1784,7 +1785,8 @@ impl Handler for App {
     /// Print the network of a node that is already running, in rows.
     ///
     /// A network, this node's own ID, and then one row per member: what that member's link looks
-    /// like from this node right now. The `self` row and every `member` row end with two spaces and
+    /// like from this node right now. The `network` row ends with two spaces and the network's name,
+    /// from [`Client::network_name`], or `-` for a network with none, and the `self` row and every `member` row end with two spaces and
     /// that node's name, from [`Client::names`], or `-` for a node with none. Nothing here dials anyone to find out, because a link is a
     /// fact about a connection this node already has, and `noos ping` is the command that makes one.
     fn net(&mut self, out: &mut dyn Write) -> io::Result<()> {
@@ -1793,13 +1795,19 @@ impl Handler for App {
         // empty report.
         let config = Self::config()?;
 
-        let (this_node, network, names) = self.runtime.block_on(async {
+        let (this_node, network, names, network_name) = self.runtime.block_on(async {
             let mut client = Client::connect(&config).await.map_err(node_error)?;
             let this_node = client.node_id();
             let network = client.network().await.map_err(node_error)?;
             let names = client.names().await.map_err(node_error)?;
+            // Only a node in a network has one to show; a node in none says so below.
+            let network_name = if network.network.is_some() {
+                client.network_name().await.map_err(node_error)?
+            } else {
+                None
+            };
 
-            Ok::<_, io::Error>((this_node, network, names))
+            Ok::<_, io::Error>((this_node, network, names, network_name))
         })?;
 
         // Not being in a network is a state, not a failure, and it says so on stdout.
@@ -1814,7 +1822,12 @@ impl Handler for App {
                 .map_or("-".to_owned(), |named| named.name.to_string())
         };
 
-        writeln!(out, "{:NET_COLUMNS$}{network_id}", "network")?;
+        writeln!(
+            out,
+            "{:NET_COLUMNS$}{network_id}  {}",
+            "network",
+            network_name.map_or("-".to_owned(), |name| name.to_string())
+        )?;
         writeln!(
             out,
             "{:NET_COLUMNS$}{this_node}  {}",
@@ -1847,8 +1860,34 @@ impl Handler for App {
     /// lowercase letters, digits and -, not starting or ending with -`, found before a node is
     /// started or anything is created, whether or not the node is in a network.
     fn net_name(&mut self, args: &NetNameArgs, out: &mut dyn Write) -> io::Result<()> {
-        let _ = (args, out);
-        todo!("print, set or clear the network's name")
+        let name = match &args.name {
+            Some(text) => Some(
+                text.parse::<NetworkName>()
+                    .map_err(|err: NodeError| usage_error(&err.to_string()))?,
+            ),
+            None => None,
+        };
+
+        let config = self.ensure_node()?;
+
+        self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            match (name, args.clear) {
+                (Some(name), false) => client
+                    .set_network_name(Some(&name))
+                    .await
+                    .map_err(node_error),
+                (None, true) => client.set_network_name(None).await.map_err(node_error),
+                (None, false) => match client.network_name().await {
+                    Ok(Some(name)) => writeln!(out, "{name}"),
+                    Ok(None) => Ok(()),
+                    Err(err) => Err(node_error(err)),
+                },
+                // A name with `--clear` is clap's usage error, so this cannot happen.
+                (Some(_), true) => Ok(()),
+            }
+        })
     }
 
     /// Ask this node to ping a member, and print the one line its pong is worth.
