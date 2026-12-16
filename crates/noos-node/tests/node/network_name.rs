@@ -3,7 +3,7 @@
 //!
 //! A member that has to be reached again by members that did not see it restart is started on a
 //! port of its own ([`Config::bind_port`]), so it comes back on the address they hold for it. A
-//! node with [`Config::share_network_name`] off stands in for a node on noos 0.1.39, which has no
+//! node with [`Config::share_network_name`] off stands in for a node on noos 0.1.40, which has no
 //! network names.
 //!
 //! [`Config::bind_port`]: noos_node::Config::bind_port
@@ -46,7 +46,7 @@ fn free_port() -> u16 {
 struct Kind {
     /// On a port of its own, so it can stop and start again where its members dial it.
     fixed_port: bool,
-    /// Standing in for a node on noos 0.1.39: no network names.
+    /// Standing in for a node on noos 0.1.40: no network names.
     old: bool,
 }
 
@@ -481,7 +481,7 @@ async fn a_node_that_joins_another_network_takes_its_name() {
     .await
 }
 
-/// A member on noos 0.1.39, which has no network names, still joins a network that has a name,
+/// A member on noos 0.1.40, which has no network names, still joins a network that has a name,
 /// lists its members, and pings and is pinged; the members on this release still learn the name.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
@@ -515,7 +515,7 @@ async fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
     .await
 }
 
-/// A member on noos 0.1.39 doesn't pass the name on: C, offline while A names the network, comes
+/// A member on noos 0.1.40 doesn't pass the name on: C, offline while A names the network, comes
 /// back while only the old member is there, and learns nothing; once A is back, C learns it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_on_the_previous_release_does_not_pass_the_name_on() {

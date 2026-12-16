@@ -500,7 +500,7 @@ impl Node {
         if let Some(handler) = &names_handler {
             router = router.accept(names::NAMES_ALPN, handler.clone());
         }
-        // A node on noos 0.1.39 or earlier has no network name protocol, so one that stands in
+        // A node on noos 0.1.40 or earlier has no network name protocol, so one that stands in
         // for it in a test neither offers it nor dials it.
         let network_name_handler = config.share_network_name.then(|| {
             NetworkNameHandler::new(

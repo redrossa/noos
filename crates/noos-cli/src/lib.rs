@@ -1901,7 +1901,7 @@ impl Handler for App {
             let network_name = if network.network.is_some() {
                 match client.network_name().await {
                     Ok(name) => name,
-                    // A node on noos 0.1.39 or earlier has no network names: its networks show
+                    // A node on noos 0.1.40 or earlier has no network names: its networks show
                     // without one, as they did before.
                     Err(NodeError::NodeOutdated { .. }) => None,
                     Err(err) => return Err(node_error(err)),
