@@ -491,6 +491,9 @@ impl NetworkNameStore {
     /// must not name the network joined since, nor save its name under the old ID.
     fn set_for(&self, network: NetworkId, name: Option<NetworkName>) -> Result<()> {
         let mut kept = self.lock();
+        if self.network.network_id() != Some(network) {
+            return Err(Error::NotInNetwork);
+        }
         let changes = vec![made(now_ms(), &held_for(&kept, network), self.this, name)];
         write_file(&self.path, network, &changes)?;
 
