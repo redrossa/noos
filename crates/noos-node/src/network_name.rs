@@ -1005,6 +1005,204 @@ mod tests {
         assert_eq!(store.generation(), 0);
     }
 
+    /// Two members that saw the same stamp from a clock ahead of theirs make changes apart: the
+    /// one whose clock read later wins, though the other has the greater node ID. Both changes
+    /// get the same stamp, one above what they saw, so the stamp alone can't tell them apart.
+    #[test]
+    fn changes_made_apart_behind_a_stamp_seen_go_by_their_makers_clocks() {
+        let (low, high) = ordered_nodes();
+        let seen = 5_000;
+        let earlier = stamped(3_000, seen, high, Some(NetworkName("early".to_owned())));
+        let later = stamped(4_000, seen, low, Some(NetworkName("late".to_owned())));
+
+        assert_eq!(earlier.clone().newer(later.clone()), later);
+        assert_eq!(later.clone().newer(earlier), later);
+    }
+
+    /// A change made after seeing another wins over it, even when its maker's clock is behind.
+    #[test]
+    fn a_change_made_after_seeing_another_wins_with_its_clock_behind() {
+        let (low, high) = ordered_nodes();
+        let first = stamped(5_000, 0, high, Some(NetworkName("first".to_owned())));
+        let after = stamped(1_000, first.stamp, low, None);
+
+        assert_eq!(first.clone().newer(after.clone()), after);
+        assert_eq!(after.clone().newer(first), after);
+    }
+
+    /// `store`'s node leaves its network and joins another, `next`, listing the member
+    /// [`store_in_network`] lists by the same join as before, as a slow dial could find it.
+    fn switch_network(store: &NetworkNameStore, next: NetworkId) {
+        store.network.forget_network().expect("leave");
+        store.forget();
+        store
+            .network
+            .record_join(
+                next,
+                1,
+                &[Entry::joined(
+                    EndpointAddr::new(node(MEMBER).into()),
+                    1,
+                    store.this,
+                )],
+            )
+            .expect("join another network");
+    }
+
+    /// A dial planned in one network that connects after the node left it and joined another
+    /// gives nothing: not the new network's name under the old network's ID. The member is listed
+    /// in the new network by the same join, so it is the network that has to tell them apart.
+    #[test]
+    fn a_dial_that_spans_a_network_switch_gives_nothing() {
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let store = store_in_network(dir.path(), dir.path().join("network-name.json"), low);
+        let member = node(MEMBER);
+        let old = store.network.network_id().expect("in a network");
+        let join = store.network.membership(member).expect("a member");
+
+        let next = NetworkId::generate();
+        switch_network(&store, next);
+        store
+            .set(Some(NetworkName("beta".to_owned())))
+            .expect("name the new network");
+        assert_eq!(
+            store.network.membership(member),
+            Some(join),
+            "the same join"
+        );
+
+        assert_eq!(store.outgoing(old, member, join), None, "nothing to give");
+        let generation = store.generation();
+        assert_eq!(
+            store.take_answer(
+                member,
+                old,
+                join,
+                generation,
+                Some(change(u64::MAX, member, Some("alpha")))
+            ),
+            None,
+            "an answer about the old network isn't kept"
+        );
+        assert_eq!(
+            store.held().and_then(|change| change.name),
+            Some(NetworkName("beta".to_owned()))
+        );
+        assert!(
+            store.outgoing(next, member, join).is_some(),
+            "the new network"
+        );
+    }
+
+    /// A request about a network the node has left since is refused, though the dialler is a
+    /// member of the one it is in now by the same join, and what it gave isn't kept.
+    #[test]
+    fn a_request_about_a_network_left_since_is_refused() {
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let store = store_in_network(dir.path(), dir.path().join("network-name.json"), low);
+        let member = node(MEMBER);
+        let old = store.network.network_id().expect("in a network");
+
+        switch_network(&store, NetworkId::generate());
+        let request = store.take_request(old, member, Some(change(5, member, Some("alpha"))));
+
+        assert_eq!(request, Request::NotMember);
+        assert_eq!(store.held(), None);
+    }
+
+    /// Answering a member counts it as having the change only when it gave that change itself:
+    /// the answer is only queued, and may never arrive.
+    #[test]
+    fn an_answer_counts_the_member_only_when_it_gave_the_same_change() {
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let store = store_in_network(dir.path(), dir.path().join("network-name.json"), low);
+        let member = node(MEMBER);
+        let network = store.network.network_id().expect("in a network");
+        store
+            .set(Some(NetworkName("alpha".to_owned())))
+            .expect("name it");
+        let held = store.held();
+
+        let request = store.take_request(network, member, None);
+        assert_eq!(request, Request::Answer(held.clone()));
+        assert!(
+            !store.given(member, store.generation()),
+            "an answer it may not get"
+        );
+
+        let request = store.take_request(network, member, held.clone());
+        assert_eq!(request, Request::Answer(held));
+        assert!(store.given(member, store.generation()), "it has it");
+    }
+
+    /// Two stores in one network, each listing the other: `A`'s and `B`'s.
+    fn two_members(dir: &Path) -> (NetworkNameStore, NetworkNameStore) {
+        let (a, b) = ordered_nodes();
+        let network = NetworkId::generate();
+        let open = |this: NodeId, other: NodeId, name: &str| {
+            let record = Arc::new(
+                NetworkStore::open(dir.join(format!("{name}-network.json")), this)
+                    .expect("open a record"),
+            );
+            record
+                .record_join(
+                    network,
+                    1,
+                    &[Entry::joined(EndpointAddr::new(other.into()), 1, this)],
+                )
+                .expect("a network with the other member");
+            NetworkNameStore::open(dir.join(format!("{name}-network-name.json")), this, record)
+        };
+        (open(a, b, "a"), open(b, a, "b"))
+    }
+
+    /// A and B dial each other at once. A answers B's request, made before B named the network;
+    /// B names it, then answers A's request, and that answer is lost. Neither may count the
+    /// other as up to date, or neither dials again and A never learns the name: B dials A, and
+    /// both end with it.
+    #[test]
+    fn overlapping_exchanges_with_a_lost_answer_still_end_in_the_name() {
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let (a, b) = two_members(dir.path());
+        let network = a.network.network_id().expect("in a network");
+
+        // A answers B's request, which gave no name.
+        assert_eq!(a.take_request(network, b.this, None), Request::Answer(None));
+
+        // B names the network, then answers A's request, which gave no name; the answer is lost.
+        b.set(Some(NetworkName("alpha".to_owned())))
+            .expect("name it");
+        let named = b.held();
+        assert_eq!(
+            b.take_request(network, a.this, None),
+            Request::Answer(named.clone())
+        );
+
+        assert!(
+            !b.given(a.this, b.generation()),
+            "B dials A again: A may not have the name"
+        );
+
+        // B's exchange with A.
+        let join = b.network.membership(a.this).expect("A is a member");
+        let (generation, given) = b.outgoing(network, a.this, join).expect("in the network");
+        assert_eq!(given, named);
+        let Request::Answer(answer) = a.take_request(network, b.this, given) else {
+            panic!("A answers");
+        };
+        assert_eq!(
+            b.take_answer(a.this, network, join, generation, answer),
+            Some(())
+        );
+
+        assert_eq!(a.held(), named, "A has the name");
+        assert!(b.given(a.this, b.generation()), "B is done with A");
+        assert!(a.given(b.this, a.generation()), "A is done with B");
+    }
+
     /// A stamp is the clock, unless the node has seen a stamp at or past it: then one more than
     /// the newest it has seen, so a change made after seeing another wins over it.
     #[test]

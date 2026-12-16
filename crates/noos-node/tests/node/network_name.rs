@@ -9,7 +9,7 @@
 //! [`Config::bind_port`]: noos_node::Config::bind_port
 //! [`Config::share_network_name`]: noos_node::Config::share_network_name
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use noos_node::{Client, Config, Error, NetworkName};
 
@@ -123,20 +123,30 @@ async fn set(node: &TestNode, text: Option<&str>) {
 /// Ask `node` for its network's name until it is `expected`, for up to [`SETTLE_TIMEOUT`], 10
 /// seconds, the time a member has to learn it.
 async fn until_named(node: &TestNode, what: &str, expected: Option<&str>) {
+    until_named_by(node, what, expected, Instant::now() + SETTLE_TIMEOUT).await;
+}
+
+/// Ask `node` for its network's name until it is `expected`, which it has to be by `deadline`: a
+/// read that finds it after the deadline fails too.
+async fn until_named_by(node: &TestNode, what: &str, expected: Option<&str>, deadline: Instant) {
     let mut client = node.client().await;
-    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
     loop {
         let known = client
             .network_name()
             .await
             .expect("the node says its network's name")
             .map(|name| name.as_str().to_owned());
+        let late = Instant::now() > deadline;
         if known.as_deref() == expected {
+            assert!(
+                !late,
+                "{what}: the node learned {expected:?} past the deadline"
+            );
             return;
         }
         assert!(
-            std::time::Instant::now() < deadline,
-            "{what}: after {SETTLE_TIMEOUT:?} the node has {known:?}, not {expected:?}",
+            !late,
+            "{what}: by the deadline the node has {known:?}, not {expected:?}",
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -247,7 +257,7 @@ async fn a_new_network_has_no_name() {
 }
 
 /// The member that sets or clears the name has it at once, and every other member learns it, and
-/// each change to it, within 10 seconds. Any member may make a change: the inviter, the node it
+/// each change to it, within 10 seconds of the change: one deadline for all of them. Any member may make a change: the inviter, the node it
 /// invited, and a member neither of them invited the other.
 #[tokio::test(flavor = "multi_thread")]
 async fn any_member_sets_or_clears_the_name_and_every_member_learns_it() {
@@ -265,10 +275,11 @@ async fn any_member_sets_or_clears_the_name_and_every_member_learns_it() {
             (a, "the inviter clears it", None),
         ];
         for (by, what, expected) in steps {
+            let deadline = Instant::now() + SETTLE_TIMEOUT;
             set(by, expected).await;
             assert_eq!(name_of(by).await.as_deref(), expected, "{what}, at once");
             for node in [a, b, c] {
-                until_named(node, what, expected).await;
+                until_named_by(node, what, expected, deadline).await;
             }
         }
     })
@@ -495,6 +506,7 @@ async fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
         join(&old, &a).await;
         set(&b, Some("basalt")).await;
         until_named(&a, "A learns B's change", Some("basalt")).await;
+        assert_eq!(name_of(&old).await, None, "the old member learned nothing");
 
         let mut on_old = old.client().await;
         let network = on_old.network().await.expect("the old member's network");
@@ -515,8 +527,9 @@ async fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
     .await
 }
 
-/// A member on noos 0.1.40 doesn't pass the name on: C, offline while A names the network, comes
-/// back while only the old member is there, and learns nothing; once A is back, C learns it.
+/// A member on noos 0.1.40 neither learns the name nor passes it on: it has none after A, which
+/// reaches it, names the network, and C, offline while A names the network, comes back while only
+/// the old member is there, and learns nothing; once A is back, C learns it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_on_the_previous_release_does_not_pass_the_name_on() {
     bounded(async {
@@ -528,6 +541,7 @@ async fn a_member_on_the_previous_release_does_not_pass_the_name_on() {
         let c_offline = c.stop().await;
         set(&a, Some("reno")).await;
         tokio::time::sleep(QUIET).await;
+        assert_eq!(name_of(&old).await, None, "the old member learned nothing");
         let a_offline = a.stop().await;
 
         let c = c_offline.start().await;
