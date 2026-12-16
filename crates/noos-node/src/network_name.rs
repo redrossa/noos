@@ -173,6 +173,15 @@ pub(crate) fn stamped(
 // it was dialled for: a member removed while the exchange is in flight still thinks it is in the
 // network, so it answers, and what it gave is dropped.
 //
+// Both halves are bound to one network: the dialler reads what it gives for the network and join
+// it planned the dial for, and gives nothing when it has left that network since, as it may have
+// while a slow dial connected; the answerer keeps a change only for the network the dialler
+// claims, and only while it is still in it.
+//
+// A node counts a member as up to date at a generation only on evidence the member has the
+// change: an answer the dialler took, or, for the answerer, a request that gave the very change
+// it holds. An answer that was sent is no such evidence: it is only queued, and may be lost.
+//
 // One exchange covers both directions, and every change a node makes or takes bumps a
 // generation: a node dials every member it hasn't exchanged with at the current generation, so
 // a change reaches every member within a few exchanges, and a member that was offline or joins
@@ -397,11 +406,20 @@ impl NetworkNameStore {
         let Some(network) = self.network.network_id() else {
             return Ok(false);
         };
+        self.merge_for(network, incoming)
+    }
 
+    /// [`merge`](Self::merge) `incoming`, a change made for `network`: nothing when this node is
+    /// no longer in that network, checked under the lock, so a change for a network it left is
+    /// never kept as the name of the one it is in now.
+    fn merge_for(&self, network: NetworkId, incoming: NameChange) -> Result<bool> {
         let mut kept = self.lock();
-        let replaces = match kept.change.as_ref().map(|(_, held)| held) {
-            Some(held) => incoming.clone().newer(held.clone()) != *held,
-            None => true,
+        if self.network.network_id() != Some(network) {
+            return Ok(false);
+        }
+        let replaces = match &kept.change {
+            Some((id, held)) if *id == network => incoming.clone().newer(held.clone()) != *held,
+            _ => true,
         };
         if !replaces {
             return Ok(false);
@@ -418,9 +436,10 @@ impl NetworkNameStore {
     }
 
     /// Take `member`'s answer, `change`, to an exchange this node started at `generation` with
-    /// `member` a member by `join`: when it is still a member by that join, keep the change when it
-    /// is newer, and note the member as exchanged with. `None` when the exchange isn't over, so the
-    /// member is dialled again, or when it is no longer a member, so nothing it gave is kept.
+    /// `member` a member of `network` by `join`: when this node is still in that network and the
+    /// member still a member by that join, keep the change when it is newer, and note the member
+    /// as exchanged with. `None` when the exchange isn't over, so the member is dialled again, or
+    /// when either moved on, so nothing it gave is kept.
     pub(crate) fn take_answer(
         &self,
         member: NodeId,
@@ -431,13 +450,14 @@ impl NetworkNameStore {
     ) -> Option<()> {
         // Still a member, by the same join, now that it has answered: a node removed while the
         // exchange was in flight still thinks it is in the network, so it answers.
-        let _ = network;
-        if self.network.membership(member) != Some(join) {
+        if self.network.network_id() != Some(network)
+            || self.network.membership(member) != Some(join)
+        {
             return None;
         }
 
         if let Some(change) = change {
-            match self.merge(change) {
+            match self.merge_for(network, change) {
                 // What was merged is newer than the generation read above, so this member is
                 // exchanged with again at the new one.
                 Ok(true) => return Some(()),
@@ -453,15 +473,22 @@ impl NetworkNameStore {
     }
 
     /// What to give `member`, a member by `join` of `network`, in an exchange this node starts: the
-    /// generation and the change it holds for `network`.
+    /// generation and the change it holds for `network`. `None` when this node is no longer in
+    /// `network`, or `member` no longer a member by `join`: a dial planned before a leave and a
+    /// join can connect after them, and must not give the new network's name under the old ID.
     pub(crate) fn outgoing(
         &self,
         network: NetworkId,
         member: NodeId,
         join: Change,
     ) -> Option<(u64, Option<NameChange>)> {
-        let _ = (network, member, join);
-        Some(self.current_and_generation())
+        let kept = self.lock();
+        if self.network.network_id() != Some(network)
+            || self.network.membership(member) != Some(join)
+        {
+            return None;
+        }
+        Some((kept.generation, held_for(&kept, network)))
     }
 
     /// Take `member`'s request, made as a member of `network` and giving `incoming`, the change it
@@ -472,19 +499,34 @@ impl NetworkNameStore {
         member: NodeId,
         incoming: Option<NameChange>,
     ) -> Request {
-        let same_network = self.network.network_id() == Some(network);
-        if !same_network || self.network.membership(member).is_none() {
+        let Some(join) = self.network.membership(member) else {
+            return Request::NotMember;
+        };
+        if self.network.network_id() != Some(network) {
             return Request::NotMember;
         }
-        if let Some(change) = incoming
-            && self.merge(change).is_err()
+        if let Some(change) = incoming.clone()
+            && self.merge_for(network, change).is_err()
         {
             return Request::NotKept;
         }
 
-        let (generation, change) = self.current_and_generation();
-        self.mark_given(member, generation);
-        Request::Answer(change)
+        let mut kept = self.lock();
+        // The node may have left, or the member been removed, while the change was merged.
+        if self.network.network_id() != Some(network)
+            || self.network.membership(member) != Some(join)
+        {
+            return Request::NotMember;
+        }
+        let held = held_for(&kept, network);
+        // The answer is only queued, and may never arrive, so it is no sign the member has what
+        // it says. That the member gave the same change is: then it is up to date.
+        if incoming == held {
+            let generation = kept.generation;
+            let given = kept.given.entry(member).or_default();
+            *given = (*given).max(generation);
+        }
+        Request::Answer(held)
     }
 
     /// Forget the change this node holds and everything kept about the exchange: what leaving
@@ -504,18 +546,6 @@ impl NetworkNameStore {
         let kept = self.lock();
         let (id, change) = kept.change.as_ref()?;
         (self.network.network_id() == Some(*id)).then(|| change.clone())
-    }
-
-    /// The change this node holds and the generation they are at least as new as, for the share
-    /// loop: the generation is read with it, so a change in between is exchanged again.
-    pub(crate) fn current_and_generation(&self) -> (u64, Option<NameChange>) {
-        let kept = self.lock();
-        let change = kept
-            .change
-            .as_ref()
-            .filter(|(id, _)| self.network.network_id() == Some(*id))
-            .map(|(_, change)| change.clone());
-        (kept.generation, change)
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -726,6 +756,14 @@ impl ProtocolHandler for NetworkNameHandler {
 
         Ok(())
     }
+}
+
+/// The change `kept` holds for `network`, if any.
+fn held_for(kept: &Kept, network: NetworkId) -> Option<NameChange> {
+    kept.change
+        .as_ref()
+        .filter(|(id, _)| *id == network)
+        .map(|(_, change)| change.clone())
 }
 
 /// The clock, in milliseconds since the Unix epoch, or 0 when it is before it.
