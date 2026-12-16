@@ -49,8 +49,10 @@ use crate::{
     sockets::ExposedStore,
 };
 
-/// The last address a name may take: the top of the loopback range the DNS addresses count in.
-const LAST_ADDRESS: u32 = 0x7f_ff_ff_fe;
+/// The last address a name may take: the end of the range DNS addresses count in,
+/// `127.77.255.254`. A first address above it leaves the range empty, and names learn no more
+/// addresses once every address in it is taken.
+const LAST_ADDRESS: u32 = 0x7f_4d_ff_fe;
 
 /// How often a node looks for names to give addresses to, and for listeners to start or stop.
 const TICK: Duration = Duration::from_secs(1);
@@ -536,4 +538,55 @@ fn write_file(path: &Path, kept: &Kept) -> Result<()> {
 /// The file a half-finished write leaves behind.
 fn temp_path(path: &Path) -> PathBuf {
     path.with_extension("json.tmp")
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn store(dir: &TempDir, first: Ipv4Addr) -> DnsStore {
+        DnsStore::open(dir.path().join("dns.json"), first)
+    }
+
+    fn names(names: &[&str]) -> Vec<SocketName> {
+        names
+            .iter()
+            .map(|name| name.parse().expect("a name"))
+            .collect()
+    }
+
+    /// Names take the lowest address no other name has, counting up from the first one, and the
+    /// range ends at `127.77.255.254`: a name past the end learns no address.
+    #[test]
+    fn the_range_ends_at_127_77_255_254() {
+        let dir = TempDir::new().expect("a temp dir");
+        let store = store(&dir, Ipv4Addr::new(127, 77, 255, 253));
+        let names = names(&["web", "db", "cache"]);
+
+        store.assign(&names).expect("assign the names");
+
+        assert_eq!(
+            store.address(&names[0]),
+            Some(Ipv4Addr::new(127, 77, 255, 253))
+        );
+        assert_eq!(
+            store.address(&names[1]),
+            Some(Ipv4Addr::new(127, 77, 255, 254))
+        );
+        assert_eq!(store.address(&names[2]), None, "past the end of the range");
+    }
+
+    /// A first address above the range leaves it empty: no name learns an address.
+    #[test]
+    fn a_first_address_above_the_range_gives_no_address() {
+        let dir = TempDir::new().expect("a temp dir");
+        let store = store(&dir, Ipv4Addr::new(127, 200, 0, 1));
+        let names = names(&["web"]);
+
+        store.assign(&names).expect("assign the name");
+
+        assert_eq!(store.address(&names[0]), None);
+    }
 }
