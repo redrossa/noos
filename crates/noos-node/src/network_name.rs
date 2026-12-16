@@ -356,10 +356,11 @@ impl NetworkNameStore {
     }
 
     /// Keep `incoming` when it is newer than the change this node holds, and note it when it
-    /// replaced it. Whether it replaced it.
-    pub(crate) fn merge(&self, incoming: NameChange) -> bool {
+    /// replaced it. Whether it replaced it, or the error saving it gave, in which case nothing
+    /// changed.
+    pub(crate) fn merge(&self, incoming: NameChange) -> Result<bool> {
         let Some(network) = self.network.network_id() else {
-            return false;
+            return Ok(false);
         };
 
         let replaces = match self.lock().change.as_ref().map(|(_, held)| held) {
@@ -367,12 +368,10 @@ impl NetworkNameStore {
             None => true,
         };
         if !replaces {
-            return false;
+            return Ok(false);
         }
 
-        if write_file(&self.path, network, &incoming).is_err() {
-            return false;
-        }
+        write_file(&self.path, network, &incoming)?;
 
         let mut kept = self.lock();
         kept.change = Some((network, incoming));
@@ -380,7 +379,7 @@ impl NetworkNameStore {
         drop(kept);
         self.changed.notify_waiters();
 
-        true
+        Ok(true)
     }
 
     /// Forget the change this node holds and everything kept about the exchange: what leaving
@@ -552,7 +551,8 @@ impl NetworkNameHandler {
             return None;
         };
         if let Some(change) = change
-            && NameChange::try_from(change).is_ok_and(|change| self.names.merge(change))
+            && NameChange::try_from(change)
+                .is_ok_and(|change| self.names.merge(change).unwrap_or(false))
         {
             // What was merged is newer than the generation read above, so this member is
             // exchanged with again at the new one.
@@ -589,7 +589,7 @@ impl NetworkNameHandler {
         if let Some(wire) = change
             && let Ok(change) = NameChange::try_from(wire)
         {
-            self.names.merge(change);
+            let _ = self.names.merge(change);
         }
 
         let (generation, change) = self.names.current_and_generation();
@@ -684,6 +684,7 @@ mod tests {
     use iroh::SecretKey;
 
     use super::*;
+    use crate::membership::Entry;
 
     fn node(seed: u8) -> NodeId {
         NodeId::from(SecretKey::from_bytes(&[seed; 32]).public())
@@ -764,6 +765,77 @@ mod tests {
         let one = change(9, low, Some("alpha"));
 
         assert_eq!(one.clone().newer(one.clone()), one);
+    }
+
+    /// A store for `this`, in a network, saving its change in `dir`, at `path` there.
+    fn store_in_network(dir: &Path, path: PathBuf, this: NodeId) -> NetworkNameStore {
+        let network =
+            Arc::new(NetworkStore::open(dir.join("network.json"), this).expect("open a record"));
+        let member = node(7);
+        network
+            .record_join(
+                NetworkId::generate(),
+                1,
+                &[Entry::joined(EndpointAddr::new(member.into()), 1, this)],
+            )
+            .expect("a network with a member");
+        NetworkNameStore::open(path, this, network)
+    }
+
+    /// Changes that reach a node at once, as they do when several members dial it together, all
+    /// end in the newest of them, in memory and on disk, and none of them fails to be saved.
+    #[test]
+    fn changes_merged_at_once_end_in_the_newest() {
+        const AT_ONCE: u64 = 16;
+        let (low, high) = ordered_nodes();
+
+        for round in 0..20 {
+            let dir = tempfile::TempDir::new().expect("a temp dir");
+            let path = dir.path().join("network-name.json");
+            let store = store_in_network(dir.path(), path.clone(), low);
+            let changes: Vec<NameChange> = (1..=AT_ONCE)
+                .map(|stamp| change(stamp, high, Some(&format!("name-{stamp}"))))
+                .collect();
+            let barrier = std::sync::Barrier::new(changes.len());
+
+            std::thread::scope(|scope| {
+                for incoming in &changes {
+                    let (store, barrier) = (&store, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        store
+                            .merge(incoming.clone())
+                            .expect("a change merged at once with others is saved");
+                    });
+                }
+            });
+
+            let newest = changes.last().cloned();
+            assert_eq!(store.held(), newest, "round {round}: in memory");
+            assert_eq!(
+                read_file(&path).map(|(_, change)| change),
+                newest,
+                "round {round}: on disk"
+            );
+        }
+    }
+
+    /// A change that can't be saved is reported, and leaves the node holding what it held, at the
+    /// same generation, so no member is counted as having exchanged it.
+    #[test]
+    fn a_change_that_cannot_be_saved_changes_nothing() {
+        let (low, high) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let not_a_folder = dir.path().join("not-a-folder");
+        std::fs::write(&not_a_folder, b"").expect("a file where the folder would be");
+        let store = store_in_network(dir.path(), not_a_folder.join("network-name.json"), low);
+
+        assert!(
+            store.merge(change(5, high, Some("alpha"))).is_err(),
+            "the change couldn't be saved"
+        );
+        assert_eq!(store.held(), None);
+        assert_eq!(store.generation(), 0);
     }
 
     /// A stamp is the clock, unless the node has seen a stamp at or past it: then one more than
