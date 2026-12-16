@@ -704,6 +704,29 @@ fn a_name_no_node_exposes_is_reported() {
     fails_with(&mut alone, "web", "noos: no node serves web\n");
 }
 
+/// With a name alone that only members on the previous release expose, it tries them in turn by
+/// node ID, passing over one that doesn't accept the connection, as before.
+#[test]
+fn by_name_tries_each_previous_release_member_in_turn() {
+    let mut nodes = TwoNodes::start();
+    let old = |inviter: &Inviter| {
+        Member::join_with(inviter, |config| config.share_exposure_times = false)
+    };
+    let mut members = [old(&nodes.inviter), old(&nodes.inviter)];
+    members.sort_by_key(Member::id);
+    let port = free_port();
+    let _server = Labelled::serve(port, "second");
+    // Nothing listens at the first's.
+    members[0].node.expose_tcp("web", &tcp(free_port()));
+    members[1].node.expose_tcp("web", &tcp(port));
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", &[members[0].id(), members[1].id()])]),
+    );
+
+    reaches(&mut nodes.run, "web", "second");
+}
+
 /// With a name alone that the node that exposes it doesn't accept, it fails the same way.
 #[test]
 fn a_name_no_node_accepts_is_reported() {

@@ -612,6 +612,34 @@ fn a_connection_no_node_serves_is_closed_and_reported() {
     refused(&mut running, connect(v4(local)), "noos: no node serves web");
 }
 
+/// Members on the previous release that expose the same name, and no newer member, are all
+/// listed, and a connection tries them in turn by node ID, passing over one that doesn't accept
+/// it, as before.
+#[test]
+fn forward_by_name_tries_each_previous_release_member_in_turn() {
+    let mut nodes = TwoNodes::start();
+    let old = |inviter: &Inviter| {
+        Member::join_with(inviter, |config| config.share_exposure_times = false)
+    };
+    let mut members = [old(&nodes.inviter), old(&nodes.inviter)];
+    members.sort_by_key(Member::id);
+    let port = free_port();
+    let _server = Labelled::serve(port, "second");
+    // Nothing listens at the first's.
+    members[0].node.expose_tcp("web", &tcp(free_port()));
+    members[1].node.expose_tcp("web", &tcp(port));
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", &[members[0].id(), members[1].id()])]),
+    );
+
+    let (running, mut stream) = forward_name(&mut nodes.run, "web", free_port());
+
+    assert_eq!(label(&mut stream), "second");
+    drop(stream);
+    stop_quietly(running);
+}
+
 /// When the node that exposes the name doesn't accept the connection, it is closed and reported
 /// the same way.
 #[test]
