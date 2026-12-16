@@ -87,12 +87,14 @@ fn blocks(resources: &str) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-/// The network ID `noos net` prints, or `None` when it prints that the node is in none.
+/// The network ID `noos net` prints, without the network's name after it, or `None` when it prints
+/// that the node is in none.
 #[cfg(unix)]
 fn net_network(noos: &mut Noos) -> Option<String> {
     stdout_of(noos, &["net"])
         .lines()
         .find_map(|line| line.strip_prefix("network  "))
+        .and_then(|rest| rest.split_whitespace().next())
         .map(str::to_owned)
 }
 

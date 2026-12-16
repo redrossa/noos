@@ -373,8 +373,8 @@ pub const SPECS: &[Spec] = &[
         needs_exposed: false,
         unix_only: false,
         exits: true,
-        usage: None,
-        subcommands: &[],
+        usage: Some("Usage: noos net [COMMAND]"),
+        subcommands: &[("name", "Show or set this network's name")],
         needs_runs: false,
     },
     Spec {
@@ -1637,6 +1637,38 @@ impl LocalNode {
                 .into_iter()
                 .map(|named| (named.node, named.name.as_str().to_owned()))
                 .collect()
+        })
+    }
+
+    /// Give this node's network the name `name`, or clear its name, the way `noos net name` would
+    /// ask.
+    pub fn set_network_name(&self, name: Option<&str>) {
+        let name: Option<noos_node::NetworkName> =
+            name.map(|name| name.parse().expect("a valid network name"));
+
+        self.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the node");
+            client
+                .set_network_name(name.as_ref())
+                .await
+                .expect("set the network's name");
+        });
+    }
+
+    /// This node's network's name, or `None` when it has none, the way `noos net name` asks for
+    /// it. The node has to be in a network.
+    pub fn network_name(&self) -> Option<String> {
+        self.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the node");
+            client
+                .network_name()
+                .await
+                .expect("the network's name")
+                .map(|name| name.as_str().to_owned())
         })
     }
 

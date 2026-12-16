@@ -25,7 +25,8 @@ enum Answer {
 /// A code is single-use, so each run needs one of its own from `inviter`, which is why this
 /// is built per run rather than a table. A node that was just started is in no network, so
 /// `noos leave` has nothing to leave, and `noos remove` nothing to remove from, and each says
-/// so. `noos start` is here because starting the node is all it does, the same way.
+/// so, and `noos net name` has no network to name. `noos start` is here because starting the node
+/// is all it does, the same way.
 fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, Answer)> {
     #[allow(
         unused_mut,
@@ -48,6 +49,21 @@ fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, Answer)> 
         ("exposed", vec![], Answer::Silent),
         ("accept-runs", vec![], Answer::Silent),
         ("name", vec!["forge".to_owned()], Answer::Silent),
+        (
+            "net",
+            vec!["name".to_owned()],
+            Answer::Fails("noos: this node is not in a network\n"),
+        ),
+        (
+            "net",
+            vec!["name".to_owned(), "reno".to_owned()],
+            Answer::Fails("noos: this node is not in a network\n"),
+        ),
+        (
+            "net",
+            vec!["name".to_owned(), "--clear".to_owned()],
+            Answer::Fails("noos: this node is not in a network\n"),
+        ),
         (
             "run",
             vec![

@@ -126,7 +126,8 @@ fn value_columns(output: &str) -> Vec<usize> {
 }
 
 /// A node's own network, as three rows: which network, which node, and who is in it with it. The
-/// `self` row and each `member` row end with two spaces and that node's name.
+/// `network` row ends with two spaces and the network's name, `-` for a network with none, as a
+/// new one is, and the `self` row and each `member` row with two spaces and that node's name.
 ///
 /// A join is how a node comes to have a member, and the join itself happens on the join protocol,
 /// which is over once both sides hold a member list. Neither side dialled the other on the member
@@ -147,7 +148,7 @@ fn a_network_prints_its_id_its_node_and_its_members() {
         .expect("the join put this node in a network");
 
     let expected = format!(
-        "network  {network_id}\n\
+        "network  {network_id}  -\n\
          self     {}  laptop\n\
          member   {}  -  desktop\n",
         node_id(run.config()),

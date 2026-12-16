@@ -267,7 +267,9 @@ pub enum Command {
     #[command(override_usage = "noos name [OPTIONS] [NAME]")]
     Name(NameArgs),
     /// Show this node's network and the members in it.
-    Net,
+    // `noos net name`, and not `noos net help`: `noos net --help` is the help.
+    #[command(disable_help_subcommand = true)]
+    Net(NetArgs),
     /// Ping another node in the network and wait for its pong.
     ///
     /// Prints the node, the round trip, and whether the pong came direct or relayed.
@@ -495,6 +497,37 @@ pub struct NameArgs {
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct NetArgs {
+    #[command(subcommand)]
+    pub action: Option<NetAction>,
+}
+
+/// What `noos net` does other than show the network, if anything.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum NetAction {
+    /// Show or set this network's name.
+    ///
+    /// With no name, prints this network's name, or nothing when it has none. Any member may set
+    /// or clear it, and every member learns it.
+    // The usage line its usage errors print too, which clap otherwise gives with only the
+    // arguments that were given.
+    #[command(override_usage = "noos net name [OPTIONS] [NAME]")]
+    Name(NetNameArgs),
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct NetNameArgs {
+    /// Name to give this network: 1 to 32 lowercase letters, digits and -
+    // Taken as it is given, so that the handler, not clap, refuses a name that isn't valid, in the
+    // words `noos net name` uses for it.
+    #[arg(value_name = "NAME", conflicts_with = "clear")]
+    pub name: Option<String>,
+    /// Remove this network's name
+    #[arg(long)]
+    pub clear: bool,
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct RunArgs {
     /// Full ID or name of the member, as `noos net` prints them. Without it, noos chooses a node
     /// with room
@@ -683,6 +716,7 @@ pub trait Handler {
     fn leave(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn name(&mut self, args: &NameArgs, out: &mut dyn Write) -> io::Result<()>;
     fn net(&mut self, out: &mut dyn Write) -> io::Result<()>;
+    fn net_name(&mut self, args: &NetNameArgs, out: &mut dyn Write) -> io::Result<()>;
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()>;
     fn remove(&mut self, args: &RemoveArgs, out: &mut dyn Write) -> io::Result<()>;
     fn resources(&mut self, out: &mut dyn Write) -> io::Result<()>;
@@ -706,7 +740,10 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
         Command::Join(args) => handler.join(&args, out),
         Command::Leave => handler.leave(out),
         Command::Name(args) => handler.name(&args, out),
-        Command::Net => handler.net(out),
+        Command::Net(args) => match args.action {
+            None => handler.net(out),
+            Some(NetAction::Name(args)) => handler.net_name(&args, out),
+        },
         Command::Ping(args) => handler.ping(&args, out),
         Command::Remove(args) => handler.remove(&args, out),
         Command::Resources => handler.resources(out),
@@ -1799,6 +1836,19 @@ impl Handler for App {
         }
 
         Ok(())
+    }
+
+    /// `noos net name`: print this node's network's name and a newline, or nothing when it has
+    /// none; with a name, give the network that name; with `--clear`, remove its name. The last two
+    /// print nothing. All three start a node when none is running, like `noos name`, and fail with
+    /// `this node is not in a network` when it is in none.
+    ///
+    /// A name that isn't valid is a [`UsageError`], `'<NAME>' is not a valid name; it takes 1 to 32
+    /// lowercase letters, digits and -, not starting or ending with -`, found before a node is
+    /// started or anything is created, whether or not the node is in a network.
+    fn net_name(&mut self, args: &NetNameArgs, out: &mut dyn Write) -> io::Result<()> {
+        let _ = (args, out);
+        todo!("print, set or clear the network's name")
     }
 
     /// Ask this node to ping a member, and print the one line its pong is worth.

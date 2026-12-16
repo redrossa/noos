@@ -7,9 +7,9 @@ use std::{
 };
 
 use crate::{
-    Config, Error, Exposed, Invite, Member, MemberHardware, NamedNode, Network, NetworkId, NodeId,
-    NodeName, Pong, Resources, Result, RunInput, RunOutput, Service, SocketName, TcpAddress, Usage,
-    absolute_path, frame,
+    Config, Error, Exposed, Invite, Member, MemberHardware, NamedNode, Network, NetworkId,
+    NetworkName, NodeId, NodeName, Pong, Resources, Result, RunInput, RunOutput, Service,
+    SocketName, TcpAddress, Usage, absolute_path, frame,
     local::{self, ClientStream},
     probe::PROBE_LIMIT,
     protocol::{self, Failure, Reply, Request},
@@ -988,6 +988,29 @@ impl Client {
                 Ok(NamedNode { node, name })
             })
             .collect()
+    }
+
+    /// This node's network's name (`noos net name`), or `None` when it has none.
+    ///
+    /// The name of the latest change to it this node holds, made here or taken from a member: see
+    /// the `network_name` module. Answered without dialling anyone, like [`Client::network`].
+    ///
+    /// Fails with [`Error::NotInNetwork`] when the node is in no network.
+    pub async fn network_name(&mut self) -> Result<Option<NetworkName>> {
+        todo!("ask the node for its network's name")
+    }
+
+    /// Give this node's network the name `name`, or with `None` clear its name (`noos net name
+    /// <NAME>`, `noos net name --clear`).
+    ///
+    /// The node records the change with a new stamp, keeps it across restarts, and gives it to
+    /// every member it reaches, each of which passes it on, so every member learns it within 10
+    /// seconds while they can reach each other. Clearing a network that has no name is no failure.
+    ///
+    /// Fails with [`Error::NotInNetwork`] when the node is in no network, and changes nothing.
+    pub async fn set_network_name(&mut self, name: Option<&NetworkName>) -> Result<()> {
+        let _ = name;
+        todo!("ask the node to set or clear its network's name")
     }
 
     /// Fail with [`Error::NodeOutdated`] unless the node speaks `protocol` or later.
