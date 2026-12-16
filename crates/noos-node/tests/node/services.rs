@@ -29,14 +29,32 @@ enum ServicesWire {
     Answer { names: Vec<String> },
 }
 
-/// What follows a [`ServicesWire`] message in its frame, from a node on this release: when it
-/// exposed each of its names, in the order of the message's names, and when it unexposed each
-/// name it no longer exposes, as milliseconds since the Unix epoch by its clock. A node on noos
-/// 0.1.37 or earlier sends nothing there, and reads the message without it.
+/// What follows a [`ServicesWire`] message in its frame, from a node on this release: the newest
+/// event the sender knows for each name, ordered by name. A node on noos 0.1.37 or earlier sends
+/// nothing there, and reads the message without it.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct TimesWire {
-    exposed: Vec<u64>,
-    unexposed: Vec<(String, u64)>,
+    events: Vec<EventWire>,
+}
+
+/// One event: `node` exposed `name`, or unexposed it, `at` milliseconds since the Unix epoch by
+/// its clock.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct EventWire {
+    name: String,
+    at: u64,
+    node: [u8; 32],
+    exposed: bool,
+}
+
+/// An event on the wire.
+fn event(name: &str, at: u64, node: NodeId, exposed: bool) -> EventWire {
+    EventWire {
+        name: name.to_owned(),
+        at,
+        node: *iroh::EndpointId::from(node).as_bytes(),
+        exposed,
+    }
 }
 
 fn name(text: &str) -> SocketName {
@@ -272,8 +290,9 @@ async fn a_member_that_gives_its_names_is_given_this_nodes() {
     .await
 }
 
-/// A member is given, after this node's names in the answer, when this node exposed each of them,
-/// by its clock, and when it unexposed each name it no longer exposes.
+/// A member is given, after this node's names in the answer, the newest event this node knows for
+/// each name: here its own, when it exposed each name it exposes and unexposed the one it gave
+/// up, by its clock.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_is_given_when_each_name_was_exposed_and_unexposed() {
     bounded(async {
@@ -310,8 +329,11 @@ async fn a_member_is_given_when_each_name_was_exposed_and_unexposed() {
         assert_eq!(
             times,
             Some(TimesWire {
-                exposed: vec![1_000, 1_000],
-                unexposed: vec![("old".to_owned(), 1_000)],
+                events: vec![
+                    event("api", 1_000, a.id(), true),
+                    event("old", 1_000, a.id(), false),
+                    event("web", 1_000, a.id(), true),
+                ],
             })
         );
         connection.close(0u32.into(), b"done");
@@ -345,8 +367,7 @@ async fn a_member_that_gives_a_later_time_for_a_name_takes_it_over() {
                 names: vec!["web".to_owned()],
             },
             &TimesWire {
-                exposed: vec![2_000],
-                unexposed: vec![],
+                events: vec![event("web", 2_000, member.id(), true)],
             },
         )
         .await;
@@ -570,6 +591,33 @@ async fn a_node_offline_through_a_takeover_and_unexpose_does_not_get_the_name_ba
         until_exposing(&a, "web", &[], "A lists no web").await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(exposing(&services(&b).await, "web"), [], "B lists none");
+    })
+    .await
+}
+
+/// A member that was offline while a name was taken from it gives it up when it next reaches any
+/// member that knows of the takeover, though the node that took the name is offline by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_was_offline_hears_of_a_takeover_from_any_member_that_knows_of_it() {
+    bounded(async {
+        let a = TestNode::spawn().await;
+        let b = TestNode::spawn().await;
+        let c = TestNode::spawn().await;
+        join(&b, &c).await;
+        join(&a, &c).await;
+        expose(&a, "web").await;
+        until_exposing(&b, "web", &[a.id()], "B learns A's web").await;
+
+        let a_stopped = a.stop().await;
+        tick().await;
+        expose(&b, "web").await;
+        until_exposing(&c, "web", &[b.id()], "C learns B's web").await;
+        let b_id = b.id();
+        let _b_stopped = b.stop().await;
+        let a = a_stopped.start().await;
+
+        until_not_exposed_here(&a, "web", "A gives web up, told by C").await;
+        until_exposing(&a, "web", &[b_id], "A lists B's web").await;
     })
     .await
 }
