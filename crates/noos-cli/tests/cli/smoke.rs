@@ -9,7 +9,8 @@ fn every_command_exits_zero() {
     // Every command exits by itself. `noos start --foreground` is the one way to run one that
     // does not, and `foreground.rs` starts it, waits for its socket, and stops it.
     for spec in SPECS {
-        // `noos forward` runs until a signal stops it, and `forward.rs` runs it. `noos expose`
+        // `noos forward` runs until a signal stops it, and `forward.rs` runs it; `noos connect`
+        // runs until its socket closes, and `connect.rs` runs it. `noos expose`
         // refuses to run on Windows, and with it `noos unexpose` has nothing to stop offering.
         if !spec.exits || (cfg!(windows) && (spec.unix_only || spec.needs_exposed)) {
             continue;

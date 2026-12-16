@@ -587,6 +587,39 @@ fn forward_takes_a_name() {
     }
 }
 
+/// `noos connect <NAME>:<SOCKET>` joins its standard input and output to the socket the member
+/// with that name exposes.
+#[test]
+fn connect_takes_a_name() {
+    let mut nodes = TwoNamed::start();
+    let theirs = free_port();
+    let _their_server = Server::echo(v4(theirs));
+    nodes
+        .inviter
+        .node()
+        .expose_tcp("web", &format!("tcp:127.0.0.1:{theirs}"));
+
+    let mut command = nodes
+        .run
+        .reset_args()
+        .args(["connect", "desktop:web"])
+        .std_command();
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().expect("run noos connect");
+    let mut stdin = child.stdin.take().expect("its standard input");
+    std::io::Write::write_all(&mut stdin, b"through the member's socket").expect("write stdin");
+    // The echo server closes once it reads the end of standard input, and so does connect.
+    drop(stdin);
+    let output = child.wait_with_output().expect("wait for noos connect");
+
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(output.stdout, b"through the member's socket");
+    assert_eq!(output.status.code(), Some(0));
+}
+
 /// `noos remove <NAME>` removes the member with that name.
 #[test]
 fn remove_takes_a_name() {

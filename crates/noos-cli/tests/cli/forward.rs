@@ -35,7 +35,7 @@ const WAIT: Duration = Duration::from_secs(10);
 ///
 /// It either echoes every connection back, or hands each one to the test, which is how a test
 /// sees what arrived at the exposed end. Dropping it stops it.
-struct Server {
+pub(crate) struct Server {
     accepted: mpsc::Receiver<UnixStream>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -49,7 +49,7 @@ impl Server {
 
     /// A server at `path` that writes back whatever each connection sends it, until that
     /// connection closes.
-    fn echo(path: &Path) -> Self {
+    pub(crate) fn echo(path: &Path) -> Self {
         Self::serve(path, true)
     }
 

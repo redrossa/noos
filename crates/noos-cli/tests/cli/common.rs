@@ -101,7 +101,8 @@ pub struct Spec {
     /// addresses.
     pub unix_only: bool,
     /// Whether the command exits by itself. `noos forward` runs until a signal stops it, and
-    /// `forward.rs` starts it, uses it, and stops it.
+    /// `forward.rs` starts it, uses it, and stops it. `noos connect` runs until the socket it joins
+    /// closes, and `connect.rs` gives it one.
     pub exits: bool,
     /// The usage line `noos <command> --help` prints, when it isn't the command's name followed by
     /// its options and positionals: `noos run` takes its command after `--`, and `noos
@@ -160,6 +161,33 @@ pub const SPECS: &[Spec] = &[
                 "Stop allowing a member to run commands on this node",
             ),
         ],
+        needs_runs: false,
+    },
+    Spec {
+        name: "connect",
+        about: "Join standard input and output to a member's exposed socket",
+        long_about: "Opens one connection to the socket, copies standard input to it and what it \
+                     sends to standard output, and exits once the socket's side has closed. The \
+                     member may be this node. Without a node ID, it goes to a node that exposes the \
+                     name: this node if it does, otherwise the members that do, by node ID, trying \
+                     the next when one can't be reached or doesn't accept it.",
+        positionals: &[(
+            "<[NODE_ID:]NAME>",
+            "Full ID of the member, as `noos net` prints it, and the name it exposes. The ID may be \
+             left out to use any node that exposes the name",
+        )],
+        options: &[],
+        // [`STRANGER_HEX`] and a name: it only has to parse.
+        sample_args: &["ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6:web"],
+        needs_invite: false,
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: false,
+        usage: None,
+        subcommands: &[],
         needs_runs: false,
     },
     Spec {

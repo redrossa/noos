@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["vendor/netwatch"]
 
 [workspace.package]
-version = "0.1.33"
+version = "0.1.34"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -33,10 +33,16 @@ ml-kem = "0.3.4"
 noq = { version = "1.5.0", default-features = false, features = ["rustls"] }
 noos-node = { path = "crates/noos-node" }
 noos-sys = { path = "crates/noos-sys" }
+# Windows tests only: a pseudoconsole, the console Windows Terminal gives each tab, which a test
+# can close as closing the tab does, without a window to press.
+portable-pty = "0.9.0"
 postcard = { version = "1.2.0", features = ["alloc"] }
 predicates = "3.1.4"
 # Already in the tree through iroh, so pinning it here compiles nothing new.
 rand = "0.10.4"
+# Only for the test of `noos connect` as SSH's proxy command: an SSH client and server in Rust,
+# since the gate's image has no OpenSSH. ring, already in the tree through iroh, is its crypto.
+russh = { version = "0.66.1", default-features = false, features = ["ring"] }
 # Already in the tree through tempfile. Only for what std doesn't wrap and rustix does, safely:
 # the umask `noos forward` creates its socket under, and the process group a member's `noos run`
 # command is stopped with.
@@ -44,7 +50,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["fs", "proce
 # Already in the tree through iroh, so pinning it here compiles nothing new. The TLS that
 # encrypts connections, and ring's X25519, the classical half of X25519MLKEM768.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 # Already in the tree through iroh. The hashes `noos run --here` tells changed files by, and the
 # release tests' check of the Windows zip's checksum.

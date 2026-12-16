@@ -10,7 +10,7 @@ use std::{
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
-    endpoint::{PortmapperConfig, presets},
+    endpoint::{Connection, PortmapperConfig, RecvStream, SendStream, presets},
     protocol::Router,
 };
 use tokio::{
@@ -23,7 +23,7 @@ use crate::{
     Config, Error, Invite, NetworkMode, NodeId, Result, SocketName,
     accept_runs::{AcceptRuns, Adding},
     connections::Connections,
-    forward::{FORWARD_ALPN, ForwardHandler},
+    forward::{CONNECT_ALPN, FORWARD_ALPN, ForwardHandler},
     frame, fs,
     invite::InviteSlot,
     key_exchange::{self, Dialled, KeyExchangeLog},
@@ -43,7 +43,7 @@ use crate::{
     run::{RUN_ALPN, RunHandler},
     runs_log::RunsLog,
     services::{SERVICES_ALPN, ServicesHandler, ServicesStore},
-    sockets::{ExposedStore, Exposing},
+    sockets::{Duplex, ExposedStore, Exposing},
     usage::{USAGE_ALPN, UsageHandler, UsageStore},
 };
 
@@ -218,6 +218,27 @@ impl Drop for TreeServer {
     }
 }
 
+/// A file a start made, removed when this is dropped unless it is kept: so a start that fails
+/// after making it, before anything else takes it over, leaves it behind no more than one that
+/// fails before.
+#[derive(Debug)]
+struct RemoveOnDrop(Option<std::path::PathBuf>);
+
+impl RemoveOnDrop {
+    /// The file's path, which is no longer removed here.
+    fn keep(mut self) -> std::path::PathBuf {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_if_present(&path);
+        }
+    }
+}
+
 /// A task stopped when this is dropped, so a start that fails partway leaves no reading of
 /// the machine, nor the tools it runs, behind.
 #[derive(Debug)]
@@ -254,6 +275,15 @@ impl Node {
     /// [`Error::Io`]: crate::Error::Io
     /// [`Error::Endpoint`]: crate::Error::Endpoint
     pub async fn spawn(config: Config) -> Result<Node> {
+        Self::spawn_then(config, || ()).await
+    }
+
+    /// [`spawn`](Self::spawn) a node, calling `started` once it has started: after every step
+    /// that could fail its start, and before it answers anyone, on its socket or its file tree.
+    ///
+    /// So `started` runs only for a node that starts, and has returned by the time anything can
+    /// see the node. The CLI writes the `started` line of `node.log` there.
+    pub async fn spawn_then(config: Config, started: impl FnOnce()) -> Result<Node> {
         // Private to the owner, because it holds the secret key.
         config.create_data_dir()?;
 
@@ -384,11 +414,15 @@ impl Node {
             router = router.accept(REMOVALS_ALPN, removals.clone());
         }
         // A node on noos 0.1.12 or earlier has no forward protocol, so one that stands in for it
-        // in a test doesn't offer it.
+        // in a test doesn't offer it. `noos/forward/2`, which `noos connect` dials, goes with it.
         if config.share_sockets {
             router = router.accept(
                 FORWARD_ALPN,
-                ForwardHandler::new(Arc::clone(&network), Arc::clone(&exposed)),
+                ForwardHandler::new(Arc::clone(&network), Arc::clone(&exposed), FORWARD_ALPN),
+            );
+            router = router.accept(
+                CONNECT_ALPN,
+                ForwardHandler::new(Arc::clone(&network), Arc::clone(&exposed), CONNECT_ALPN),
             );
         }
         // A node on noos 0.1.15 or earlier has no run protocol, so one that stands in for it in a
@@ -471,28 +505,40 @@ impl Node {
             ping_limit: config.ping_limit,
             runs: crate::tree_runs::TreeRuns::new(config.clone(), NodeId::from(endpoint.id())),
         });
+        //
+        // Everything is bound before anything is served, so that every step that could fail the
+        // start is behind it when `started` runs, and nothing answers until it has.
         #[cfg(unix)]
-        let tree = {
+        let tree_socket = {
             let socket = config.tree_path();
             let listener = crate::ninep::bind(&socket)?;
-            TreeServer {
-                task: crate::ninep::serve(listener, Arc::clone(&network_tree)),
-                socket,
-            }
+            (RemoveOnDrop(Some(socket)), listener)
         };
-        let tcp_tree = match tree_listeners {
+        let tcp_tree_listeners = match tree_listeners {
             Some(listeners) => {
                 let token = tree_token();
                 let path = config.tree_token_path();
                 write_tree_token(&path, &token)?;
-                Some(TcpTreeServer {
-                    task: crate::ninep::serve_tcp(listeners, network_tree, token),
-                    token: path,
-                })
+                Some((listeners, token, RemoveOnDrop(Some(path))))
             }
             None => None,
         };
         let listener = Listener::bind(&config.socket_path)?;
+
+        started();
+
+        #[cfg(unix)]
+        let tree = {
+            let (socket, listener) = tree_socket;
+            TreeServer {
+                task: crate::ninep::serve(listener, Arc::clone(&network_tree)),
+                socket: socket.keep(),
+            }
+        };
+        let tcp_tree = tcp_tree_listeners.map(|(listeners, token, path)| TcpTreeServer {
+            task: crate::ninep::serve_tcp(listeners, network_tree, token),
+            token: path.keep(),
+        });
         let (open, closed) = mpsc::channel(1);
         let requests = LocalRequests {
             endpoint: endpoint.clone(),
@@ -621,7 +667,18 @@ impl Node {
     /// [`spawn`](Self::spawn) with the same [`Config`] keeps the same ID and the same
     /// network. The invite this node might still have accepted goes with it: a code lives
     /// only in this run's memory.
-    pub async fn shutdown(mut self) -> Result<()> {
+    pub async fn shutdown(self) -> Result<()> {
+        self.shutdown_then(|| ()).await
+    }
+
+    /// [`shutdown`](Self::shutdown) this node, calling `stopped` once it has shut down: it
+    /// answers no one, on its socket, its file tree or to other nodes, but still holds the
+    /// lock on its data directory.
+    ///
+    /// So `stopped` has returned before the next node can start in this directory, and before
+    /// `noos stop`, which waits for the lock, returns. The CLI writes the `stopped` line of
+    /// `node.log` there.
+    pub async fn shutdown_then(mut self, stopped: impl FnOnce()) -> Result<()> {
         // Wake anything waiting on shutdown_requested, and stop the local socket
         // server from accepting another request.
         let _ = self.shutdown_tx.send(true);
@@ -669,7 +726,11 @@ impl Node {
         #[cfg(unix)]
         drop(self.tree.take());
         drop(self.tcp_tree.take());
-        local::remove(&self.config.socket_path)?;
+        // A socket file that can't be removed is left for the next node to clear, as one a
+        // killed node leaves: this node has stopped all the same.
+        let removed = local::remove(&self.config.socket_path);
+        stopped();
+        removed?;
         self.lock.release()?;
 
         Ok(())
@@ -1072,6 +1133,21 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     return;
                 }
             }
+            Request::Connect { node, name } => {
+                // Joined, the connection carries the command's frames until the socket's side
+                // has closed, and then there is nothing more to answer on it.
+                let refused = match connect_to(&mut stream, &requests, node, &name).await {
+                    Ok(()) => return,
+                    Err(failure) => failure,
+                };
+
+                if frame::send(&mut stream, &Reply::Failed(refused))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
             Request::AcceptRuns => {
                 let nodes = requests
                     .accept_runs
@@ -1319,6 +1395,82 @@ async fn forward_to(
     node: [u8; 32],
     name: &str,
 ) -> Result<(), Failure> {
+    match join_target(requests, node, name, FORWARD_ALPN).await? {
+        Joined::Own(socket) => {
+            if frame::send(stream, &Reply::Forwarding).await.is_ok() {
+                crate::forward::join_streams(stream, socket).await;
+            }
+        }
+        Joined::Member {
+            connection,
+            send,
+            recv,
+        } => {
+            if frame::send(stream, &Reply::Forwarding).await.is_ok() {
+                crate::forward::carry(&connection, stream, send, recv).await;
+            }
+            connection.close(0u32.into(), b"done");
+        }
+    }
+    Ok(())
+}
+
+/// Join `stream`, a `noos connect` command's connection, to a new connection to the socket `node`
+/// exposes as `name`, answering [`Reply::Forwarding`] first, and carry the command's frames until
+/// the socket's side has closed. The failure, without having answered, when it can't: see
+/// [`crate::forward`].
+///
+/// This node's own socket is connected to here; another node's is reached through
+/// `noos/forward/2`, and only for a member of this node's network.
+async fn connect_to(
+    stream: &mut ServerStream,
+    requests: &LocalRequests,
+    node: [u8; 32],
+    name: &str,
+) -> Result<(), Failure> {
+    match join_target(requests, node, name, CONNECT_ALPN).await? {
+        Joined::Own(socket) => {
+            let (source, sink) = tokio::io::split(socket);
+            if frame::send(stream, &Reply::Forwarding).await.is_ok() {
+                crate::forward::carry_connect(stream, source, sink).await;
+            }
+        }
+        Joined::Member {
+            connection,
+            send,
+            recv,
+        } => {
+            if frame::send(stream, &Reply::Forwarding).await.is_ok() {
+                crate::forward::carry_connect(stream, recv, send).await;
+            }
+            connection.close(0u32.into(), b"done");
+        }
+    }
+    Ok(())
+}
+
+/// What `noos forward` and `noos connect` join a connection to: this node's own exposed socket,
+/// or a member's, opened on `alpn`.
+enum Joined {
+    /// This node's own socket.
+    Own(Box<dyn Duplex>),
+    /// A member's socket, on the connection and the stream on it.
+    Member {
+        connection: Connection,
+        send: SendStream,
+        recv: RecvStream,
+    },
+}
+
+/// The connection `node` exposes `name` on, for `noos forward` or `noos connect`: this node's own
+/// socket when it is this node, and otherwise a member's, reached on `alpn` and only for a member
+/// of this node's network. The failure when it can't be made.
+async fn join_target(
+    requests: &LocalRequests,
+    node: [u8; 32],
+    name: &str,
+    alpn: &[u8],
+) -> Result<Joined, Failure> {
     use crate::sockets::Refusal;
 
     let target = EndpointId::from_bytes(&node)
@@ -1342,10 +1494,7 @@ async fn forward_to(
                     name: name.to_owned(),
                 },
             })?;
-        if frame::send(stream, &Reply::Forwarding).await.is_ok() {
-            crate::forward::join_streams(stream, socket).await;
-        }
-        return Ok(());
+        return Ok(Joined::Own(socket));
     }
 
     let network = requests.store.network_id().ok_or(Failure::NotInNetwork)?;
@@ -1362,14 +1511,14 @@ async fn forward_to(
         network,
         name,
         requests.ping_limit,
+        alpn,
     )
     .await?;
-    if frame::send(stream, &Reply::Forwarding).await.is_ok() {
-        crate::forward::carry(&connection, stream, send, recv).await;
-    }
-    connection.close(0u32.into(), b"done");
-
-    Ok(())
+    Ok(Joined::Member {
+        connection,
+        send,
+        recv,
+    })
 }
 
 /// The node ID `node` is the bytes of, or the failure of one that isn't.

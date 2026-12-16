@@ -179,6 +179,7 @@ fn top_level_help_lists_the_socket_commands_aligned() {
 
     for line in [
         "  accept-runs  Choose which members may run commands on this node",
+        "  connect      Join standard input and output to a member's exposed socket",
         "  expose       Offer a local socket to the members of this network",
         "  exposed      List the sockets this node offers",
         "  forward      Serve a member's exposed socket at a local path",
@@ -250,5 +251,63 @@ fn forward_help_says_the_node_id_may_be_left_out() {
     assert!(
         description.contains("The ID may be left out to use any node that exposes the name"),
         "{description}"
+    );
+}
+
+/// `connect` reads as given in `noos --help`, aligned with the other commands and in alphabetical
+/// order with them: between `accept-runs` and `expose`.
+#[test]
+fn top_level_help_lists_connect_aligned() {
+    let help = stdout_of(&["--help"]);
+
+    let connect = "  connect      Join standard input and output to a member's exposed socket";
+    assert!(
+        help.lines().any(|line| line == connect),
+        "`noos --help` lists {connect:?}:\n{help}"
+    );
+
+    let names: Vec<String> = help_section(&help, "Commands:")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let at = names
+        .iter()
+        .position(|name| name == "connect")
+        .expect("connect is listed");
+    assert_eq!(
+        (names[at - 1].as_str(), names[at + 1].as_str()),
+        ("accept-runs", "expose"),
+        "between accept-runs and expose: {names:?}"
+    );
+}
+
+/// `noos connect --help` says what it does, shows the `<[NODE_ID:]NAME>` form, and gives the SSH
+/// `ProxyCommand` example, on a line of its own, after the description and before the usage.
+#[test]
+fn connect_help_gives_the_ssh_proxy_command_example() {
+    let help = stdout_of(&["connect", "--help"]);
+    let lines: Vec<&str> = help.lines().collect();
+
+    assert_eq!(
+        lines.first().copied(),
+        Some("Join standard input and output to a member's exposed socket."),
+        "{help}"
+    );
+    let example = lines
+        .iter()
+        .position(|line| line.trim() == "ssh -o ProxyCommand='noos connect ssh' me@any-host")
+        .unwrap_or_else(|| panic!("`noos connect --help` gives the SSH example:\n{help}"));
+    assert_eq!(
+        lines[example - 2].trim(),
+        "For example, as SSH's proxy command, to log in to an sshd a member exposes as `ssh`:",
+        "{help}"
+    );
+    let usage = lines
+        .iter()
+        .position(|line| *line == "Usage: noos connect <[NODE_ID:]NAME>")
+        .unwrap_or_else(|| panic!("`noos connect --help` shows its usage:\n{help}"));
+    assert!(
+        example < usage,
+        "the example is part of the description:\n{help}"
     );
 }
