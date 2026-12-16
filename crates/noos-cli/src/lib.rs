@@ -227,7 +227,12 @@ pub enum Command {
     ///
     /// ssh -o ProxyCommand='noos connect ssh' me@any-host
     Connect(ConnectArgs),
-    /// To be written for issue #170: the help the tests of `noos dns` give.
+    /// Serve the network's services on addresses of their own on this device
+    ///
+    /// With no command, prints off, or on and, for each service in the network with a port, the
+    /// address and port this device serves it on and whether it listens there. Each connection
+    /// there goes to the node that exposes the service. It is off until turned on, and stays on
+    /// or off across restarts.
     #[command(disable_help_subcommand = true)]
     Dns(DnsArgs),
     /// Offer a local socket to the members of this network.
@@ -495,9 +500,9 @@ pub struct DnsArgs {
 /// What `noos dns` changes, if anything.
 #[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
 pub enum DnsAction {
-    /// To be written for issue #170: the help the tests of `noos dns` give
+    /// Serve each of the network's services on an address of its own on this device
     On,
-    /// To be written for issue #170: the help the tests of `noos dns` give
+    /// Stop serving the network's services on this device
     Off,
 }
 
@@ -719,8 +724,7 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
     match cli.command {
         Command::AcceptRuns(args) => handler.accept_runs(&args, out),
         Command::Connect(args) => handler.connect(&args, out),
-        // Issue #170: `handler.dns(&args, out)`.
-        Command::Dns(_) => todo!("issue #170: run `noos dns`"),
+        Command::Dns(args) => handler.dns(&args, out),
         Command::Expose(args) => handler.expose(&args, out),
         Command::Exposed => handler.exposed(out),
         Command::Forward(args) => handler.forward(&args, out),
@@ -1592,8 +1596,60 @@ impl Handler for App {
     /// off and print nothing (see [`Client::set_dns`]). All three start a node when none is
     /// running, like `noos services`.
     fn dns(&mut self, args: &DnsArgs, out: &mut dyn Write) -> io::Result<()> {
-        let _ = (args, out);
-        todo!("issue #170: show, or turn on or off, the node's DNS")
+        let config = self.ensure_node()?;
+
+        match args.action {
+            Some(DnsAction::On) => self.runtime.block_on(async {
+                let mut client = Client::connect(&config).await.map_err(node_error)?;
+                client.set_dns(true).await.map_err(node_error)
+            })?,
+            Some(DnsAction::Off) => self.runtime.block_on(async {
+                let mut client = Client::connect(&config).await.map_err(node_error)?;
+                client.set_dns(false).await.map_err(node_error)
+            })?,
+            None => {
+                let dns = self.runtime.block_on(async {
+                    let mut client = Client::connect(&config).await.map_err(node_error)?;
+                    client.dns().await.map_err(node_error)
+                })?;
+
+                writeln!(out, "{}", if dns.on { "on" } else { "off" })?;
+                if dns.on {
+                    let width = dns
+                        .services
+                        .iter()
+                        .map(|service| service.name.as_str().len())
+                        .max()
+                        .unwrap_or(0)
+                        + 2;
+                    let address = |service: &noos_node::DnsService| -> String {
+                        format!("{}:{}", service.address, service.port)
+                    };
+                    let address_width = dns
+                        .services
+                        .iter()
+                        .map(|service| address(service).len())
+                        .max()
+                        .unwrap_or(0)
+                        + 2;
+                    for service in &dns.services {
+                        writeln!(
+                            out,
+                            "{:width$}{:address_width$}{}",
+                            service.name.as_str(),
+                            address(service),
+                            if service.listening {
+                                "listening"
+                            } else {
+                                "not listening"
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Run a command on a member: see `App::run_on_member`. Exit 0 is `Ok`; any other exit code

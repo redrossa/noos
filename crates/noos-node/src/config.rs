@@ -658,6 +658,13 @@ impl Config {
                 None => return Err(Error::InvalidRunKeep { value }),
             },
         };
+        let dns_addresses = match value(&var, ENV_TEST_DNS_ADDRESSES) {
+            None => DEFAULT_DNS_ADDRESSES,
+            Some(value) => match value.parse::<Ipv4Addr>() {
+                Ok(address) if address.is_loopback() => address,
+                _ => return Err(Error::InvalidDnsAddresses { value }),
+            },
+        };
 
         Ok(Config {
             network,
@@ -666,6 +673,7 @@ impl Config {
             test_hostname,
             tree_address,
             run_keep,
+            dns_addresses,
             ..Config::new_on(platform, data_dir)
         })
     }
@@ -727,6 +735,16 @@ impl Config {
     /// behind them. JSON, mode `0600`. Its absence means no member has given any.
     pub fn services_path(&self) -> PathBuf {
         self.data_dir.join("services.json")
+    }
+
+    /// Path of this node's DNS state, `<data_dir>/dns.json`.
+    ///
+    /// Whether this node serves the network's services on addresses of their own (`noos dns`),
+    /// and each name it has learned with the address it took, so both are kept across restarts
+    /// and a name keeps its address for good: see the `dns` module. JSON, mode `0600`. Its
+    /// absence means DNS is off and no name has taken an address.
+    pub fn dns_path(&self) -> PathBuf {
+        self.data_dir.join("dns.json")
     }
 
     /// Path of the members this node lets run commands on it, `<data_dir>/accept-runs.json`.

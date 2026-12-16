@@ -7,8 +7,8 @@ use std::{
 };
 
 use crate::{
-    Config, Dns, Error, Exposed, Invite, Member, MemberHardware, NamedNode, Network, NetworkId,
-    NodeId, NodeName, Pong, Resources, Result, RunInput, RunOutput, Service, SocketName,
+    Config, Dns, DnsService, Error, Exposed, Invite, Member, MemberHardware, NamedNode, Network,
+    NetworkId, NodeId, NodeName, Pong, Resources, Result, RunInput, RunOutput, Service, SocketName,
     TcpAddress, Usage, absolute_path, frame,
     local::{self, ClientStream},
     probe::PROBE_LIMIT,
@@ -16,6 +16,7 @@ use crate::{
     sockets::address_from_text,
 };
 use iroh::EndpointId;
+use std::net::Ipv4Addr;
 use tokio::{
     io::{ReadHalf, WriteHalf},
     time::{Duration, timeout},
@@ -934,7 +935,32 @@ impl Client {
     /// Answered from what the node has, without dialling anybody. A node on an older noos answers
     /// [`Error::NodeOutdated`]. See the `dns` module.
     pub async fn dns(&mut self) -> Result<Dns> {
-        todo!("issue #170: ask the node for its DNS state")
+        self.speaks(DNS_PROTOCOL)?;
+
+        let dns = match request(&mut self.stream, &self.socket_path, Request::Dns).await? {
+            Reply::Dns { on, services } => Dns {
+                on,
+                services: services
+                    .into_iter()
+                    .map(|service| {
+                        let address = Ipv4Addr::from(service.address);
+                        Ok(DnsService {
+                            name: socket_name(&service.name)?,
+                            address,
+                            port: service.port,
+                            listening: service.listening,
+                        })
+                    })
+                    .collect::<Result<_>>()?,
+            },
+            reply => {
+                return Err(invalid_answer_str(format!(
+                    "the node answered Dns with {reply:?}"
+                )));
+            }
+        };
+
+        Ok(dns)
     }
 
     /// Turn on, with `true`, or off, with `false`, serving the network's services on addresses of
@@ -945,8 +971,15 @@ impl Client {
     /// and connections already open stay open. A node on an older noos answers
     /// [`Error::NodeOutdated`]. See the `dns` module.
     pub async fn set_dns(&mut self, on: bool) -> Result<()> {
-        let _ = on;
-        todo!("issue #170: turn the node's DNS on or off")
+        self.speaks(DNS_PROTOCOL)?;
+
+        match request(&mut self.stream, &self.socket_path, Request::SetDns { on }).await? {
+            Reply::DnsSet => Ok(()),
+            Reply::Failed(failure) => Err(failure_error(failure)?),
+            reply => Err(invalid_answer_str(format!(
+                "the node answered SetDns with {reply:?}"
+            ))),
+        }
     }
 
     /// This node's name (`noos name`), or `None` when it has none.
@@ -1111,6 +1144,9 @@ impl ConnectOutput {
 
 /// The first protocol version a node answers [`Request::Names`] and [`Request::SetName`] in.
 const NAMES_PROTOCOL: u32 = 16;
+
+/// The first protocol version a node answers [`Request::Dns`] and [`Request::SetDns`] in.
+const DNS_PROTOCOL: u32 = 17;
 
 /// How long a [`Client::resources`] request is allowed for: a node that just started may
 /// still be reading its machine, which takes at most 20 seconds, before it can answer.

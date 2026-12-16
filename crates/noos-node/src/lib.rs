@@ -424,6 +424,7 @@ mod client;
 mod config;
 mod connections;
 mod dns;
+mod dnsd;
 mod error;
 mod folder;
 mod forward;
