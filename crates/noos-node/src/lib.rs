@@ -423,6 +423,8 @@ mod accept_runs;
 mod client;
 mod config;
 mod connections;
+mod dns;
+mod dnsd;
 mod error;
 mod folder;
 mod forward;
@@ -462,11 +464,12 @@ pub use client::{
     LOCAL_REQUEST_TIMEOUT, PING_REQUEST_TIMEOUT, RESOURCES_REQUEST_TIMEOUT,
 };
 pub use config::{
-    Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_IDLE_LIMIT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT,
-    DEFAULT_PING_LIMIT, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK, ENV_TEST_HOSTNAME,
-    ENV_TEST_KEY_EXCHANGES, ENV_TEST_ROOT, ENV_TEST_RUN_KEEP, NETWORK_LOCAL, NetworkMode, Platform,
-    TreeAddress,
+    Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_DNS_ADDRESSES, DEFAULT_IDLE_LIMIT,
+    DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT, DEFAULT_PING_LIMIT, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS,
+    ENV_HOME, ENV_NETWORK, ENV_TEST_DNS_ADDRESSES, ENV_TEST_HOSTNAME, ENV_TEST_KEY_EXCHANGES,
+    ENV_TEST_ROOT, ENV_TEST_RUN_KEEP, NETWORK_LOCAL, NetworkMode, Platform, TreeAddress,
 };
+pub use dns::{Dns, DnsService};
 pub use error::{Error, Result};
 pub use forward::join_streams;
 pub use hardware::{Cpu, Disk, Gpu, GpuMemory, Hardware, MemberHardware, Resources, Usage};

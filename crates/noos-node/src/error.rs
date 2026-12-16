@@ -80,6 +80,15 @@ pub enum Error {
         /// The rejected value.
         value: String,
     },
+    /// `NOOS_TEST_DNS_ADDRESSES`, for tests, is set to something other than an IPv4 loopback
+    /// address, written as four decimal numbers such as `127.0.0.1`.
+    #[error(
+        "NOOS_TEST_DNS_ADDRESSES is '{value}'; it takes an IPv4 loopback address such as 127.77.0.1"
+    )]
+    InvalidDnsAddresses {
+        /// The rejected value.
+        value: String,
+    },
     /// No data directory could be worked out: `NOOS_HOME` is unset and none of the
     /// variables the platform's default comes from is set: `XDG_DATA_HOME` and `HOME` on
     /// Linux and macOS, `LOCALAPPDATA` on Windows.

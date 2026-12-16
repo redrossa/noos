@@ -19,6 +19,8 @@ mod connect;
 // to crates.io's yanked versions.
 mod deps;
 mod dispatch;
+// `noos dns`, the network's services each served on a loopback address of its own.
+mod dns;
 mod e2e;
 mod errors;
 // `noos expose`, `noos unexpose` and `noos exposed`, and their refusals on Windows.

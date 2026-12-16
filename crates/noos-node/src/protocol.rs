@@ -18,7 +18,8 @@
 //! [`Request::Unexpose`], [`Request::Exposed`], [`Request::Forward`], [`Request::ExposeTcp`],
 //! [`Request::PingWithKeyExchange`], [`Request::Services`], [`Request::AcceptRuns`],
 //! [`Request::AcceptRunsAdd`], [`Request::AcceptRunsRemove`], [`Request::Run`],
-//! [`Request::RunHere`], [`Request::Connect`], [`Request::Names`] and [`Request::SetName`] exist today.
+//! [`Request::RunHere`], [`Request::Connect`], [`Request::Names`], [`Request::SetName`],
+//! [`Request::Dns`] and [`Request::SetDns`] exist today.
 //!
 //! [`Request::Forward`] is the one request after which a connection stops carrying frames: once
 //! the node answers [`Reply::Forwarding`], the connection carries the bytes of the socket it was
@@ -58,7 +59,9 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///
 /// # Versions
 ///
-/// - **16**, today: [`Request::Names`], [`Request::SetName`], [`Reply::Names`] and
+/// - **17**, today: [`Request::Dns`], [`Request::SetDns`], [`Reply::Dns`] and
+///   [`Reply::DnsSet`] were added, each after the last variant, so nothing older moved.
+/// - **16**: [`Request::Names`], [`Request::SetName`], [`Reply::Names`] and
 ///   [`Reply::NameSet`] were added, each after the last variant, so nothing older moved.
 /// - **15**: [`Request::Connect`] was added, after the last variant, answered with the
 ///   existing [`Reply::Forwarding`], after which the connection carries [`ConnectInput`] and
@@ -104,7 +107,7 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 16;
+pub(crate) const PROTOCOL_VERSION: u32 = 17;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -283,6 +286,22 @@ pub(crate) enum Request {
     SetName {
         /// The name, as [`NodeName`](crate::NodeName) reads it, or `None` to clear it.
         name: Option<String>,
+    },
+    /// Whether this node serves the network's services on addresses of their own on this device,
+    /// and where. Answered [`Reply::Dns`].
+    ///
+    /// Read-only, like [`Request::Network`]: nothing is dialled to answer it. See the `dns`
+    /// module.
+    Dns,
+    /// Turn on, with `true`, or off, with `false`, serving the network's services on addresses of
+    /// their own on this device, as it may be already.
+    ///
+    /// The node keeps the choice across restarts. Once it is on, the node listens on each name's
+    /// address and port within 10 seconds; once it is off, it stops listening within 10 seconds,
+    /// and connections already open stay open. Answered [`Reply::DnsSet`]. See the `dns` module.
+    SetDns {
+        /// Whether to serve: `noos dns on` sends `true`, `noos dns off` `false`.
+        on: bool,
     },
 }
 
@@ -470,6 +489,33 @@ pub(crate) enum Reply {
     },
     /// A [`Request::SetName`] is done: the name is kept, and the members are being told.
     NameSet,
+    /// Whether this node serves the network's services on addresses of their own, and where.
+    ///
+    /// One entry for each name [`Request::Services`] lists with a port, in its order: the name,
+    /// the address the name has on this device, its port, and whether the node listens there
+    /// now. No entries while DNS is off. See the `dns` module.
+    Dns {
+        /// Whether DNS is on: `noos dns on` turns it on, `noos dns off` off.
+        on: bool,
+        /// Ordered by name.
+        services: Vec<ReportedDnsService>,
+    },
+    /// A [`Request::SetDns`] is done: the choice is kept across restarts, and the node is
+    /// listening on, or has stopped listening on, the names' addresses within 10 seconds.
+    DnsSet,
+}
+
+/// One name in a [`Reply::Dns`]: a name served on an address of its own on this device.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ReportedDnsService {
+    /// The name.
+    pub(crate) name: String,
+    /// The address the name has on this device, as its four bytes in order, its own for good.
+    pub(crate) address: [u8; 4],
+    /// The port the name is exposed at.
+    pub(crate) port: u16,
+    /// Whether the node listens on the address and port now.
+    pub(crate) listening: bool,
 }
 
 /// One named node in a [`Reply::Names`].

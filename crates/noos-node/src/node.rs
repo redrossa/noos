@@ -23,6 +23,7 @@ use crate::{
     Config, Error, Invite, NetworkMode, NodeId, Result, SocketName,
     accept_runs::{AcceptRuns, Adding},
     connections::Connections,
+    dnsd::{DnsServing, DnsStore},
     forward::{CONNECT_ALPN, FORWARD_ALPN, ForwardHandler},
     frame, fs,
     invite::InviteSlot,
@@ -34,8 +35,8 @@ use crate::{
     network_store::Removal,
     probe::{Meter, Os, Probe},
     protocol::{
-        Failure, PROTOCOL_VERSION, Reply, ReportedHardware, ReportedMember, ReportedNode,
-        ReportedService, ReportedSocket, ReportedUsage, Request,
+        Failure, PROTOCOL_VERSION, Reply, ReportedDnsService, ReportedHardware, ReportedMember,
+        ReportedNode, ReportedService, ReportedSocket, ReportedUsage, Request,
     },
     remote::{self, JoinBudget, JoinHandler},
     removals::{REMOVALS_ALPN, RemovalsHandler},
@@ -151,6 +152,9 @@ pub struct Node {
     /// The task that gives this node's name to every member and takes theirs, for as long as
     /// this node runs, or `None` for a node that does not share names.
     named: Option<JoinHandle<()>>,
+    /// The task that looks for names to give addresses to and for listeners to start or stop,
+    /// for as long as this node runs: see [`dns`](crate::dns).
+    dnsd: JoinHandle<()>,
     /// The 9P file tree this node serves, on Linux and macOS: see [`crate::tree`]. `None` once
     /// [`shutdown`](Self::shutdown) has stopped it.
     #[cfg(unix)]
@@ -377,6 +381,21 @@ impl Node {
         let member =
             remote::MemberHandler::new(Arc::clone(&network), connections.clone(), endpoint.clone());
 
+        // Whether DNS is on and the address each name took, kept at `dns.json`, and the
+        // listeners that serve the names while it is on: see the `dnsd` module.
+        let dns = Arc::new(DnsStore::open(config.dns_path(), config.dns_addresses));
+        let dns_serving = DnsServing::new(
+            Arc::clone(&dns),
+            Arc::clone(&services),
+            Arc::clone(&exposed),
+            Arc::clone(&network),
+            endpoint.clone(),
+            dialled.clone(),
+            member.clone(),
+            NodeId::from(endpoint.id()),
+            config.ping_limit,
+        );
+
         // A node on noos 0.1.0 has no resources protocol, so one that stands in for it in a test
         // neither offers it nor dials it.
         let resources = config.share_hardware.then(|| {
@@ -562,6 +581,8 @@ impl Node {
             accept_runs,
             services,
             names,
+            dns,
+            dns_serving: dns_serving.clone(),
             network: config.network,
             join_limit: config.join_limit,
             ping_limit: config.ping_limit,
@@ -586,6 +607,7 @@ impl Node {
         let measuring = usage_handler.map(|(handler, meter)| tokio::spawn(handler.share(meter)));
         let naming = services_handler.map(|handler| tokio::spawn(handler.share()));
         let named = names_handler.map(|handler| tokio::spawn(handler.share()));
+        let dnsd = tokio::spawn(dns_serving.run());
 
         Ok(Node {
             config,
@@ -604,6 +626,7 @@ impl Node {
             measuring,
             naming,
             named,
+            dnsd,
             #[cfg(unix)]
             tree: Some(tree),
             tcp_tree,
@@ -705,6 +728,7 @@ impl Node {
         if let Some(named) = &self.named {
             named.abort();
         }
+        self.dnsd.abort();
 
         // Every connection from a command closes with the task answering it, which ends on
         // the flag above. A Windows pipe is there until its last handle closes, and the next
@@ -781,6 +805,11 @@ struct LocalRequests {
     services: Arc<ServicesStore>,
     /// This node's name, and what each member last gave it.
     names: Arc<NamesStore>,
+    /// Whether this node serves the network's services on addresses of their own, and the
+    /// address each name took: see [`dns`](crate::dns).
+    dns: Arc<DnsStore>,
+    /// The listeners that serve the names while DNS is on, and the joins their connections make.
+    dns_serving: DnsServing,
     /// How this node reaches other nodes, which decides what its own address can advertise.
     network: NetworkMode,
     join_limit: Duration,
@@ -1261,6 +1290,40 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
 
                 let reply = match requests.names.set(name) {
                     Ok(()) => Reply::NameSet,
+                    Err(err) => Reply::Failed(io_failure(err)),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
+            Request::Dns => {
+                // Like the services, straight from what this node holds: nothing is dialled.
+                // Refreshed first, so a name this node learned since the last round already
+                // has its address.
+                requests.dns_serving.refresh().await;
+                let dns = requests.dns_serving.report();
+                let reply = Reply::Dns {
+                    on: dns.on,
+                    services: dns
+                        .services
+                        .into_iter()
+                        .map(|service| ReportedDnsService {
+                            name: service.name.to_string(),
+                            address: service.address.octets(),
+                            port: service.port,
+                            listening: service.listening,
+                        })
+                        .collect(),
+                };
+
+                if frame::send(&mut stream, &reply).await.is_err() {
+                    return;
+                }
+            }
+            Request::SetDns { on } => {
+                let reply = match requests.dns.set_on(on) {
+                    Ok(()) => Reply::DnsSet,
                     Err(err) => Reply::Failed(io_failure(err)),
                 };
 
