@@ -404,24 +404,17 @@ impl NetworkNameStore {
         Ok(())
     }
 
-    /// Keep `incoming` when it is newer than the change this node holds, and note it when it
-    /// replaced it. Whether it replaced it, or the error saving it gave, in which case nothing
-    /// changed.
+    /// Keep `incoming`, a change made for `network`, when it is newer than the change this node
+    /// holds, and note it when it replaced it. Whether it replaced it, or the error saving it
+    /// gave, in which case nothing changed.
+    ///
+    /// Nothing is kept when this node is no longer in `network`, checked under the lock, so a
+    /// change for a network it left is never kept as the name of the one it is in now.
     ///
     /// Comparing, saving and keeping happen under one lock: two members that dial this node at
     /// once each bring a change, and without it the older could be saved, or kept, after the
     /// newer, and the two writes would share one temp file.
-    pub(crate) fn merge(&self, incoming: NameChange) -> Result<bool> {
-        let Some(network) = self.network.network_id() else {
-            return Ok(false);
-        };
-        self.merge_for(network, incoming)
-    }
-
-    /// [`merge`](Self::merge) `incoming`, a change made for `network`: nothing when this node is
-    /// no longer in that network, checked under the lock, so a change for a network it left is
-    /// never kept as the name of the one it is in now.
-    fn merge_for(&self, network: NetworkId, incoming: NameChange) -> Result<bool> {
+    pub(crate) fn merge(&self, network: NetworkId, incoming: NameChange) -> Result<bool> {
         let mut kept = self.lock();
         if self.network.network_id() != Some(network) {
             return Ok(false);
@@ -466,7 +459,7 @@ impl NetworkNameStore {
         }
 
         if let Some(change) = change {
-            match self.merge_for(network, change) {
+            match self.merge(network, change) {
                 // What was merged is newer than the generation read above, so this member is
                 // exchanged with again at the new one.
                 Ok(true) => return Some(()),
@@ -515,7 +508,7 @@ impl NetworkNameStore {
             return Request::NotMember;
         }
         if let Some(change) = incoming.clone()
-            && self.merge_for(network, change).is_err()
+            && self.merge(network, change).is_err()
         {
             return Request::NotKept;
         }
@@ -946,6 +939,7 @@ mod tests {
             let dir = tempfile::TempDir::new().expect("a temp dir");
             let path = dir.path().join("network-name.json");
             let store = store_in_network(dir.path(), path.clone(), low);
+            let network = store.network.network_id().expect("in a network");
             let changes: Vec<NameChange> = (1..=AT_ONCE)
                 .map(|stamp| change(stamp, high, Some(&format!("name-{stamp}"))))
                 .collect();
@@ -957,7 +951,7 @@ mod tests {
                     scope.spawn(move || {
                         barrier.wait();
                         store
-                            .merge(incoming.clone())
+                            .merge(network, incoming.clone())
                             .expect("a change merged at once with others is saved");
                     });
                 }
@@ -1044,8 +1038,11 @@ mod tests {
         std::fs::write(&not_a_folder, b"").expect("a file where the folder would be");
         let store = store_in_network(dir.path(), not_a_folder.join("network-name.json"), low);
 
+        let network = store.network.network_id().expect("in a network");
         assert!(
-            store.merge(change(5, high, Some("alpha"))).is_err(),
+            store
+                .merge(network, change(5, high, Some("alpha")))
+                .is_err(),
             "the change couldn't be saved"
         );
         assert_eq!(store.held(), None);
