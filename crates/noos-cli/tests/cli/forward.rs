@@ -505,16 +505,18 @@ fn an_existing_path_is_reported_before_a_missing_network() {
     );
 }
 
-/// A target that isn't a full node ID, then `:`, then a valid name is a usage error, exit 2.
+/// A target that isn't a full node ID or a node's name, then `:`, then a valid name is a usage
+/// error, exit 2.
 #[test]
 fn a_target_that_is_not_a_node_id_and_a_name_is_a_usage_error() {
     let sockets = sockets();
     let local = sockets.path().join("local.sock");
-    let prefix = &STRANGER_HEX[..16];
+    let prefix = STRANGER_HEX[..16].to_uppercase();
 
     for target in [
         STRANGER_HEX.to_owned(),
         format!("{prefix}:web"),
+        "forge-:web".to_owned(),
         format!("{STRANGER_HEX}:Web"),
     ] {
         let output = Noos::new()

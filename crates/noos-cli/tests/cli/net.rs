@@ -7,10 +7,10 @@
 //! member without dialling it, and an announcement is a dial, which is what the two three-node
 //! tests are for.
 
-use noos_node::NodeId;
+use noos_node::{ENV_TEST_HOSTNAME, NodeId};
 use tempfile::TempDir;
 
-use crate::common::{Inviter, Noos, network, node_id, noos};
+use crate::common::{Inviter, Noos, network, node_id, noos, wait_until};
 
 /// Three nodes in one network: `inviter` invited `first`, then invited `second`, so the second join
 /// was announced to the first.
@@ -82,7 +82,8 @@ fn net(run: &mut Noos) -> String {
     String::from_utf8(output.stdout).expect("`noos net` should print UTF-8")
 }
 
-/// The `member` rows of `noos net`, as `(node id, what the link column says)`.
+/// The `member` rows of `noos net`, as `(node id, what the link column says)`, leaving out the name
+/// each row ends with.
 fn members(output: &str) -> Vec<(String, String)> {
     output
         .lines()
@@ -124,17 +125,19 @@ fn value_columns(output: &str) -> Vec<usize> {
         .collect()
 }
 
-/// A node's own network, as three rows: which network, which node, and who is in it with it.
+/// A node's own network, as three rows: which network, which node, and who is in it with it. The
+/// `self` row and each `member` row end with two spaces and that node's name.
 ///
 /// A join is how a node comes to have a member, and the join itself happens on the join protocol,
 /// which is over once both sides hold a member list. Neither side dialled the other on the member
-/// protocol, so the member prints `-`.
+/// protocol, so the member prints `-` for its link. The names arrive within 10 seconds of the join.
 #[test]
 fn a_network_prints_its_id_its_node_and_its_members() {
-    let inviter = Inviter::spawn();
+    let inviter = Inviter::spawn_with(|config| config.test_hostname = Some("Desktop".to_owned()));
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
 
     let mut run = Noos::in_dir(&dir);
+    run.env(ENV_TEST_HOSTNAME, "laptop");
     run.args(["join", &inviter.invite().to_string()])
         .assert()
         .success();
@@ -143,17 +146,19 @@ fn a_network_prints_its_id_its_node_and_its_members() {
         .network
         .expect("the join put this node in a network");
 
-    run.reset_args()
-        .arg("net")
-        .assert()
-        .success()
-        .stdout(format!(
-            "network  {network_id}\n\
-         self     {}\n\
-         member   {}  -\n",
-            node_id(run.config()),
-            inviter.id(),
-        ));
+    let expected = format!(
+        "network  {network_id}\n\
+         self     {}  laptop\n\
+         member   {}  -  desktop\n",
+        node_id(run.config()),
+        inviter.id(),
+    );
+    let mut printed = String::new();
+    wait_until("`noos net` to print both names", || {
+        printed = net(&mut run);
+        printed == expected
+    });
+    assert_eq!(printed, expected);
 }
 
 /// Members print in ID order, whatever order the joins happened in, and a node is never in its own

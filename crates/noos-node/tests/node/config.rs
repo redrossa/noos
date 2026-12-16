@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use noos_node::{
-    Config, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK, ENV_TEST_RUN_KEEP, Error,
-    NetworkMode, Platform,
+    Config, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK, ENV_TEST_HOSTNAME,
+    ENV_TEST_RUN_KEEP, Error, NetworkMode, Platform,
 };
 
 /// A variable lookup over a fixed set of variables.
@@ -216,6 +216,30 @@ fn run_keep_is_60_seconds_unless_the_test_variable_says() {
         ]))
         .expect("a whole number of seconds");
         assert_eq!(config.run_keep, Duration::from_secs(seconds), "{value}");
+    }
+}
+
+/// A node takes its name from the hostname `NOOS_TEST_HOSTNAME` names, as it is, for tests, and
+/// from the machine's without it; empty is unset.
+#[test]
+fn the_test_hostname_is_the_variable_as_it_is() {
+    assert_eq!(ENV_TEST_HOSTNAME, "NOOS_TEST_HOSTNAME");
+    for pairs in [
+        &[(ENV_HOME, "/srv/noos-home")][..],
+        &[(ENV_HOME, "/srv/noos-home"), (ENV_TEST_HOSTNAME, "")],
+    ] {
+        let config = Config::from_vars(vars(pairs)).expect("no hostname given");
+        assert_eq!(config.test_hostname, None, "{pairs:?}");
+    }
+    assert_eq!(Config::new("/srv/noos-home").test_hostname, None);
+
+    for value in ["forge", "My_Laptop.local", " spaced ", "..."] {
+        let config = Config::from_vars(vars(&[
+            (ENV_HOME, "/srv/noos-home"),
+            (ENV_TEST_HOSTNAME, value),
+        ]))
+        .expect("any hostname");
+        assert_eq!(config.test_hostname.as_deref(), Some(value));
     }
 }
 

@@ -47,6 +47,7 @@ fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, Answer)> 
         ),
         ("exposed", vec![], Answer::Silent),
         ("accept-runs", vec![], Answer::Silent),
+        ("name", vec!["forge".to_owned()], Answer::Silent),
         (
             "run",
             vec![

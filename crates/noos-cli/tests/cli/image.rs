@@ -611,10 +611,17 @@ mod containers {
     }
 
     /// The `network` and `self` rows of `noos net`.
+    /// The `network` and `self` rows of `noos net`, without the name at the end of `self`: a
+    /// container's hostname, which an unnamed node takes its name from, is new in each container.
     fn identity(net: &str) -> Vec<String> {
         net.lines()
             .filter(|line| line.starts_with("network ") || line.starts_with("self "))
-            .map(str::to_owned)
+            .map(|line| {
+                line.split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
             .collect()
     }
 
@@ -775,7 +782,7 @@ mod containers {
         let laptop_id = docker.node_id(&laptop);
         let net = docker.noos(&laptop, &["net"]);
         assert!(net.starts_with("network  "), "{net}");
-        assert!(net.contains(&format!("self     {laptop_id}\n")), "{net}");
+        assert!(net.contains(&format!("self     {laptop_id}  ")), "{net}");
         assert!(net.contains(&format!("member   {desktop_id}  ")), "{net}");
 
         for (from, to) in [(&laptop, &desktop_id), (&desktop, &laptop_id)] {

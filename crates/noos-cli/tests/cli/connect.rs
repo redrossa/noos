@@ -906,14 +906,16 @@ fn a_member_that_does_not_list_this_node_is_reported() {
     );
 }
 
-/// A target that isn't a full node ID, then `:`, then a valid name, or a valid name alone, is a
-/// usage error, exit 2, before a node is started.
+/// A target that isn't a full node ID or a node's name, then `:`, then a valid name, or a valid
+/// name alone, is a usage error, exit 2, before a node is started.
 #[test]
 fn a_target_that_is_not_a_node_id_and_a_name_is_a_usage_error() {
-    let prefix = &STRANGER_HEX[..16];
+    // Uppercase, since 16 lowercase hex characters are a valid node name.
+    let prefix = STRANGER_HEX[..16].to_uppercase();
     for target in [
         STRANGER_HEX.to_owned(),
         format!("{prefix}:web"),
+        "forge-:web".to_owned(),
         format!("{STRANGER_HEX}:Web"),
         "Web".to_owned(),
     ] {

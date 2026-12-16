@@ -18,7 +18,7 @@
 //! [`Request::Unexpose`], [`Request::Exposed`], [`Request::Forward`], [`Request::ExposeTcp`],
 //! [`Request::PingWithKeyExchange`], [`Request::Services`], [`Request::AcceptRuns`],
 //! [`Request::AcceptRunsAdd`], [`Request::AcceptRunsRemove`], [`Request::Run`],
-//! [`Request::RunHere`] and [`Request::Connect`] exist today.
+//! [`Request::RunHere`], [`Request::Connect`], [`Request::Names`] and [`Request::SetName`] exist today.
 //!
 //! [`Request::Forward`] is the one request after which a connection stops carrying frames: once
 //! the node answers [`Reply::Forwarding`], the connection carries the bytes of the socket it was
@@ -58,7 +58,9 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///
 /// # Versions
 ///
-/// - **15**, today: [`Request::Connect`] was added, after the last variant, answered with the
+/// - **16**, today: [`Request::Names`], [`Request::SetName`], [`Reply::Names`] and
+///   [`Reply::NameSet`] were added, each after the last variant, so nothing older moved.
+/// - **15**: [`Request::Connect`] was added, after the last variant, answered with the
 ///   existing [`Reply::Forwarding`], after which the connection carries [`ConnectInput`] and
 ///   [`ConnectOutput`] frames. [`Request::Forward`] keeps its own continuation.
 /// - **14**: [`Request::RunHere`], [`Reply::SendCopy`], [`Reply::RunningHere`],
@@ -102,7 +104,7 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 15;
+pub(crate) const PROTOCOL_VERSION: u32 = 16;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -267,6 +269,20 @@ pub(crate) enum Request {
         node: [u8; 32],
         /// The name it exposes.
         name: String,
+    },
+    /// Which nodes in this node's network have a name: this node's own, and each member's as it
+    /// last gave it.
+    ///
+    /// Read-only, like [`Request::Network`]: nothing is dialled to answer it.
+    Names,
+    /// Give this node the name `name`, or clear its name with `None`.
+    ///
+    /// The node keeps it across restarts, so a name set or cleared stays so and its hostname
+    /// doesn't come back, and every member learns it within 10 seconds while both run and can
+    /// reach each other, or when it next reaches this node. Answered [`Reply::NameSet`].
+    SetName {
+        /// The name, as [`NodeName`](crate::NodeName) reads it, or `None` to clear it.
+        name: Option<String>,
     },
 }
 
@@ -446,6 +462,23 @@ pub(crate) enum Reply {
         /// The run's ID.
         run: [u8; 8],
     },
+    /// The nodes in this node's network that have a name, ordered by node ID: this node's own,
+    /// and each member's as it last gave it.
+    Names {
+        /// Each node with its name.
+        nodes: Vec<ReportedNode>,
+    },
+    /// A [`Request::SetName`] is done: the name is kept, and the members are being told.
+    NameSet,
+}
+
+/// One named node in a [`Reply::Names`].
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ReportedNode {
+    /// The node, as the 32 bytes of its node ID.
+    pub(crate) node: [u8; 32],
+    /// Its name, as [`NodeName`](crate::NodeName) reads it.
+    pub(crate) name: String,
 }
 
 /// One name in a [`Reply::Services`].
