@@ -34,6 +34,14 @@ impl FakeKey {
     pub(super) fn delete_args(&self) -> Vec<String> {
         vec!["delete".to_owned(), self.name.clone(), "/f".to_owned()]
     }
+
+    /// The arguments of the `reg` run that follows [`FakeKey::add_args`] for a key with no `Path`
+    /// value, if any. `reg add` without a value name gives the key it makes an empty `(Default)`
+    /// value, which a key `New-Item` made doesn't have, so it deletes that value, by the key's full
+    /// name, without asking. A key with a `Path` value has no `(Default)` value and needs no run.
+    pub(super) fn clear_args(&self) -> Option<Vec<String>> {
+        todo!("the reg delete /ve arguments for {}", self.name)
+    }
 }
 
 /// The fake user and machine keys under `registry`, a key named the way PowerShell names it
@@ -156,7 +164,27 @@ fn fake_keys_are_made_by_name_with_their_paths() {
     assert_eq!(
         machine.add_args(),
         args(&["add", r"HKCU\Software\noos-test-3\Machine", "/f"]),
-        "a key with no PATH is made empty"
+        "a key with no PATH is made with no value but reg's (Default)"
+    );
+}
+
+#[test]
+fn fake_keys_with_no_path_lose_the_default_value_reg_gives_them() {
+    let [user, machine] = fake_keys(r"HKCU:\Software\noos-test-5", None, None, Some(""));
+    assert_eq!(
+        user.clear_args(),
+        Some(args(&[
+            "delete",
+            r"HKCU\Software\noos-test-5\User",
+            "/ve",
+            "/f"
+        ])),
+        "a key with no PATH loses its (Default) value"
+    );
+    assert_eq!(
+        machine.clear_args(),
+        None,
+        "a key with a PATH, even an empty one, has no (Default) value to lose"
     );
 }
 
