@@ -227,6 +227,9 @@ pub enum Command {
     ///
     /// ssh -o ProxyCommand='noos connect ssh' me@any-host
     Connect(ConnectArgs),
+    /// To be written for issue #170: the help the tests of `noos dns` give.
+    #[command(disable_help_subcommand = true)]
+    Dns(DnsArgs),
     /// Offer a local socket to the members of this network.
     ///
     /// They reach it with `noos forward`. Exposing a name again replaces its path, and the
@@ -484,6 +487,21 @@ pub struct AcceptRunsNode {
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct DnsArgs {
+    #[command(subcommand)]
+    pub action: Option<DnsAction>,
+}
+
+/// What `noos dns` changes, if anything.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum DnsAction {
+    /// To be written for issue #170: the help the tests of `noos dns` give
+    On,
+    /// To be written for issue #170: the help the tests of `noos dns` give
+    Off,
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct NameArgs {
     /// Name to give this node: 1 to 32 lowercase letters, digits and -
     // Taken as it is given, so that the handler, not clap, refuses a name that isn't valid, in the
@@ -676,6 +694,7 @@ pub struct StartArgs {
 pub trait Handler {
     fn accept_runs(&mut self, args: &AcceptRunsArgs, out: &mut dyn Write) -> io::Result<()>;
     fn connect(&mut self, args: &ConnectArgs, out: &mut dyn Write) -> io::Result<()>;
+    fn dns(&mut self, args: &DnsArgs, out: &mut dyn Write) -> io::Result<()>;
     fn expose(&mut self, args: &ExposeArgs, out: &mut dyn Write) -> io::Result<()>;
     fn exposed(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn forward(&mut self, args: &ForwardArgs, out: &mut dyn Write) -> io::Result<()>;
@@ -700,6 +719,8 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
     match cli.command {
         Command::AcceptRuns(args) => handler.accept_runs(&args, out),
         Command::Connect(args) => handler.connect(&args, out),
+        // Issue #170: `handler.dns(&args, out)`.
+        Command::Dns(_) => todo!("issue #170: run `noos dns`"),
         Command::Expose(args) => handler.expose(&args, out),
         Command::Exposed => handler.exposed(out),
         Command::Forward(args) => handler.forward(&args, out),
@@ -1562,6 +1583,17 @@ impl Handler for App {
 
             result
         })
+    }
+
+    /// `noos dns`: with no action, print `off`, or `on` and then one line for each name `noos
+    /// services` lists with a port, in its order: the name, padded with spaces to the longest
+    /// name's length plus two, then `<ADDRESS>:<PORT>`, padded to the longest of those plus two,
+    /// then `listening` or `not listening` (see [`Client::dns`]). With `on` or `off`, turn it on or
+    /// off and print nothing (see [`Client::set_dns`]). All three start a node when none is
+    /// running, like `noos services`.
+    fn dns(&mut self, args: &DnsArgs, out: &mut dyn Write) -> io::Result<()> {
+        let _ = (args, out);
+        todo!("issue #170: show, or turn on or off, the node's DNS")
     }
 
     /// Run a command on a member: see `App::run_on_member`. Exit 0 is `Ok`; any other exit code

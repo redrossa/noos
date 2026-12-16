@@ -10,9 +10,9 @@ use clap::error::ErrorKind;
 use std::ffi::OsString;
 
 use noos_cli::{
-    AcceptRunsAction, AcceptRunsArgs, AcceptRunsNode, Address, Cli, ConnectArgs, ExposeArgs,
-    ForwardArgs, ForwardTarget, Handler, JoinArgs, NameArgs, NodeArg, PingArgs, RemoveArgs,
-    RunArgs, StartArgs, UnexposeArgs, run,
+    AcceptRunsAction, AcceptRunsArgs, AcceptRunsNode, Address, Cli, ConnectArgs, DnsAction,
+    DnsArgs, ExposeArgs, ForwardArgs, ForwardTarget, Handler, JoinArgs, NameArgs, NodeArg,
+    PingArgs, RemoveArgs, RunArgs, StartArgs, UnexposeArgs, run,
 };
 
 use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_with_addr};
@@ -22,6 +22,7 @@ use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_w
 enum Call {
     AcceptRuns(AcceptRunsArgs),
     Connect(ConnectArgs),
+    Dns(DnsArgs),
     Expose(ExposeArgs),
     Exposed,
     Forward(ForwardArgs),
@@ -46,6 +47,7 @@ impl Call {
         match self {
             Call::AcceptRuns(_) => "accept-runs",
             Call::Connect(_) => "connect",
+            Call::Dns(_) => "dns",
             Call::Expose(_) => "expose",
             Call::Exposed => "exposed",
             Call::Forward(_) => "forward",
@@ -81,6 +83,11 @@ impl Handler for Recorder {
 
     fn connect(&mut self, args: &ConnectArgs, _out: &mut dyn Write) -> io::Result<()> {
         self.calls.push(Call::Connect(args.clone()));
+        Ok(())
+    }
+
+    fn dns(&mut self, args: &DnsArgs, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::Dns(args.clone()));
         Ok(())
     }
 
@@ -302,6 +309,7 @@ fn every_command_runs_its_own_handler() {
     let cases = [
         (&["accept-runs"][..], accept_runs(None)),
         (&["connect", &target], connect(Some(STRANGER_HEX), "web")),
+        (&["dns"], Call::Dns(DnsArgs { action: None })),
         (&["expose", "web", "web.sock"], expose("web", "web.sock")),
         (&["exposed"], Call::Exposed),
         (
@@ -340,6 +348,23 @@ fn every_command_runs_its_own_handler() {
     for (args, expected) in cases {
         assert_eq!(calls_for(args), [expected], "`noos {}`", args.join(" "));
     }
+}
+
+/// `noos dns on` and `noos dns off` reach the `noos dns` handler with their action.
+#[test]
+fn dns_receives_on_and_off() {
+    assert_eq!(
+        calls_for(&["dns", "on"]),
+        [Call::Dns(DnsArgs {
+            action: Some(DnsAction::On)
+        })],
+    );
+    assert_eq!(
+        calls_for(&["dns", "off"]),
+        [Call::Dns(DnsArgs {
+            action: Some(DnsAction::Off)
+        })],
+    );
 }
 
 /// `--foreground` reaches the same handler as `noos start`, with the flag set.

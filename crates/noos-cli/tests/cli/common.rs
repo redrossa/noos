@@ -190,6 +190,35 @@ pub const SPECS: &[Spec] = &[
         needs_runs: false,
     },
     Spec {
+        name: "dns",
+        about: "Serve the network's services on addresses of their own on this device",
+        long_about: "With no command, prints off, or on and, for each service in the network with \
+                     a port, the address and port this device serves it on and whether it listens \
+                     there. Each connection there goes to the node that exposes the service. It is \
+                     off until turned on, and stays on or off across restarts.",
+        positionals: &[],
+        options: &[],
+        // What it shows, which is `off` on a node it was never turned on for.
+        sample_args: &[],
+        needs_invite: false,
+        // It starts a node, like `noos services`.
+        needs_node: false,
+        needs_network: false,
+        needs_member: false,
+        needs_exposed: false,
+        unix_only: false,
+        exits: true,
+        usage: Some("Usage: noos dns [COMMAND]"),
+        subcommands: &[
+            (
+                "on",
+                "Serve each of the network's services on an address of its own on this device",
+            ),
+            ("off", "Stop serving the network's services on this device"),
+        ],
+        needs_runs: false,
+    },
+    Spec {
         name: "expose",
         about: "Offer a local socket to the members of this network",
         long_about: "They reach it with `noos forward`. Exposing a name again replaces its path, \

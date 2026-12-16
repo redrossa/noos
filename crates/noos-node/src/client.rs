@@ -7,9 +7,9 @@ use std::{
 };
 
 use crate::{
-    Config, Error, Exposed, Invite, Member, MemberHardware, NamedNode, Network, NetworkId, NodeId,
-    NodeName, Pong, Resources, Result, RunInput, RunOutput, Service, SocketName, TcpAddress, Usage,
-    absolute_path, frame,
+    Config, Dns, Error, Exposed, Invite, Member, MemberHardware, NamedNode, Network, NetworkId,
+    NodeId, NodeName, Pong, Resources, Result, RunInput, RunOutput, Service, SocketName,
+    TcpAddress, Usage, absolute_path, frame,
     local::{self, ClientStream},
     probe::PROBE_LIMIT,
     protocol::{self, Failure, Reply, Request},
@@ -925,6 +925,28 @@ impl Client {
                 })
             })
             .collect()
+    }
+
+    /// Whether this node serves the network's services on addresses of their own (`noos dns`), and
+    /// for each name [`Client::services`] lists with a port, in its order, the address the name has
+    /// on this device, its port, and whether the node listens there now. No names while it is off.
+    ///
+    /// Answered from what the node has, without dialling anybody. A node on an older noos answers
+    /// [`Error::NodeOutdated`]. See the `dns` module.
+    pub async fn dns(&mut self) -> Result<Dns> {
+        todo!("issue #170: ask the node for its DNS state")
+    }
+
+    /// Turn on, with `true`, or off, with `false`, serving the network's services on addresses of
+    /// their own on this device (`noos dns on`, `noos dns off`), as it may be already.
+    ///
+    /// The node keeps the choice across restarts. Once it is on, the node listens on each name's
+    /// address and port within 10 seconds; once it is off, it stops listening within 10 seconds,
+    /// and connections already open stay open. A node on an older noos answers
+    /// [`Error::NodeOutdated`]. See the `dns` module.
+    pub async fn set_dns(&mut self, on: bool) -> Result<()> {
+        let _ = on;
+        todo!("issue #170: turn the node's DNS on or off")
     }
 
     /// This node's name (`noos name`), or `None` when it has none.

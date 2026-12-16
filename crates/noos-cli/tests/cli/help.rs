@@ -311,3 +311,31 @@ fn connect_help_gives_the_ssh_proxy_command_example() {
         "the example is part of the description:\n{help}"
     );
 }
+
+/// `dns` reads as the issue gives it in `noos --help`, aligned with the other commands and in
+/// alphabetical order with them: between `connect` and `expose`.
+#[test]
+fn top_level_help_lists_dns_aligned() {
+    let help = stdout_of(&["--help"]);
+
+    let dns =
+        "  dns          Serve the network's services on addresses of their own on this device";
+    assert!(
+        help.lines().any(|line| line == dns),
+        "`noos --help` lists {dns:?}:\n{help}"
+    );
+
+    let names: Vec<String> = help_section(&help, "Commands:")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let at = names
+        .iter()
+        .position(|name| name == "dns")
+        .expect("dns is listed");
+    assert_eq!(
+        (names[at - 1].as_str(), names[at + 1].as_str()),
+        ("connect", "expose"),
+        "between connect and expose: {names:?}"
+    );
+}

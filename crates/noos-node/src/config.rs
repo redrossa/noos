@@ -3,7 +3,7 @@
 use std::{
     ffi::OsString,
     fmt,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
     time::Duration,
@@ -59,6 +59,19 @@ pub const ENV_TEST_RUN_KEEP: &str = "NOOS_TEST_RUN_KEEP";
 /// exists only for tests, which give each node a hostname of their choosing, so the name it has
 /// until its owner sets or clears one is known.
 pub const ENV_TEST_HOSTNAME: &str = "NOOS_TEST_HOSTNAME";
+
+/// Environment variable naming the IPv4 loopback address a node counts the addresses it serves the
+/// network's services on up from, instead of [`DEFAULT_DNS_ADDRESSES`], for tests.
+///
+/// Read when the node starts: [`Config::dns_addresses`]. Unset (or empty) is
+/// [`DEFAULT_DNS_ADDRESSES`], and anything but an IPv4 loopback address, such as `127.0.0.1`, is
+/// [`Error::InvalidDnsAddresses`]. It exists only for tests: macOS has only `127.0.0.1` until more
+/// loopback addresses are added, so the tests there start from it.
+pub const ENV_TEST_DNS_ADDRESSES: &str = "NOOS_TEST_DNS_ADDRESSES";
+
+/// The address a node counts the addresses it serves the network's services on up from, `127.77.0.1`:
+/// what [`Config::dns_addresses`] starts at. See the `dns` module.
+pub const DEFAULT_DNS_ADDRESSES: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 1);
 
 /// How long a run started through a node's file tree keeps its directory once its command ended
 /// and none of its files is open: what [`Config::run_keep`] starts at.
@@ -463,6 +476,10 @@ pub struct Config {
     /// Unix epoch, instead of its clock's: for tests, which can't set the clock. `None`, the
     /// default, reads the clock.
     pub test_exposed_at: Option<u64>,
+    /// The address this node counts up from to give each name in its network an address of its own
+    /// on this device, for `noos dns`: [`DEFAULT_DNS_ADDRESSES`], `127.77.0.1`, or
+    /// [`ENV_TEST_DNS_ADDRESSES`] for tests. See the `dns` module.
+    pub dns_addresses: Ipv4Addr,
 }
 
 /// A loopback TCP address a node serves its 9P file tree on, as [`ENV_9P_ADDRESS`] takes it:
@@ -565,6 +582,7 @@ impl Config {
             run_keep: DEFAULT_RUN_KEEP,
             test_hostname: None,
             test_exposed_at: None,
+            dns_addresses: DEFAULT_DNS_ADDRESSES,
         }
     }
 
@@ -584,6 +602,9 @@ impl Config {
     ///   is [`DEFAULT_RUN_KEEP`], and anything else is [`Error::InvalidRunKeep`].
     /// - [`ENV_TEST_HOSTNAME`]: [`Config::test_hostname`], as it is, for tests. Unset (or empty) is
     ///   `None`.
+    /// - [`ENV_TEST_DNS_ADDRESSES`]: [`Config::dns_addresses`], for tests. Unset (or empty) is
+    ///   [`DEFAULT_DNS_ADDRESSES`], and anything but an IPv4 loopback address, written as four
+    ///   decimal numbers such as `127.0.0.1`, is [`Error::InvalidDnsAddresses`].
     ///
     /// Nothing is created or checked here: it is paths and a mode only, and
     /// [`Node::spawn`](crate::Node::spawn) is what creates the directory.

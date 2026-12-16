@@ -1,0 +1,63 @@
+//! The network's services, each served on a loopback address of its own on this device
+//! (`noos dns`).
+//!
+//! # The problem
+//!
+//! `noos forward <NAME>` serves one name at an address a person picks, for as long as it runs. A
+//! program that wants every service in the network at one fixed address and port, wherever in the
+//! network the service runs, needs the node itself to serve each name, on an address no other name
+//! has, at the port the name is exposed at.
+//!
+//! # What a node does
+//!
+//! Every name this node learns, its own and the ones its members give it, as [`Client::services`]
+//! lists them, takes the lowest address from [`Config::dns_addresses`] (`127.77.0.1`, or
+//! `NOOS_TEST_DNS_ADDRESSES` for tests) up to `127.77.255.254` that no other name has, in the order
+//! the node first learns the names, whether DNS is on or off, and whether the name has a port or
+//! not. Every address in between counts: after `127.77.0.254` come `127.77.0.255` and `127.77.1.0`.
+//! A name keeps its address for good, across restarts and while no node exposes it, so the node
+//! keeps them in its data folder.
+//!
+//! While DNS is on, which it is only after `noos dns on` and until `noos dns off`, kept across
+//! restarts, the node listens on `<ADDRESS>:<PORT>` for each name [`Client::services`] lists with a
+//! port, within 10 seconds of it being listed or its port changing, and stops within 10 seconds of
+//! it going or of `noos dns off`. Connections already open stay open. Each connection is joined to
+//! the node that exposes the name, as `noos forward <NAME>` joins one, and one no node accepts is
+//! closed without any bytes. An address and port it can't listen on, such as a port in use or an
+//! address this device doesn't have, is tried again until it can: macOS has only `127.0.0.1` until
+//! more loopback addresses are added.
+//!
+//! It listens on these loopback addresses alone, so only programs on this device reach them.
+//!
+//! [`Client::services`]: crate::Client::services
+//! [`Config::dns_addresses`]: crate::Config::dns_addresses
+
+use std::net::Ipv4Addr;
+
+use crate::SocketName;
+
+/// What `noos dns` reports: whether this node serves the network's services on addresses of their
+/// own, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dns {
+    /// Whether DNS is on: `noos dns on` turns it on, `noos dns off` off, and it is off until
+    /// turned on. Kept across restarts.
+    pub on: bool,
+    /// One for each name [`Client::services`](crate::Client::services) lists with a port, in its
+    /// order, ordered by name. Empty while DNS is off.
+    pub services: Vec<DnsService>,
+}
+
+/// A name served on an address of its own on this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsService {
+    /// The name, as `noos services` lists it.
+    pub name: SocketName,
+    /// The address the name has on this device, its own for good.
+    pub address: Ipv4Addr,
+    /// The port the name is exposed at, as `noos services` lists it.
+    pub port: u16,
+    /// Whether the node listens on `address:port` now: `false` while it can't, such as when the
+    /// port is in use or this device doesn't have the address.
+    pub listening: bool,
+}
