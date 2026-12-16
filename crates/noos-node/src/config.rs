@@ -52,6 +52,14 @@ pub const ENV_TEST_KEY_EXCHANGES: &str = "NOOS_TEST_KEY_EXCHANGES";
 /// which would otherwise wait a minute to see a run's directory go.
 pub const ENV_TEST_RUN_KEEP: &str = "NOOS_TEST_RUN_KEEP";
 
+/// Environment variable naming the hostname a node takes its name from as it starts, instead of
+/// the machine's, for tests.
+///
+/// [`Config::test_hostname`] is `None` without it, and the node reads the machine's hostname. It
+/// exists only for tests, which give each node a hostname of their choosing, so the name it has
+/// until its owner sets or clears one is known.
+pub const ENV_TEST_HOSTNAME: &str = "NOOS_TEST_HOSTNAME";
+
 /// How long a run started through a node's file tree keeps its directory once its command ended
 /// and none of its files is open: what [`Config::run_keep`] starts at.
 pub const DEFAULT_RUN_KEEP: Duration = Duration::from_secs(60);
@@ -403,6 +411,13 @@ pub struct Config {
     /// Unlike the other `share_` settings, it leaves [`post_quantum`](Self::post_quantum) on,
     /// since 0.1.15 already agrees its keys with X25519MLKEM768.
     pub share_runs: bool,
+    /// Whether this node has a name, gives it to its members, and takes theirs.
+    ///
+    /// `true` unless a test turns it off, which makes the node stand in for a node on noos 0.1.33
+    /// or earlier: one that has no name, doesn't give one or take its members', and is otherwise
+    /// the same on the wire. Like [`share_runs`](Self::share_runs), it leaves
+    /// [`post_quantum`](Self::post_quantum) on, as 0.1.33 has it.
+    pub share_names: bool,
     /// The UDP port this node's endpoint binds, on IPv4 only.
     ///
     /// `None` unless a test sets one, which lets the system pick a port, on IPv4 and IPv6. A
@@ -430,6 +445,12 @@ pub struct Config {
     /// The loopback TCP address this node also serves its 9P file tree on, from
     /// [`ENV_9P_ADDRESS`]. `None`, the default, serves it on no TCP address.
     pub tree_address: Option<TreeAddress>,
+    /// The hostname this node takes its name from as it starts, instead of the machine's:
+    /// [`ENV_TEST_HOSTNAME`], for tests. `None` reads the machine's hostname.
+    ///
+    /// Only a node whose owner hasn't set or cleared its name takes it from the hostname: see
+    /// [`NodeName::from_hostname`](crate::NodeName::from_hostname).
+    pub test_hostname: Option<String>,
 }
 
 /// A loopback TCP address a node serves its 9P file tree on, as [`ENV_9P_ADDRESS`] takes it:
@@ -523,11 +544,13 @@ impl Config {
             share_sockets: true,
             share_services: true,
             share_runs: true,
+            share_names: true,
             bind_port: None,
             post_quantum: true,
             key_exchange_log: None,
             tree_address: None,
             run_keep: DEFAULT_RUN_KEEP,
+            test_hostname: None,
         }
     }
 
@@ -545,6 +568,8 @@ impl Config {
     ///   is `None`.
     /// - [`ENV_TEST_RUN_KEEP`]: [`Config::run_keep`] in whole seconds, for tests. Unset (or empty)
     ///   is [`DEFAULT_RUN_KEEP`], and anything else is [`Error::InvalidRunKeep`].
+    /// - [`ENV_TEST_HOSTNAME`]: [`Config::test_hostname`], as it is, for tests. Unset (or empty) is
+    ///   `None`.
     ///
     /// Nothing is created or checked here: it is paths and a mode only, and
     /// [`Node::spawn`](crate::Node::spawn) is what creates the directory.
@@ -590,6 +615,7 @@ impl Config {
 
         let test_root = value(&var, ENV_TEST_ROOT).map(PathBuf::from);
         let key_exchange_log = value(&var, ENV_TEST_KEY_EXCHANGES).map(PathBuf::from);
+        let test_hostname = value(&var, ENV_TEST_HOSTNAME);
         let run_keep = match value(&var, ENV_TEST_RUN_KEEP) {
             None => DEFAULT_RUN_KEEP,
             Some(value) => match whole_seconds(&value) {
@@ -602,6 +628,7 @@ impl Config {
             network,
             test_root,
             key_exchange_log,
+            test_hostname,
             tree_address,
             run_keep,
             ..Config::new_on(platform, data_dir)
@@ -674,6 +701,17 @@ impl Config {
     /// member may run commands on this node.
     pub fn accept_runs_path(&self) -> PathBuf {
         self.data_dir.join("accept-runs.json")
+    }
+
+    /// Path of this node's name, `<data_dir>/name.json`.
+    ///
+    /// The name its owner set with `noos name <NAME>`, or the mark that its owner cleared it with
+    /// `noos name --clear`, so the name stays across restarts and the hostname doesn't come back.
+    /// JSON, mode `0600`. Its absence means the owner never set or cleared one, and the node takes
+    /// its name from its hostname as it starts: see
+    /// [`NodeName::from_hostname`](crate::NodeName::from_hostname).
+    pub fn name_path(&self) -> PathBuf {
+        self.data_dir.join("name.json")
     }
 
     /// Path of the record of the commands members ran on this node, `<data_dir>/runs.log`.

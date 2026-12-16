@@ -352,17 +352,17 @@ fn removing_this_node_with_no_network_says_it_is_in_no_network() {
         .stderr(NOT_IN_A_NETWORK);
 }
 
-/// An argument that is not a full node ID never reaches a node: it is clap's usage error, exit 2,
-/// and no node is started for it. A short ID is refused like nonsense.
+/// An argument that is neither a full node ID nor a node's name never reaches a node: it is clap's
+/// usage error, exit 2, and no node is started for it.
 #[test]
 fn a_value_that_is_not_a_node_id_is_a_usage_error() {
-    let id: NodeId = STRANGER_HEX.parse().expect("a valid node id");
-    let short = id.fmt_short().to_string();
+    let upper = STRANGER_HEX[..10].to_uppercase();
 
     for args in [
-        vec!["remove", "abc123"],
-        vec!["remove", short.as_str()],
-        vec!["remove", &STRANGER_HEX[..10]],
+        vec!["remove", "Abc123"],
+        vec!["remove", upper.as_str()],
+        vec!["remove", "forge-"],
+        vec!["remove", "abcdefghijklmnopqrstuvwxyz0123456"],
         vec!["remove", ""],
         vec!["remove", "--", "-starts-with-dash"],
     ] {

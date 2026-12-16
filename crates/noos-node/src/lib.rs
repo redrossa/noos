@@ -336,6 +336,14 @@
 //! changed too while it ran; then the version there is kept, and the run's goes beside it. The
 //! copy is deleted once the run is over. The `folder` module says how.
 //!
+//! # Names
+//!
+//! A node has a short name, such as `forge`, which `noos net` shows and every command that takes a
+//! node ID also takes ([`NodeName`]). Until its owner sets or clears one, it is the node's hostname
+//! as it starts, made into a name. A node gives its name to every member, and keeps each member's,
+//! so [`Client::names`] answers without dialling anyone. A node on noos 0.1.33 or earlier has none.
+//! The `node_name` module says what a name is.
+//!
 //! # The network as files
 //!
 //! A node on Linux or macOS also serves its network as a tree of files, over 9P2000.L on
@@ -426,12 +434,14 @@ mod key_exchange;
 mod local;
 mod lock;
 mod membership;
+mod names;
 mod network;
 mod network_id;
 mod network_store;
 mod ninep;
 mod node;
 mod node_id;
+mod node_name;
 mod placement;
 mod probe;
 mod protocol;
@@ -453,7 +463,7 @@ pub use client::{
 };
 pub use config::{
     Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_IDLE_LIMIT, DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT,
-    DEFAULT_PING_LIMIT, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK,
+    DEFAULT_PING_LIMIT, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK, ENV_TEST_HOSTNAME,
     ENV_TEST_KEY_EXCHANGES, ENV_TEST_ROOT, ENV_TEST_RUN_KEEP, NETWORK_LOCAL, NetworkMode, Platform,
     TreeAddress,
 };
@@ -465,6 +475,7 @@ pub use network::{Member, Network, Pong, Route};
 pub use network_id::NetworkId;
 pub use node::Node;
 pub use node_id::NodeId;
+pub use node_name::{NamedNode, NodeName};
 pub use placement::{Needs, Place, fits, free_threads, parse_cpus, parse_size, places, tries_next};
 pub use run::{RunEvent, RunInput, RunOutput, RunStop};
 pub use services::Service;

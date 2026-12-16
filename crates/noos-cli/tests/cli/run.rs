@@ -481,19 +481,21 @@ fn a_command_that_cannot_start_is_reported() {
     }
 }
 
-/// Usage errors exit 255 too: no `--`, no command, and a node ID that isn't one in full.
+/// Usage errors exit 255 too: no `--`, no command, and a node that isn't a node ID in full or a
+/// node's name.
 #[test]
 fn usage_errors_exit_255() {
-    let prefix = &STRANGER_HEX[..16];
+    let prefix = STRANGER_HEX[..16].to_uppercase();
     let upper = STRANGER_HEX.to_uppercase();
     let cases: &[&[&str]] = &[
         &["run"],
         &["run", STRANGER_HEX],
         &["run", STRANGER_HEX, "--"],
         &["run", STRANGER_HEX, "uname"],
-        &["run", prefix, "--", "uname"],
+        &["run", &prefix, "--", "uname"],
         &["run", &upper, "--", "uname"],
-        &["run", "not-a-node", "--", "uname"],
+        &["run", "not_a_node", "--", "uname"],
+        &["run", "forge-", "--", "uname"],
         &["run", "--bogus", STRANGER_HEX, "--", "uname"],
     ];
 
