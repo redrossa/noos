@@ -33,7 +33,28 @@ where
     M: Serialize,
 {
     let body = postcard::to_allocvec(message).map_err(frame_error)?;
+    send_body(writer, body).await
+}
 
+/// Write one frame holding `message` and then `tail`: what a protocol adds to a message without
+/// changing it, since a node on an older release decodes the message and leaves the rest of the
+/// frame unread. [`recv_with_tail`] reads both.
+pub(crate) async fn send_with_tail<W, M, T>(writer: &mut W, message: &M, tail: &T) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    M: Serialize,
+    T: Serialize,
+{
+    let mut body = postcard::to_allocvec(message).map_err(frame_error)?;
+    body.extend(postcard::to_allocvec(tail).map_err(frame_error)?);
+    send_body(writer, body).await
+}
+
+/// Write the length of `body`, then `body`.
+async fn send_body<W>(writer: &mut W, body: Vec<u8>) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     let len = u32::try_from(body.len()).map_err(|_| {
         frame_error_str(format!(
             "message of {} bytes does not fit a frame",
@@ -64,6 +85,45 @@ where
     R: AsyncRead + Unpin,
     M: DeserializeOwned,
 {
+    let Some(body) = recv_body(reader).await? else {
+        return Ok(None);
+    };
+
+    postcard::from_bytes(&body)
+        .map(Some)
+        .map_err(frame_error)
+        .map_err(Error::Io)
+}
+
+/// Read one frame that [`send_with_tail`] may have written: its message, and the tail after it,
+/// or `None` for the tail when nothing follows the message, as from a node on an older release.
+/// A tail that can't be decoded is `None` too.
+pub(crate) async fn recv_with_tail<R, M, T>(reader: &mut R) -> Result<Option<(M, Option<T>)>>
+where
+    R: AsyncRead + Unpin,
+    M: DeserializeOwned,
+    T: DeserializeOwned,
+{
+    let Some(body) = recv_body(reader).await? else {
+        return Ok(None);
+    };
+
+    let (message, rest) = postcard::take_from_bytes(&body)
+        .map_err(frame_error)
+        .map_err(Error::Io)?;
+    let tail = if rest.is_empty() {
+        None
+    } else {
+        postcard::from_bytes(rest).ok()
+    };
+    Ok(Some((message, tail)))
+}
+
+/// One frame's body, or `None` when the other end hung up before a frame.
+async fn recv_body<R>(reader: &mut R) -> Result<Option<Vec<u8>>>
+where
+    R: AsyncRead + Unpin,
+{
     let mut len = [0u8; 4];
     match reader.read_exact(&mut len).await {
         Ok(_) => (),
@@ -83,10 +143,7 @@ where
     let mut body = vec![0u8; len as usize];
     reader.read_exact(&mut body).await.map_err(Error::Io)?;
 
-    postcard::from_bytes(&body)
-        .map(Some)
-        .map_err(frame_error)
-        .map_err(Error::Io)
+    Ok(Some(body))
 }
 
 /// A frame that could not be encoded or decoded.

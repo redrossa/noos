@@ -29,6 +29,24 @@
 //!
 //! An answerer that doesn't take them closes the connection with a reason, and sends nothing.
 //!
+//! After each message, in the same frame, a node on this release adds when it exposed each of its
+//! names, in the order of the names, and when it unexposed each name it gave up: [`Times`]. A node
+//! on noos 0.1.37 or earlier reads the message and leaves the rest of the frame unread, and sends
+//! nothing after its own, which is how a node knows a member is on such a release.
+//!
+//! # Who has a name
+//!
+//! A name is exposed on one node at a time: the one that exposed it last, by the clock of the
+//! node that exposed it, and of two at the same time, the greater node ID. So exposing a name a
+//! member exposes takes it over, and that member, once it hears of it, stops exposing it (see
+//! [`ExposedStore::give_up`]). A name unexposed later than another node exposed it is given up
+//! there too, so the node it was taken from doesn't get it back. What each node hears, it hears
+//! from the node that exposed or unexposed the name, as with the names themselves.
+//!
+//! A member on noos 0.1.37 or earlier gives no times and gives nothing up. Its names are used only
+//! while no node on this release exposes the same name, and several such members that expose the
+//! same name are all listed, as that release lists them.
+//!
 //! # When it happens
 //!
 //! A node gives its names to each member it hasn't given its current names to, under that
@@ -76,12 +94,14 @@ use crate::{
     sockets::ExposedStore,
 };
 
-/// One name exposed somewhere in the network, and the nodes that expose it.
+/// One name exposed somewhere in the network, and the node that exposes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {
     /// The name.
     pub name: SocketName,
-    /// The nodes that expose it, this node among them when it does, ordered by node ID.
+    /// The node that exposes it, this node or a member: see [who has a name](self#who-has-a-name).
+    /// Only when members on noos 0.1.37 or earlier alone expose it, each of them, ordered by node
+    /// ID.
     pub nodes: Vec<NodeId>,
 }
 
@@ -110,6 +130,15 @@ const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 /// The shape of [`Config::services_path`](crate::Config::services_path).
 const FILE_VERSION: u32 = 1;
 
+/// What follows a [`ServicesMessage`] in its frame: when the sender exposed each of the names in
+/// the message, in their order, and when it unexposed each name it gave up, in milliseconds since
+/// the Unix epoch by its clock. See [the protocol](self#the-protocol).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Times {
+    exposed: Vec<u64>,
+    unexposed: Vec<(String, u64)>,
+}
+
 /// A message on `noos/services/1`.
 #[derive(Debug, Serialize, Deserialize)]
 enum ServicesMessage {
@@ -128,6 +157,11 @@ pub(crate) struct ServicesStore {
     /// `<data_dir>/services.json`.
     path: PathBuf,
     exposed: Arc<ExposedStore>,
+    /// This node.
+    this: NodeId,
+    /// Whether this node gives and takes [`Times`]: `false` only to stand in for a node on noos
+    /// 0.1.37 or earlier, as [`Config::share_exposure_times`](crate::Config) asks.
+    times: bool,
     kept: Mutex<Kept>,
     /// Woken when this node's names change, so they are given straight away.
     changed: Notify,
@@ -149,6 +183,36 @@ struct Kept {
 struct Received {
     join: Change,
     names: BTreeSet<SocketName>,
+    /// When the member exposed and unexposed its names, or `None` for a member on noos 0.1.37
+    /// or earlier, which gives no times.
+    times: Option<ReceivedTimes>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReceivedTimes {
+    exposed: BTreeMap<SocketName, u64>,
+    unexposed: BTreeMap<SocketName, u64>,
+}
+
+impl ReceivedTimes {
+    /// The times `names` and `times` give, or `None` when they don't match up: a time for each
+    /// name. Text that isn't a name is left out with its time.
+    fn read(names: &[String], times: Times) -> Option<ReceivedTimes> {
+        if times.exposed.len() != names.len() {
+            return None;
+        }
+        let exposed = names
+            .iter()
+            .zip(times.exposed)
+            .filter_map(|(name, at)| Some((name.parse().ok()?, at)))
+            .collect();
+        let unexposed = times
+            .unexposed
+            .into_iter()
+            .filter_map(|(name, at)| Some((name.parse().ok()?, at)))
+            .collect();
+        Some(ReceivedTimes { exposed, unexposed })
+    }
 }
 
 /// The file.
@@ -159,12 +223,23 @@ struct StoredFile {
 }
 
 /// One member's names as the file holds them.
+///
+/// `times` is new beside the names, and is none in a file an older release wrote: its members
+/// count as giving no times until they give their names again.
 #[derive(Serialize, Deserialize)]
 struct StoredMember {
     id: EndpointId,
     /// The join they were received under.
     join: StoredJoin,
     names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    times: Option<StoredTimes>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredTimes {
+    exposed: Vec<(String, u64)>,
+    unexposed: Vec<(String, u64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -178,13 +253,22 @@ impl ServicesStore {
     ///
     /// A file this build can't read is a node that has kept nothing: it says nothing about whom
     /// to trust, and every member gives its names again the next time the two meet.
-    pub(crate) fn open(path: PathBuf, exposed: Arc<ExposedStore>) -> ServicesStore {
+    ///
+    /// `this` is this node, and `times` whether it gives and takes [`Times`].
+    pub(crate) fn open(
+        path: PathBuf,
+        exposed: Arc<ExposedStore>,
+        this: NodeId,
+        times: bool,
+    ) -> ServicesStore {
         let _ = fs::remove_if_present(&temp_path(&path));
         let received = read_file(&path).unwrap_or_default();
 
         ServicesStore {
             path,
             exposed,
+            this,
+            times,
             kept: Mutex::new(Kept {
                 received,
                 ..Kept::default()
@@ -199,31 +283,64 @@ impl ServicesStore {
         self.changed.notify_one();
     }
 
-    /// This node's names, ordered, and the generation they are at least as new as.
+    /// This node's names, ordered, with when they were exposed and unexposed, and the generation
+    /// they are at least as new as.
     ///
     /// The generation is read first: names that changed in between are given again.
-    fn own(&self) -> (u64, Vec<String>) {
+    fn own(&self) -> (u64, Vec<String>, Times) {
         let generation = self.lock().generation;
-        let names = self
-            .exposed
-            .list()
-            .into_iter()
-            .map(|exposed| exposed.name.to_string())
-            .collect();
-        (generation, names)
+        let (exposed, unexposed) = self.exposed.times();
+        let names = exposed.iter().map(|(name, _)| name.to_string()).collect();
+        let times = Times {
+            exposed: exposed.iter().map(|(_, at)| *at).collect(),
+            unexposed: unexposed
+                .iter()
+                .map(|(name, at)| (name.to_string(), *at))
+                .collect(),
+        };
+        (generation, names, times)
     }
 
     fn generation(&self) -> u64 {
         self.lock().generation
     }
 
-    /// Every name exposed in `network` and by `this` node, ordered by name, each with the nodes
-    /// that expose it, ordered by node ID: this node's own, and the names each member gave by its
-    /// current join.
-    pub(crate) fn report(&self, network: &NetworkStore, this: NodeId) -> Vec<Service> {
-        let mut services: BTreeMap<SocketName, BTreeSet<NodeId>> = BTreeMap::new();
-        for exposed in self.exposed.list() {
-            services.entry(exposed.name).or_default().insert(this);
+    /// Every name exposed in `network` and by this node, ordered by name, each with the node
+    /// that has it: see [who has a name](self#who-has-a-name). The names are this node's own and
+    /// the ones each member gave by its current join.
+    pub(crate) fn report(&self, network: &NetworkStore) -> Vec<Service> {
+        let claims = self.claims(network);
+
+        claims
+            .into_iter()
+            .filter_map(|(name, claim)| {
+                let nodes = match claim.holder() {
+                    Some(node) => vec![node],
+                    None if !claim.older.is_empty() => claim.older.into_iter().collect(),
+                    None => return None,
+                };
+                Some(Service { name, nodes })
+            })
+            .collect()
+    }
+
+    /// What this node knows of each name, from itself and from the members by their current
+    /// joins in `network`.
+    fn claims(&self, network: &NetworkStore) -> BTreeMap<SocketName, Claim> {
+        let mut claims: BTreeMap<SocketName, Claim> = BTreeMap::new();
+        let (exposed, unexposed) = self.exposed.times();
+        for (name, at) in exposed {
+            let claim = claims.entry(name).or_default();
+            if self.times {
+                claim.exposed.push((at, self.this));
+            } else {
+                claim.older.insert(self.this);
+            }
+        }
+        if self.times {
+            for (name, at) in unexposed {
+                claims.entry(name).or_default().unexposed((at, self.this));
+            }
         }
 
         let kept = self.lock();
@@ -232,25 +349,65 @@ impl ServicesStore {
             let Some(received) = kept.received.get(&node).filter(|got| got.join == join) else {
                 continue;
             };
-            for name in &received.names {
-                services.entry(name.clone()).or_default().insert(node);
+            match received.times.as_ref().filter(|_| self.times) {
+                Some(times) => {
+                    for (name, at) in &times.exposed {
+                        claims
+                            .entry(name.clone())
+                            .or_default()
+                            .exposed
+                            .push((*at, node));
+                    }
+                    for (name, at) in &times.unexposed {
+                        claims
+                            .entry(name.clone())
+                            .or_default()
+                            .unexposed((*at, node));
+                    }
+                }
+                None => {
+                    for name in &received.names {
+                        claims.entry(name.clone()).or_default().older.insert(node);
+                    }
+                }
             }
         }
 
-        services
-            .into_iter()
-            .map(|(name, nodes)| Service {
-                name,
-                nodes: nodes.into_iter().collect(),
-            })
-            .collect()
+        claims
     }
 
-    /// Keep `names`, which `node` gave while a member by `join`. Text that isn't a name is left
-    /// out.
-    fn receive(&self, node: NodeId, join: Change, names: Vec<String>) {
+    /// Give up each name this node exposes that a member in `network` exposed or unexposed later,
+    /// as it last told this node, and give the members this node's names again when it gave one
+    /// up.
+    pub(crate) fn settle(&self, network: &NetworkStore) {
+        if !self.times {
+            return;
+        }
+
+        let (exposed, _) = self.exposed.times();
+        let claims = self.claims(network);
+        let mut gave_up = false;
+        for (name, at) in exposed {
+            let beaten = claims
+                .get(&name)
+                .is_some_and(|claim| claim.holder() != Some(self.this));
+            if beaten && self.exposed.give_up(&name, at).unwrap_or(false) {
+                gave_up = true;
+            }
+        }
+        if gave_up {
+            self.changed();
+        }
+    }
+
+    /// Keep `names`, which `node` gave while a member by `join`, with `times` when it gave them.
+    /// Text that isn't a name is left out.
+    fn receive(&self, node: NodeId, join: Change, names: Vec<String>, times: Option<Times>) {
+        let times = times
+            .filter(|_| self.times)
+            .and_then(|times| ReceivedTimes::read(&names, times));
         let names = names.iter().filter_map(|name| name.parse().ok()).collect();
-        let received = Received { join, names };
+        let received = Received { join, names, times };
 
         let mut kept = self.lock();
         if kept.received.get(&node) == Some(&received) {
@@ -307,6 +464,33 @@ impl ServicesStore {
     }
 }
 
+/// What a node knows of one name.
+#[derive(Debug, Default)]
+struct Claim {
+    /// Each node on this release that exposes it, with when it exposed it.
+    exposed: Vec<(u64, NodeId)>,
+    /// The latest a node on this release unexposed it, with that node.
+    gone: Option<(u64, NodeId)>,
+    /// Each node on noos 0.1.37 or earlier that exposes it.
+    older: BTreeSet<NodeId>,
+}
+
+impl Claim {
+    fn unexposed(&mut self, at: (u64, NodeId)) {
+        self.gone = self.gone.max(Some(at));
+    }
+
+    /// The node on this release that has the name: the one that exposed it last, by its clock,
+    /// then by node ID, unless it was unexposed later than that.
+    fn holder(&self) -> Option<NodeId> {
+        let last = self.exposed.iter().max()?;
+        if self.gone.is_some_and(|gone| gone > *last) {
+            return None;
+        }
+        Some(last.1)
+    }
+}
+
 /// `noos/services/1`, both ways: it answers members that give this node their names, and it is
 /// what gives this node's names to its members.
 #[derive(Debug, Clone)]
@@ -360,6 +544,7 @@ impl ServicesHandler {
                 .map(|(addr, join)| (NodeId::from(addr.id), *join))
                 .collect();
             self.services.prune(&joins);
+            self.services.settle(&self.network);
             not_before.retain(|node, _| joins.contains_key(node));
 
             let now = Instant::now();
@@ -417,16 +602,18 @@ impl ServicesHandler {
         network: NetworkId,
         join: Change,
     ) -> Option<()> {
-        let (generation, names) = self.services.own();
+        let (generation, names, times) = self.services.own();
         let (mut send, mut recv) = connection.open_bi().await.ok()?;
         let message = ServicesMessage::Names {
             network: *network.as_bytes(),
             names,
         };
-        frame::send(&mut send, &message).await.ok()?;
+        self.send(&mut send, &message, &times).await.ok()?;
         send.finish().ok()?;
 
-        let Some(ServicesMessage::Answer { names }) = frame::recv(&mut recv).await.ok()? else {
+        let Some((ServicesMessage::Answer { names }, times)) =
+            frame::recv_with_tail(&mut recv).await.ok()?
+        else {
             return None;
         };
 
@@ -435,10 +622,25 @@ impl ServicesHandler {
         if self.network.membership(node) != Some(join) {
             return None;
         }
-        self.services.receive(node, join, names);
+        self.services.receive(node, join, names, times);
         self.services.mark_given(node, join, generation);
+        self.services.settle(&self.network);
 
         Some(())
+    }
+
+    /// Send `message`, with `times` after it unless this node stands in for one that gives none.
+    async fn send(
+        &self,
+        send: &mut iroh::endpoint::SendStream,
+        message: &ServicesMessage,
+        times: &Times,
+    ) -> Result<()> {
+        if self.services.times {
+            frame::send_with_tail(send, message, times).await
+        } else {
+            frame::send(send, message).await
+        }
     }
 
     /// The answerer's half of [the protocol](self#the-protocol).
@@ -448,10 +650,10 @@ impl ServicesHandler {
         let Ok((mut send, mut recv)) = connection.accept_bi().await else {
             return Ok(());
         };
-        let message = frame::recv(&mut recv)
+        let message = frame::recv_with_tail(&mut recv)
             .await
             .map_err(AcceptError::from_err)?;
-        let Some(ServicesMessage::Names { network, names }) = message else {
+        let Some((ServicesMessage::Names { network, names }, times)) = message else {
             connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
             return Ok(());
         };
@@ -462,10 +664,11 @@ impl ServicesHandler {
             connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
             return Ok(());
         };
-        self.services.receive(remote, join, names);
+        self.services.receive(remote, join, names, times);
+        self.services.settle(&self.network);
 
-        let (generation, names) = self.services.own();
-        frame::send(&mut send, &ServicesMessage::Answer { names })
+        let (generation, names, times) = self.services.own();
+        self.send(&mut send, &ServicesMessage::Answer { names }, &times)
             .await
             .map_err(AcceptError::from_err)?;
         send.finish()?;
@@ -513,7 +716,19 @@ fn read_file(path: &Path) -> Option<BTreeMap<NodeId, Received>> {
                     .iter()
                     .filter_map(|name| name.parse().ok())
                     .collect();
-                (NodeId::from(member.id), Received { join, names })
+                let times = member.times.map(|times| {
+                    let read = |pairs: Vec<(String, u64)>| {
+                        pairs
+                            .into_iter()
+                            .filter_map(|(name, at)| Some((name.parse().ok()?, at)))
+                            .collect()
+                    };
+                    ReceivedTimes {
+                        exposed: read(times.exposed),
+                        unexposed: read(times.unexposed),
+                    }
+                });
+                (NodeId::from(member.id), Received { join, names, times })
             })
             .collect(),
     )
@@ -537,6 +752,18 @@ fn write_file(path: &Path, received: &BTreeMap<NodeId, Received>) -> Result<()> 
                     by: received.join.by.into(),
                 },
                 names: received.names.iter().map(SocketName::to_string).collect(),
+                times: received.times.as_ref().map(|times| {
+                    let write = |pairs: &BTreeMap<SocketName, u64>| {
+                        pairs
+                            .iter()
+                            .map(|(name, at)| (name.to_string(), *at))
+                            .collect()
+                    };
+                    StoredTimes {
+                        exposed: write(&times.exposed),
+                        unexposed: write(&times.unexposed),
+                    }
+                }),
             })
             .collect(),
     };
@@ -596,21 +823,33 @@ mod tests {
                 .expect("an exposed store"),
         );
         let (this, member) = (node(1), node(2));
-        let store = ServicesStore::open(path.clone(), Arc::clone(&exposed));
+        let store = ServicesStore::open(path.clone(), Arc::clone(&exposed), this, true);
         store.receive(
             member,
             joined(this),
             vec!["web".to_owned(), "Not A Name".to_owned(), "db".to_owned()],
+            Some(Times {
+                exposed: vec![3, 2, 1],
+                unexposed: vec![("old".to_owned(), 4)],
+            }),
         );
 
-        let reopened = ServicesStore::open(path, exposed);
+        let reopened = ServicesStore::open(path, exposed, this, true);
         let kept = reopened.lock().received.get(&member).cloned();
-        let names: Vec<String> = kept
-            .expect("the member's names are kept")
-            .names
-            .iter()
-            .map(SocketName::to_string)
-            .collect();
+        let kept = kept.expect("the member's names are kept");
+        let names: Vec<String> = kept.names.iter().map(SocketName::to_string).collect();
         assert_eq!(names, ["db", "web"]);
+        let times = kept.times.expect("and when they were exposed");
+        let text = |pairs: &BTreeMap<SocketName, u64>| -> Vec<(String, u64)> {
+            pairs
+                .iter()
+                .map(|(name, at)| (name.to_string(), *at))
+                .collect()
+        };
+        assert_eq!(
+            text(&times.exposed),
+            [("db".to_owned(), 1), ("web".to_owned(), 3)]
+        );
+        assert_eq!(text(&times.unexposed), [("old".to_owned(), 4)]);
     }
 }

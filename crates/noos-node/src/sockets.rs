@@ -34,6 +34,11 @@
 //! names survive a restart. Leaving or joining a network doesn't change them: they belong to the
 //! device, not to the network. Written the way the network record is: a private temp file,
 //! synced, renamed over the old one.
+//!
+//! Beside each name, when it was exposed, and for each name that was unexposed, when, both by
+//! this node's clock, in milliseconds since the Unix epoch: a name belongs to the node that
+//! exposed it last, wherever that was (see [`services`](crate::services)), and a name given up is
+//! given up for the nodes it was taken from too.
 
 use std::{
     collections::BTreeMap,
@@ -43,7 +48,7 @@ use std::{
     path::{Component, Path, PathBuf},
     str::FromStr,
     sync::{Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -252,10 +257,22 @@ pub fn absolute_path(path: &Path) -> io::Result<PathBuf> {
 const FILE_VERSION: u32 = 1;
 
 /// The file.
+///
+/// `unexposed` and each socket's `exposed_at` are newer than the rest, and default to none and 0
+/// in a file an older release wrote. An older release reading this file leaves them out.
 #[derive(Serialize, Deserialize)]
 struct StoredFile {
     version: u32,
     exposed: Vec<StoredSocket>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unexposed: Vec<StoredUnexposed>,
+}
+
+/// A name that was unexposed, and when.
+#[derive(Serialize, Deserialize)]
+struct StoredUnexposed {
+    name: String,
+    at: u64,
 }
 
 /// One name as the file holds it.
@@ -268,6 +285,8 @@ struct StoredFile {
 struct StoredSocket {
     name: String,
     path: PathBuf,
+    #[serde(default)]
+    exposed_at: u64,
 }
 
 /// The text an address is kept and reported as: see [`StoredSocket`].
@@ -285,6 +304,9 @@ pub(crate) fn address_from_text(text: &str) -> Result<Address> {
     }
     Ok(Address::Unix(PathBuf::from(text)))
 }
+
+/// Names, each with a time in milliseconds since the Unix epoch, ordered by name.
+pub(crate) type Stamped = Vec<(SocketName, u64)>;
 
 /// What [`ExposedStore::expose`] did.
 #[derive(Debug, PartialEq, Eq)]
@@ -320,7 +342,24 @@ pub(crate) struct ExposedStore {
     path: PathBuf,
     /// The data folder, absolute, as [`absolute_path`] gives it.
     data_dir: PathBuf,
-    names: Mutex<BTreeMap<SocketName, Address>>,
+    names: Mutex<Names>,
+    /// The time to stamp names with instead of the clock's, for tests.
+    clock: Option<u64>,
+}
+
+/// What the store holds.
+#[derive(Debug, Clone, Default)]
+struct Names {
+    /// Each name with its address and when it was exposed.
+    exposed: BTreeMap<SocketName, Held>,
+    /// Each name that was unexposed and not exposed since, with when.
+    unexposed: BTreeMap<SocketName, u64>,
+}
+
+#[derive(Debug, Clone)]
+struct Held {
+    address: Address,
+    at: u64,
 }
 
 impl ExposedStore {
@@ -337,6 +376,25 @@ impl ExposedStore {
             path,
             data_dir: absolute_path(data_dir)?,
             names: Mutex::new(names),
+            clock: None,
+        })
+    }
+
+    /// This store, stamping names with `at` instead of the clock's time when it is `Some`: what
+    /// [`Config::test_exposed_at`](crate::Config::test_exposed_at) asks for.
+    pub(crate) fn clocked(mut self, at: Option<u64>) -> ExposedStore {
+        self.clock = at;
+        self
+    }
+
+    /// The time now, by this node's clock, in milliseconds since the Unix epoch.
+    fn now(&self) -> u64 {
+        self.clock.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| {
+                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                })
         })
     }
 
@@ -358,25 +416,48 @@ impl ExposedStore {
         self.put(name, Address::Tcp(address))
     }
 
+    /// `name` with `address`, exposed now, as exposing it anew always is.
     fn put(&self, name: SocketName, address: Address) -> Result<()> {
+        let at = self.now();
         let mut names = self.lock();
         let mut changed = names.clone();
-        changed.insert(name, address);
+        changed.unexposed.remove(&name);
+        changed.exposed.insert(name, Held { address, at });
         write_file(&self.path, &changed)?;
         *names = changed;
 
         Ok(())
     }
 
-    /// Stop offering `name`. `false` when it wasn't offered.
+    /// Stop offering `name`, noting when. `false` when it wasn't offered.
     pub(crate) fn unexpose(&self, name: &SocketName) -> Result<bool> {
+        let at = self.now();
         let mut names = self.lock();
-        if !names.contains_key(name) {
+        if !names.exposed.contains_key(name) {
             return Ok(false);
         }
 
         let mut changed = names.clone();
-        changed.remove(name);
+        changed.exposed.remove(name);
+        changed.unexposed.insert(name.clone(), at);
+        write_file(&self.path, &changed)?;
+        *names = changed;
+
+        Ok(true)
+    }
+
+    /// Stop offering `name` because another node took it: only while it is still the name
+    /// exposed at `at`, so one exposed anew since is kept. Unlike [`unexpose`](Self::unexpose), it
+    /// notes nothing: the node that took it holds the time that counts. `false` when nothing
+    /// changed.
+    pub(crate) fn give_up(&self, name: &SocketName, at: u64) -> Result<bool> {
+        let mut names = self.lock();
+        if names.exposed.get(name).is_none_or(|held| held.at != at) {
+            return Ok(false);
+        }
+
+        let mut changed = names.clone();
+        changed.exposed.remove(name);
         write_file(&self.path, &changed)?;
         *names = changed;
 
@@ -386,19 +467,42 @@ impl ExposedStore {
     /// Every name with its address, ordered by name.
     pub(crate) fn list(&self) -> Vec<Exposed> {
         self.lock()
+            .exposed
             .iter()
-            .map(|(name, address)| Exposed {
+            .map(|(name, held)| Exposed {
                 name: name.clone(),
-                address: address.clone(),
+                address: held.address.clone(),
             })
             .collect()
+    }
+
+    /// When each name was exposed, and when each name that was unexposed and not exposed since
+    /// was unexposed, each ordered by name.
+    pub(crate) fn times(&self) -> (Stamped, Stamped) {
+        let names = self.lock();
+        let exposed = names
+            .exposed
+            .iter()
+            .map(|(name, held)| (name.clone(), held.at))
+            .collect();
+        let unexposed = names
+            .unexposed
+            .iter()
+            .map(|(name, at)| (name.clone(), *at))
+            .collect();
+        (exposed, unexposed)
     }
 
     /// Connect to the socket `name` stands for, as [the module](self) says: only to a name
     /// this node exposes, and never into its data folder.
     pub(crate) async fn connect(&self, name: &str) -> Result<Box<dyn Duplex>, Refusal> {
         let name: SocketName = name.parse().map_err(|_| Refusal::NotExposed)?;
-        let address = self.lock().get(&name).cloned().ok_or(Refusal::NotExposed)?;
+        let address = self
+            .lock()
+            .exposed
+            .get(&name)
+            .map(|held| held.address.clone())
+            .ok_or(Refusal::NotExposed)?;
 
         match address {
             Address::Unix(path) => self.connect_unix(&path).await,
@@ -433,7 +537,7 @@ impl ExposedStore {
         Err(Refusal::CouldNotConnect)
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<SocketName, Address>> {
+    fn lock(&self) -> MutexGuard<'_, Names> {
         self.names.lock().expect("exposed names lock")
     }
 }
@@ -455,10 +559,10 @@ async fn connect_tcp(address: &TcpAddress) -> Option<TcpStream> {
 }
 
 /// The names kept at `path`: none when there is no file.
-fn read_file(path: &Path) -> Result<BTreeMap<SocketName, Address>> {
+fn read_file(path: &Path) -> Result<Names> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Names::default()),
         Err(err) => return Err(Error::Io(err)),
     };
     let unreadable = |why: String| {
@@ -477,7 +581,7 @@ fn read_file(path: &Path) -> Result<BTreeMap<SocketName, Address>> {
         )));
     }
 
-    stored
+    let exposed = stored
         .exposed
         .into_iter()
         .map(|socket| {
@@ -490,27 +594,51 @@ fn read_file(path: &Path) -> Result<BTreeMap<SocketName, Address>> {
                 None => Ok(Address::Unix(socket.path)),
             }
             .map_err(|err| unreadable(err.to_string()))?;
-            Ok((name, address))
+            let at = socket.exposed_at;
+            Ok((name, Held { address, at }))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    let unexposed = stored
+        .unexposed
+        .into_iter()
+        .map(|gone| {
+            let name = gone
+                .name
+                .parse()
+                .map_err(|err: Error| unreadable(err.to_string()))?;
+            Ok((name, gone.at))
+        })
+        .collect::<Result<_>>()?;
+
+    Ok(Names { exposed, unexposed })
 }
 
-/// Save `names` to `path`: a private temp file, synced, renamed over the old one. No names is
-/// no file at all.
-fn write_file(path: &Path, names: &BTreeMap<SocketName, Address>) -> Result<()> {
-    if names.is_empty() {
+/// Save `names` to `path`: a private temp file, synced, renamed over the old one. Nothing to
+/// keep is no file at all.
+fn write_file(path: &Path, names: &Names) -> Result<()> {
+    if names.exposed.is_empty() && names.unexposed.is_empty() {
         fs::remove_if_present(path)?;
     } else {
         let stored = StoredFile {
             version: FILE_VERSION,
             exposed: names
+                .exposed
                 .iter()
-                .map(|(name, address)| StoredSocket {
+                .map(|(name, held)| StoredSocket {
                     name: name.to_string(),
-                    path: match address {
+                    path: match &held.address {
                         Address::Unix(path) => path.clone(),
-                        Address::Tcp(_) => PathBuf::from(address_text(address)),
+                        address @ Address::Tcp(_) => PathBuf::from(address_text(address)),
                     },
+                    exposed_at: held.at,
+                })
+                .collect(),
+            unexposed: names
+                .unexposed
+                .iter()
+                .map(|(name, at)| StoredUnexposed {
+                    name: name.to_string(),
+                    at: *at,
                 })
                 .collect(),
         };
