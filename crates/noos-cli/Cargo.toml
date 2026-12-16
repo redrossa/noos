@@ -90,10 +90,11 @@ tempfile.workspace = true
 [target.'cfg(unix)'.dev-dependencies]
 russh.workspace = true
 
-# The Windows tests drive consoles, processes and accounts through noos-sys's test calls, and
-# check the release zip's checksum.
+# The Windows tests drive consoles, processes and accounts through noos-sys's test calls, close a
+# node's console as closing a Windows Terminal tab does, and check the release zip's checksum.
 [target.'cfg(windows)'.dev-dependencies]
 noos-sys = { workspace = true, features = ["testing"] }
+portable-pty.workspace = true
 sha2.workspace = true
 windows-sys.workspace = true
 

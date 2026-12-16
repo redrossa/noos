@@ -747,6 +747,14 @@ impl Config {
         crate::fs::open_log(&self.log_path())
     }
 
+    /// Open [`log_path`](Self::log_path) to append to, creating it if it is not there, and keep
+    /// it private to the user the node runs as: mode `0600` on Linux and macOS, given that mode
+    /// if the log has another, as [`runs_log_path`](Self::runs_log_path)'s is; on Windows an
+    /// access list of this user alone, as [`open_log`](Self::open_log) gives a new log.
+    pub fn open_private_log(&self) -> Result<std::fs::File> {
+        crate::fs::open_private_append(&self.log_path())
+    }
+
     /// Path of the lock that says which node owns this data directory,
     /// `<data_dir>/node.lock`.
     ///

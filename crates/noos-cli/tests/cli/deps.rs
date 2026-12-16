@@ -3,7 +3,9 @@
 //! `cargo deny check` fetches RustSec's advisories, which change without any change to noos,
 //! so the tests can't run it. Instead, for each advisory noos was fixed for, they check that
 //! `Cargo.lock` resolves the crate to a patched version, and that `deny.toml` doesn't ignore
-//! the advisory.
+//! the advisory. Likewise, for each version yanked from crates.io that noos was locked at,
+//! they check that `Cargo.lock` has moved past it and that `deny.toml` still denies yanked
+//! crates and ignores none.
 
 use crate::release::{code_lines, repo_file};
 
@@ -96,6 +98,79 @@ fn deny_toml_ignores_neither_serde_json_advisory() {
     for line in code_lines(&deny) {
         for id in SERDE_JSON_ADVISORIES {
             assert!(!line.contains(id), "deny.toml ignores {id}: {line:?}");
+        }
+    }
+}
+
+/// serde and the two crates it's built from, which crates.io releases together, at the same
+/// version.
+const SERDE_CRATES: [&str; 3] = ["serde", "serde_core", "serde_derive"];
+/// The versions of [`SERDE_CRATES`] yanked from crates.io, which `cargo deny check` fails on.
+const SERDE_YANKED: [(u64, u64, u64); 1] = [(1, 0, 229)];
+/// The first version of [`SERDE_CRATES`] after the yanked one.
+const SERDE_UNYANKED: (u64, u64, u64) = (1, 0, 230);
+
+#[test]
+fn serde_and_its_crates_are_locked_at_a_version_that_is_not_yanked() {
+    assert_deny_toml_denies_yanked_crates_and_ignores_nothing();
+    for name in SERDE_CRATES {
+        let versions = locked_versions(name);
+        assert!(!versions.is_empty(), "Cargo.lock has {name}");
+        for locked in versions {
+            assert!(
+                !SERDE_YANKED.contains(&version(&locked)),
+                "Cargo.lock has {name} {locked}, which was yanked from crates.io"
+            );
+            assert!(
+                version(&locked) >= SERDE_UNYANKED,
+                "Cargo.lock has {name} {locked}; it needs 1.0.230 or later, after the yanked \
+                 1.0.229"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_workspace_requires_a_serde_after_the_yanked_version() {
+    let requirement = workspace_requirement("serde");
+    assert!(
+        version(requirement.trim_start_matches(['^', '='])) >= SERDE_UNYANKED,
+        "Cargo.toml lets serde resolve to {requirement}, which was yanked from crates.io; it \
+         needs 1.0.230 or later"
+    );
+}
+
+/// The code lines of `deny.toml`'s `[advisories]` section.
+fn deny_advisories() -> Vec<String> {
+    let deny = repo_file("deny.toml");
+    code_lines(&deny)
+        .into_iter()
+        .skip_while(|line| *line != "[advisories]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Panics unless `deny.toml` still fails on yanked crates and ignores no advisory or crate, so
+/// `cargo deny check` passes because no yanked serde is locked, not because it looks away.
+fn assert_deny_toml_denies_yanked_crates_and_ignores_nothing() {
+    let advisories = deny_advisories();
+    assert!(
+        advisories.iter().any(|line| line == "yanked = \"deny\""),
+        "deny.toml's [advisories] has `yanked = \"deny\"`: {advisories:?}"
+    );
+    assert!(
+        advisories.iter().any(|line| line == "ignore = []"),
+        "deny.toml's [advisories] has `ignore = []`: {advisories:?}"
+    );
+    let deny = repo_file("deny.toml");
+    for line in code_lines(&deny) {
+        for name in SERDE_CRATES {
+            assert!(
+                !line.contains(name),
+                "deny.toml names {name}, rather than noos updating it: {line:?}"
+            );
         }
     }
 }

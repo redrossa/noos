@@ -15,7 +15,8 @@ mod common;
 // `noos connect`, standard input and output joined to a member's exposed socket, and SSH's proxy
 // command through it on Linux and macOS.
 mod connect;
-// The dependencies' versions, which `cargo deny check` holds to RustSec's advisories.
+// The dependencies' versions, which `cargo deny check` holds to RustSec's advisories and
+// to crates.io's yanked versions.
 mod deps;
 mod dispatch;
 mod e2e;
@@ -37,6 +38,8 @@ mod interop;
 mod invite;
 mod join;
 mod leave;
+// The lines a node's log has for when it started and why it stopped.
+mod log_lifecycle;
 // A leftover file at the socket path of a node that is not running. A Windows node is reached
 // on a named pipe, which goes away with its node, so there is no file to leave behind.
 #[cfg(unix)]
