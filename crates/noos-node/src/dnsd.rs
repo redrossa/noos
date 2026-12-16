@@ -14,8 +14,9 @@
 //!   from [`Config::dns_addresses`](crate::Config::dns_addresses) up that no other name has;
 //! - while DNS is on, listens on `<ADDRESS>:<PORT>` for each name listed with a port, and stops
 //!   listening on the rest. A listener it can't bind is tried again the next time round, until
-//!   it can. Connections already open are on tasks of their own, so they stay open when a
-//!   listener stops.
+//!   it can, and an accept error on a listener ends its loop, which lets the next round bind
+//!   again, with the name showing `not listening` until it does. Connections already open are on
+//!   tasks of their own, so they stay open when a listener stops.
 //!
 //! Each connection to a listener is joined to the socket the name is exposed at, as
 //! [`noos forward <NAME>`](crate::Client::forward) joins one: this node's own socket directly,
@@ -26,7 +27,10 @@ use std::{
     io::Write,
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -53,6 +57,10 @@ use crate::{
 /// `127.77.255.254`. A first address above it leaves the range empty, and names learn no more
 /// addresses once every address in it is taken.
 const LAST_ADDRESS: u32 = 0x7f_4d_ff_fe;
+
+/// What marks one listener's entry in the serving map, so the loop of an old listener never
+/// removes a newer one's.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// How often a node looks for names to give addresses to, and for listeners to start or stop.
 const TICK: Duration = Duration::from_secs(1);
@@ -181,6 +189,9 @@ struct Served {
     port: u16,
     /// Sent, or dropped, to stop the listener's accept loop, which takes it from there.
     stop: watch::Sender<bool>,
+    /// What marks this entry as this listener's, so the loop of an old listener never removes a
+    /// newer one's.
+    id: u64,
 }
 
 /// The listeners the node runs while DNS is on, by name.
@@ -248,14 +259,16 @@ impl DnsServing {
                 _ => continue,
             };
             let (stop, stopped) = watch::channel(false);
+            let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
             let me = self.clone();
-            tokio::spawn(me.accept_loop(name.clone(), listener, stopped));
+            tokio::spawn(me.accept_loop(name.clone(), listener, stopped, id));
             self.serving.lock().expect("dns serving lock").0.insert(
                 name,
                 Served {
                     address,
                     port,
                     stop,
+                    id,
                 },
             );
         }
@@ -357,12 +370,15 @@ impl DnsServing {
     }
 
     /// Take each connection to the listener for `name` and join it to the socket the name is
-    /// exposed at, until the listener stops, which only stops the taking.
+    /// exposed at, until the listener stops or an error ends the taking. When the loop ends, the
+    /// name's entry in the serving map goes, if it is still this loop's, so the next round binds
+    /// the name again and `noos dns` shows `not listening` until it does.
     async fn accept_loop(
         self,
         name: SocketName,
         listener: TcpListener,
         stop: watch::Receiver<bool>,
+        id: u64,
     ) {
         let stopped = stopped(stop);
         tokio::pin!(stopped);
@@ -375,10 +391,20 @@ impl DnsServing {
                         let name = name.clone();
                         tokio::spawn(async move { me.serve(name, stream).await });
                     }
+                    // An error here can be transient, such as too many open files on a busy
+                    // machine: ending the loop lets the next round bind again, and the name
+                    // shows `not listening` until it does.
                     Err(_) => break,
                 },
             }
         }
+        // The entry goes only if it is still this loop's: a later round may already have
+        // replaced it for the same name.
+        self.serving
+            .lock()
+            .expect("dns serving lock")
+            .0
+            .retain(|_, served| served.id != id);
     }
 
     /// Join one connection to the socket `name` is exposed at, as `noos forward <NAME>` joins
