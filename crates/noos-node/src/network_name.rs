@@ -166,6 +166,33 @@ pub(crate) fn stamped(
     }
 }
 
+/// The change `by` makes when it sets the name to `name`, or clears it with `None`, while its clock
+/// reads `now_ms` and it holds `held`, the changes it supersedes.
+pub(crate) fn made(
+    now_ms: u64,
+    held: &[NameChange],
+    by: NodeId,
+    name: Option<NetworkName>,
+) -> NameChange {
+    let newest = held.iter().map(|change| change.stamp).max().unwrap_or(0);
+    stamped(now_ms, newest, by, name)
+}
+
+/// What a node holds after it takes `incoming` while holding `held`.
+pub(crate) fn merge_frontier(held: &[NameChange], incoming: &[NameChange]) -> Vec<NameChange> {
+    held.iter()
+        .chain(incoming)
+        .cloned()
+        .reduce(NameChange::newer)
+        .into_iter()
+        .collect()
+}
+
+/// The change a node holding `held` shows.
+pub(crate) fn shown(held: &[NameChange]) -> Option<NameChange> {
+    held.iter().cloned().reduce(NameChange::newer)
+}
+
 // # Sharing it
 //
 // `noos/netname/1`, apart from the other protocols so that a node on noos 0.1.40 or earlier,
@@ -390,7 +417,11 @@ impl NetworkNameStore {
     /// between, so a change merged at the same time can't slip in under it.
     pub(crate) fn set(&self, name: Option<NetworkName>) -> Result<()> {
         let network = self.in_network()?;
+        self.set_for(network, name)
+    }
 
+    /// [`set`](Self::set) the name of `network`, the network this node was in when it was asked.
+    fn set_for(&self, network: NetworkId, name: Option<NetworkName>) -> Result<()> {
         let mut kept = self.lock();
         let newest = kept.change.as_ref().map(|(_, c)| c.stamp).unwrap_or(0);
         let change = stamped(now_ms(), newest, self.this, name);
@@ -1072,6 +1103,116 @@ mod tests {
 
         assert_eq!(first.clone().newer(after.clone()), after);
         assert_eq!(after.clone().newer(first), after);
+    }
+
+    fn named(text: &str) -> Option<NetworkName> {
+        Some(NetworkName(text.to_owned()))
+    }
+
+    /// While apart, and with their clocks behind a stamp both saw, one member changes the name
+    /// twice and the other once, later than both by its clock: the later change wins, though the
+    /// member that changed it twice has the greater node ID, in whichever order they arrive.
+    #[test]
+    fn more_changes_made_apart_still_lose_to_a_later_clock() {
+        let (low, high) = ordered_nodes();
+        let seen = made(5_000, &[], node(3), named("seen"));
+        let first = made(3_000, std::slice::from_ref(&seen), high, named("first"));
+        let second = made(3_100, std::slice::from_ref(&first), high, named("second"));
+        let cleared = made(4_000, std::slice::from_ref(&seen), low, None);
+
+        for (held, incoming) in [
+            (vec![second.clone()], vec![cleared.clone()]),
+            (vec![cleared.clone()], vec![second.clone()]),
+            (vec![first.clone()], vec![second.clone(), cleared.clone()]),
+        ] {
+            let merged = merge_frontier(&held, &incoming);
+            assert_eq!(
+                shown(&merged),
+                Some(cleared.clone()),
+                "{held:?} took {incoming:?}"
+            );
+        }
+    }
+
+    /// Changes made apart at the same clock go to the greater node ID, however many changes each
+    /// member made before.
+    #[test]
+    fn changes_made_apart_at_one_clock_go_to_the_greater_node_id_whatever_the_counts() {
+        let (low, high) = ordered_nodes();
+        let seen = made(5_000, &[], node(3), named("seen"));
+
+        for (many, one) in [(low, high), (high, low)] {
+            let first = made(2_900, std::slice::from_ref(&seen), many, named("first"));
+            let second = made(3_000, std::slice::from_ref(&first), many, named("second"));
+            let only = made(3_000, std::slice::from_ref(&seen), one, named("only"));
+            let greater = if second.by == high {
+                second.clone()
+            } else {
+                only.clone()
+            };
+
+            for (held, incoming) in [
+                (vec![second.clone()], vec![only.clone()]),
+                (vec![only.clone()], vec![second.clone()]),
+            ] {
+                let merged = merge_frontier(&held, &incoming);
+                assert_eq!(
+                    shown(&merged),
+                    Some(greater.clone()),
+                    "{held:?} took {incoming:?}"
+                );
+            }
+        }
+    }
+
+    /// B changes the name after seeing A's change, with its clock behind A's; C changes it apart
+    /// from both, by a clock between theirs. B supersedes A, C goes by its clock against B, and
+    /// every order the three arrive in ends the same: C.
+    #[test]
+    fn changes_taken_in_any_order_end_the_same() {
+        let a = made(5_000, &[], node(1), named("a"));
+        let b = made(1_000, std::slice::from_ref(&a), node(2), named("b"));
+        let c = made(3_000, &[], node(3), named("c"));
+
+        let orders = [
+            [&a, &b, &c],
+            [&a, &c, &b],
+            [&b, &a, &c],
+            [&b, &c, &a],
+            [&c, &a, &b],
+            [&c, &b, &a],
+        ];
+        let mut ends = Vec::new();
+        for order in orders {
+            let held = order.iter().fold(Vec::new(), |held, change| {
+                merge_frontier(&held, std::slice::from_ref(*change))
+            });
+            assert_eq!(shown(&held), Some(c.clone()), "{order:?}");
+            ends.push(held);
+        }
+        assert!(ends.windows(2).all(|pair| pair[0] == pair[1]), "{ends:?}");
+    }
+
+    /// A local request to name the network, asked while the node was in one network, that only
+    /// goes on after it left and joined another, which has its own name, changes nothing: not
+    /// the name it shows, and not what it saved.
+    #[test]
+    fn a_name_asked_for_a_network_left_since_changes_nothing() {
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let path = dir.path().join("network-name.json");
+        let store = store_in_network(dir.path(), path.clone(), low);
+        let old = store.network.network_id().expect("in a network");
+
+        let next = NetworkId::generate();
+        switch_network(&store, next);
+        store.set(named("beta")).expect("name the new network");
+
+        assert!(store.set_for(old, named("alpha")).is_err(), "refused");
+        assert_eq!(store.current().expect("in a network"), named("beta"));
+        let saved = read_file(&path).expect("saved");
+        assert_eq!(saved.0, next, "saved for the new network");
+        assert_eq!(saved.1.name, named("beta"), "with its name");
     }
 
     /// `store`'s node leaves its network and joins another, `next`, listing the member
