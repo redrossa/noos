@@ -255,7 +255,7 @@ fn forward_help_says_the_node_id_may_be_left_out() {
 }
 
 /// `connect` reads as given in `noos --help`, aligned with the other commands and in alphabetical
-/// order with them: between `accept-runs` and `expose`.
+/// order with them: between `accept-runs` and `dns`.
 #[test]
 fn top_level_help_lists_connect_aligned() {
     let help = stdout_of(&["--help"]);
@@ -276,8 +276,8 @@ fn top_level_help_lists_connect_aligned() {
         .expect("connect is listed");
     assert_eq!(
         (names[at - 1].as_str(), names[at + 1].as_str()),
-        ("accept-runs", "expose"),
-        "between accept-runs and expose: {names:?}"
+        ("accept-runs", "dns"),
+        "between accept-runs and dns: {names:?}"
     );
 }
 
