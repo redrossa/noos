@@ -64,7 +64,7 @@ pub const ENV_TEST_HOSTNAME: &str = "NOOS_TEST_HOSTNAME";
 /// network's services on up from, instead of [`DEFAULT_DNS_ADDRESSES`], for tests.
 ///
 /// Read when the node starts: [`Config::dns_addresses`]. Unset (or empty) is
-/// [`DEFAULT_DNS_ADDRESSES`], and anything but an IPv4 loopback address, such as `127.0.0.1`, is
+/// [`DEFAULT_DNS_ADDRESSES`], and anything but an IPv4 loopback address, such as `::1`, is
 /// [`Error::InvalidDnsAddresses`]. It exists only for tests: macOS has only `127.0.0.1` until more
 /// loopback addresses are added, so the tests there start from it.
 pub const ENV_TEST_DNS_ADDRESSES: &str = "NOOS_TEST_DNS_ADDRESSES";
