@@ -31,7 +31,8 @@
 //! An answerer that doesn't take them closes the connection with a reason, and sends nothing.
 //!
 //! After each message, in the same frame, a node on this release adds the newest event it knows
-//! for each name, its own included: which node exposed or unexposed it, and when ([`Times`]). A
+//! for each name, its own included: which node exposed or unexposed it, when, and the port of the
+//! TCP address it exposed it at, when it did ([`Times`]). A
 //! node on noos 0.1.37 or earlier reads the message and leaves the rest of the frame unread, and
 //! sends nothing after its own, which is how a node knows a member is on such a release.
 //!
