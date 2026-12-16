@@ -717,6 +717,14 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
                 "make the fake key {}: {added:?}",
                 key.name
             );
+            if let Some(args) = key.clear_args() {
+                let cleared = Command::new("reg").args(args).output().expect("run reg");
+                assert!(
+                    cleared.status.success(),
+                    "clear the (Default) value of the fake key {}: {cleared:?}",
+                    key.name
+                );
+            }
         }
     }
 

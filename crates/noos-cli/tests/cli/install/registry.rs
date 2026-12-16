@@ -40,7 +40,14 @@ impl FakeKey {
     /// value, which a key `New-Item` made doesn't have, so it deletes that value, by the key's full
     /// name, without asking. A key with a `Path` value has no `(Default)` value and needs no run.
     pub(super) fn clear_args(&self) -> Option<Vec<String>> {
-        todo!("the reg delete /ve arguments for {}", self.name)
+        self.path.is_none().then(|| {
+            vec![
+                "delete".to_owned(),
+                self.name.clone(),
+                "/ve".to_owned(),
+                "/f".to_owned(),
+            ]
+        })
     }
 }
 
