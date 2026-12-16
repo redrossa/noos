@@ -150,7 +150,9 @@ pub(crate) fn next_stamp(now_ms: u64, newest_seen: u64) -> u64 {
 // ```
 //
 // An answerer that isn't a member of the network the dialler claims closes with a reason and
-// sends nothing.
+// sends nothing. A dialler keeps the answer only when the answerer is still a member by the join
+// it was dialled for: a member removed while the exchange is in flight still thinks it is in the
+// network, so it answers, and what it gave is dropped.
 //
 // One exchange covers both directions, and every change a node makes or takes bumps a
 // generation: a node dials every member it hasn't exchanged with at the current generation, so
@@ -386,8 +388,9 @@ impl NetworkNameStore {
     }
 
     /// Take `member`'s answer, `change`, to an exchange this node started at `generation` with
-    /// `member` a member by `join`: keep the change when it is newer, and note the member as
-    /// exchanged with. `None` when the exchange isn't over, so the member is dialled again.
+    /// `member` a member by `join`: when it is still a member by that join, keep the change when it
+    /// is newer, and note the member as exchanged with. `None` when the exchange isn't over, so the
+    /// member is dialled again, or when it is no longer a member, so nothing it gave is kept.
     pub(crate) fn take_answer(
         &self,
         member: NodeId,
@@ -395,7 +398,12 @@ impl NetworkNameStore {
         generation: u64,
         change: Option<NameChange>,
     ) -> Option<()> {
-        let _ = join;
+        // Still a member, by the same join, now that it has answered: a node removed while the
+        // exchange was in flight still thinks it is in the network, so it answers.
+        if self.network.membership(member) != Some(join) {
+            return None;
+        }
+
         if let Some(change) = change {
             match self.merge(change) {
                 // What was merged is newer than the generation read above, so this member is
@@ -407,8 +415,6 @@ impl NetworkNameStore {
             }
         }
 
-        // Still a member, now that it has answered.
-        self.network.membership(member)?;
         self.mark_given(member, generation);
 
         Some(())
