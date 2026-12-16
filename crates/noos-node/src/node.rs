@@ -1107,6 +1107,7 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                     .into_iter()
                     .map(|service| ReportedService {
                         name: service.name.to_string(),
+                        port: service.port,
                         nodes: service
                             .nodes
                             .into_iter()

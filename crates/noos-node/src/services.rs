@@ -31,7 +31,8 @@
 //! An answerer that doesn't take them closes the connection with a reason, and sends nothing.
 //!
 //! After each message, in the same frame, a node on this release adds the newest event it knows
-//! for each name, its own included: which node exposed or unexposed it, and when ([`Times`]). A
+//! for each name, its own included: which node exposed or unexposed it, when, and the port of the
+//! TCP address it exposed it at, when it did ([`Times`]). A
 //! node on noos 0.1.37 or earlier reads the message and leaves the rest of the frame unread, and
 //! sends nothing after its own, which is how a node knows a member is on such a release.
 //!
@@ -105,6 +106,11 @@ use crate::{
 pub struct Service {
     /// The name.
     pub name: SocketName,
+    /// The `<PORT>` of the TCP address it is exposed at, `tcp:<HOST>:<PORT>`, on the node listed
+    /// for it: see [who has a name](self#who-has-a-name). `None` when that node exposes it at a
+    /// Unix socket's path, whatever the path holds, and when only members on noos 0.1.37 or
+    /// earlier, which give no ports, expose it. Members learn the port, never the host or path.
+    pub port: Option<u16>,
     /// The node that exposes it, this node or a member: see [who has a name](self#who-has-a-name).
     /// Only when members on noos 0.1.37 or earlier alone expose it, each of them, ordered by node
     /// ID.
@@ -150,15 +156,20 @@ struct EventWire {
     at: u64,
     node: [u8; 32],
     exposed: bool,
+    /// The `<PORT>` of the TCP address exposed, when the name is exposed at one: never the host
+    /// or a Unix socket's path.
+    port: Option<u16>,
 }
 
 /// The newest thing a node knows happened to a name: `node` exposed it, or unexposed it, `at`
-/// milliseconds since the Unix epoch by its clock.
+/// milliseconds since the Unix epoch by its clock, with the port of the TCP address it exposed it
+/// at, when it did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Event {
     at: u64,
     node: NodeId,
     exposed: bool,
+    port: Option<u16>,
 }
 
 impl Event {
@@ -260,6 +271,8 @@ struct StoredEvent {
     at: u64,
     node: EndpointId,
     exposed: bool,
+    #[serde(default)]
+    port: Option<u16>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -324,6 +337,7 @@ impl ServicesStore {
                 at: event.at,
                 node: *EndpointId::from(event.node).as_bytes(),
                 exposed: event.exposed,
+                port: event.port,
             })
             .collect();
         (generation, names, Times { events })
@@ -354,15 +368,21 @@ impl ServicesStore {
             .collect();
 
         let (exposed, unexposed) = self.exposed.times();
+        let ports = self.exposed.ports();
         let own = exposed
             .into_iter()
-            .map(|(name, at)| (name, at, true))
-            .chain(unexposed.into_iter().map(|(name, at)| (name, at, false)));
-        for (name, at, exposed) in own {
+            .map(|(name, at)| (name.clone(), at, true, ports.get(&name).copied()))
+            .chain(
+                unexposed
+                    .into_iter()
+                    .map(|(name, at)| (name, at, false, None)),
+            );
+        for (name, at, exposed, port) in own {
             let event = Event {
                 at,
                 node: self.this,
                 exposed,
+                port,
             };
             keep_newer(&mut view, name, event);
         }
@@ -371,12 +391,12 @@ impl ServicesStore {
     }
 
     /// Every name exposed in `network` and by this node, ordered by name, each with the node
-    /// that has it: see [who has a name](self#who-has-a-name).
+    /// that has it and the port it is at there: see [who has a name](self#who-has-a-name).
     pub(crate) fn report(&self, network: &NetworkStore) -> Vec<Service> {
-        let mut services: BTreeMap<SocketName, Vec<NodeId>> = BTreeMap::new();
+        let mut services: BTreeMap<SocketName, (Option<u16>, Vec<NodeId>)> = BTreeMap::new();
         for (name, event) in self.view(network) {
             if event.exposed {
-                services.insert(name, vec![event.node]);
+                services.insert(name, (event.port, vec![event.node]));
             }
         }
 
@@ -403,12 +423,12 @@ impl ServicesStore {
         for (name, nodes) in older {
             services
                 .entry(name)
-                .or_insert_with(|| nodes.into_iter().collect());
+                .or_insert_with(|| (None, nodes.into_iter().collect()));
         }
 
         services
             .into_iter()
-            .map(|(name, nodes)| Service { name, nodes })
+            .map(|(name, (port, nodes))| Service { name, port, nodes })
             .collect()
     }
 
@@ -420,6 +440,7 @@ impl ServicesStore {
         }
 
         let (exposed, _) = self.exposed.times();
+        let ports = self.exposed.ports();
         let view = self.view(network);
         let mut gave_up = false;
         for (name, at) in exposed {
@@ -427,6 +448,7 @@ impl ServicesStore {
                 at,
                 node: self.this,
                 exposed: true,
+                port: ports.get(&name).copied(),
             };
             let beaten = view.get(&name).is_some_and(|newest| *newest != mine);
             if beaten && self.exposed.give_up(&name, at).unwrap_or(false) {
@@ -466,6 +488,7 @@ impl ServicesStore {
                 at: event.at,
                 node: about,
                 exposed: event.exposed,
+                port: event.port,
             };
             changed |= keep_newer(&mut kept.events, name, event);
         }
@@ -767,6 +790,7 @@ fn read_file(path: &Path) -> Option<(BTreeMap<NodeId, Received>, BTreeMap<Socket
                 at: event.at,
                 node: NodeId::from(event.node),
                 exposed: event.exposed,
+                port: event.port,
             };
             Some((name, event))
         })
@@ -807,6 +831,7 @@ fn write_file(
                 at: event.at,
                 node: event.node.into(),
                 exposed: event.exposed,
+                port: event.port,
             })
             .collect(),
     };
@@ -879,12 +904,14 @@ mod tests {
                         at: 3,
                         node: *EndpointId::from(member).as_bytes(),
                         exposed: true,
+                        port: Some(6789),
                     },
                     EventWire {
                         name: "old".to_owned(),
                         at: 4,
                         node: *EndpointId::from(member).as_bytes(),
                         exposed: false,
+                        port: None,
                     },
                     // About this node, which knows its own: left out.
                     EventWire {
@@ -892,6 +919,7 @@ mod tests {
                         at: 5,
                         node: *EndpointId::from(this).as_bytes(),
                         exposed: true,
+                        port: None,
                     },
                 ],
             }),
@@ -906,14 +934,17 @@ mod tests {
         let names: Vec<String> = received.names.iter().map(SocketName::to_string).collect();
         assert_eq!(names, ["db", "web"]);
         assert!(received.stamped, "and that it gave times");
-        let events: Vec<(String, u64, bool)> = kept
+        let events: Vec<(String, u64, bool, Option<u16>)> = kept
             .events
             .iter()
-            .map(|(name, event)| (name.to_string(), event.at, event.exposed))
+            .map(|(name, event)| (name.to_string(), event.at, event.exposed, event.port))
             .collect();
         assert_eq!(
             events,
-            [("old".to_owned(), 4, false), ("web".to_owned(), 3, true)]
+            [
+                ("old".to_owned(), 4, false, None),
+                ("web".to_owned(), 3, true, Some(6789))
+            ]
         );
     }
 }

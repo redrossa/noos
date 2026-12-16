@@ -892,8 +892,8 @@ impl Client {
     }
 
     /// The names exposed anywhere in this node's network (`noos services`), ordered by name, each
-    /// with the nodes that expose it, ordered by node ID: this node's own, and those each member
-    /// last gave it.
+    /// with its port, if it has one, and the nodes that expose it, ordered by node ID: this
+    /// node's own, and those each member last gave it.
     ///
     /// Answered from what the node has, without dialling anybody. A node on an older noos answers
     /// [`Error::NodeOutdated`].
@@ -920,6 +920,7 @@ impl Client {
                     .collect::<Result<_>>()?;
                 Ok(Service {
                     name: socket_name(&service.name)?,
+                    port: service.port,
                     nodes,
                 })
             })

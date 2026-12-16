@@ -655,14 +655,20 @@ fn by_name_uses_the_node_that_exposed_the_name_last() {
     let _ours = Labelled::serve(ours, "this node");
     let _theirs = Labelled::serve(theirs, "member");
     nodes.inviter.node().expose_tcp("web", &tcp(theirs));
-    until_services(&mut nodes.run, &listing(&[("web", &[nodes.inviter.id()])]));
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", Some(theirs), &[nodes.inviter.id()])]),
+    );
     succeeds(&mut nodes.run, &["expose", "web", &tcp(ours)]);
-    until_services(&mut nodes.run, &listing(&[("web", &[this])]));
+    until_services(&mut nodes.run, &listing(&[("web", Some(ours), &[this])]));
 
     reaches(&mut nodes.run, "web", "this node");
 
     nodes.inviter.node().expose_tcp("web", &tcp(theirs));
-    until_services(&mut nodes.run, &listing(&[("web", &[nodes.inviter.id()])]));
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", Some(theirs), &[nodes.inviter.id()])]),
+    );
 
     reaches(&mut nodes.run, "web", "member");
 }
@@ -684,11 +690,11 @@ fn by_name_reports_the_node_that_exposes_it_when_it_cannot_be_reached() {
     let _server = Labelled::serve(port, "member");
     member.node.expose_tcp("web", &tcp(port));
     let gone = member.id();
-    until_services(&mut run, &listing(&[("web", &[gone])]));
+    until_services(&mut run, &listing(&[("web", Some(port), &[gone])]));
 
     // It goes away, and is still listed with the name it gave.
     drop(member);
-    assert_eq!(services(&mut run), listing(&[("web", &[gone])]));
+    assert_eq!(services(&mut run), listing(&[("web", Some(port), &[gone])]));
 
     fails_with(&mut run, "web", "noos: no node serves web\n");
 }
@@ -721,7 +727,7 @@ fn by_name_tries_each_previous_release_member_in_turn() {
     members[1].node.expose_tcp("web", &tcp(port));
     until_services(
         &mut nodes.run,
-        &listing(&[("web", &[members[0].id(), members[1].id()])]),
+        &listing(&[("web", None, &[members[0].id(), members[1].id()])]),
     );
 
     reaches(&mut nodes.run, "web", "second");
@@ -732,11 +738,15 @@ fn by_name_tries_each_previous_release_member_in_turn() {
 fn a_name_no_node_accepts_is_reported() {
     let mut nodes = TwoNodes::start();
     let this = nodes.this();
-    nodes.inviter.node().expose_tcp("web", &tcp(free_port()));
-    until_services(&mut nodes.run, &listing(&[("web", &[nodes.inviter.id()])]));
+    let (theirs, ours) = (free_port(), free_port());
+    nodes.inviter.node().expose_tcp("web", &tcp(theirs));
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", Some(theirs), &[nodes.inviter.id()])]),
+    );
     // Nothing listens at this node's, which takes the name over.
-    succeeds(&mut nodes.run, &["expose", "web", &tcp(free_port())]);
-    until_services(&mut nodes.run, &listing(&[("web", &[this])]));
+    succeeds(&mut nodes.run, &["expose", "web", &tcp(ours)]);
+    until_services(&mut nodes.run, &listing(&[("web", Some(ours), &[this])]));
 
     fails_with(&mut nodes.run, "web", "noos: no node serves web\n");
 }
@@ -1078,7 +1088,10 @@ fn ssh_logs_in_with_noos_connect_as_its_proxy_command() {
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = joined_node(&home, &inviter);
     // By name alone, as the example in `noos connect --help` gives it: once this node has it.
-    until_services(&mut run, &listing(&[("ssh", &[inviter.id()])]));
+    until_services(
+        &mut run,
+        &listing(&[("ssh", Some(sshd.port), &[inviter.id()])]),
+    );
 
     // `noos` by name, as a person would write it: the one cargo built, first on PATH.
     let noos_dir = std::path::Path::new(env!("CARGO_BIN_EXE_noos"))
