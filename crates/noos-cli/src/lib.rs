@@ -93,6 +93,14 @@
 //! the node that exposes it, from the names each member last gave this node; like `noos exposed`,
 //! it starts the node.
 //!
+//! `noos dns` serves every name in the network on a loopback address of its own on this device, so
+//! a program reaches each at one fixed address and port, wherever in the network it runs. It is
+//! off until `noos dns on` turns it on, and `noos dns off` turns it off; both print nothing, and
+//! the choice is kept across restarts. `noos dns` prints `off`, or `on` and one line per name with
+//! a port: the name, its `<ADDRESS>:<PORT>`, and whether the node listens there. Each connection
+//! goes to the node that exposes the name, as `noos forward <NAME>` sends one, and one no node
+//! accepts is closed without any bytes. Like `noos services`, it starts the node.
+//!
 //! Wherever they take a `<PATH>`, `noos expose` and `noos forward` also take a TCP address,
 //! `tcp:<HOST>:<PORT>`; text starting with `tcp:` that isn't one is clap's usage error. `noos
 //! forward` listens on a TCP address only on loopback, `127.0.0.1`, `[::1]` or `localhost`, which

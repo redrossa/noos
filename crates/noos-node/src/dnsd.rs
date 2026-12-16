@@ -287,10 +287,10 @@ impl DnsServing {
         let mut desired: BTreeMap<SocketName, (Ipv4Addr, u16)> = BTreeMap::new();
         if self.store.on() {
             for service in &report {
-                if let Some(port) = service.port {
-                    if let Some(address) = self.store.address(&service.name) {
-                        desired.insert(service.name.clone(), (address, port));
-                    }
+                if let Some(port) = service.port
+                    && let Some(address) = self.store.address(&service.name)
+                {
+                    desired.insert(service.name.clone(), (address, port));
                 }
             }
         }
