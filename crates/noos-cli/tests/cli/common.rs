@@ -2,7 +2,8 @@
 //!
 //! Every subprocess these helpers run gets a `NOOS_HOME` of its own in a temp directory
 //! and `NOOS_NETWORK=local`, so no test can touch the node in `~/.local/share/noos` or
-//! ask n0's servers anything.
+//! ask n0's servers anything. It has no `NOOS_DNS_ADDRESS` of the developer's either: a test
+//! that wants one sets its own.
 //!
 //! A [`Noos`] owns that directory and stops whatever node its command started before
 //! the directory goes away, including when the test fails on the way out: a test that
@@ -948,7 +949,9 @@ fn noos_at(mut command: Command, config: &Config) -> Command {
         // The data directory, so nothing here touches the one under ~/.local.
         .env(ENV_HOME, &config.data_dir)
         // Local-only network mode: no relays, no address lookup, no internet.
-        .env(ENV_NETWORK, "local");
+        .env(ENV_NETWORK, "local")
+        // No DNS address of the developer's: a test that wants one sets it on top.
+        .env_remove(ENV_DNS_ADDRESS);
 
     command
 }

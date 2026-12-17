@@ -970,22 +970,36 @@ fn the_node_answers_on_each_loopback_host() {
 
 /// Without `NOOS_DNS_ADDRESS`, or with it empty, the node answers on `127.0.0.1:5380`.
 ///
-/// The one test that uses that port: something else on this machine listening there fails it.
+/// The one test that uses that port. Something else on this machine may hold it, such as the
+/// owner's own node: then the test node can't listen there, and the test checks that `noos dns`
+/// says so, at the default address, rather than that it answers.
 #[test]
 fn the_default_address_is_127_0_0_1_5380() {
     let server = v4(5380);
     for empty in [false, true] {
+        let free = default_port_is_free();
         let mut run = Noos::new();
         if empty {
             run.env(ENV_DNS_ADDRESS, "");
         }
         quiet(&mut run, &["dns", "on"]);
+        if !free {
+            until_first_line(&mut run, "on, not answering on 127.0.0.1:5380");
+            quiet(&mut run, &["stop"]);
+            continue;
+        }
         until_first_line(&mut run, "on, answering on 127.0.0.1:5380");
         assert_lookup(server, "example.com", A, Outcome::Refused);
 
         quiet(&mut run, &["stop"]);
         until_answers_nothing(server);
     }
+}
+
+/// Whether a test can listen on `127.0.0.1:5380` over both UDP and TCP right now.
+fn default_port_is_free() -> bool {
+    let server = v4(5380);
+    UdpSocket::bind(server).is_ok() && TcpListener::bind(server).is_ok()
 }
 
 /// The node reads `NOOS_DNS_ADDRESS` when it starts: a command run with another value talks to
