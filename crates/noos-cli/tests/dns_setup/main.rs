@@ -5,8 +5,9 @@
 //! `127.77.0.1` to `127.77.0.254`, add a launchd job and firewall rules, and remove them all again.
 //! So they need `sudo` without a password, as CI's macOS runners have. Without it they say so on
 //! stderr and check nothing, except on CI (`CI` set, as GitHub Actions sets it), where they fail
-//! instead. A Mac that is set up already, by a person's own `noos dns setup`, is left alone the
-//! same way; on CI it is what an earlier run left, and is cleaned up first.
+//! instead. A Mac that has anything `noos dns setup` sets up already, such as a person's own
+//! setup, a `/etc/resolver/noos` or a `127.77.x.x` address, is refused the same way: the tests
+//! never take away what they didn't make. What they make, they take away again: only that.
 //!
 //! They are a test binary of their own, rather than part of `tests/cli`, because what they change
 //! is the whole Mac's: cargo runs one test binary at a time, so the `noos dns` tests there, which
@@ -338,14 +339,16 @@ impl Machine {
             return None;
         }
         if is_set_up() {
-            if !on_ci() {
-                eprintln!(
-                    "skipped: this Mac is set up with `noos dns setup` already, which these \
-                     tests would undo"
-                );
-                return None;
-            }
-            clean(&BTreeSet::new());
+            assert!(
+                !on_ci(),
+                "this Mac has something `noos dns setup` sets up already, which these tests \
+                 would take away: they refuse to run on it"
+            );
+            eprintln!(
+                "skipped: this Mac has something `noos dns setup` sets up already, which these \
+                 tests would take away"
+            );
+            return None;
         }
 
         Some(Self {
@@ -357,7 +360,7 @@ impl Machine {
 
 impl Drop for Machine {
     fn drop(&mut self) {
-        clean(&self.before.rules.keys().cloned().collect());
+        clean(&self.before);
     }
 }
 
@@ -366,8 +369,29 @@ fn is_set_up() -> bool {
     Path::new(RESOLVER).exists()
         || job().is_some()
         || loopback().into_iter().any(is_noos)
-        || Path::new(HELPER).exists()
-        || Path::new(STATE_DIR).join("dns-setup.state").exists()
+        || !noos_files().is_empty()
+}
+
+/// The files `noos dns setup` makes that are there: the job's plist and program, and what the
+/// setup keeps.
+fn noos_files() -> BTreeSet<PathBuf> {
+    [
+        PathBuf::from(format!("{LAUNCH_DAEMONS}{LABEL}.plist")),
+        PathBuf::from(HELPER),
+    ]
+    .into_iter()
+    .chain(
+        [
+            "dns-setup.state",
+            "dns-setup.lock",
+            "dns-setup-port",
+            "resolver-noos",
+        ]
+        .into_iter()
+        .map(|file| Path::new(STATE_DIR).join(file)),
+    )
+    .filter(|path| path.exists())
+    .collect()
 }
 
 /// Whether pf is on, from `pfctl -s info`: `Enabled`, `Disabled`, or `unknown`.
@@ -381,37 +405,41 @@ fn pf_status() -> String {
         .to_owned()
 }
 
-/// Take away whatever `noos dns setup` left on the Mac: the launchd job and its plist, the
-/// resolver, the loopback addresses, and the rules on `127.77.x.x` addresses in any pf anchor that
-/// isn't one of `anchors`; then empty the system's DNS cache, so no test sees another's answers.
+/// Take away what the test made that is left on the Mac, and nothing `before` had: the launchd
+/// job and the files of the setup, the resolver, the `127.77.x.x` loopback addresses, and the rules
+/// on `127.77.x.x` addresses in any pf anchor that had no rules; then empty the system's DNS
+/// cache, so no test sees another's answers.
 ///
-/// The setup's own undo runs first, as root, when its state is there: it releases the pf enable
-/// reference the setup holds and puts back the main ruleset and the resolver it found, which no
-/// one else knows. What is left after it, as after a failed test, goes by hand.
-fn clean(anchors: &BTreeSet<String>) {
-    if Path::new(STATE_DIR).join("dns-setup.state").exists() {
+/// The setup's own undo runs first, as root, when the test left its state: it releases the pf
+/// enable reference the setup holds and puts back the main ruleset and the resolver it found,
+/// which no one else knows. What is left after it, as after a failed test, goes by hand.
+fn clean(before: &Snapshot) {
+    let state = Path::new(STATE_DIR).join("dns-setup.state");
+    if state.exists() && !before.noos_files.contains(&state) {
         sudo(&[env!("CARGO_BIN_EXE_noos"), "dns", "remove", "--apply"]);
     }
-    let plist = job_path();
-    sudo(&["launchctl", "bootout", &format!("system/{LABEL}")]);
-    if let Some(plist) = plist {
-        sudo(&["rm", "-f", &plist.to_string_lossy()]);
+    if before.job.is_none() {
+        let plist = job_path();
+        sudo(&["launchctl", "bootout", &format!("system/{LABEL}")]);
+        if let Some(plist) = plist {
+            sudo(&["rm", "-f", &plist.to_string_lossy()]);
+        }
     }
-    sudo(&["rm", "-f", &format!("{LAUNCH_DAEMONS}{LABEL}.plist")]);
-    sudo(&["rm", "-f", HELPER]);
-    sudo(&[
-        "rm",
-        "-f",
-        &format!("{STATE_DIR}/dns-setup.state"),
-        &format!("{STATE_DIR}/resolver-noos"),
-        &format!("{STATE_DIR}/dns-setup.lock"),
-    ]);
-    sudo(&["rm", "-f", RESOLVER]);
-    for address in loopback().into_iter().filter(|address| is_noos(*address)) {
-        sudo(&["ifconfig", "lo0", "-alias", &address.to_string()]);
+    for file in noos_files() {
+        if !before.noos_files.contains(&file) {
+            sudo(&["rm", "-f", &file.to_string_lossy()]);
+        }
+    }
+    if !before.resolvers.contains("noos") {
+        sudo(&["rm", "-f", RESOLVER]);
+    }
+    for address in loopback() {
+        if is_noos(address) && !before.loopback.contains(&address) {
+            sudo(&["ifconfig", "lo0", "-alias", &address.to_string()]);
+        }
     }
     for anchor in pf_anchors() {
-        if !anchors.contains(&anchor)
+        if !before.rules.contains_key(&anchor)
             && pf_rules(&anchor)
                 .iter()
                 .any(|rule| rule.contains("127.77."))
@@ -475,6 +503,8 @@ struct Snapshot {
     loopback: BTreeSet<Ipv4Addr>,
     /// What the launchd job is, if there is one.
     job: Option<PathBuf>,
+    /// The files `noos dns setup` makes that are there.
+    noos_files: BTreeSet<PathBuf>,
     /// The addresses `localhost`, a name that doesn't end in `.noos`, has.
     localhost: String,
 }
@@ -508,6 +538,7 @@ impl Snapshot {
                 .unwrap_or_default(),
             loopback: loopback(),
             job: job().map(|_| job_path().unwrap_or_default()),
+            noos_files: noos_files(),
             localhost: run("dscacheutil", &["-q", "host", "-a", "name", "localhost"]).1,
         }
     }
@@ -1400,7 +1431,7 @@ fn remove_without_administrator_rights_changes_nothing() {
         until_curl("http://kept.reno.noos:8080/", "still set up");
 
         // The next round starts from a Mac that isn't set up.
-        clean(&machine.before.rules.keys().cloned().collect());
+        clean(&machine.before);
     }
 }
 
@@ -2005,4 +2036,148 @@ fn remove_run_again_after_a_failure_keeps_the_resolver_that_was_there() {
         "{RESOLVER} is as it was"
     );
     assert_eq!(Snapshot::take(), before, "the Mac is as it was");
+}
+
+/// A listener of root's on every address, at `port`, as a system service's would be, which keeps
+/// the user's programs from listening on any one address at that port. It writes what it is sent
+/// to a file. Dropping it stops it.
+struct RootListener {
+    dir: TempDir,
+    pid: String,
+    sudo: std::process::Child,
+}
+
+impl RootListener {
+    fn on(port: u16) -> Self {
+        let dir = tempfile::tempdir().expect("a folder for the listener");
+        let (pid, got) = (dir.path().join("pid"), dir.path().join("got"));
+        let script = format!(
+            "echo $$ > '{}'; exec nc -4 -k -l {port} > '{}'",
+            pid.display(),
+            got.display()
+        );
+        let sudo = Command::new("sudo")
+            .args(["-n", "sh", "-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("run nc as root");
+        let deadline = Instant::now() + WAIT;
+        while TcpStream::connect_timeout(&at(Ipv4Addr::LOCALHOST, port), ATTEMPT).is_err() {
+            assert!(Instant::now() < deadline, "root's nc listens at {port}");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let pid = std::fs::read_to_string(&pid)
+            .expect("nc's process")
+            .trim()
+            .to_owned();
+        Self { dir, pid, sudo }
+    }
+
+    /// What it was sent.
+    fn got(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("got")).unwrap_or_default()
+    }
+}
+
+impl Drop for RootListener {
+    fn drop(&mut self) {
+        sudo(&["kill", &self.pid]);
+        let _ = self.sudo.wait();
+    }
+}
+
+/// While a program of root's listens on every address at 40000, the first port the setup would
+/// send the connections to, the setup sends them to another port, one nothing listens on: they
+/// reach the service, at any port, and that program is sent nothing.
+#[test]
+fn setup_sends_the_ports_where_no_other_program_listens() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    let theirs = RootListener::on(40_000);
+    let net = Network::start();
+    let next = Http::serve("not root's");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+
+    net.this.setup();
+
+    net.this.until_dns(&listing(
+        &net.this.server(),
+        &[("next", FIRST, next.port, true)],
+    ));
+    for port in [next.port].into_iter().chain(other_ports()) {
+        until_curl(&format!("http://next.reno.noos:{port}/"), "not root's");
+    }
+    assert_eq!(theirs.got(), "", "root's listener was sent nothing");
+}
+
+/// A removal that can't read the firewall's rules fails, saying what is left and what to run,
+/// and keeps what it needs to finish: run again, it does, and the Mac is as it was.
+#[test]
+fn remove_that_cannot_read_the_firewall_can_run_again() {
+    let Some(machine) = Machine::take() else {
+        return;
+    };
+    let mut net = Network::start();
+    let next = Http::serve("read again");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+    net.this.setup();
+    until_curl("http://next.reno.noos/", "read again");
+
+    net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "pf-show");
+    net.this.fails(
+        &["dns", "remove"],
+        "noos: the pf-show step failed, as NOOS_TEST_DNS_SETUP_FAIL asks; this Mac is left \
+         partly set up; run `noos dns remove` again to finish\n",
+    );
+    assert!(
+        !pf_rules(ANCHOR).is_empty(),
+        "the rules for the ports are still there"
+    );
+    assert!(
+        Path::new(STATE_DIR).join("dns-setup.state").exists(),
+        "what the removal needs to finish is kept"
+    );
+
+    net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "");
+    net.this.quiet(&["dns", "remove"]);
+    assert_eq!(net.this.dns(), "off\n");
+    assert!(
+        pf_rules(ANCHOR).is_empty(),
+        "the rules for the ports are gone"
+    );
+    assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
+}
+
+/// A removal that can't keep the note that it has DNS left to turn off, as on a full disk, fails
+/// before it changes anything: the Mac stays set up and `noos dns` on. Run again once it can, it
+/// undoes the setup and turns `noos dns` off.
+#[test]
+fn remove_that_cannot_keep_its_note_changes_nothing_and_runs_again() {
+    let Some(machine) = Machine::take() else {
+        return;
+    };
+    let net = Network::start();
+    let next = Http::serve("noted");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+    net.this.setup();
+    let expected = listing(&net.this.server(), &[("next", FIRST, next.port, true)]);
+    net.this.until_dns(&expected);
+    let set_up = Snapshot::take();
+    // A folder where the note goes keeps it from being written.
+    let note = net.this.noos_home().join("dns-remove-pending");
+    std::fs::create_dir_all(note.join("in the way")).expect("put a folder where the note goes");
+
+    let output = net.this.output(&["dns", "remove"]);
+    assert_eq!(output.status.code(), Some(1), "`noos dns remove` exit code");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(net.this.dns(), expected, "`noos dns` is still on");
+    assert_eq!(Snapshot::take(), set_up, "the Mac is still set up");
+
+    std::fs::remove_dir_all(&note).expect("take the folder away");
+    net.this.quiet(&["dns", "remove"]);
+    assert_eq!(net.this.dns(), "off\n");
+    assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
 }
