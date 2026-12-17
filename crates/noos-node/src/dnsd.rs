@@ -24,8 +24,8 @@
 //!
 //! [`DnsServing`] answers DNS lookups of the names by name too. While DNS is on it listens for
 //! DNS queries, over UDP and TCP, on every address [`Config::dns_address`](crate::Config::dns_address)
-//! stands for, and stops within a tick of DNS going off, so nothing answers there while it is
-//! off. A query of type A for `<SERVICE>.<NETWORK>.noos`, in any letter case and with or without
+//! stands for, and stops answering the moment DNS goes off: the listeners end, and the connections
+//! they took end with them, so nothing answers there while it is off. A query of type A for `<SERVICE>.<NETWORK>.noos`, in any letter case and with or without
 //! a final `.`, where `<NETWORK>` is the network's name and `<SERVICE>` a name the report lists,
 //! is answered with one A record: the address the report shows for the name, with a TTL of
 //! [`TTL`] seconds; queries of other types for that name are answered with no records and no
@@ -42,8 +42,8 @@
 //! that the system doesn't have, as `::1` where there is no IPv6, is not one it waits for, as
 //! for the 9P tree's [`bind_tcp`](crate::ninep::bind_tcp). A query this node can't read — one
 //! that isn't a DNS message as [RFC 1035](https://datatracker.ietf.org/doc/html/rfc1035) lays it
-//! out, that asks not exactly one question, or that uses a compression pointer — gets no answer,
-//! and over TCP ends the connection.
+//! out, that is a response rather than a query, that asks not exactly one question, or that uses a
+//! compression pointer — gets no answer, and over TCP ends the connection.
 
 use std::{
     collections::BTreeMap,
@@ -294,6 +294,9 @@ pub(crate) struct DnsServing {
     serving: Arc<Mutex<Serving>>,
     /// The listeners that answer DNS queries while DNS is on.
     queries: Arc<Mutex<Queries>>,
+    /// Whether DNS is on, as [`set_on`](Self::set_on) sets it: a connection a query listener took
+    /// ends when it sees the change, so DNS going off stops it answering, as its listener does.
+    dns_on: watch::Sender<bool>,
 }
 
 impl DnsServing {
@@ -310,6 +313,7 @@ impl DnsServing {
         ping_limit: Duration,
         dns_address: DnsAddress,
     ) -> DnsServing {
+        let dns_on = watch::channel(store.on()).0;
         DnsServing {
             store,
             services,
@@ -323,7 +327,31 @@ impl DnsServing {
             dns_address,
             serving: Arc::new(Mutex::new(Serving::default())),
             queries: Arc::new(Mutex::new(Queries::default())),
+            dns_on,
         }
+    }
+
+    /// Turn DNS on or off, as `noos dns on` and `noos dns off` do. Turning it off stops the
+    /// answering at once: every query listener ends, and the connections it took end with it,
+    /// while the streams the name listeners forward stay open. Turning it on waits for the next
+    /// round's listeners, as a restarted node's does.
+    pub(crate) fn set_on(&self, on: bool) -> Result<()> {
+        self.store.set_on(on)?;
+        let _ = self.dns_on.send(on);
+        if !on {
+            self.stop_query_listeners();
+        }
+        Ok(())
+    }
+
+    /// End every query listener and say the node no longer answers on all of them, as DNS off
+    /// does: the next round binds them again while DNS is on.
+    fn stop_query_listeners(&self) {
+        let mut queries = self.queries.lock().expect("dns queries lock");
+        for (_, listener) in std::mem::take(&mut queries.listening) {
+            let _ = listener.stop.send(true);
+        }
+        queries.answering = false;
     }
 
     /// Give the names no address yet one, and bring the listeners into step with what is listed
@@ -602,19 +630,17 @@ impl DnsServing {
         let addrs = self.dns_address.socket_addrs();
         let localhost = self.dns_address.is_localhost();
 
+        if !on {
+            // Nothing answers while DNS is off: every listener's task ends with it.
+            self.stop_query_listeners();
+            return;
+        }
+
         // What is missing, decided under the lock; the binding happens outside it, so a slow
         // bind holds up no one else, and two rounds at once bind the same address and transport
         // only one of them can, the other finding it taken.
         let wanting: Vec<Wanted> = {
             let mut queries = self.queries.lock().expect("dns queries lock");
-            if !on {
-                // Nothing answers while DNS is off: every listener's task ends with it.
-                for (_, listener) in std::mem::take(&mut queries.listening) {
-                    let _ = listener.stop.send(true);
-                }
-                queries.answering = false;
-                return;
-            }
             queries
                 .listening
                 .retain(|(addr, _), _| addrs.contains(addr));
@@ -744,20 +770,27 @@ impl DnsServing {
     }
 
     /// Answer the queries one TCP connection carries, each after its two-byte length, until the
-    /// connection closes, a query this node can't read ends it, or writing an answer fails.
+    /// connection closes, DNS goes off, a query this node can't read ends it, or writing an
+    /// answer fails.
     async fn serve_connection(self, mut stream: TcpStream) {
+        let mut dns_on = self.dns_on.subscribe();
         loop {
-            let mut len = [0u8; 2];
-            if stream.read_exact(&mut len).await.is_err() {
-                return;
-            }
-            let mut query = vec![0u8; u16::from_be_bytes(len) as usize];
-            if stream.read_exact(&mut query).await.is_err() {
-                return;
-            }
+            // One query, after its two-byte length. DNS going off ends the connection even while
+            // it waits for a query; a read the end cancels leaves the stream half-read, and the
+            // connection ends either way.
+            let query = tokio::select! {
+                changed = dns_on.changed() => {
+                    let _ = changed;
+                    return;
+                }
+                read = read_query(&mut stream) => match read {
+                    Ok(query) => query,
+                    Err(_) => return,
+                },
+            };
             let Some(answer) = self.answer(&query) else {
-                // A query that isn't a DNS message this node can read ends the connection, as
-                // RFC 1035's TCP transport has it.
+                // A query that isn't a DNS message this node can read, or one asked after DNS
+                // went off, ends the connection, as RFC 1035's TCP transport has it.
                 return;
             };
             let mut framed = Vec::with_capacity(answer.len() + 2);
@@ -769,9 +802,12 @@ impl DnsServing {
         }
     }
 
-    /// The answer to one DNS query, or `None` when the bytes aren't a query this node can read:
-    /// one that isn't gets no answer, over UDP and over TCP alike.
+    /// The answer to one DNS query, or `None` when the bytes aren't a query this node can read,
+    /// or DNS is off: one that isn't gets no answer, over UDP and over TCP alike.
     fn answer(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        if !self.store.on() {
+            return None;
+        }
         let query = Query::parse(bytes)?;
         Some(encode(&query, self.outcome(&query)))
     }
@@ -829,6 +865,15 @@ impl DnsServing {
     }
 }
 
+/// One query on a TCP connection: the two-byte length, then the message.
+async fn read_query(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut len = [0u8; 2];
+    stream.read_exact(&mut len).await?;
+    let mut query = vec![0u8; u16::from_be_bytes(len) as usize];
+    stream.read_exact(&mut query).await?;
+    Ok(query)
+}
+
 /// A DNS query, as RFC 1035 lays it out, read without following compression pointers: a query
 /// that uses one isn't one this node reads.
 #[derive(Debug)]
@@ -853,13 +898,19 @@ struct Question {
 }
 
 impl Query {
-    /// The query `bytes` holds, or `None` when it isn't one: shorter than a header, a name or a
-    /// record that runs past the message, a compression pointer, a name over 255 bytes, bytes
-    /// after the message, or not exactly one question: a query this node answers asks one.
+    /// The query `bytes` holds, or `None` when it isn't one: shorter than a header, a response
+    /// rather than a query, a name or a record that runs past the message, a compression pointer,
+    /// a name over 255 bytes, bytes after the message, or not exactly one question: a query this
+    /// node answers asks one.
     fn parse(bytes: &[u8]) -> Option<Self> {
         let mut reader = Reader { bytes, at: 0 };
         let id = reader.u16()?;
         let flags = reader.u16()?;
+        // QR, the answer's bit, says this is a response: one this node sent, sent back to it,
+        // gets no answer, so an answer cannot elicit another.
+        if flags & QR != 0 {
+            return None;
+        }
         let counts = [reader.u16()?, reader.u16()?, reader.u16()?, reader.u16()?];
 
         let mut question = None;
@@ -918,24 +969,26 @@ impl Reader<'_> {
     }
 
     /// The name at the current position: each label after its length, then the empty root
-    /// label. A compression pointer isn't followed, and a name is at most 255 bytes.
+    /// label. A compression pointer isn't followed, and a name is at most 255 bytes on the wire,
+    /// the final root label included.
     fn name(&mut self) -> Option<Vec<Vec<u8>>> {
         let mut labels = Vec::new();
         let mut total = 0;
         loop {
             let len = *self.bytes.get(self.at)?;
             self.at += 1;
+            // The name's bytes on the wire, the length bytes and the final root label included:
+            // at most 255 of them.
+            total += len as usize + 1;
+            if total > 255 {
+                return None;
+            }
             if len == 0 {
                 return Some(labels);
             }
             // The top two bits of a length say what follows the label: a pointer, which this
             // node doesn't follow, or a type no DNS name uses.
             if len & 0xc0 != 0 {
-                return None;
-            }
-            // The name's bytes on the wire, the length bytes included: at most 255 of them.
-            total += len as usize + 1;
-            if total > 255 {
                 return None;
             }
             let label = self
@@ -1319,5 +1372,56 @@ mod tests {
             u16::from_be_bytes([answer[2], answer[3]]),
             QR | AA | NXDOMAIN
         );
+    }
+
+    /// A response is not a query: a packet with QR set gets no answer, so an answer this node
+    /// sent, sent back to its socket, cannot elicit another.
+    #[test]
+    fn a_response_gets_no_answer() {
+        // An answer as this node encodes one, however it is answered.
+        let query = Query::parse(&a_query()).expect("a query");
+        for outcome in [
+            Outcome::A(Ipv4Addr::LOCALHOST),
+            Outcome::NoRecords,
+            Outcome::NxDomain,
+            Outcome::Refused,
+        ] {
+            let what = format!("{outcome:?}");
+            let answer = encode(&query, outcome);
+            assert!(Query::parse(&answer).is_none(), "{what} encoded as a query");
+        }
+
+        // A query's bytes with QR set, and nothing else changed.
+        let mut response = a_query();
+        response[2] |= 0x80;
+        assert!(Query::parse(&response).is_none(), "QR set");
+    }
+
+    /// A name is at most 255 bytes on the wire, the final root label included: a 255-byte name
+    /// with complete question fields is a query, and one byte more of label is not.
+    #[test]
+    fn a_name_of_255_bytes_is_a_query_and_256_is_not() {
+        // Four labels of the lengths given, then the root, then the question's type and class.
+        let name = |lengths: [usize; 4]| {
+            let mut bytes = Vec::new();
+            for len in lengths {
+                bytes.push(len as u8);
+                bytes.extend(std::iter::repeat_n(b'a', len));
+            }
+            bytes.push(0);
+            bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+            let mut message = vec![
+                0x12, 0x34, // the ID
+                0x01, 0x00, // RD set
+                0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ];
+            message.extend_from_slice(&bytes);
+            message
+        };
+
+        // 63 + 63 + 63 + 61 bytes of label, then the root: 64 * 3 + 62 + 1 = 255 bytes.
+        assert!(Query::parse(&name([63, 63, 63, 61])).is_some(), "255 bytes");
+        // One byte more of label: 256 on the wire.
+        assert!(Query::parse(&name([63, 63, 63, 62])).is_none(), "256 bytes");
     }
 }

@@ -602,7 +602,6 @@ impl Node {
             accept_runs,
             services,
             names,
-            dns,
             dns_serving: dns_serving.clone(),
             network_name,
             network: config.network,
@@ -834,10 +833,8 @@ struct LocalRequests {
     names: Arc<NamesStore>,
     /// This node's network's name.
     network_name: Arc<NetworkNameStore>,
-    /// Whether this node serves the network's services on addresses of their own, and the
-    /// address each name took: see [`dns`](crate::dns).
-    dns: Arc<DnsStore>,
     /// The listeners that serve the names while DNS is on, and the joins their connections make.
+    /// `noos dns` reads them through this, and `noos dns on` and `off` turn DNS through it too.
     dns_serving: DnsServing,
     /// How this node reaches other nodes, which decides what its own address can advertise.
     network: NetworkMode,
@@ -1353,7 +1350,7 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                 }
             }
             Request::SetDns { on } => {
-                let reply = match requests.dns.set_on(on) {
+                let reply = match requests.dns_serving.set_on(on) {
                     Ok(()) => Reply::DnsSet,
                     Err(err) => Reply::Failed(io_failure(err)),
                 };
