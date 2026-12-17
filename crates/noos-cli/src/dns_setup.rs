@@ -62,12 +62,20 @@ const LAUNCH_DAEMONS: &str = "/Library/LaunchDaemons";
 const PF_CONF: &str = "/etc/pf.conf";
 
 /// The pf anchor the rules for the ports are in. The main ruleset `/etc/pf.conf` loads evaluates
-/// the translation rules of every anchor in `com.apple`, through [`RDR_ANCHOR`].
+/// the translation rules of every anchor in `com.apple`, through [`NAT_ANCHOR`] and
+/// [`RDR_ANCHOR`].
 const ANCHOR: &str = "com.apple/noos";
 
-/// The rule of the main ruleset that evaluates [`ANCHOR`]'s translation rules, as `pfctl -s nat`
-/// shows it.
+/// The rule of the main ruleset that evaluates [`ANCHOR`]'s `rdr` rules, as `pfctl -s nat` shows
+/// it.
 const RDR_ANCHOR: &str = "rdr-anchor \"com.apple/*\"";
+
+/// The rule of the main ruleset that evaluates [`ANCHOR`]'s `nat` rules, as `pfctl -s nat` shows
+/// it.
+const NAT_ANCHOR: &str = "nat-anchor \"com.apple/*\"";
+
+/// The addresses the `nat` rule of [`ANCHOR`] covers, the setup addresses among them.
+const SETUP_NET: &str = "127.77.0.0/24";
 
 /// The folder the state the setup keeps is in, for `noos dns remove` to put the firewall back.
 const STATE_DIR: &str = "/Library/Application Support/noos";
@@ -237,15 +245,22 @@ fn lo0_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
 /// `127.0.0.1` at `DNS_SETUP_PROXY_PORT_BASE` plus the address's last octet, and pf is on.
 ///
 /// The rules go in an anchor of their own, [`ANCHOR`], which the main ruleset's
-/// `rdr-anchor "com.apple/*"`, from `/etc/pf.conf`, evaluates, so the main ruleset and every other
-/// anchor stay as they were. They can't go after the main ruleset's own rules: pf takes
-/// translation rules only before filter rules, and `/etc/pf.conf` ends with a filter anchor, so
-/// `pfctl -f` refuses such a ruleset. Only when the main ruleset has no rules at all, as when
+/// `nat-anchor "com.apple/*"` and `rdr-anchor "com.apple/*"`, from `/etc/pf.conf`, evaluate, so
+/// the main ruleset and every other anchor stay as they were. They can't go after the main
+/// ruleset's own rules: pf takes translation rules only before filter rules, and `/etc/pf.conf`
+/// ends with a filter anchor, so `pfctl -f` refuses such a ruleset. Only when the main ruleset has no rules at all, as when
 /// nothing loaded `/etc/pf.conf` yet, is it loaded with what `/etc/pf.conf` has, the rules macOS
 /// loads at boot, for the anchor to be evaluated.
 fn load_rules() -> io::Result<()> {
     let result = ensure_rdr_anchor().and_then(|()| {
-        let mut rules = String::new();
+        // A program connecting to a setup address sends from that same address, so the answer
+        // that comes back to it, after the redirect puts the address back as its source, is
+        // headed for a setup address too, and would be redirected again, to the node, when it
+        // enters `lo0`. Sending from `127.0.0.1` instead keeps the answer clear of the redirect:
+        // the state of this translation takes it back to the program before any rule sees it.
+        let mut rules = format!(
+            "nat pass on lo0 inet proto tcp from {SETUP_NET} to {SETUP_NET} -> 127.0.0.1\n"
+        );
         for octet in u32::from(DNS_SETUP_FIRST_ADDRESS)..=u32::from(DNS_SETUP_LAST_ADDRESS) {
             let address = Ipv4Addr::from(octet);
             let port = DNS_SETUP_PROXY_PORT_BASE + u16::from(address.octets()[3]);
@@ -323,14 +338,16 @@ fn pf_report() -> String {
 }
 
 /// Make sure the main ruleset evaluates [`ANCHOR`]'s translation rules: it has
-/// `rdr-anchor "com.apple/*"`, or, when it has no rules at all, it gets `/etc/pf.conf`'s.
+/// `nat-anchor "com.apple/*"` and `rdr-anchor "com.apple/*"`, or, when it has no rules at all, it
+/// gets `/etc/pf.conf`'s.
 fn ensure_rdr_anchor() -> io::Result<()> {
     if has_rdr_anchor() {
         return Ok(());
     }
     if !pf_rules(None, "nat").is_empty() || !pf_rules(None, "rules").is_empty() {
         return Err(io::Error::other(format!(
-            "the firewall's main ruleset has no {RDR_ANCHOR}, which the rules for the ports need"
+            "the firewall's main ruleset has no {NAT_ANCHOR} and {RDR_ANCHOR}, which the rules \
+             for the ports need"
         )));
     }
     let conf = std::fs::read_to_string(PF_CONF)
@@ -340,16 +357,20 @@ fn ensure_rdr_anchor() -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "{PF_CONF} has no {RDR_ANCHOR}, which the rules for the ports need"
+            "{PF_CONF} has no {NAT_ANCHOR} and {RDR_ANCHOR}, which the rules for the ports need"
         )))
     }
 }
 
-/// Whether the main ruleset has `rdr-anchor "com.apple/*"`, as `pfctl -s nat` shows it.
+/// Whether the main ruleset has `nat-anchor "com.apple/*"` and `rdr-anchor "com.apple/*"`, as
+/// `pfctl -s nat` shows them.
 fn has_rdr_anchor() -> bool {
     pf_rules(None, "nat")
         .iter()
         .any(|rule| rule.trim().starts_with(RDR_ANCHOR))
+        && pf_rules(None, "nat")
+            .iter()
+            .any(|rule| rule.trim().starts_with(NAT_ANCHOR))
 }
 
 /// Load `rules` as the ruleset of `anchor`, or of the main ruleset for `None`, from a file of its
