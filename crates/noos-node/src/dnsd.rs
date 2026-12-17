@@ -697,7 +697,8 @@ impl DnsServing {
             wanting
         };
 
-        let mut missing = false;
+        // The listeners the node doesn't wait for, as `::1` where there is no IPv6.
+        let mut absent_from = Vec::new();
         for wanted in wanting {
             let bound = timeout(BIND_LIMIT, self.bind_query(wanted.addr, wanted.transport)).await;
             let listener = match bound {
@@ -713,14 +714,13 @@ impl DnsServing {
                             err.kind(),
                             io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
                         );
-                    missing |= !absent;
+                    if absent {
+                        absent_from.push((wanted.addr, wanted.transport));
+                    }
                     continue;
                 }
                 // A bind that stalled: tried again the next round.
-                Err(_) => {
-                    missing = true;
-                    continue;
-                }
+                Err(_) => continue,
             };
             let mut queries = self.queries.lock().expect("dns queries lock");
             // A round that ran at the same time may have bound it first: that one answers.
@@ -730,7 +730,18 @@ impl DnsServing {
                 .or_insert(listener);
         }
 
-        self.queries.lock().expect("dns queries lock").answering = !missing;
+        // Whether it answers on all of them, from the listeners there are now rather than from
+        // this round's binds alone: a round that ran at the same time may have bound one this
+        // round found taken.
+        let mut queries = self.queries.lock().expect("dns queries lock");
+        queries.answering = addrs.iter().all(|addr| {
+            [Transport::Udp, Transport::Tcp]
+                .into_iter()
+                .all(|transport| {
+                    queries.listening.contains_key(&(*addr, transport))
+                        || absent_from.contains(&(*addr, transport))
+                })
+        });
     }
 
     /// Bind one query listener on `addr`, over `transport`, and spawn the task that serves it
