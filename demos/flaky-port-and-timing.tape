@@ -35,7 +35,7 @@ Sleep 3s
 # The Flaky run of this head: wait off camera until it has completed, then show it.
 Hide
 Type `python3 demos/flaky-run.py "$(git rev-parse HEAD)" 20 >/dev/null; clear` Enter
-Wait+Line@6h /^\$ ?$/
+Wait+Line@360m /^\$ ?$/
 Show
 Type `git rev-parse HEAD` Sleep 300ms Enter Sleep 1s
 Type `python3 demos/flaky-run.py "$(git rev-parse HEAD)" 20` Sleep 300ms Enter
