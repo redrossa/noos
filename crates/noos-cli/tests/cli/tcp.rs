@@ -40,20 +40,38 @@ const NOT_LOOPBACK: &str = "noos: noos forward listens only on 127.0.0.1, [::1] 
 /// on Linux and 49152 on macOS and Windows: a port a test lets go of and binds again a moment
 /// later could otherwise be the source port of some connection by then. Each call in this process
 /// takes the next one, so tests running side by side don't pick the same.
+///
+/// Each port is probed by listening on it and letting it go again, which [`free_port_probing`]
+/// makes safe from the copies of those probes other processes may hold.
 pub(crate) fn free_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    const FIRST: u16 = 20_000;
-    const COUNT: u16 = 12_000;
+    free_port_probing(TcpListener::bind)
+}
 
-    let start = std::process::id() as u16 % COUNT;
-    loop {
-        let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst)) % COUNT;
-        let free = TcpListener::bind(v4(port)).is_ok()
-            && (!has_ipv6() || TcpListener::bind(v6(port)).is_ok());
-        if free {
-            return port;
-        }
-    }
+/// [`free_port`], listening on each address it probes with `bind`, which is [`TcpListener::bind`]
+/// but in the test of it.
+///
+/// Must count up through the ports as [`free_port`] describes, from 20000 for 12000 ports, starting
+/// at this process's ID modulo 12000 and taking the next port on each call in this process. A port
+/// is free when `bind` succeeds on 127.0.0.1 and, where [`has_ipv6`], on `::1`.
+///
+/// On Linux and macOS, it must also return only a port nothing accepts connections on any more
+/// once its probes are let go of, on 127.0.0.1 or, where [`has_ipv6`], `::1`; a port something
+/// still accepts connections on is passed over, never waited for, and the next one probed. A
+/// process that another test is starting holds a copy of every socket this process has open,
+/// until it runs its program, so a probe let go of here can still be listening there. A program
+/// that then listens at the port, such as `noos forward`, can't, and a connection to the port
+/// goes to the copy instead, which resets it as that process runs its program: so
+/// `tcp::forward_listens_on_localhost_and_ipv6_loopback` read `Connection reset by peer` once.
+/// After its probes are let go of, connecting is how it sees a copy: a connection that is
+/// refused means no socket there listens, and none can start to, since the probes are gone from
+/// this process.
+///
+/// On Windows, a process doesn't inherit sockets, so there is no copy to look for, and it doesn't
+/// connect: a refused connection there takes about a second, which every test that takes a port
+/// would pay.
+pub(crate) fn free_port_probing(bind: impl Fn(SocketAddr) -> std::io::Result<TcpListener>) -> u16 {
+    let _ = bind;
+    todo!("probe ports with `bind`, passing over one a copy of a probe still listens on")
 }
 
 /// Whether this machine can listen on `::1`. Some containers have no IPv6 at all, and there
@@ -845,6 +863,54 @@ fn a_tcp_address_is_forwarded_to_a_unix_socket() {
         std::fs::symlink_metadata(&local).is_err(),
         "the socket is removed"
     );
+}
+
+/// A port whose probe is still listening elsewhere once it is let go of is not given out: a
+/// process another test is starting holds a copy of every socket this process has open, until
+/// it runs its program. The copy here is held for the whole test, so the port can only be passed
+/// over. The port given instead is one nothing accepts connections on, and that can be listened
+/// on, on 127.0.0.1 and, where this machine has it, on `::1`.
+#[cfg(unix)]
+#[test]
+fn a_port_whose_probe_is_still_listening_elsewhere_is_not_given_out() {
+    let copies: Arc<std::sync::Mutex<Vec<TcpListener>>> = Arc::default();
+    let holding = Arc::clone(&copies);
+    let bind = move |addr: SocketAddr| {
+        let probe = TcpListener::bind(addr)?;
+        let mut copies = holding.lock().expect("the copies");
+        if copies.is_empty() {
+            // The copy a process that is starting holds of the first probe.
+            copies.push(probe.try_clone().expect("copy the probe"));
+        }
+        Ok(probe)
+    };
+
+    let port = free_port_probing(bind);
+
+    let copies = copies.lock().expect("the copies");
+    let held = copies
+        .first()
+        .expect("a port was probed")
+        .local_addr()
+        .expect("the copy's address");
+    assert_ne!(port, held.port(), "the port still listening elsewhere");
+    assert!(
+        TcpStream::connect(held).is_ok(),
+        "the copy is still listening at {held}"
+    );
+
+    let mut addrs = vec![v4(port)];
+    if has_ipv6() {
+        addrs.push(v6(port));
+    }
+    for addr in addrs {
+        let refused = TcpStream::connect(addr);
+        assert!(
+            refused.is_err(),
+            "nothing accepts connections at {addr}, which was given out"
+        );
+        assert!(TcpListener::bind(addr).is_ok(), "{addr} can be listened on");
+    }
 }
 
 /// Waiting for a listener leaves it no connection but the one the wait returns, even when an
