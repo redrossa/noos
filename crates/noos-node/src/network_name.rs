@@ -161,16 +161,21 @@ impl NameChange {
 }
 
 /// The stamp a node gives a change it makes when its clock reads `now_ms`, in milliseconds since
-/// the Unix epoch, and the highest stamp of its own changes it has seen is `newest_seen`: `now_ms`,
-/// or `newest_seen + 1` when that is higher. Taken from the clock, so a node that left a network
-/// and joins it again, having forgotten its old changes, still stamps its new ones above them.
+/// the Unix epoch, and the highest stamp of its own changes it has seen or made is `newest_seen`:
+/// `now_ms`, or `newest_seen + 1` when that is higher.
 pub(crate) fn next_stamp(now_ms: u64, newest_seen: u64) -> u64 {
     now_ms.max(newest_seen.saturating_add(1))
 }
 
 /// The change `by` makes when it sets the name to `name`, or clears it with `None`, while its clock
-/// reads `now_ms` and it holds `held`: a change that supersedes every one of them.
-pub(crate) fn made(
+/// reads `now_ms` and it holds `held`: a change that supersedes every one of them, stamped above
+/// `floor`, the highest stamp `by` gave a change before.
+///
+/// `held` alone isn't enough: a node that left forgot its changes, which members may still hold.
+/// Stamped only above `held`, a change it makes after joining again could take the stamp of one it
+/// made before, which a member saw, and that member's changes would wrongly supersede it.
+pub(crate) fn make_change(
+    floor: u64,
     now_ms: u64,
     held: &[NameChange],
     by: NodeId,
@@ -183,7 +188,7 @@ pub(crate) fn made(
             *newest = (*newest).max(*stamp);
         }
     }
-    let stamp = next_stamp(now_ms, seen.get(&by).copied().unwrap_or(0));
+    let stamp = next_stamp(now_ms, seen.get(&by).copied().unwrap_or(0).max(floor));
     seen.insert(by, stamp);
 
     NameChange {
@@ -262,6 +267,17 @@ pub(crate) fn shown(held: &[NameChange]) -> Option<NameChange> {
 // The changes a node holds live in [`Config::network_name_path`](crate::Config::network_name_path),
 // with the network it was made for, and is read back only while the node is in that network:
 // leaving removes it, and a network joined after has its own or none.
+//
+// The highest stamp a node gave a change lives apart, in
+// [`Config::network_name_stamp_path`](crate::Config::network_name_stamp_path), and leaving keeps
+// it. A node that left forgets its changes, but its members may still hold them:
+//
+// ```text
+// A, its clock fast, names it at 5000; B takes it, so B's changes have seen A's 5000
+// A leaves, starts again, joins again; B clears at 3000; A, apart, names it at 4000
+// stamped above what A holds (nothing): 4000, which B's clear has seen  ->  the clear wins
+// stamped above 5000 too: 5001, which B's clear hasn't seen  ->  made apart, A's 4000 wins
+// ```
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -317,6 +333,9 @@ const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 
 /// The shape of [`Config::network_name_path`](crate::Config::network_name_path).
 const FILE_VERSION: u32 = 2;
+
+/// The shape of [`Config::network_name_stamp_path`](crate::Config::network_name_stamp_path).
+const FLOOR_VERSION: u32 = 1;
 
 /// A message on `noos/netname/1`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -430,6 +449,9 @@ struct Kept {
     given: HashMap<NodeId, u64>,
     /// Counts the changes to the network's name in this run, made here or taken from a member.
     generation: u64,
+    /// The highest stamp this node gave a change it made, in any network, as saved at
+    /// `stamp_path`: what [`make_change`] stamps above.
+    floor: u64,
 }
 
 /// What a node does with a member's request.
@@ -452,6 +474,14 @@ struct StoredFile {
     changes: Vec<WireChange>,
 }
 
+/// The file holding the highest stamp a node gave a change: see
+/// [`Config::network_name_stamp_path`](crate::Config::network_name_stamp_path).
+#[derive(Serialize, Deserialize)]
+struct StoredFloor {
+    version: u32,
+    stamp: u64,
+}
+
 impl NetworkNameStore {
     /// The store for a node whose record is `network`: the changes the file at `path` holds, when
     /// they are for the network this node is in.
@@ -462,7 +492,17 @@ impl NetworkNameStore {
         network: Arc<NetworkStore>,
     ) -> Self {
         let _ = fs::remove_if_present(&temp_path(&path));
+        let _ = fs::remove_if_present(&temp_path(&stamp_path));
         let change = read_file(&path).filter(|(id, _)| network.network_id() == Some(*id));
+        let held_own = change
+            .iter()
+            .flat_map(|(_, changes)| changes)
+            .filter_map(|change| change.seen.get(&this).copied());
+        let floor = read_floor(&stamp_path)
+            .into_iter()
+            .chain(held_own)
+            .max()
+            .unwrap_or(0);
 
         NetworkNameStore {
             path,
@@ -471,6 +511,7 @@ impl NetworkNameStore {
             network,
             kept: Mutex::new(Kept {
                 change,
+                floor,
                 ..Kept::default()
             }),
             changed: Notify::new(),
@@ -511,7 +552,17 @@ impl NetworkNameStore {
         if self.network.network_id() != Some(network) {
             return Err(Error::NotInNetwork);
         }
-        let changes = vec![made(now_ms, &held_for(&kept, network), self.this, name)];
+        let change = make_change(
+            kept.floor,
+            now_ms,
+            &held_for(&kept, network),
+            self.this,
+            name,
+        );
+        // Saved first: a change saved without its stamp could be stamped again after a leave.
+        write_floor(&self.stamp_path, change.stamp)?;
+        kept.floor = change.stamp;
+        let changes = vec![change];
         write_file(&self.path, network, &changes)?;
 
         kept.change = Some((network, changes));
@@ -643,7 +694,8 @@ impl NetworkNameStore {
     }
 
     /// Forget the changes this node holds and everything kept about the exchange: what leaving
-    /// does.
+    /// does. The highest stamp it gave a change stays, so the changes it makes after joining again
+    /// are stamped above the ones it forgot.
     pub(crate) fn forget(&self) {
         // Under the lock, so a change merged at the same time isn't saved again after it.
         let mut kept = self.lock();
@@ -969,15 +1021,37 @@ fn read_file(path: &Path) -> Option<(NetworkId, Vec<NameChange>)> {
     Some((NetworkId::from_bytes(stored.network), changes))
 }
 
-/// Save the changes to `path` the way the other files are saved: a private temp file, synced,
-/// renamed over the old one.
+/// Save the changes to `path`: see [`write_json`].
 fn write_file(path: &Path, network: NetworkId, changes: &[NameChange]) -> Result<()> {
     let stored = StoredFile {
         version: FILE_VERSION,
         network: *network.as_bytes(),
         changes: to_wire(changes),
     };
-    let bytes = serde_json::to_vec_pretty(&stored).map_err(|err| {
+    write_json(path, &stored)
+}
+
+/// The highest stamp this node gave a change, as saved at `path`, or `None` when there is no file
+/// or it can't be read.
+fn read_floor(path: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let stored: StoredFloor = serde_json::from_str(&text).ok()?;
+    (stored.version == FLOOR_VERSION).then_some(stored.stamp)
+}
+
+/// Save `stamp` as the highest stamp this node gave a change, to `path`: see [`write_json`].
+fn write_floor(path: &Path, stamp: u64) -> Result<()> {
+    let stored = StoredFloor {
+        version: FLOOR_VERSION,
+        stamp,
+    };
+    write_json(path, &stored)
+}
+
+/// Save `value` to `path` the way the other files are saved: a private temp file, synced, renamed
+/// over the old one.
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|err| {
         Error::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{} could not be encoded: {err}", path.display()),
@@ -1261,6 +1335,11 @@ mod tests {
 
         assert_eq!(first.clone().newer(after.clone()), after);
         assert_eq!(after.clone().newer(first), after);
+    }
+
+    /// The change `by` makes, never having made one before: see [`make_change`].
+    fn made(now_ms: u64, held: &[NameChange], by: NodeId, name: Option<NetworkName>) -> NameChange {
+        make_change(0, now_ms, held, by, name)
     }
 
     fn named(text: &str) -> Option<NetworkName> {
