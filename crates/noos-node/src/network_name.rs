@@ -273,7 +273,7 @@ pub(crate) fn shown(held: &[NameChange]) -> Option<NameChange> {
 // leaving removes it, and a network joined after has its own or none.
 //
 // The highest stamp a node gave a change lives apart, in
-// [`Config::network_name_stamp_path`](crate::Config::network_name_stamp_path), and leaving keeps
+// [`Config::network_name_history_path`](crate::Config::network_name_history_path), and leaving keeps
 // it. A node that left forgets its changes, but its members may still hold them:
 //
 // ```text
@@ -343,7 +343,7 @@ const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 /// The shape of [`Config::network_name_path`](crate::Config::network_name_path).
 const FILE_VERSION: u32 = 2;
 
-/// The shape of [`Config::network_name_stamp_path`](crate::Config::network_name_stamp_path).
+/// The shape of [`Config::network_name_history_path`](crate::Config::network_name_history_path).
 const FLOOR_VERSION: u32 = 1;
 
 /// A message on `noos/netname/1`.
@@ -436,9 +436,9 @@ fn from_wire(wire: Vec<WireChange>) -> Result<Vec<NameChange>, ()> {
 pub(crate) struct NetworkNameStore {
     /// `<data_dir>/network-name.json`: the changes this node holds, with the network they're for.
     path: PathBuf,
-    /// `<data_dir>/network-name-stamp.json`: the highest stamp this node gave a change it made,
+    /// `<data_dir>/network-name-history.json`: the highest stamp this node gave a change it made,
     /// which leaving doesn't forget.
-    stamp_path: PathBuf,
+    history_path: PathBuf,
     /// This node, which stamps the changes it makes.
     this: NodeId,
     /// The network record, whose ID the kept change belongs to.
@@ -446,6 +446,9 @@ pub(crate) struct NetworkNameStore {
     kept: Mutex<Kept>,
     /// Woken when the change changes, so every member is exchanged with again.
     changed: Notify,
+    /// Whether removing the file fails, as a test asks.
+    #[cfg(test)]
+    fail_removal: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -459,7 +462,7 @@ struct Kept {
     /// Counts the changes to the network's name in this run, made here or taken from a member.
     generation: u64,
     /// The highest stamp this node gave a change it made, in any network, as saved at
-    /// `stamp_path`: what [`make_change`] stamps above.
+    /// `history_path`: what [`make_change`] stamps above.
     floor: u64,
 }
 
@@ -484,7 +487,7 @@ struct StoredFile {
 }
 
 /// The file holding the highest stamp a node gave a change: see
-/// [`Config::network_name_stamp_path`](crate::Config::network_name_stamp_path).
+/// [`Config::network_name_history_path`](crate::Config::network_name_history_path).
 #[derive(Serialize, Deserialize)]
 struct StoredFloor {
     version: u32,
@@ -496,18 +499,18 @@ impl NetworkNameStore {
     /// they are for the network this node is in.
     pub(crate) fn open(
         path: PathBuf,
-        stamp_path: PathBuf,
+        history_path: PathBuf,
         this: NodeId,
         network: Arc<NetworkStore>,
     ) -> Self {
         let _ = fs::remove_if_present(&temp_path(&path));
-        let _ = fs::remove_if_present(&temp_path(&stamp_path));
+        let _ = fs::remove_if_present(&temp_path(&history_path));
         let change = read_file(&path).filter(|(id, _)| network.network_id() == Some(*id));
         let held_own = change
             .iter()
             .flat_map(|(_, changes)| changes)
             .filter_map(|change| change.seen.get(&this).copied());
-        let floor = read_floor(&stamp_path)
+        let floor = read_floor(&history_path)
             .into_iter()
             .chain(held_own)
             .max()
@@ -515,7 +518,7 @@ impl NetworkNameStore {
 
         NetworkNameStore {
             path,
-            stamp_path,
+            history_path,
             this,
             network,
             kept: Mutex::new(Kept {
@@ -524,6 +527,8 @@ impl NetworkNameStore {
                 ..Kept::default()
             }),
             changed: Notify::new(),
+            #[cfg(test)]
+            fail_removal: Default::default(),
         }
     }
 
@@ -569,7 +574,7 @@ impl NetworkNameStore {
             name,
         );
         // Saved first: a change saved without its stamp could be stamped again after a leave.
-        write_floor(&self.stamp_path, change.stamp)?;
+        write_floor(&self.history_path, change.stamp)?;
         kept.floor = change.stamp;
         let changes = vec![change];
         write_file(&self.path, network, &changes)?;
@@ -592,7 +597,13 @@ impl NetworkNameStore {
     /// Comparing, saving and keeping happen under one lock: two members that dial this node at
     /// once each bring a change, and without it the older could be saved, or kept, after the
     /// newer, and the two writes would share one temp file.
-    pub(crate) fn merge(&self, network: NetworkId, incoming: &[NameChange]) -> Result<bool> {
+    pub(crate) fn merge(
+        &self,
+        network: NetworkId,
+        from: Option<(NodeId, Change)>,
+        incoming: &[NameChange],
+    ) -> Result<bool> {
+        let _ = from;
         let mut kept = self.lock();
         if self.network.network_id() != Some(network) {
             return Ok(false);
@@ -633,7 +644,7 @@ impl NetworkNameStore {
             return None;
         }
 
-        match self.merge(network, &changes) {
+        match self.merge(network, Some((member, join)), &changes) {
             // What was merged is newer than the generation read above, so this member is
             // exchanged with again at the new one.
             Ok(true) => return Some(()),
@@ -672,15 +683,20 @@ impl NetworkNameStore {
         &self,
         network: NetworkId,
         member: NodeId,
+        join: Change,
         incoming: Vec<NameChange>,
     ) -> Request {
+        let _ = join;
         let Some(join) = self.network.membership(member) else {
             return Request::NotMember;
         };
         if self.network.network_id() != Some(network) {
             return Request::NotMember;
         }
-        if self.merge(network, &incoming).is_err() {
+        if self
+            .merge(network, Some((member, join)), &incoming)
+            .is_err()
+        {
             return Request::NotKept;
         }
 
@@ -702,13 +718,30 @@ impl NetworkNameStore {
         Request::Answer(held)
     }
 
+    /// Leave the network: forget it in the network record, and the changes this node holds for
+    /// it.
+    pub(crate) fn leave(&self) -> Result<()> {
+        self.network.forget_network()?;
+        self.forget();
+        Ok(())
+    }
+
+    /// Remove the file holding the changes, or fail as a test asks it to.
+    fn remove_file(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_removal.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::Io(std::io::Error::other("the file is in use")));
+        }
+        fs::remove_if_present(&self.path)
+    }
+
     /// Forget the changes this node holds and everything kept about the exchange: what leaving
     /// does. The highest stamp it gave a change stays, so the changes it makes after joining again
     /// are stamped above the ones it forgot.
     pub(crate) fn forget(&self) {
         // Under the lock, so a change merged at the same time isn't saved again after it.
         let mut kept = self.lock();
-        let _ = fs::remove_if_present(&self.path);
+        let _ = self.remove_file();
         kept.change = None;
         kept.given.clear();
         drop(kept);
@@ -935,15 +968,19 @@ where
     let network = NetworkId::from_bytes(network);
     // Refused before the changes are read, so a node that isn't a member can't make this one take
     // them in.
-    if names.network.network_id() != Some(network) || names.network.membership(remote).is_none() {
+    let Some(join) = names
+        .network
+        .membership(remote)
+        .filter(|_| names.network.network_id() == Some(network))
+    else {
         return Ok(Ended::NotMember);
-    }
+    };
 
     // A change that isn't one is nothing to keep, so the exchange isn't over.
     let Ok(incoming) = from_wire(recv_changes(recv).await?) else {
         return Ok(Ended::NotKept);
     };
-    let changes = match names.take_request(network, remote, incoming) {
+    let changes = match names.take_request(network, remote, join, incoming) {
         Request::NotMember => return Ok(Ended::NotMember),
         Request::NotKept => return Ok(Ended::NotKept),
         Request::Answer(changes) => changes,
@@ -1209,8 +1246,8 @@ mod tests {
                 &[Entry::joined(EndpointAddr::new(member.into()), 1, this)],
             )
             .expect("a network with a member");
-        let stamp_path = path.with_file_name("network-name-stamp.json");
-        NetworkNameStore::open(path, stamp_path, this, network)
+        let history_path = path.with_file_name("network-name-history.json");
+        NetworkNameStore::open(path, history_path, this, network)
     }
 
     /// Changes that reach a node at once, as they do when several members dial it together, all
@@ -1236,7 +1273,7 @@ mod tests {
                     scope.spawn(move || {
                         barrier.wait();
                         store
-                            .merge(network, std::slice::from_ref(incoming))
+                            .merge(network, None, std::slice::from_ref(incoming))
                             .expect("a change merged at once with others is saved");
                     });
                 }
@@ -1326,7 +1363,7 @@ mod tests {
         let network = store.network.network_id().expect("in a network");
         assert!(
             store
-                .merge(network, &[change(5, high, Some("alpha"))])
+                .merge(network, None, &[change(5, high, Some("alpha"))])
                 .is_err(),
             "the change couldn't be saved"
         );
@@ -1486,8 +1523,7 @@ mod tests {
     /// `store`'s node leaves its network and joins another, `next`, listing the member
     /// [`store_in_network`] lists by the same join as before, as a slow dial could find it.
     fn switch_network(store: &NetworkNameStore, next: NetworkId) {
-        store.network.forget_network().expect("leave");
-        store.forget();
+        store.leave().expect("leave");
         store
             .network
             .record_join(
@@ -1559,7 +1595,12 @@ mod tests {
         let old = store.network.network_id().expect("in a network");
 
         switch_network(&store, NetworkId::generate());
-        let request = store.take_request(old, member, vec![change(5, member, Some("alpha"))]);
+        let request = store.take_request(
+            old,
+            member,
+            join_of(&store, member),
+            vec![change(5, member, Some("alpha"))],
+        );
 
         assert_eq!(request, Request::NotMember);
         assert_eq!(store.held(), None);
@@ -1579,16 +1620,21 @@ mod tests {
             .expect("name it");
         let held = holding(&store);
 
-        let request = store.take_request(network, member, Vec::new());
+        let request = store.take_request(network, member, join_of(&store, member), Vec::new());
         assert_eq!(request, Request::Answer(held.clone()));
         assert!(
             !store.given(member, store.generation()),
             "an answer it may not get"
         );
 
-        let request = store.take_request(network, member, held.clone());
+        let request = store.take_request(network, member, join_of(&store, member), held.clone());
         assert_eq!(request, Request::Answer(held));
         assert!(store.given(member, store.generation()), "it has it");
+    }
+
+    /// The join by which `store`'s node lists `member`.
+    fn join_of(store: &NetworkNameStore, member: NodeId) -> Change {
+        store.network.membership(member).expect("a member")
     }
 
     /// The changes `store` holds for the network it is in.
@@ -1615,7 +1661,7 @@ mod tests {
                 .expect("a network with the other member");
             NetworkNameStore::open(
                 dir.join(format!("{name}-network-name.json")),
-                dir.join(format!("{name}-network-name-stamp.json")),
+                dir.join(format!("{name}-network-name-history.json")),
                 this,
                 record,
             )
@@ -1635,7 +1681,7 @@ mod tests {
 
         // A answers B's request, which gave no name.
         assert_eq!(
-            a.take_request(network, b.this, Vec::new()),
+            a.take_request(network, b.this, join_of(&a, b.this), Vec::new()),
             Request::Answer(Vec::new())
         );
 
@@ -1644,7 +1690,7 @@ mod tests {
             .expect("name it");
         let named = holding(&b);
         assert_eq!(
-            b.take_request(network, a.this, Vec::new()),
+            b.take_request(network, a.this, join_of(&b, a.this), Vec::new()),
             Request::Answer(named.clone())
         );
 
@@ -1657,7 +1703,8 @@ mod tests {
         let join = b.network.membership(a.this).expect("A is a member");
         let (generation, given) = b.outgoing(network, a.this, join).expect("in the network");
         assert_eq!(given, named);
-        let Request::Answer(answer) = a.take_request(network, b.this, given) else {
+        let Request::Answer(answer) = a.take_request(network, b.this, join_of(&a, b.this), given)
+        else {
             panic!("A answers");
         };
         assert_eq!(
@@ -1684,7 +1731,7 @@ mod tests {
     fn restarted(store: NetworkNameStore) -> NetworkNameStore {
         NetworkNameStore::open(
             store.path.clone(),
-            store.stamp_path.clone(),
+            store.history_path.clone(),
             store.this,
             Arc::clone(&store.network),
         )
@@ -1702,10 +1749,9 @@ mod tests {
         let network = a.network.network_id().expect("in a network");
 
         a.set_at(network, named("fast"), 5_000).expect("A names it");
-        b.merge(network, &holding(&a)).expect("B takes it");
+        b.merge(network, None, &holding(&a)).expect("B takes it");
 
-        a.network.forget_network().expect("A leaves");
-        a.forget();
+        a.leave().expect("A leaves");
         let a = restarted(a);
         a.network
             .record_join(
@@ -1720,8 +1766,8 @@ mod tests {
         a.set_at(network, named("later"), 4_000)
             .expect("A names it again");
 
-        b.merge(network, &holding(&a)).expect("B takes A's");
-        a.merge(network, &holding(&b)).expect("A takes B's");
+        b.merge(network, None, &holding(&a)).expect("B takes A's");
+        a.merge(network, None, &holding(&b)).expect("A takes B's");
         assert_eq!(b.current().expect("in a network"), named("later"), "B");
         assert_eq!(a.current().expect("in a network"), named("later"), "A");
     }
@@ -1795,7 +1841,7 @@ mod tests {
             let (member, joining) = two_members(dir.path());
             let network = member.network.network_id().expect("in a network");
             member
-                .merge(network, &changes)
+                .merge(network, None, &changes)
                 .expect("the member holds them");
 
             if joining_dials {
@@ -1811,5 +1857,192 @@ mod tests {
             );
             assert_eq!(holding(&joining), holding(&member), "the same changes");
         }
+    }
+
+    /// C names the network "old" at 5000; A takes it, and clears the name at 3000. A leaves,
+    /// starts again, joins the network again, and names it "new" at 4000 before it learned
+    /// anything. A made "new" after seeing "old", so "new" supersedes it as the clear did, and
+    /// every order the three reach a member in ends in "new": a copy of "old" that arrives last
+    /// doesn't bring back a name A cleared.
+    #[test]
+    fn changes_made_across_a_rejoin_end_the_same_in_any_order() {
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let (a, b) = two_members(dir.path());
+        let network = a.network.network_id().expect("in a network");
+
+        let old = made(5_000, &[], node(3), named("old"));
+        a.merge(network, None, std::slice::from_ref(&old))
+            .expect("A takes C's");
+        a.set_at(network, None, 3_000).expect("A clears it");
+        let clear = holding(&a).remove(0);
+
+        a.leave().expect("A leaves");
+        let a = restarted(a);
+        a.network
+            .record_join(
+                network,
+                2,
+                &[Entry::joined(EndpointAddr::new(b.this.into()), 2, a.this)],
+            )
+            .expect("A joins again");
+        a.set_at(network, named("new"), 4_000)
+            .expect("A names it again");
+        let new = holding(&a).remove(0);
+
+        let orders = [
+            [&old, &clear, &new],
+            [&old, &new, &clear],
+            [&clear, &old, &new],
+            [&clear, &new, &old],
+            [&new, &old, &clear],
+            [&new, &clear, &old],
+        ];
+        let mut ends = Vec::new();
+        for order in orders {
+            let held = order.iter().fold(Vec::new(), |held, change| {
+                merge_frontier(&held, std::slice::from_ref(*change))
+            });
+            assert_eq!(
+                shown(&held).and_then(|change| change.name),
+                named("new"),
+                "{order:?}"
+            );
+            ends.push(held);
+        }
+        assert!(ends.windows(2).all(|pair| pair[0] == pair[1]), "{ends:?}");
+    }
+
+    /// A leave that can't remove the saved name, as when another process holds the file open,
+    /// fails and leaves the node in its network with its name. Once the file can go, the node
+    /// leaves, and joining the same network again and starting again doesn't bring the name back.
+    #[test]
+    fn a_leave_that_cannot_forget_the_name_fails_and_changes_nothing() {
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let store = store_in_network(dir.path(), dir.path().join("network-name.json"), low);
+        let network = store.network.network_id().expect("in a network");
+        store.set(named("alpha")).expect("name it");
+
+        store
+            .fail_removal
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(store.leave().is_err(), "the leave fails");
+        assert_eq!(store.network.network_id(), Some(network), "still in it");
+        assert_eq!(store.current().expect("in a network"), named("alpha"));
+
+        store
+            .fail_removal
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        store.leave().expect("leave");
+        store
+            .network
+            .record_join(
+                network,
+                2,
+                &[Entry::joined(
+                    EndpointAddr::new(node(MEMBER).into()),
+                    2,
+                    store.this,
+                )],
+            )
+            .expect("join it again");
+        let store = restarted(store);
+        assert_eq!(store.current().expect("in a network"), None, "forgotten");
+    }
+
+    /// A member's request and answer that wait for the store while another change is saved,
+    /// and the member removed meanwhile, are not kept once they get it.
+    #[test]
+    fn a_change_from_a_member_removed_while_it_waits_is_not_kept() {
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let path = dir.path().join("network-name.json");
+        let store = store_in_network(dir.path(), path.clone(), low);
+        let member = node(MEMBER);
+        let join = join_of(&store, member);
+        let network = store.network.network_id().expect("in a network");
+        let generation = store.generation();
+
+        let busy = store.lock();
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| {
+                store.take_request(
+                    network,
+                    member,
+                    join,
+                    vec![change(5, member, named_str("alpha"))],
+                )
+            });
+            let answer = scope.spawn(|| {
+                store.take_answer(
+                    member,
+                    network,
+                    join,
+                    generation,
+                    vec![change(6, member, named_str("beta"))],
+                )
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            store.network.remove(member).expect("remove the member");
+            drop(busy);
+
+            assert_eq!(request.join().expect("the request"), Request::NotMember);
+            assert_eq!(answer.join().expect("the answer"), None);
+        });
+
+        assert_eq!(store.held(), None, "in memory");
+        assert_eq!(read_file(&path), None, "on disk");
+    }
+
+    fn named_str(text: &str) -> Option<&str> {
+        Some(text)
+    }
+
+    /// A member that leaves and joins again while this node reads its request, which takes more
+    /// than one frame, is refused: the request was made by the join it had when it began.
+    #[tokio::test]
+    async fn a_request_whose_member_joins_again_while_it_is_read_is_refused() {
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let (a, b) = two_members(dir.path());
+        let network = b.network.network_id().expect("in a network");
+        let first_join = join_of(&b, a.this);
+        let bytes = postcard::to_allocvec(&to_wire(&many_changes())).expect("encode");
+        let (mut request_tx, mut request_rx) = tokio::io::duplex(1 << 20);
+        let (mut answer_tx, _answer_rx) = tokio::io::duplex(1 << 20);
+
+        let dialler = async {
+            let head = NetworkNameMessage::NetworkName {
+                network: *network.as_bytes(),
+            };
+            frame::send(&mut request_tx, &head).await.expect("send");
+            let mut parts = bytes.chunks(frame::MAX_PAYLOAD);
+            let first = parts.next().expect("a first part").to_vec();
+            frame::send(&mut request_tx, &NetworkNameMessage::Part(first))
+                .await
+                .expect("send");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            b.network.record_left(a.this, 5).expect("A leaves");
+            b.network
+                .merge(&[Entry::joined(EndpointAddr::new(a.this.into()), 6, a.this)])
+                .expect("A joins again");
+            assert_ne!(b.network.membership(a.this), Some(first_join), "a new join");
+            assert!(b.network.membership(a.this).is_some(), "a member again");
+
+            for part in parts {
+                frame::send(&mut request_tx, &NetworkNameMessage::Part(part.to_vec()))
+                    .await
+                    .expect("send");
+            }
+            frame::send(&mut request_tx, &NetworkNameMessage::End)
+                .await
+                .expect("send");
+            request_tx.shutdown().await.expect("finish");
+        };
+        let ((), ended) =
+            tokio::join!(dialler, answer(&b, &mut answer_tx, &mut request_rx, a.this));
+
+        assert_eq!(ended.expect("read"), Ended::NotMember);
+        assert_eq!(holding(&b), Vec::new(), "nothing kept");
     }
 }

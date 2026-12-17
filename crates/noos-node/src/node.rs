@@ -348,7 +348,7 @@ impl Node {
         // set or cleared it in, for that same network and no other.
         let network_name = Arc::new(NetworkNameStore::open(
             config.network_name_path(),
-            config.network_name_stamp_path(),
+            config.network_name_history_path(),
             NodeId::from(secret_key.public()),
             Arc::clone(&network),
         ));
@@ -1450,15 +1450,14 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
         )
         .await;
 
-    requests.store.forget_network().map_err(io_failure)?;
+    // The network record and the name it had go together: see `NetworkNameStore::leave`.
+    requests.network_name.leave().map_err(io_failure)?;
     requests.connections.forget_all();
     // What the members gave was theirs to give as members of the network this node left.
     requests.hardware.forget_all();
     requests.usage.forget_all();
     requests.services.forget_all();
     requests.names.forget_received();
-    // The name belongs to the network this node left: the new one it joins has its own or none.
-    requests.network_name.forget();
 
     Ok(())
 }
