@@ -660,14 +660,10 @@ impl DnsServing {
             };
             let mut queries = self.queries.lock().expect("dns queries lock");
             // A round that ran at the same time may have bound it first: that one answers.
-            if !queries
+            queries
                 .listening
-                .contains_key(&(wanted.addr, wanted.transport))
-            {
-                queries
-                    .listening
-                    .insert((wanted.addr, wanted.transport), listener);
-            }
+                .entry((wanted.addr, wanted.transport))
+                .or_insert(listener);
         }
 
         self.queries.lock().expect("dns queries lock").answering = !missing;
@@ -1229,7 +1225,7 @@ mod tests {
         let mut long = Vec::new();
         for _ in 0..4 {
             long.push(63);
-            long.extend(std::iter::repeat(b'a').take(63));
+            long.extend(std::iter::repeat_n(b'a', 63));
         }
         long.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
 
