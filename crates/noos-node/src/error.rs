@@ -66,6 +66,13 @@ pub enum Error {
         /// The rejected value.
         value: String,
     },
+    /// `NOOS_DNS_ADDRESS` was set to something other than a loopback address, `<HOST>:<PORT>`, as
+    /// `NOOS_9P_ADDRESS` takes it.
+    #[error("NOOS_DNS_ADDRESS is '{value}'; it takes a loopback address such as 127.0.0.1:5380")]
+    InvalidDnsAddress {
+        /// The rejected value.
+        value: String,
+    },
     /// A node couldn't listen on the address in `NOOS_9P_ADDRESS`: something else listens there,
     /// say. The node doesn't start.
     #[error("could not listen on {address}")]

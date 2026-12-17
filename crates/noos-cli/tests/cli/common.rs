@@ -2,7 +2,8 @@
 //!
 //! Every subprocess these helpers run gets a `NOOS_HOME` of its own in a temp directory
 //! and `NOOS_NETWORK=local`, so no test can touch the node in `~/.local/share/noos` or
-//! ask n0's servers anything.
+//! ask n0's servers anything. It has no `NOOS_DNS_ADDRESS` of the developer's either: a test
+//! that wants one sets its own.
 //!
 //! A [`Noos`] owns that directory and stops whatever node its command started before
 //! the directory goes away, including when the test fails on the way out: a test that
@@ -17,7 +18,8 @@
 use std::{
     ffi::{OsStr, OsString},
     future::Future,
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command as StdCommand, ExitStatus, Output, Stdio},
     sync::mpsc,
@@ -36,10 +38,13 @@ use iroh::{
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use noos_node::{
-    Client, Config, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Network, NetworkId,
-    NetworkMode, Node, NodeId,
+    Client, Config, ENV_DNS_ADDRESS, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Network,
+    NetworkId, NetworkMode, Node, NodeId,
 };
 use tempfile::TempDir;
+
+use crate::dns_lookups::{answer_on_a_port_of_its_own, dns_port};
+use crate::tcp::{free_port, v4};
 
 /// How long a test waits for a node to answer.
 ///
@@ -192,10 +197,12 @@ pub const SPECS: &[Spec] = &[
     Spec {
         name: "dns",
         about: "Serve the network's services on addresses of their own on this device",
-        long_about: "With no command, prints off, or on and, for each service in the network with \
-                     a port, the address and port this device serves it on and whether it listens \
-                     there. Each connection there goes to the node that exposes the service. It is \
-                     off until turned on, and stays on or off across restarts.",
+        long_about: "With no command, prints off, or on, answering on the loopback address and \
+                     port it answers DNS queries on, or not answering there, and, for each \
+                     service in the network with a port, the address and port this device \
+                     serves it on and whether it listens there. Each connection there goes to \
+                     the node that exposes the service. It is off until turned on, and stays \
+                     on or off across restarts.",
         positionals: &[],
         options: &[],
         // What it shows, which is `off` on a node it was never turned on for.
@@ -942,7 +949,9 @@ fn noos_at(mut command: Command, config: &Config) -> Command {
         // The data directory, so nothing here touches the one under ~/.local.
         .env(ENV_HOME, &config.data_dir)
         // Local-only network mode: no relays, no address lookup, no internet.
-        .env(ENV_NETWORK, "local");
+        .env(ENV_NETWORK, "local")
+        // No DNS address of the developer's: a test that wants one sets it on top.
+        .env_remove(ENV_DNS_ADDRESS);
 
     command
 }
@@ -2060,4 +2069,575 @@ fn registry_matches_specs() {
 #[test]
 fn cli_definition_is_valid() {
     Cli::command().debug_assert();
+}
+
+// DNS lookups of the network's services by name, checked without `noos dns` in the way: the
+// node answers queries on its own, and the lookups below ask it directly, under the deadline the
+// answers' criterion gives, so a status command cannot stand in for the node's own work.
+
+/// How long a lookup has to come back after the change that decides it: the same 10 seconds the
+/// answers' criterion gives.
+const DNS_WAIT: Duration = Duration::from_secs(10);
+
+/// How long one attempt at a lookup may take, a fraction of [`DNS_WAIT`]: one lost probe costs
+/// little, and the next follows quickly, until the deadline passes.
+const DNS_PROBE: Duration = Duration::from_millis(250);
+
+/// The record type a lookup asks for, from RFC 1035.
+const DNS_A: u16 = 1;
+
+/// The class every lookup here asks in: the Internet.
+const DNS_IN: u16 = 1;
+
+// Response codes, from RFC 1035.
+const DNS_NOERROR: u16 = 0;
+const DNS_NXDOMAIN: u16 = 3;
+const DNS_REFUSED: u16 = 5;
+
+/// How a lookup is sent: UDP's datagram, or TCP's message after its two-byte length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsTransport {
+    Udp,
+    Tcp,
+}
+
+/// Both of them.
+const DNS_BOTH: [DnsTransport; 2] = [DnsTransport::Udp, DnsTransport::Tcp];
+
+/// What a lookup's answer says: its response code, and the address of the A record it carries,
+/// when it carries one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DnsAnswer {
+    rcode: u16,
+    address: Option<Ipv4Addr>,
+}
+
+/// One A record with an address, and no error.
+fn is_a_record(answer: &DnsAnswer) -> bool {
+    answer.rcode == DNS_NOERROR && answer.address.is_some()
+}
+
+/// NXDOMAIN, with no records.
+fn is_nx_domain(answer: &DnsAnswer) -> bool {
+    answer.rcode == DNS_NXDOMAIN && answer.address.is_none()
+}
+
+/// The query for `name`, as type `qtype`, with RD set, as a lookup sends one.
+fn dns_query(name: &str, qtype: u16, id: u16) -> Vec<u8> {
+    let mut bytes = vec![
+        (id >> 8) as u8,
+        (id & 0xff) as u8,
+        0x01,
+        0x00, // RD set
+        0x00,
+        0x01, // one question
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00, // no records
+    ];
+    for label in name.split('.') {
+        if label.is_empty() {
+            continue;
+        }
+        bytes.push(label.len() as u8);
+        bytes.extend_from_slice(label.as_bytes());
+    }
+    bytes.push(0);
+    bytes.extend_from_slice(&qtype.to_be_bytes());
+    bytes.extend_from_slice(&DNS_IN.to_be_bytes());
+    bytes
+}
+
+/// Skip the name at `at`: each label after its length, then the empty root label. A compression
+/// pointer isn't one this node sends.
+fn dns_skip_name(bytes: &[u8], at: &mut usize) -> Result<(), String> {
+    loop {
+        let len = *bytes
+            .get(*at)
+            .ok_or_else(|| "a name that runs past the message".to_owned())?
+            as usize;
+        *at += 1;
+        if len == 0 {
+            return Ok(());
+        }
+        if len & 0xc0 != 0 {
+            return Err("a compression pointer".to_owned());
+        }
+        if *at + len > bytes.len() {
+            return Err("a name that runs past the message".to_owned());
+        }
+        *at += len;
+    }
+}
+
+/// What an answer says: its response code, and the address of its one A record when it has one.
+/// A message this can't read is an error.
+fn dns_decode(bytes: &[u8]) -> Result<DnsAnswer, String> {
+    if bytes.len() < 12 {
+        return Err("an answer shorter than a header".to_owned());
+    }
+    let rcode = u16::from_be_bytes([bytes[2], bytes[3]]) & 0x0f;
+    let answers = u16::from_be_bytes([bytes[6], bytes[7]]);
+    let mut at = 12;
+    dns_skip_name(bytes, &mut at)?;
+    at += 4; // the question's type and class
+    let mut address = None;
+    for _ in 0..answers {
+        dns_skip_name(bytes, &mut at)?;
+        let head = bytes
+            .get(at..at + 10)
+            .ok_or_else(|| "an answer record that runs past the message".to_owned())?;
+        let rtype = u16::from_be_bytes([head[0], head[1]]);
+        let rdlen = u16::from_be_bytes([head[8], head[9]]) as usize;
+        let data = bytes
+            .get(at + 10..at + 10 + rdlen)
+            .ok_or_else(|| "an answer record that runs past the message".to_owned())?;
+        if rtype == DNS_A && rdlen == 4 {
+            address = Some(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+        }
+        at += 10 + rdlen;
+    }
+    Ok(DnsAnswer { rcode, address })
+}
+
+/// Send the query for `name` to `server` over `transport`, and read the answer, each within
+/// `timeout`: no answer in time, a refused connection, or a failed read is an error, and the
+/// caller tries again.
+fn dns_probe(
+    transport: DnsTransport,
+    server: SocketAddr,
+    name: &str,
+    qtype: u16,
+    id: u16,
+    timeout: Duration,
+) -> Result<DnsAnswer, String> {
+    let bytes = dns_query(name, qtype, id);
+    let answer = match transport {
+        DnsTransport::Udp => {
+            let socket = UdpSocket::bind(v4(0)).map_err(|err| format!("bind: {err}"))?;
+            socket
+                .connect(server)
+                .map_err(|err| format!("connect to {server}: {err}"))?;
+            socket
+                .set_read_timeout(Some(timeout))
+                .expect("a read timeout");
+            socket
+                .set_write_timeout(Some(timeout))
+                .expect("a write timeout");
+            socket
+                .send(&bytes)
+                .map_err(|err| format!("send to {server}: {err}"))?;
+            let mut buffer = vec![0; 65_535];
+            let len = socket
+                .recv(&mut buffer)
+                .map_err(|err| format!("no answer from {server} over UDP: {err}"))?;
+            buffer.truncate(len);
+            buffer
+        }
+        DnsTransport::Tcp => {
+            let mut stream = TcpStream::connect_timeout(&server, timeout)
+                .map_err(|err| format!("connect to {server}: {err}"))?;
+            stream
+                .set_read_timeout(Some(timeout))
+                .expect("a read timeout");
+            stream
+                .set_write_timeout(Some(timeout))
+                .expect("a write timeout");
+            let mut framed = (bytes.len() as u16).to_be_bytes().to_vec();
+            framed.extend_from_slice(&bytes);
+            stream
+                .write_all(&framed)
+                .map_err(|err| format!("send to {server}: {err}"))?;
+            let mut len = [0; 2];
+            stream
+                .read_exact(&mut len)
+                .map_err(|err| format!("no answer from {server} over TCP: {err}"))?;
+            let mut buffer = vec![0; u16::from_be_bytes(len) as usize];
+            stream
+                .read_exact(&mut buffer)
+                .map_err(|err| format!("a short answer from {server} over TCP: {err}"))?;
+            buffer
+        }
+    };
+    dns_decode(&answer).map_err(|err| format!("an answer that isn't a DNS message: {err}"))
+}
+
+/// Look `name` up at `server` until the answer over every transport in `transports` satisfies
+/// `want`, within the deadline: one attempt per transport per round, each within [`DNS_PROBE`] or
+/// the time left, whichever is less. The answers, one per transport, say it succeeded.
+#[track_caller]
+fn dns_until(
+    what: &str,
+    deadline: Instant,
+    server: SocketAddr,
+    transports: &[DnsTransport],
+    name: &str,
+    qtype: u16,
+    want: impl Fn(&DnsAnswer) -> bool,
+) -> Vec<DnsAnswer> {
+    let mut last = String::from("no answer yet");
+    loop {
+        let now = Instant::now();
+        assert!(now < deadline, "within {DNS_WAIT:?}: {what}: {last}");
+        let timeout = DNS_PROBE.min(deadline.saturating_duration_since(now));
+        let mut answers = Vec::with_capacity(transports.len());
+        let mut satisfied = true;
+        for &transport in transports {
+            match dns_probe(transport, server, name, qtype, 0x1234, timeout) {
+                Ok(answer) if want(&answer) => answers.push(answer),
+                Ok(answer) => {
+                    satisfied = false;
+                    last = format!("{transport:?} answered {answer:?}");
+                }
+                Err(err) => {
+                    satisfied = false;
+                    last = err;
+                }
+            }
+        }
+        if satisfied {
+            return answers;
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// Run `noos <args>` on `run`'s node and expect it to exit 0: its stdout, printed with the
+/// command when it fails.
+fn dns_command(run: &mut Noos, args: &[&str]) -> String {
+    let output = run
+        .reset_args()
+        .args(args)
+        .output()
+        .expect("run the noos binary");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "`noos {}` failed: {stderr}",
+        args.join(" ")
+    );
+    String::from_utf8(output.stdout).expect("UTF-8 output")
+}
+
+/// The address and port `noos dns` shows for `name` on `run`, from its
+/// `<NAME>  <ADDRESS>:<PORT>  listening` line.
+fn dns_shown(run: &mut Noos, name: &str) -> (Ipv4Addr, u16) {
+    let line = dns_command(run, &["dns"])
+        .lines()
+        .find(|line| line.starts_with(name))
+        .unwrap_or_else(|| panic!("`noos dns` lists no {name:?}"))
+        .to_owned();
+    let mut fields = line.split_whitespace();
+    assert_eq!(fields.next(), Some(name), "the line starts with the name");
+    let address_port = fields.next().expect("an address and port");
+    let (host, port) = address_port.rsplit_once(':').expect("a port");
+    (
+        host.parse().expect("an address"),
+        port.parse().expect("a port"),
+    )
+}
+
+/// This node, run by the `noos` binary, in a network with an inviter inside the test, answering
+/// DNS queries on a port of its own.
+struct DnsJoined {
+    run: Noos,
+    _home: TempDir,
+    inviter: Inviter,
+    server: SocketAddr,
+}
+
+impl DnsJoined {
+    fn start() -> Self {
+        let inviter = Inviter::spawn();
+        let home = tempfile::tempdir().expect("temp NOOS_HOME");
+        let mut run = Noos::in_dir(&home);
+        let server: SocketAddr = answer_on_a_port_of_its_own(&mut run)
+            .parse()
+            .expect("an address");
+        dns_command(&mut run, &["join", &inviter.invite().to_string()]);
+        Self {
+            run,
+            _home: home,
+            inviter,
+            server,
+        }
+    }
+}
+
+/// A connection that is working goes on while DNS stays on, and stops at once when it goes off:
+/// a repeat of `noos dns on` leaves the connection answering, and a query over TCP after
+/// `noos dns off` gets no reply, with the connection ending with it and no `noos dns` command
+/// between the off and the query to refresh the node first.
+#[test]
+fn dns_off_stops_a_working_connection_at_once() {
+    let mut run = Noos::new();
+    let server: SocketAddr = answer_on_a_port_of_its_own(&mut run)
+        .parse()
+        .expect("an address");
+    dns_command(&mut run, &["dns", "on"]);
+
+    // A connection that works: a query on it gets an answer, and a second query on the same
+    // connection gets one too.
+    let deadline = Instant::now() + DNS_WAIT;
+    let mut stream = loop {
+        match TcpStream::connect_timeout(&server, DNS_PROBE) {
+            Ok(stream) => break stream,
+            Err(_) => {
+                assert!(Instant::now() < deadline, "the node to listen on {server}");
+                thread::sleep(POLL);
+            }
+        }
+    };
+    stream
+        .set_read_timeout(Some(DNS_WAIT))
+        .expect("a read timeout");
+    for id in [0x1234, 0x4321] {
+        let mut framed = (dns_query("example.com", DNS_A, id).len() as u16)
+            .to_be_bytes()
+            .to_vec();
+        framed.extend_from_slice(&dns_query("example.com", DNS_A, id));
+        stream
+            .write_all(&framed)
+            .expect("the query goes on the connection");
+        let mut len = [0; 2];
+        stream
+            .read_exact(&mut len)
+            .expect("an answer to the first queries");
+        let mut buffer = vec![0; u16::from_be_bytes(len) as usize];
+        stream.read_exact(&mut buffer).expect("a whole answer");
+        assert_eq!(
+            dns_decode(&buffer).expect("an answer").rcode,
+            DNS_REFUSED,
+            "example.com is refused while DNS is on"
+        );
+    }
+
+    // The owner repeats `noos dns on` while it is on: DNS never went off, so the connection
+    // goes on, and the next query on it is answered.
+    dns_command(&mut run, &["dns", "on"]);
+    let query = dns_query("example.com", DNS_A, 0x9abc);
+    let mut framed = (query.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(&query);
+    stream
+        .write_all(&framed)
+        .expect("the query goes on the connection");
+    let mut len = [0; 2];
+    stream
+        .read_exact(&mut len)
+        .expect("an answer after the repeated `dns on`");
+    let mut buffer = vec![0; u16::from_be_bytes(len) as usize];
+    stream.read_exact(&mut buffer).expect("a whole answer");
+    assert_eq!(
+        dns_decode(&buffer).expect("an answer").rcode,
+        DNS_REFUSED,
+        "example.com is still refused while DNS is on"
+    );
+
+    // DNS off, and no `noos dns` command since.
+    dns_command(&mut run, &["dns", "off"]);
+
+    // A query on the same connection gets no reply: the connection ends, or goes quiet for
+    // good, and either way no answer arrives.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("a read timeout");
+    let query = dns_query("example.com", DNS_A, 0x5678);
+    let mut framed = (query.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(&query);
+    let _ = stream.write_all(&framed);
+    let mut len = [0; 2];
+    match stream.read_exact(&mut len) {
+        Err(_) => {}
+        Ok(()) => panic!("the connection answered after DNS went off"),
+    }
+}
+
+/// Within 10 seconds of a service appearing, the network's name, a service's port, or a service
+/// going and coming back changing, lookups give the new result, with no `noos dns` command in
+/// between to refresh the node: every change is looked up directly, over UDP and TCP, under one
+/// deadline, and the address a lookup returns is the one `noos dns` lists for the name
+/// afterwards.
+#[test]
+fn dns_lookups_follow_changes_without_a_status_command() {
+    let mut nodes = DnsJoined::start();
+    dns_command(&mut nodes.run, &["net", "name", "reno"]);
+    dns_command(&mut nodes.run, &["dns", "on"]);
+
+    // A service appearing: the lookup gives its address over UDP and TCP within one deadline,
+    // and the listing shows the same address.
+    dns_command(
+        &mut nodes.run,
+        &["expose", "web", &crate::services::tcp(free_port())],
+    );
+    let deadline = Instant::now() + DNS_WAIT;
+    let answers = dns_until(
+        "web.reno.noos to resolve",
+        deadline,
+        nodes.server,
+        &DNS_BOTH,
+        "web.reno.noos",
+        DNS_A,
+        is_a_record,
+    );
+    let web = answers[0].address.expect("an A record");
+    assert_eq!(
+        answers[1].address,
+        Some(web),
+        "the same address over UDP and TCP"
+    );
+    assert_eq!(
+        dns_shown(&mut nodes.run, "web").0,
+        web,
+        "the listing shows it"
+    );
+
+    // The network's name changing on a member: the new name resolves and the old one is
+    // NXDOMAIN over UDP and TCP, within one deadline that covers the name's travel too.
+    nodes.inviter.node().set_network_name(Some("granite"));
+    let deadline = Instant::now() + DNS_WAIT;
+    let answers = dns_until(
+        "web.granite.noos to resolve",
+        deadline,
+        nodes.server,
+        &DNS_BOTH,
+        "web.granite.noos",
+        DNS_A,
+        is_a_record,
+    );
+    assert_eq!(answers[0].address, Some(web), "the name keeps its address");
+    dns_until(
+        "web.reno.noos to be NXDOMAIN",
+        deadline,
+        nodes.server,
+        &DNS_BOTH,
+        "web.reno.noos",
+        DNS_A,
+        is_nx_domain,
+    );
+    assert_eq!(
+        dns_shown(&mut nodes.run, "web").0,
+        web,
+        "the listing shows it"
+    );
+
+    // A service's port changing: the lookup keeps giving the address within one deadline, and
+    // the listing shows the new port with the same address.
+    let moved = free_port();
+    dns_command(
+        &mut nodes.run,
+        &["expose", "web", &crate::services::tcp(moved)],
+    );
+    let deadline = Instant::now() + DNS_WAIT;
+    let answers = dns_until(
+        "web.granite.noos to resolve after the port change",
+        deadline,
+        nodes.server,
+        &DNS_BOTH,
+        "web.granite.noos",
+        DNS_A,
+        is_a_record,
+    );
+    assert_eq!(answers[0].address, Some(web), "the port leaves the address");
+    assert_eq!(
+        dns_shown(&mut nodes.run, "web"),
+        (web, moved),
+        "the listing shows the new port"
+    );
+
+    // A service going away: the lookup is NXDOMAIN over UDP and TCP within one deadline.
+    dns_command(&mut nodes.run, &["unexpose", "web"]);
+    let deadline = Instant::now() + DNS_WAIT;
+    dns_until(
+        "web.granite.noos to be NXDOMAIN",
+        deadline,
+        nodes.server,
+        &DNS_BOTH,
+        "web.granite.noos",
+        DNS_A,
+        is_nx_domain,
+    );
+
+    // A service coming back, at a port of its own: the lookup resolves within one deadline, to
+    // the address it had, which the listing shows again.
+    let back = free_port();
+    dns_command(
+        &mut nodes.run,
+        &["expose", "web", &crate::services::tcp(back)],
+    );
+    let deadline = Instant::now() + DNS_WAIT;
+    let answers = dns_until(
+        "web.granite.noos to resolve again",
+        deadline,
+        nodes.server,
+        &DNS_BOTH,
+        "web.granite.noos",
+        DNS_A,
+        is_a_record,
+    );
+    assert_eq!(answers[0].address, Some(web), "the name keeps its address");
+    assert_eq!(
+        dns_shown(&mut nodes.run, "web"),
+        (web, back),
+        "the listing shows the address and the port"
+    );
+}
+
+/// When the port a query listener couldn't bind is freed, the node answers there again within
+/// 10 seconds on its own: while the port is held, `noos dns` says `not answering`, which says
+/// the bind was tried and failed; once it is free, a UDP probe and a TCP probe get answers
+/// inside one deadline, before any status command asks the node to try again, and `noos dns`,
+/// after the probes, says the node answers there.
+#[test]
+fn a_freed_port_is_answered_on_without_a_status_command() {
+    let server = v4(dns_port());
+    // Something else holds the port, over UDP and TCP, until the test frees it.
+    let held_udp = UdpSocket::bind(server).expect("hold the UDP port");
+    let held_tcp = TcpListener::bind(server).expect("hold the TCP port");
+
+    let mut run = Noos::new();
+    run.env(ENV_DNS_ADDRESS, server.to_string());
+    dns_command(&mut run, &["dns", "on"]);
+
+    // While the port is held, the node says it isn't answering there: the bind was tried and
+    // failed, and the next round tries again on its own.
+    let first = dns_command(&mut run, &["dns"])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    assert_eq!(
+        first,
+        format!("on, not answering on {server}"),
+        "the status while the port is held"
+    );
+
+    // The port is free: the node answers there within 10 seconds, probed directly, over UDP
+    // and TCP, before any status command asks it to try the bind again.
+    drop(held_udp);
+    drop(held_tcp);
+    let deadline = Instant::now() + DNS_WAIT;
+    dns_until(
+        "the node to answer on the freed port",
+        deadline,
+        server,
+        &DNS_BOTH,
+        "example.com",
+        DNS_A,
+        |answer| answer.rcode == DNS_REFUSED,
+    );
+
+    // And `noos dns`, after the probes, says the node answers there.
+    let first = dns_command(&mut run, &["dns"])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    assert_eq!(
+        first,
+        format!("on, answering on {server}"),
+        "the status after the probes"
+    );
 }

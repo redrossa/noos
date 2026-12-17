@@ -96,10 +96,15 @@
 //! `noos dns` serves every name in the network on a loopback address of its own on this device, so
 //! a program reaches each at one fixed address and port, wherever in the network it runs. It is
 //! off until `noos dns on` turns it on, and `noos dns off` turns it off; both print nothing, and
-//! the choice is kept across restarts. `noos dns` prints `off`, or `on` and one line per name with
-//! a port: the name, its `<ADDRESS>:<PORT>`, and whether the node listens there. Each connection
-//! goes to the node that exposes the name, as `noos forward <NAME>` sends one, and one no node
-//! accepts is closed without any bytes. Like `noos services`, it starts the node.
+//! the choice is kept across restarts. While it is on, the node also answers DNS lookups of the
+//! names by name, over UDP and TCP on `127.0.0.1:5380`, or the loopback address and port in
+//! `NOOS_DNS_ADDRESS`: a query of type A for `<SERVICE>.<NETWORK>.noos`, where `<NETWORK>` is the
+//! network's name and `<SERVICE>` a name with a port, is answered with the address `noos dns`
+//! shows for it. `noos dns` prints `off`, or `on`, answering on the address it answers queries on
+//! or not, and one line per name with a port: the name, its `<ADDRESS>:<PORT>`, and whether the
+//! node listens there. Each connection goes to the node that exposes the name, as `noos forward
+//! <NAME>` sends one, and one no node accepts is closed without any bytes. Like `noos services`,
+//! it starts the node.
 //!
 //! Wherever they take a `<PATH>`, `noos expose` and `noos forward` also take a TCP address,
 //! `tcp:<HOST>:<PORT>`; text starting with `tcp:` that isn't one is clap's usage error. `noos
@@ -238,10 +243,11 @@ pub enum Command {
     Connect(ConnectArgs),
     /// Serve the network's services on addresses of their own on this device
     ///
-    /// With no command, prints off, or on and, for each service in the network with a port, the
-    /// address and port this device serves it on and whether it listens there. Each connection
-    /// there goes to the node that exposes the service. It is off until turned on, and stays on
-    /// or off across restarts.
+    /// With no command, prints off, or on, answering on the loopback address and port it
+    /// answers DNS queries on, or not answering there, and, for each service in the network
+    /// with a port, the address and port this device serves it on and whether it listens
+    /// there. Each connection there goes to the node that exposes the service. It is off
+    /// until turned on, and stays on or off across restarts.
     #[command(disable_help_subcommand = true)]
     Dns(DnsArgs),
     /// Offer a local socket to the members of this network.
@@ -1635,12 +1641,13 @@ impl Handler for App {
         })
     }
 
-    /// `noos dns`: with no action, print `off`, or `on` and then one line for each name `noos
-    /// services` lists with a port, in its order: the name, padded with spaces to the longest
-    /// name's length plus two, then `<ADDRESS>:<PORT>`, padded to the longest of those plus two,
-    /// then `listening` or `not listening` (see [`Client::dns`]). With `on` or `off`, turn it on or
-    /// off and print nothing (see [`Client::set_dns`]). All three start a node when none is
-    /// running, like `noos services`.
+    /// `noos dns`: with no action, print `off`, or `on, answering on <ADDRESS>:<PORT>` — or `on,
+    /// not answering on <ADDRESS>:<PORT>` while the node can't listen there — and then one line
+    /// for each name `noos services` lists with a port, in its order: the name, padded with spaces
+    /// to the longest name's length plus two, then `<ADDRESS>:<PORT>`, padded to the longest of
+    /// those plus two, then `listening` or `not listening` (see [`Client::dns`]). With `on` or
+    /// `off`, turn it on or off and print nothing (see [`Client::set_dns`]). All three start a
+    /// node when none is running, like `noos services`.
     fn dns(&mut self, args: &DnsArgs, out: &mut dyn Write) -> io::Result<()> {
         let config = self.ensure_node()?;
 
@@ -1659,7 +1666,17 @@ impl Handler for App {
                     client.dns().await.map_err(node_error)
                 })?;
 
-                writeln!(out, "{}", if dns.on { "on" } else { "off" })?;
+                writeln!(
+                    out,
+                    "{}",
+                    if !dns.on {
+                        "off".to_owned()
+                    } else if dns.answering {
+                        format!("on, answering on {}", dns.address)
+                    } else {
+                        format!("on, not answering on {}", dns.address)
+                    }
+                )?;
                 if dns.on {
                     let width = dns
                         .services

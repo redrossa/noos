@@ -27,6 +27,17 @@
 //! address this device doesn't have, is tried again until it can: macOS has only `127.0.0.1` until
 //! more loopback addresses are added.
 //!
+//! While DNS is on, the node answers DNS lookups of the names by name too, over UDP and TCP on
+//! [`Config::dns_address`]'s address and port, `127.0.0.1:5380` unless `NOOS_DNS_ADDRESS` says
+//! otherwise, and stops answering within 10 seconds of DNS going off. A query of type A for
+//! `<SERVICE>.<NETWORK>.noos`, in any letter case and with or without a final `.`, where
+//! `<NETWORK>` is the network's name and `<SERVICE>` a name it lists with a port, is answered
+//! with one A record: the address `noos dns` shows for the name, with a TTL of 10 seconds;
+//! queries of other types for that name are answered with no records and no error. Every other
+//! name ending in `.noos`, and every name ending in `.noos` while the network has no name, is
+//! answered NXDOMAIN; a name that doesn't end in `.noos` is answered REFUSED. Answers follow the
+//! network's name, the services and their ports. The `dnsd` module says how.
+//!
 //! It listens on these loopback addresses alone, so only programs on this device reach them.
 //!
 //! [`Client::services`]: crate::Client::services
@@ -34,7 +45,7 @@
 
 use std::net::Ipv4Addr;
 
-use crate::SocketName;
+use crate::{DnsAddress, SocketName};
 
 /// What `noos dns` reports: whether this node serves the network's services on addresses of their
 /// own, and where.
@@ -43,6 +54,15 @@ pub struct Dns {
     /// Whether DNS is on: `noos dns on` turns it on, `noos dns off` off, and it is off until
     /// turned on. Kept across restarts.
     pub on: bool,
+    /// The loopback address and port the node answers DNS queries on, over UDP and TCP, while
+    /// DNS is on: [`Config::dns_address`](crate::Config::dns_address), as the node read it when
+    /// it started, shown as it was given.
+    pub address: DnsAddress,
+    /// Whether the node answers DNS queries on [`address`](Self::address) now, over both UDP and
+    /// TCP, on every address its host stands for: `false` while DNS is off, and while the node
+    /// can't listen on one of them, such as when the port is in use. A transport it can listen on
+    /// answers all the same.
+    pub answering: bool,
     /// One for each name [`Client::services`](crate::Client::services) lists with a port, in its
     /// order, ordered by name. Empty while DNS is off.
     pub services: Vec<DnsService>,

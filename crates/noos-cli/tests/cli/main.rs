@@ -21,6 +21,8 @@ mod deps;
 mod dispatch;
 // `noos dns`, the network's services each served on a loopback address of its own.
 mod dns;
+// DNS lookups of the network's services by name, answered while `noos dns` is on.
+mod dns_lookups;
 mod e2e;
 mod errors;
 // `noos expose`, `noos unexpose` and `noos exposed`, and their refusals on Windows.

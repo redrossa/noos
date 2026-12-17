@@ -21,15 +21,42 @@
 //! Each connection to a listener is joined to the socket the name is exposed at, as
 //! [`noos forward <NAME>`](crate::Client::forward) joins one: this node's own socket directly,
 //! a member's through `noos/forward/1`. A connection no node accepts is closed without any bytes.
+//!
+//! [`DnsServing`] answers DNS lookups of the names by name too. While DNS is on it listens for
+//! DNS queries, over UDP and TCP, on every address [`Config::dns_address`](crate::Config::dns_address)
+//! stands for, and stops answering the moment DNS goes off: the listeners end, and the connections
+//! they took end with them, so nothing answers there while it is off. When the node stops, the
+//! listeners and the connections end with it too, and the node waits for them, so the next node
+//! in the same runtime finds the port free and the old state gone, without the choice on disk
+//! changing. A query of type A for `<SERVICE>.<NETWORK>.noos`, in any letter case and with or without
+//! a final `.`, where `<NETWORK>` is the network's name and `<SERVICE>` a name the report lists,
+//! is answered with one A record: the address the report shows for the name, with a TTL of
+//! [`TTL`] seconds; queries of other types for that name are answered with no records and no
+//! error. Every other name ending in `.noos`, and every name ending in `.noos` while the network
+//! has no name, is answered NXDOMAIN; a name that doesn't end in `.noos` is answered REFUSED. An
+//! answer copies the query's ID, its question as asked and its RD bit, and has QR set, opcode 0,
+//! TC, RA and the Z bits clear, AA for a name under `.noos` and not for REFUSED, and no records
+//! in the authority or additional sections. Answers follow the network's name, the services and
+//! their ports, read as each query arrives.
+//!
+//! A query listener it can't bind, such as on a port in use, is tried again the next time round,
+//! until it can, and the node answers on the listeners it can bind while `noos dns` says `not
+//! answering` until it can bind all of them: an address after the first of a `localhost` host's
+//! that the system doesn't have, as `::1` where there is no IPv6, is not one it waits for, as
+//! for the 9P tree's [`bind_tcp`](crate::ninep::bind_tcp). A query this node can't read — one
+//! that isn't a DNS message as [RFC 1035](https://datatracker.ietf.org/doc/html/rfc1035) lays it
+//! out, that is a response rather than a query, that asks not exactly one question, or that uses a
+//! compression pointer — gets no answer, and over TCP ends the connection.
 
 use std::{
     collections::BTreeMap,
+    io,
     io::Write,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -37,13 +64,14 @@ use std::{
 use iroh::Endpoint;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    net::{TcpListener, TcpStream},
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::watch,
     time::timeout,
 };
 
 use crate::{
-    Dns, DnsService, Error, NodeId, Result, SocketName,
+    Dns, DnsAddress, DnsService, Error, NodeId, Result, SocketName,
     forward::{self, FORWARD_ALPN},
     fs,
     key_exchange::Dialled,
@@ -57,6 +85,14 @@ use crate::{
 /// `127.77.255.254`. A first address above it leaves the range empty, and names learn no more
 /// addresses once every address in it is taken.
 const LAST_ADDRESS: u32 = 0x7f_4d_ff_fe;
+
+/// The TTL an A record is answered with, in seconds: what #171 asks, and short enough that a
+/// change to a name's address is noticed within it.
+const TTL: u32 = 10;
+
+/// The most bytes one DNS message may be, a UDP datagram's limit: a query over it is not one
+/// this node reads.
+const MAX_MESSAGE: usize = 65_535;
 
 /// What marks one listener's entry in the serving map, so the loop of an old listener never
 /// removes a newer one's.
@@ -194,13 +230,54 @@ struct Served {
     id: u64,
 }
 
+/// One of the two transports a DNS query arrives on: UDP's datagram, or TCP's message after its
+/// two-byte length, as RFC 1035 has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Transport {
+    Udp,
+    Tcp,
+}
+
+/// One query listener: what stops the task that serves it, and what marks its entry in the
+/// serving map, so the loop of an old listener never removes a newer one's, as for a name's.
+#[derive(Debug)]
+struct QueryListener {
+    /// Sent, or dropped, to stop the task, which takes it from there.
+    stop: watch::Sender<bool>,
+    id: u64,
+}
+
+/// A query listener a round wants to start: one address and transport not listening yet.
+struct Wanted {
+    /// The address's place among the ones [`DnsAddress`] stands for, which says whether an
+    /// address the system doesn't have is one to wait for.
+    at: usize,
+    addr: SocketAddr,
+    transport: Transport,
+}
+
+/// The query listeners the node runs while DNS is on, and whether it answers on all of them.
+#[derive(Debug, Default)]
+struct Queries {
+    /// The listeners running now, by the socket address and transport they listen on.
+    listening: BTreeMap<(SocketAddr, Transport), QueryListener>,
+    /// Whether the node answers DNS queries on every address [`DnsAddress`] stands for, over
+    /// both transports: `false` while DNS is off, and while it can't listen on one of them, such
+    /// as on a port in use. A transport or address it can listen on answers all the same.
+    answering: bool,
+}
+
+/// What marks one query listener's entry in the serving map, so the loop of an old listener
+/// never removes a newer one's.
+static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
+
 /// The listeners the node runs while DNS is on, by name.
 #[derive(Debug, Default)]
 struct Serving(BTreeMap<SocketName, Served>);
 
 /// The listeners this node runs while DNS is on, and the joins each of their connections makes.
 /// See [the module](self).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct DnsServing {
     store: Arc<DnsStore>,
     services: Arc<ServicesStore>,
@@ -214,7 +291,26 @@ pub(crate) struct DnsServing {
     /// How long one join to a member may take, as a `noos forward` one does:
     /// [`Config::ping_limit`](crate::Config::ping_limit).
     ping_limit: Duration,
+    /// The loopback address and port the node answers DNS queries on, over UDP and TCP, while
+    /// DNS is on, as it read it when it started: [`Config::dns_address`](crate::Config::dns_address).
+    dns_address: DnsAddress,
     serving: Arc<Mutex<Serving>>,
+    /// The listeners that answer DNS queries while DNS is on.
+    queries: Arc<Mutex<Queries>>,
+    /// Whether DNS is on, as [`set_on`](Self::set_on) sets it: a connection a query listener took
+    /// ends when it sees the change, so DNS going off stops it answering, as its listener does.
+    /// Only off sends a change: a repeat of `noos dns on` while it is on leaves the connections
+    /// that are answering alone.
+    dns_on: watch::Sender<bool>,
+    /// Sent when the node stops: the connections a query listener took end with it, as DNS off
+    /// ends them, without the choice on disk changing.
+    stopping: watch::Sender<bool>,
+    /// The query tasks running now: each listener and each connection it took. Each counts one,
+    /// and [`stop_queries`](Self::stop_queries) waits for the count to reach zero.
+    running: Arc<AtomicUsize>,
+    /// Sent when the last query task ends, which is what [`stop_queries`](Self::stop_queries)
+    /// waits for.
+    drained: watch::Sender<bool>,
 }
 
 impl DnsServing {
@@ -229,7 +325,11 @@ impl DnsServing {
         member: remote::MemberHandler,
         this: NodeId,
         ping_limit: Duration,
+        dns_address: DnsAddress,
     ) -> DnsServing {
+        let dns_on = watch::channel(store.on()).0;
+        let (stopping, _) = watch::channel(false);
+        let (drained, _) = watch::channel(false);
         DnsServing {
             store,
             services,
@@ -240,7 +340,55 @@ impl DnsServing {
             member,
             this,
             ping_limit,
+            dns_address,
             serving: Arc::new(Mutex::new(Serving::default())),
+            queries: Arc::new(Mutex::new(Queries::default())),
+            dns_on,
+            stopping,
+            running: Arc::new(AtomicUsize::new(0)),
+            drained,
+        }
+    }
+
+    /// Turn DNS on or off, as `noos dns on` and `noos dns off` do. Turning it off stops the
+    /// answering at once: every query listener ends, and the connections it took end with it,
+    /// while the streams the name listeners forward stay open. Turning it on waits for the next
+    /// round's listeners, as a restarted node's does.
+    pub(crate) fn set_on(&self, on: bool) -> Result<()> {
+        self.store.set_on(on)?;
+        if !on {
+            // Only off notifies: a repeat of `noos dns on` while it is on sends no change, and
+            // the connections that are answering go on.
+            let _ = self.dns_on.send(false);
+            self.stop_query_listeners();
+        }
+        Ok(())
+    }
+
+    /// End every query listener and say the node no longer answers on all of them, as DNS off
+    /// does: the next round binds them again while DNS is on.
+    fn stop_query_listeners(&self) {
+        let mut queries = self.queries.lock().expect("dns queries lock");
+        for (_, listener) in std::mem::take(&mut queries.listening) {
+            let _ = listener.stop.send(true);
+        }
+        queries.answering = false;
+    }
+
+    /// End the query tasks — the listeners and the connections they took — as the node stops, and
+    /// wait for every one, so the next node in the same runtime finds the port free and the old
+    /// state gone. The choice on disk doesn't change: a node turned on is still on after this.
+    pub(crate) async fn stop_queries(&self) {
+        // The connections take the signal before the listeners stop, so one accepted in between
+        // sees it when it starts, and takes no query.
+        let _ = self.stopping.send(true);
+        self.stop_query_listeners();
+
+        // Every task ends on the signals above, and the last one to end says so; the count is
+        // checked too, for when no task ever ran.
+        let mut drained = self.drained.subscribe();
+        while self.running.load(Ordering::SeqCst) > 0 && !*drained.borrow_and_update() {
+            let _ = drained.changed().await;
         }
     }
 
@@ -272,6 +420,8 @@ impl DnsServing {
                 },
             );
         }
+
+        self.refresh_queries().await;
     }
 
     /// Give every name the report lists the address it took, stop the listeners of the names
@@ -335,30 +485,51 @@ impl DnsServing {
     pub(crate) fn report(&self) -> Dns {
         let on = self.store.on();
         let services = if on {
-            self.services
-                .report(&self.network)
+            self.listed()
                 .into_iter()
-                .filter_map(|service| {
-                    let port = service.port?;
-                    let address = self.store.address(&service.name)?;
+                .map(|(name, address, port)| {
                     let serving = self.serving.lock().expect("dns serving lock");
                     let listening = serving
                         .0
-                        .get(&service.name)
+                        .get(&name)
                         .is_some_and(|served| served.address == address && served.port == port);
-                    Some(DnsService {
-                        name: service.name,
+                    drop(serving);
+                    DnsService {
+                        name,
                         address,
                         port,
                         listening,
-                    })
+                    }
                 })
                 .collect()
         } else {
             Vec::new()
         };
+        // Nothing answers while DNS is off, whatever the last round left: the listeners go with
+        // it, and a report before the round that stops them says so.
+        let answering = on && self.queries.lock().expect("dns queries lock").answering;
 
-        Dns { on, services }
+        Dns {
+            on,
+            address: self.dns_address.clone(),
+            answering,
+            services,
+        }
+    }
+
+    /// The names `noos dns` lists, while DNS is on, in the report's order: each with the address
+    /// it took and its port. A name with no port, as only a member on the previous release
+    /// gives, or one with no address yet, is not listed.
+    fn listed(&self) -> Vec<(SocketName, Ipv4Addr, u16)> {
+        self.services
+            .report(&self.network)
+            .into_iter()
+            .filter_map(|service| {
+                let port = service.port?;
+                let address = self.store.address(&service.name)?;
+                Some((service.name, address, port))
+            })
+            .collect()
     }
 
     /// Refresh until this node is stopping, so a name is served within a second of appearing.
@@ -485,6 +656,505 @@ impl DnsServing {
         connection.close(0u32.into(), b"done");
         true
     }
+
+    /// Bring the query listeners into step with what DNS is: while it is on, listen for queries
+    /// on every address [`dns_address`](Self::dns_address) stands for, over UDP and TCP; while it
+    /// is off, stop listening, so nothing answers there. A listener it can't bind, such as on a
+    /// port in use, is tried again the next round, until it can; an address after the first of a
+    /// `localhost` host's that the system doesn't have, as `::1` where there is no IPv6, is not
+    /// one the node waits for, as for the 9P tree's [`bind_tcp`](crate::ninep::bind_tcp).
+    async fn refresh_queries(&self) {
+        let on = self.store.on();
+        let addrs = self.dns_address.socket_addrs();
+        let localhost = self.dns_address.is_localhost();
+
+        if !on {
+            // Nothing answers while DNS is off: every listener's task ends with it.
+            self.stop_query_listeners();
+            return;
+        }
+
+        // What is missing, decided under the lock; the binding happens outside it, so a slow
+        // bind holds up no one else, and two rounds at once bind the same address and transport
+        // only one of them can, the other finding it taken.
+        let wanting: Vec<Wanted> = {
+            let mut queries = self.queries.lock().expect("dns queries lock");
+            queries
+                .listening
+                .retain(|(addr, _), _| addrs.contains(addr));
+            let mut wanting = Vec::new();
+            for (at, addr) in addrs.iter().enumerate() {
+                for transport in [Transport::Udp, Transport::Tcp] {
+                    if !queries.listening.contains_key(&(*addr, transport)) {
+                        wanting.push(Wanted {
+                            at,
+                            addr: *addr,
+                            transport,
+                        });
+                    }
+                }
+            }
+            wanting
+        };
+
+        // The listeners the node doesn't wait for, as `::1` where there is no IPv6.
+        let mut absent_from = Vec::new();
+        for wanted in wanting {
+            let bound = timeout(BIND_LIMIT, self.bind_query(wanted.addr, wanted.transport)).await;
+            let listener = match bound {
+                Ok(Ok(listener)) => listener,
+                Ok(Err(err)) => {
+                    // An address the system doesn't have, after the first of a `localhost`
+                    // host's: not one the node waits for. Anything else, a port in use say, is
+                    // tried again the next round, and until it can the node doesn't answer on
+                    // all of them.
+                    let absent = localhost
+                        && wanted.at > 0
+                        && !matches!(
+                            err.kind(),
+                            io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                        );
+                    if absent {
+                        absent_from.push((wanted.addr, wanted.transport));
+                    }
+                    continue;
+                }
+                // A bind that stalled: tried again the next round.
+                Err(_) => continue,
+            };
+            let mut queries = self.queries.lock().expect("dns queries lock");
+            // A round that ran at the same time may have bound it first: that one answers.
+            queries
+                .listening
+                .entry((wanted.addr, wanted.transport))
+                .or_insert(listener);
+        }
+
+        // Whether it answers on all of them, from the listeners there are now rather than from
+        // this round's binds alone: a round that ran at the same time may have bound one this
+        // round found taken.
+        let mut queries = self.queries.lock().expect("dns queries lock");
+        queries.answering = addrs.iter().all(|addr| {
+            [Transport::Udp, Transport::Tcp]
+                .into_iter()
+                .all(|transport| {
+                    queries.listening.contains_key(&(*addr, transport))
+                        || absent_from.contains(&(*addr, transport))
+                })
+        });
+    }
+
+    /// Bind one query listener on `addr`, over `transport`, and spawn the task that serves it
+    /// until it is stopped or an error ends it, which lets the next round bind again.
+    async fn bind_query(
+        &self,
+        addr: SocketAddr,
+        transport: Transport,
+    ) -> io::Result<QueryListener> {
+        let (stop, stopped) = watch::channel(false);
+        let id = NEXT_QUERY_ID.fetch_add(1, Ordering::SeqCst);
+        let me = self.clone();
+        match transport {
+            Transport::Udp => {
+                let socket = UdpSocket::bind(addr).await?;
+                let task = QueryTask::new(self);
+                tokio::spawn(async move {
+                    let _task = task;
+                    me.serve_udp(socket, stopped, id).await;
+                });
+            }
+            Transport::Tcp => {
+                let listener = TcpListener::bind(addr).await?;
+                let task = QueryTask::new(self);
+                tokio::spawn(async move {
+                    let _task = task;
+                    me.serve_tcp(listener, stopped, id).await;
+                });
+            }
+        }
+        Ok(QueryListener { stop, id })
+    }
+
+    /// Answer every query the UDP socket receives, until it is stopped or an error ends it: a
+    /// query this node can't read gets no answer, and the socket goes on with the next. Each
+    /// answer goes back from the same socket, so it arrives from the address the query went to.
+    async fn serve_udp(self, socket: UdpSocket, stop: watch::Receiver<bool>, id: u64) {
+        let stopped = stopped(stop);
+        tokio::pin!(stopped);
+        let mut buffer = vec![0u8; MAX_MESSAGE];
+        loop {
+            tokio::select! {
+                () = &mut stopped => break,
+                received = socket.recv_from(&mut buffer) => {
+                    let Ok((len, from)) = received else {
+                        // An error here can be transient, such as too many open files on a busy
+                        // machine: ending the loop lets the next round bind again.
+                        break;
+                    };
+                    let Some(answer) = self.answer(&buffer[..len]) else {
+                        continue;
+                    };
+                    // Where an answer goes is no one's business but the query's: a send that
+                    // fails ends nothing, and the next query is answered.
+                    let _ = socket.send_to(&answer, from).await;
+                }
+            }
+        }
+        self.retire_query(id);
+    }
+
+    /// Take each connection to the TCP listener, and answer the queries it carries, until the
+    /// listener is stopped or an error ends it. Connections already open are on tasks of their
+    /// own, so they stay open when a listener stops, as the name listeners' do.
+    async fn serve_tcp(self, listener: TcpListener, stop: watch::Receiver<bool>, id: u64) {
+        let stopped = stopped(stop);
+        tokio::pin!(stopped);
+        loop {
+            tokio::select! {
+                () = &mut stopped => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        let me = self.clone();
+                        let task = QueryTask::new(&self);
+                        tokio::spawn(async move {
+                            let _task = task;
+                            me.serve_connection(stream).await;
+                        });
+                    }
+                    // An error here can be transient: ending the loop lets the next round
+                    // bind again.
+                    Err(_) => break,
+                },
+            }
+        }
+        self.retire_query(id);
+    }
+
+    /// Answer the queries one TCP connection carries, each after its two-byte length, until the
+    /// connection closes, DNS goes off, a query this node can't read ends it, or writing an
+    /// answer fails.
+    async fn serve_connection(self, mut stream: TcpStream) {
+        // A connection taken as the node stops sees the signal when it starts, not only on the
+        // next change, and so takes no query.
+        let mut stopping = self.stopping.subscribe();
+        if *stopping.borrow_and_update() {
+            return;
+        }
+        let mut dns_on = self.dns_on.subscribe();
+        loop {
+            // One query, after its two-byte length. DNS going off ends the connection even while
+            // it waits for a query, and so does the node stopping; a read the end cancels leaves
+            // the stream half-read, and the connection ends either way. A repeat of `noos dns on`
+            // while it is on sends no change, and the connection goes on.
+            let query = tokio::select! {
+                changed = dns_on.changed() => {
+                    let _ = changed;
+                    return;
+                }
+                changed = stopping.changed() => {
+                    let _ = changed;
+                    return;
+                }
+                read = read_query(&mut stream) => match read {
+                    Ok(query) => query,
+                    Err(_) => return,
+                },
+            };
+            let Some(answer) = self.answer(&query) else {
+                // A query that isn't a DNS message this node can read, or one asked after DNS
+                // went off, ends the connection, as RFC 1035's TCP transport has it.
+                return;
+            };
+            let mut framed = Vec::with_capacity(answer.len() + 2);
+            framed.extend_from_slice(&(answer.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&answer);
+            if stream.write_all(&framed).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The answer to one DNS query, or `None` when the bytes aren't a query this node can read,
+    /// or DNS is off: one that isn't gets no answer, over UDP and over TCP alike.
+    fn answer(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        if !self.store.on() {
+            return None;
+        }
+        let query = Query::parse(bytes)?;
+        Some(encode(&query, self.outcome(&query)))
+    }
+
+    /// What `query` is answered with, from what this node holds now: a name that doesn't end in
+    /// `.noos` is refused; under `.noos`, this node answers only `<SERVICE>.<NETWORK>.noos`, in
+    /// any case, where `<NETWORK>` is the network's name and `<SERVICE>` a name it lists, and
+    /// every other name is NXDOMAIN, a network with no name included.
+    fn outcome(&self, query: &Query) -> Outcome {
+        let question = &query.question;
+        let ends_in_noos = question.labels.len() >= 2
+            && question
+                .labels
+                .last()
+                .is_some_and(|label| label.eq_ignore_ascii_case(b"noos"));
+        if !ends_in_noos {
+            return Outcome::Refused;
+        }
+        // Under `.noos` this node answers authoritatively, but only for its network's services:
+        // a network with no name has none, and so has a node in no network.
+        let network = self
+            .network
+            .network_name()
+            .and_then(|(_, change)| change.and_then(|change| change.name));
+        let Some(network) = network else {
+            return Outcome::NxDomain;
+        };
+        if question.labels.len() != 3
+            || !question.labels[1].eq_ignore_ascii_case(network.as_str().as_bytes())
+        {
+            return Outcome::NxDomain;
+        }
+        let listed = self.listed().into_iter().find(|(name, _, _)| {
+            name.as_str()
+                .as_bytes()
+                .eq_ignore_ascii_case(&question.labels[0])
+        });
+        let Some((_, address, _)) = listed else {
+            return Outcome::NxDomain;
+        };
+        if question.qtype != A {
+            return Outcome::NoRecords;
+        }
+        Outcome::A(address)
+    }
+
+    /// Take the entry of the query listener whose loop just ended, if it is still its own: a
+    /// later round may already have replaced it for the same address and transport.
+    fn retire_query(&self, id: u64) {
+        self.queries
+            .lock()
+            .expect("dns queries lock")
+            .listening
+            .retain(|_, listener| listener.id != id);
+    }
+}
+
+/// One query on a TCP connection: the two-byte length, then the message.
+async fn read_query(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut len = [0u8; 2];
+    stream.read_exact(&mut len).await?;
+    let mut query = vec![0u8; u16::from_be_bytes(len) as usize];
+    stream.read_exact(&mut query).await?;
+    Ok(query)
+}
+
+/// A DNS query, as RFC 1035 lays it out, read without following compression pointers: a query
+/// that uses one isn't one this node reads.
+#[derive(Debug)]
+struct Query {
+    /// The query's ID, copied into the answer.
+    id: u16,
+    /// The query's RD (recursion desired) bit, copied into the answer.
+    rd: bool,
+    /// The one question the query asks, as asked: the answer is for it, and carries it as the
+    /// query asked.
+    question: Question,
+}
+
+/// One question of a query.
+#[derive(Debug)]
+struct Question {
+    /// The name's labels, as asked, letters' case kept, without the final empty root label:
+    /// `web.reno.noos` is `web`, `reno`, `noos`, and the root name is none.
+    labels: Vec<Vec<u8>>,
+    qtype: u16,
+    class: u16,
+}
+
+impl Query {
+    /// The query `bytes` holds, or `None` when it isn't one: shorter than a header, a response
+    /// rather than a query, a name or a record that runs past the message, a compression pointer,
+    /// a name over 255 bytes, bytes after the message, or not exactly one question: a query this
+    /// node answers asks one.
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let mut reader = Reader { bytes, at: 0 };
+        let id = reader.u16()?;
+        let flags = reader.u16()?;
+        // QR, the answer's bit, says this is a response: one this node sent, sent back to it,
+        // gets no answer, so an answer cannot elicit another.
+        if flags & QR != 0 {
+            return None;
+        }
+        let counts = [reader.u16()?, reader.u16()?, reader.u16()?, reader.u16()?];
+
+        let mut question = None;
+        for _ in 0..counts[0] {
+            let labels = reader.name()?;
+            let qtype = reader.u16()?;
+            let class = reader.u16()?;
+            if question.is_some() {
+                return None;
+            }
+            question = Some(Question {
+                labels,
+                qtype,
+                class,
+            });
+        }
+        // The record sections a query carries, read and left: a query holds none in practice,
+        // and one that carries some is read the same way any other message is.
+        for count in &counts[1..] {
+            for _ in 0..*count {
+                reader.record()?;
+            }
+        }
+        if reader.at != bytes.len() {
+            return None;
+        }
+
+        // QR, the opcode, AA, TC, RA and the Z bits are the answer's to set; only RD travels
+        // from the query.
+        let rd = flags & RD != 0;
+        Some(Query {
+            id,
+            rd,
+            question: question?,
+        })
+    }
+}
+
+/// Reading a DNS message's bytes, one value at a time, each checked to lie in the message.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn u16(&mut self) -> Option<u16> {
+        let bytes = self.bytes.get(self.at..self.at.checked_add(2)?)?;
+        self.at += 2;
+        Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let bytes = self.bytes.get(self.at..self.at.checked_add(4)?)?;
+        self.at += 4;
+        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// The name at the current position: each label after its length, then the empty root
+    /// label. A compression pointer isn't followed, and a name is at most 255 bytes on the wire,
+    /// the final root label included.
+    fn name(&mut self) -> Option<Vec<Vec<u8>>> {
+        let mut labels = Vec::new();
+        let mut total = 0;
+        loop {
+            let len = *self.bytes.get(self.at)?;
+            self.at += 1;
+            // The name's bytes on the wire, the length bytes and the final root label included:
+            // at most 255 of them.
+            total += len as usize + 1;
+            if total > 255 {
+                return None;
+            }
+            if len == 0 {
+                return Some(labels);
+            }
+            // The top two bits of a length say what follows the label: a pointer, which this
+            // node doesn't follow, or a type no DNS name uses.
+            if len & 0xc0 != 0 {
+                return None;
+            }
+            let label = self
+                .bytes
+                .get(self.at..self.at.checked_add(len as usize)?)?;
+            labels.push(label.to_vec());
+            self.at += len as usize;
+        }
+    }
+
+    /// One record: a name, a type, a class, a TTL, and data of the length it names.
+    fn record(&mut self) -> Option<()> {
+        self.name()?;
+        self.u16()?;
+        self.u16()?;
+        self.u32()?;
+        let len = self.u16()? as usize;
+        self.bytes.get(self.at..self.at.checked_add(len)?)?;
+        self.at += len;
+        Some(())
+    }
+}
+
+/// What a query is answered with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    /// One A record with this address, and no error.
+    A(Ipv4Addr),
+    /// No records and no error.
+    NoRecords,
+    /// NXDOMAIN, with no records.
+    NxDomain,
+    /// REFUSED, with no records.
+    Refused,
+}
+
+/// The flags of a DNS header, from RFC 1035 and the RFCs that added the others.
+const QR: u16 = 0x8000;
+const AA: u16 = 0x0400;
+const RD: u16 = 0x0100;
+
+/// The response codes an answer carries.
+const NOERROR: u16 = 0;
+const NXDOMAIN: u16 = 3;
+const REFUSED: u16 = 5;
+
+/// The record type an A record is in.
+const A: u16 = 1;
+
+/// The class every record here is in: the Internet.
+const IN: u16 = 1;
+
+/// `query` answered with `outcome`: the query's ID, its question as asked and its RD bit, QR
+/// set, the response code and, for a name under `.noos`, AA. One A record for [`Outcome::A`],
+/// and no records in the authority or additional sections, as the answer has none to carry.
+fn encode(query: &Query, outcome: Outcome) -> Vec<u8> {
+    let (authoritative, rcode) = match &outcome {
+        Outcome::A(_) | Outcome::NoRecords => (AA, NOERROR),
+        Outcome::NxDomain => (AA, NXDOMAIN),
+        Outcome::Refused => (0, REFUSED),
+    };
+    let flags = QR | authoritative | rcode | if query.rd { RD } else { 0 };
+
+    let answers = match &outcome {
+        Outcome::A(_) => 1,
+        _ => 0,
+    };
+    let mut bytes = Vec::new();
+    for value in [query.id, flags, 1, answers, 0, 0] {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    encode_name(&query.question.labels, &mut bytes);
+    bytes.extend_from_slice(&query.question.qtype.to_be_bytes());
+    bytes.extend_from_slice(&query.question.class.to_be_bytes());
+    if let Outcome::A(address) = outcome {
+        // The A record's name is the question's as asked: type A, class IN, and a TTL of
+        // [`TTL`] seconds.
+        encode_name(&query.question.labels, &mut bytes);
+        bytes.extend_from_slice(&A.to_be_bytes());
+        bytes.extend_from_slice(&IN.to_be_bytes());
+        bytes.extend_from_slice(&TTL.to_be_bytes());
+        bytes.extend_from_slice(&4u16.to_be_bytes());
+        bytes.extend_from_slice(&address.octets());
+    }
+    bytes
+}
+
+/// `labels` in the wire's form: each label after its length, then the empty root label.
+fn encode_name(labels: &[Vec<u8>], bytes: &mut Vec<u8>) {
+    for label in labels {
+        bytes.push(u8::try_from(label.len()).expect("a label of at most 63 bytes"));
+        bytes.extend_from_slice(label);
+    }
+    bytes.push(0);
 }
 
 /// Resolves once the listener it is given stops, when its sender is sent `true` or dropped.
@@ -496,6 +1166,33 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
         // An error is the sender dropped, which is the entry gone from the serving map.
         if stop.changed().await.is_err() {
             return;
+        }
+    }
+}
+
+/// Counts one query task while it runs: the count goes down, and the node waiting on
+/// [`DnsServing::stop_queries`] wakes, when this drops, whichever way the task ends.
+struct QueryTask {
+    running: Arc<AtomicUsize>,
+    drained: watch::Sender<bool>,
+}
+
+impl QueryTask {
+    /// Count one more query task, to be held until the task ends.
+    fn new(serving: &DnsServing) -> QueryTask {
+        serving.running.fetch_add(1, Ordering::SeqCst);
+        QueryTask {
+            running: serving.running.clone(),
+            drained: serving.drained.clone(),
+        }
+    }
+}
+
+impl Drop for QueryTask {
+    fn drop(&mut self) {
+        if self.running.fetch_sub(1, Ordering::SeqCst) == 1 {
+            // The last query task ended: the node waiting on its shutdown wakes.
+            let _ = self.drained.send(true);
         }
     }
 }
@@ -614,5 +1311,216 @@ mod tests {
         store.assign(&names).expect("assign the name");
 
         assert_eq!(store.address(&names[0]), None);
+    }
+
+    /// `web.reno.noos`, type A, class IN, RD set: a query as a lookup sends one.
+    fn a_query() -> Vec<u8> {
+        let mut bytes = vec![
+            0x12, 0x34, // the ID
+            0x01, 0x00, // RD set
+            0x00, 0x01, // one question
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // no records
+        ];
+        for label in ["web", "reno", "noos"] {
+            bytes.push(label.len() as u8);
+            bytes.extend_from_slice(label.as_bytes());
+        }
+        bytes.push(0);
+        bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        bytes
+    }
+
+    /// A query is read as RFC 1035 lays it out: the ID, the RD bit, and the one question as
+    /// asked, the name's labels in their case.
+    #[test]
+    fn a_query_is_read_as_rfc_1035_lays_it_out() {
+        let query = Query::parse(&a_query()).expect("a query");
+
+        assert_eq!(query.id, 0x1234);
+        assert!(query.rd);
+        assert_eq!(
+            query.question.labels,
+            vec![b"web".to_vec(), b"reno".to_vec(), b"noos".to_vec(),]
+        );
+        assert_eq!(query.question.qtype, A);
+        assert_eq!(query.question.class, IN);
+    }
+
+    /// A message with a header of these counts, the RD bit set, and these bytes after them.
+    fn message(counts: [u16; 4], body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0x12, 0x34];
+        bytes.extend_from_slice(&0x0100u16.to_be_bytes());
+        for count in counts {
+            bytes.extend_from_slice(&count.to_be_bytes());
+        }
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// A message that isn't a query gets no answer: one shorter than a header, with bytes after
+    /// it, asking no question or more than one, using a compression pointer, naming a name over
+    /// 255 bytes, or carrying a record section that runs past the message.
+    #[test]
+    fn a_message_that_is_not_a_query_gets_no_answer() {
+        let query = a_query();
+        let question = &query[12..];
+
+        let mut truncated = query.clone();
+        truncated.pop();
+        let mut trailing = query.clone();
+        trailing.push(0x00);
+
+        let mut pointer = query.clone();
+        pointer[12] = 0xc0;
+
+        // Four labels of 63 bytes: the name is over 255 bytes before it ends.
+        let mut long = Vec::new();
+        for _ in 0..4 {
+            long.push(63);
+            long.extend(std::iter::repeat_n(b'a', 63));
+        }
+        long.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+
+        for bytes in [
+            truncated,
+            trailing,
+            message([0, 0, 0, 0], &[]),
+            message([2, 0, 0, 0], &[question, question].concat()),
+            pointer,
+            message([1, 0, 0, 0], &long),
+            message([1, 1, 0, 0], question),
+        ] {
+            assert!(Query::parse(&bytes).is_none(), "{bytes:?}");
+        }
+    }
+
+    /// An answer copies the query's ID, its question as asked and its RD bit, and says what the
+    /// outcome is: QR set, AA for a name under `.noos` and not for REFUSED, the response code,
+    /// and one A record with the address and a TTL of [`TTL`](super::TTL) seconds, for `A` only.
+    #[test]
+    fn an_answer_copies_the_query_and_says_the_outcome() {
+        let query = Query::parse(&a_query()).expect("a query");
+        let question = &a_query()[12..];
+        let name_len = question.len() - 4;
+
+        let answer = encode(&query, Outcome::A(Ipv4Addr::new(127, 77, 0, 1)));
+        assert_eq!(&answer[0..2], &0x1234u16.to_be_bytes());
+        assert_eq!(
+            u16::from_be_bytes([answer[2], answer[3]]),
+            QR | AA | RD | NOERROR
+        );
+        assert_eq!(
+            &answer[4..12],
+            &[0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            &answer[12..12 + question.len()],
+            question,
+            "the question as asked"
+        );
+
+        let record = &answer[12 + question.len()..];
+        assert_eq!(
+            &record[..name_len],
+            &question[..name_len],
+            "the name as asked"
+        );
+        assert_eq!(
+            u16::from_be_bytes([record[name_len], record[name_len + 1]]),
+            A
+        );
+        assert_eq!(
+            u16::from_be_bytes([record[name_len + 2], record[name_len + 3]]),
+            IN
+        );
+        assert_eq!(
+            u32::from_be_bytes([
+                record[name_len + 4],
+                record[name_len + 5],
+                record[name_len + 6],
+                record[name_len + 7],
+            ]),
+            TTL
+        );
+        assert_eq!(
+            u16::from_be_bytes([record[name_len + 8], record[name_len + 9]]),
+            4
+        );
+        assert_eq!(&record[name_len + 10..], &[127, 77, 0, 1]);
+        assert_eq!(record.len(), name_len + 14);
+
+        for (outcome, flags) in [
+            (Outcome::NoRecords, QR | AA | RD | NOERROR),
+            (Outcome::NxDomain, QR | AA | RD | NXDOMAIN),
+            (Outcome::Refused, QR | RD | REFUSED),
+        ] {
+            let what = format!("{outcome:?}");
+            let answer = encode(&query, outcome);
+            assert_eq!(u16::from_be_bytes([answer[2], answer[3]]), flags, "{what}");
+            assert_eq!(u16::from_be_bytes([answer[6], answer[7]]), 0, "no answers");
+            assert_eq!(answer.len(), 12 + question.len());
+            assert_eq!(&answer[12..], question, "the question as asked");
+        }
+
+        // Without the query's RD bit, the answer has none either.
+        let mut no_rd = a_query();
+        no_rd[2] &= 0xfe;
+        let query = Query::parse(&no_rd).expect("a query");
+        let answer = encode(&query, Outcome::NxDomain);
+        assert_eq!(
+            u16::from_be_bytes([answer[2], answer[3]]),
+            QR | AA | NXDOMAIN
+        );
+    }
+
+    /// A response is not a query: a packet with QR set gets no answer, so an answer this node
+    /// sent, sent back to its socket, cannot elicit another.
+    #[test]
+    fn a_response_gets_no_answer() {
+        // An answer as this node encodes one, however it is answered.
+        let query = Query::parse(&a_query()).expect("a query");
+        for outcome in [
+            Outcome::A(Ipv4Addr::LOCALHOST),
+            Outcome::NoRecords,
+            Outcome::NxDomain,
+            Outcome::Refused,
+        ] {
+            let what = format!("{outcome:?}");
+            let answer = encode(&query, outcome);
+            assert!(Query::parse(&answer).is_none(), "{what} encoded as a query");
+        }
+
+        // A query's bytes with QR set, and nothing else changed.
+        let mut response = a_query();
+        response[2] |= 0x80;
+        assert!(Query::parse(&response).is_none(), "QR set");
+    }
+
+    /// A name is at most 255 bytes on the wire, the final root label included: a 255-byte name
+    /// with complete question fields is a query, and one byte more of label is not.
+    #[test]
+    fn a_name_of_255_bytes_is_a_query_and_256_is_not() {
+        // Four labels of the lengths given, then the root, then the question's type and class.
+        let name = |lengths: [usize; 4]| {
+            let mut bytes = Vec::new();
+            for len in lengths {
+                bytes.push(len as u8);
+                bytes.extend(std::iter::repeat_n(b'a', len));
+            }
+            bytes.push(0);
+            bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+            let mut message = vec![
+                0x12, 0x34, // the ID
+                0x01, 0x00, // RD set
+                0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ];
+            message.extend_from_slice(&bytes);
+            message
+        };
+
+        // 63 + 63 + 63 + 61 bytes of label, then the root: 64 * 3 + 62 + 1 = 255 bytes.
+        assert!(Query::parse(&name([63, 63, 63, 61])).is_some(), "255 bytes");
+        // One byte more of label: 256 on the wire.
+        assert!(Query::parse(&name([63, 63, 63, 62])).is_none(), "256 bytes");
     }
 }

@@ -928,18 +928,28 @@ impl Client {
             .collect()
     }
 
-    /// Whether this node serves the network's services on addresses of their own (`noos dns`), and
+    /// Whether this node serves the network's services on addresses of their own (`noos dns`), the
+    /// address and port it answers DNS queries on and whether it answers there now, and
     /// for each name [`Client::services`] lists with a port, in its order, the address the name has
     /// on this device, its port, and whether the node listens there now. No names while it is off.
     ///
     /// Answered from what the node has, without dialling anybody. A node on an older noos answers
     /// [`Error::NodeOutdated`]. See the `dns` module.
     pub async fn dns(&mut self) -> Result<Dns> {
-        self.speaks(DNS_PROTOCOL)?;
+        self.speaks(DNS_LOOKUPS_PROTOCOL)?;
 
         let dns = match request(&mut self.stream, &self.socket_path, Request::Dns).await? {
-            Reply::Dns { on, services } => Dns {
+            Reply::Dns {
                 on,
+                address,
+                answering,
+                services,
+            } => Dns {
+                on,
+                address: address.parse().map_err(|err| {
+                    invalid_answer_str(format!("the node reported a bad DNS address: {err}"))
+                })?,
+                answering,
                 services: services
                     .into_iter()
                     .map(|service| {
@@ -967,8 +977,10 @@ impl Client {
     /// their own on this device (`noos dns on`, `noos dns off`), as it may be already.
     ///
     /// The node keeps the choice across restarts. Once it is on, the node listens on each name's
-    /// address and port within 10 seconds; once it is off, it stops listening within 10 seconds,
-    /// and connections already open stay open. A node on an older noos answers
+    /// address and port within 10 seconds, and answers DNS queries of the names on the address in
+    /// [`Config::dns_address`](crate::Config::dns_address). Turning it off stops the answering at
+    /// once: the query listeners end, and the connections they took end with them, while the
+    /// streams the name listeners forward stay open. A node on an older noos answers
     /// [`Error::NodeOutdated`]. See the `dns` module.
     pub async fn set_dns(&mut self, on: bool) -> Result<()> {
         self.speaks(DNS_PROTOCOL)?;
@@ -1194,6 +1206,10 @@ const NAMES_PROTOCOL: u32 = 16;
 
 /// The first protocol version a node answers [`Request::Dns`] and [`Request::SetDns`] in.
 const DNS_PROTOCOL: u32 = 17;
+
+/// The first protocol version a node answers [`Request::Dns`] with the address and port it
+/// answers DNS queries on, and whether it answers them now.
+const DNS_LOOKUPS_PROTOCOL: u32 = 19;
 
 /// The first protocol version a node answers [`Request::NetworkName`] and
 /// [`Request::SetNetworkName`] in.
