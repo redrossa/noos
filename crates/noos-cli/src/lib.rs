@@ -182,6 +182,11 @@ pub mod placement;
 #[cfg(unix)]
 mod dns_setup;
 
+/// The file in a node's data directory that says `noos dns remove` undid the Mac's setup but
+/// hasn't turned DNS off yet: see `App::dns_remove`.
+#[cfg(unix)]
+const DNS_REMOVE_PENDING: &str = "dns-remove-pending";
+
 use node_log::StopReason;
 use placement::Place;
 
@@ -2261,11 +2266,23 @@ impl App {
         } else {
             config.dns_address.clone()
         };
-        dns_setup::setup(&address)?;
+        dns_setup::setup(&self.runtime, &address)?;
+        // Running `noos dns setup` again is the retry: the machine work is the same again.
+        self.set_dns_on_node(true).map_err(|err| {
+            io::Error::other(format!(
+                "{err}; this Mac is set up, but noos dns isn't on; run `noos dns setup` again once \
+                 the node starts, or `noos dns remove` to undo the setup"
+            ))
+        })
+    }
+
+    /// Start the node when none is running, and turn DNS on or off on it.
+    #[cfg(unix)]
+    fn set_dns_on_node(&mut self, on: bool) -> io::Result<()> {
         let config = self.ensure_node()?;
         self.runtime.block_on(async {
             let mut client = Client::connect(&config).await.map_err(node_error)?;
-            client.set_dns(true).await.map_err(node_error)
+            client.set_dns(on).await.map_err(node_error)
         })
     }
 
@@ -2276,7 +2293,9 @@ impl App {
 
     /// `noos dns remove`: on macOS, when the Mac is set up, undo the machine work through `sudo`,
     /// then turn DNS off, as `App::dns` says. The machine work goes first: a refused `sudo`
-    /// changes nothing, DNS on included. On a Mac that isn't set up, it does nothing at all.
+    /// changes nothing, DNS on included. On a Mac that isn't set up, it does nothing at all, but
+    /// for turning DNS off after a removal whose node step failed. A node step that fails says
+    /// the setup is undone and to run it again.
     #[cfg(unix)]
     fn dns_remove(&mut self, remove: &DnsRemoveArgs) -> io::Result<()> {
         if !cfg!(target_os = "macos") {
@@ -2286,15 +2305,30 @@ impl App {
             dns_setup::undo();
             return Ok(());
         }
-        if !dns_setup::is_set_up() {
+        let config = Self::config()?;
+        // Kept from when the machine work is undone until DNS is off, so a removal whose node
+        // step fails can be run again, and turns DNS off then.
+        let pending = config.data_dir.join(DNS_REMOVE_PENDING);
+        let set_up = dns_setup::is_set_up();
+        if !set_up && !pending.exists() {
             return Ok(());
         }
-        dns_setup::remove()?;
-        let config = self.ensure_node()?;
-        self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-            client.set_dns(false).await.map_err(node_error)
-        })
+        let left = |err: io::Error| {
+            io::Error::other(format!(
+                "{err}; this Mac's setup is undone, but noos dns may still be on; run `noos dns \
+                 remove` again once the node starts"
+            ))
+        };
+        if set_up {
+            dns_setup::remove(&self.runtime)?;
+            config.create_data_dir().map_err(node_error).map_err(left)?;
+            std::fs::write(&pending, "").map_err(left)?;
+        }
+        self.set_dns_on_node(false).map_err(left)?;
+        match std::fs::remove_file(&pending) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(left(err)),
+            _ => Ok(()),
+        }
     }
 
     #[cfg(not(unix))]

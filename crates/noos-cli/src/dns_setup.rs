@@ -64,15 +64,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio::{
+    runtime::Runtime,
+    signal::unix::{SignalKind, signal},
+};
+
 use noos_node::{
     DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_PLIST,
     DNS_SETUP_PORT, DnsAddress,
 };
 
 /// Makes the machine work fail at the step it names, `resolver`, `addresses`, `firewall`, `job`
-/// or `check` for `noos dns setup`, and `resolver` for `noos dns remove`, as if that step's system
-/// tool had failed. Only for tests, which can't make a system tool fail otherwise. `sudo` passes it
-/// on as `sudo NOOS_TEST_DNS_SETUP_FAIL=<step> ...`.
+/// or `check` for `noos dns setup`, and `resolver` or `addresses` for `noos dns remove`, as if that
+/// step's system tool had failed. Only for tests, which can't make a system tool fail otherwise.
+/// `sudo` passes it on as `sudo NOOS_TEST_DNS_SETUP_FAIL=<step> ...`.
 pub const ENV_TEST_DNS_SETUP_FAIL: &str = "NOOS_TEST_DNS_SETUP_FAIL";
 
 /// Where `noos dns setup` sends the lookups of names ending in `.noos`.
@@ -133,7 +138,7 @@ pub fn is_set_up() -> bool {
 /// `noos dns setup`'s machine work, through one `sudo`, with `/etc/resolver/noos` sending lookups
 /// to `address`, the address the node answers DNS queries on: its first numeric address, as the
 /// node listens there first.
-pub fn setup(address: &DnsAddress) -> io::Result<()> {
+pub fn setup(runtime: &Runtime, address: &DnsAddress) -> io::Result<()> {
     let at = address
         .socket_addrs()
         .into_iter()
@@ -142,14 +147,15 @@ pub fn setup(address: &DnsAddress) -> io::Result<()> {
     let nameserver = at.ip().to_string();
     let port = at.port().to_string();
     run(
+        runtime,
         sudo(&["dns", "setup", "--apply", &nameserver, &port])?,
         "setup",
     )
 }
 
 /// `noos dns remove`'s machine work, through one `sudo`.
-pub fn remove() -> io::Result<()> {
-    run(sudo(&["dns", "remove", "--apply"])?, "remove")
+pub fn remove(runtime: &Runtime) -> io::Result<()> {
+    run(runtime, sudo(&["dns", "remove", "--apply"])?, "remove")
 }
 
 /// `sudo`, the one first on `PATH`, running this same program with `args`.
@@ -169,7 +175,16 @@ fn sudo(args: &[&str]) -> io::Result<Command> {
 /// Run `command`, a `sudo`, with the terminal for its prompt, and read how the machine work under
 /// it ended: done, the error it reported, or, when it reported nothing, a refusal of
 /// administrator rights. What `sudo` says on stderr is left out.
-fn run(mut command: Command, action: &str) -> io::Result<()> {
+///
+/// Ctrl+C at `sudo`'s prompt interrupts every process in the terminal's foreground group, this
+/// one too: `sudo` takes it as a cancel and exits, while this one, which would end at once by
+/// default, keeps waiting for it, so it can report the refusal. From here on, an interrupt
+/// reaches this process only as a notice it doesn't act on.
+fn run(runtime: &Runtime, mut command: Command, action: &str) -> io::Result<()> {
+    let _interrupts = {
+        let _entered = runtime.enter();
+        signal(SignalKind::interrupt())?
+    };
     let output = command
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
@@ -331,6 +346,7 @@ fn undo_work() -> Result<(), Failure> {
     // A resolver put back from before the setup is the system's to show.
     let put_back = backup_path().exists();
     restore_resolver().at(true)?;
+    fail_point("addresses").at(true)?;
     let had = state
         .as_ref()
         .map(|state| state.had_addresses.clone())
@@ -341,6 +357,7 @@ fn undo_work() -> Result<(), Failure> {
     until_resolver(|resolver| resolver.is_none() || put_back)
         .map_err(|()| io::Error::other("the system still sends lookups of .noos names to noos"))
         .at(true)?;
+    remove_file(&backup_path()).at(true)?;
     remove_file(&state_path()).at(true)?;
     drop(lock);
     remove_file(&lock_path()).at(true)
@@ -363,7 +380,7 @@ fn loopback(state: &mut State, at_boot: bool) -> io::Result<()> {
 struct State {
     /// The `127.77.0.x` addresses of the setup's range `lo0` had before it, which stay.
     had_addresses: BTreeSet<Ipv4Addr>,
-    /// The boot the enable reference is from, as `sysctl kern.boottime` shows it: a reference
+    /// The boot the enable reference is from, as `sysctl kern.bootsessionuuid` shows it: a reference
     /// from an earlier boot is gone.
     boot: String,
     /// The pf enable reference the setup holds, from `pfctl -E`.
@@ -578,16 +595,33 @@ fn hold_pf_on(state: &mut State) -> io::Result<()> {
         let (key, value) = line.split_once(':')?;
         (key.trim() == "Token").then(|| value.trim().to_owned())
     });
-    let boot = boot_time();
-    if let Some(old) = state.token.take()
-        && state.boot == boot
-        && token.as_ref() != Some(&old)
-    {
-        let _ = checked(PFCTL, &["-X", &old]);
-    }
+    let boot = boot_id();
+    let old = state
+        .token
+        .take()
+        .filter(|old| state.boot == boot && token.as_ref() != Some(old));
+    // The new reference is kept before the old one goes, so neither is ever lost.
     state.token = token;
     state.boot = boot;
-    state.write()
+    state.write()?;
+    match old {
+        Some(old) => release(&old),
+        None => Ok(()),
+    }
+}
+
+/// Release the pf enable reference `token`. One pf doesn't hold any more, as after `pfctl -d`,
+/// which drops them all, is released already; any other failure is the error.
+fn release(token: &str) -> io::Result<()> {
+    let Err(err) = checked(PFCTL, &["-X", token]) else {
+        return Ok(());
+    };
+    let references = checked(PFCTL, &["-s", "References"])?;
+    if references.split_whitespace().any(|word| word == token) {
+        Err(err)
+    } else {
+        Ok(())
+    }
 }
 
 /// Put the firewall back as the setup found it: [`ANCHOR`] without rules, the main ruleset without
@@ -605,12 +639,11 @@ fn restore_firewall(state: Option<&State>) -> io::Result<()> {
     {
         pf_load(None, "")?;
     }
-    // A reference that is gone already, as after `pfctl -d`, which drops them all, has nothing
-    // left to release.
+    // A reference from an earlier boot went with it.
     if let Some(token) = &state.token
-        && state.boot == boot_time()
+        && state.boot == boot_id()
     {
-        let _ = checked(PFCTL, &["-X", token]);
+        release(token)?;
     }
     Ok(())
 }
@@ -675,9 +708,10 @@ fn pf_rules(anchor: Option<&str>, kind: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// This boot, as `sysctl -n kern.boottime` shows it, or empty when it can't.
-fn boot_time() -> String {
-    checked(SYSCTL, &["-n", "kern.boottime"])
+/// This boot, as `sysctl -n kern.bootsessionuuid` shows it, which no change of the clock or the
+/// time zone changes, or empty when it can't.
+fn boot_id() -> String {
+    checked(SYSCTL, &["-n", "kern.bootsessionuuid"])
         .map(|shown| shown.trim().to_owned())
         .unwrap_or_default()
 }
@@ -743,10 +777,12 @@ fn write_resolver(nameserver: IpAddr, port: u16) -> io::Result<()> {
 }
 
 /// Put back the `/etc/resolver/noos` that was there before the setup, or remove the setup's.
+///
+/// The copy stays until the removal is done, so a removal that fails after this and is run again
+/// puts it back again rather than taking it away.
 fn restore_resolver() -> io::Result<()> {
     if backup_path().exists() {
-        std::fs::copy(backup_path(), RESOLVER)?;
-        remove_file(&backup_path())
+        std::fs::copy(backup_path(), RESOLVER).map(|_| ())
     } else {
         remove_file(Path::new(RESOLVER))
     }
