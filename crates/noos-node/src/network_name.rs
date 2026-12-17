@@ -482,6 +482,9 @@ struct Kept {
     /// For each network this node changed the name of, what the last change it made there had
     /// seen, as saved at `history_path`: what [`make_change`] supersedes.
     history: BTreeMap<NetworkId, BTreeMap<NodeId, u64>>,
+    /// Whether this node is leaving its network, so saves no change: see
+    /// [`NetworkNameStore::begin_leave`].
+    leaving: bool,
 }
 
 /// What [`NetworkNameStore::merge`] did.
@@ -491,8 +494,8 @@ pub(crate) enum Merged {
     Changed,
     /// It held them all already, or newer ones.
     Unchanged,
-    /// It kept nothing: this node isn't in the network, or the member that gave them is no longer
-    /// a member by the join it gave them by.
+    /// It kept nothing: this node isn't in the network, or is leaving it, or the member that gave
+    /// them is no longer a member by the join it gave them by.
     NotMember,
 }
 
@@ -544,6 +547,9 @@ impl NetworkNameStore {
     ) -> Self {
         let _ = fs::remove_if_present(&temp_path(&path));
         let _ = fs::remove_if_present(&temp_path(&history_path));
+        // What a leave moved out of the way is never read back: a leave that stopped halfway left
+        // this node in its network or out of it, and either way its members give it the name.
+        let _ = fs::remove_if_present(&leaving_path(&path));
         let change = read_file(&path).filter(|(id, _)| network.network_id() == Some(*id));
         let held_own = change
             .iter()
@@ -601,6 +607,10 @@ impl NetworkNameStore {
     fn set_at(&self, network: NetworkId, name: Option<NetworkName>, now_ms: u64) -> Result<()> {
         // This store's lock first, then the record's, as everywhere.
         let mut kept = self.lock();
+        // A node that is leaving its network is as good as out of it.
+        if kept.leaving {
+            return Err(Error::NotInNetwork);
+        }
         self.network
             .while_member(network, None, || {
                 let before = kept.history.get(&network).cloned().unwrap_or_default();
@@ -655,6 +665,9 @@ impl NetworkNameStore {
         incoming: &[NameChange],
     ) -> Result<Merged> {
         let mut kept = self.lock();
+        if kept.leaving {
+            return Ok(Merged::NotMember);
+        }
         let merged = self
             .network
             .while_member(network, from, || -> Result<Merged> {
@@ -764,36 +777,78 @@ impl NetworkNameStore {
         }
     }
 
-    /// Leave the network: forget the changes this node holds for it, and everything kept about
-    /// the exchange, then the network itself in the record. The highest stamp it gave a change,
-    /// and what its changes had seen, stay, so the changes it makes after joining again are
-    /// stamped above the ones it forgot and supersede all they did.
+    /// Begin leaving the network: move the saved changes out of the way, to
+    /// `network-name.json.leaving`, and save no change until [`finish_leave`](Self::finish_leave)
+    /// or [`abort_leave`](Self::abort_leave). This node still shows the name meanwhile.
     ///
-    /// Fails, changing nothing, when the saved changes can't be removed, as when another process
-    /// holds the file open: a node that left with the file still there would read it back after
-    /// joining the same network again and starting again, and give the forgotten name out again.
-    /// Removed first, under this store's lock, so no change is saved again before the record
-    /// forgets the network. Should the record then fail to forget it, the node is still in it,
-    /// holding no change, and exchanges with every member again.
-    pub(crate) fn leave(&self) -> Result<()> {
+    /// The step of leaving that fails on a file another process holds open, so it comes before
+    /// anything else changes: it fails, changing nothing, when the file can't be moved. A node
+    /// that left with the file still there would read it back after joining the same network
+    /// again and starting again, and give the forgotten name out again.
+    ///
+    /// Fails with [`Error::NotInNetwork`] when this node is leaving already.
+    pub(crate) fn begin_leave(&self) -> Result<()> {
         let mut kept = self.lock();
-        self.remove_file()?;
-        kept.change = None;
-        kept.given.clear();
-        let left = self.network.forget_network();
-        drop(kept);
-        self.changed.notify_waiters();
-
-        left
-    }
-
-    /// Remove the file holding the changes, or fail as a test asks it to.
-    fn remove_file(&self) -> Result<()> {
+        if kept.leaving {
+            return Err(Error::NotInNetwork);
+        }
         #[cfg(test)]
         if self.fail_removal.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Error::Io(std::io::Error::other("the file is in use")));
         }
-        fs::remove_if_present(&self.path)
+        match std::fs::rename(&self.path, leaving_path(&self.path)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Error::Io(err)),
+        }
+        kept.leaving = true;
+        Ok(())
+    }
+
+    /// Undo [`begin_leave`](Self::begin_leave), when the leave couldn't go on: save the changes
+    /// this node holds again, and save changes again from here on. Should that save fail, this
+    /// node still holds them, and saves them with the next change it makes or takes; until then,
+    /// a restart forgets them, and the node learns them again from its members.
+    pub(crate) fn abort_leave(&self) {
+        let mut kept = self.lock();
+        kept.leaving = false;
+        if let Some((network, changes)) = &kept.change
+            && write_file(&self.path, *network, changes).is_ok()
+        {
+            let _ = fs::remove_if_present(&leaving_path(&self.path));
+        }
+    }
+
+    /// Finish leaving the network, once the network record no longer holds it: forget the
+    /// changes this node held for it, and everything kept about the exchange. The highest stamp
+    /// it gave a change, and what its changes had seen, stay, so the changes it makes after
+    /// joining again are stamped above the ones it forgot and supersede all they did. The moved
+    /// file is removed; should that fail, it is never read, and the next start removes it.
+    pub(crate) fn finish_leave(&self) {
+        let mut kept = self.lock();
+        let _ = fs::remove_if_present(&leaving_path(&self.path));
+        kept.change = None;
+        kept.given.clear();
+        kept.leaving = false;
+        drop(kept);
+        self.changed.notify_waiters();
+    }
+
+    /// Leave the network, as `noos leave` does, without telling anyone.
+    #[cfg(test)]
+    pub(crate) fn leave(&self) -> Result<()> {
+        self.begin_leave()?;
+        match self.network.commit_leave() {
+            Ok(_) => {
+                self.network.finish_leave();
+                self.finish_leave();
+                Ok(())
+            }
+            Err(err) => {
+                self.abort_leave();
+                Err(err)
+            }
+        }
     }
 
     /// The change this node shows for the network it is in, if any: see [`shown`].
@@ -1215,6 +1270,11 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Where a leave moves the saved changes: see [`NetworkNameStore::begin_leave`].
+fn leaving_path(path: &Path) -> PathBuf {
+    path.with_extension("json.leaving")
 }
 
 /// The file a half-finished write leaves behind.

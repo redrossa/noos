@@ -1420,20 +1420,38 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
     }
 }
 
-/// Leave this node's network: stamp the leave, tell every member it can reach, then forget
-/// the network and hang up on every member.
+/// Leave this node's network: forget it in what is saved, tell every member it can reach, then
+/// forget it in memory too and hang up on every member.
 ///
-/// The order is the point. The leave is stamped and kept first, so the stamp stays used
-/// whatever happens next. The members are told while this node is still in the network,
-/// because a member connection starts with a hello for it. Telling is best effort, in
-/// parallel, each member within the announcement limit: leaving needs nobody, and a member
-/// that missed it learns it from a member that heard it, or from this node's "not in your
-/// network" when it dials this node. Forgetting comes last, and keeps the counter. Hanging
-/// up is what makes a member that still holds a connection to this node dial it again.
+/// The order is the point. Everything saved changes first, and together, so a leave that fails
+/// does so before anyone is told, changing nothing, and says to try again: the saved name is moved
+/// out of the way, the step a file another process holds open makes fail, then the record is
+/// saved without the network, with the leave stamped, and the name put back should that fail.
+/// From there the node has left, even should it stop halfway. The members are told while this
+/// node still holds the network in memory, because a member connection starts with a hello for
+/// it. Telling is best effort, in parallel, each member within the announcement limit: leaving
+/// needs nobody, and a member that missed it learns it from a member that heard it, or from this
+/// node's "not in your network" when it dials this node. Hanging up is what makes a member that
+/// still holds a connection to this node dial it again.
 async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
-    let stamped = requests.store.stamp_leave().map_err(io_failure)?;
-    let Some((left, members)) = stamped else {
+    if requests.store.network_id().is_none() {
         return Err(Failure::NotInNetwork);
+    }
+    match requests.network_name.begin_leave() {
+        Ok(()) => {}
+        Err(Error::NotInNetwork) => return Err(Failure::NotInNetwork),
+        Err(err) => return Err(leave_failure(err)),
+    }
+    let (left, members) = match requests.store.commit_leave() {
+        Ok(Some(committed)) => committed,
+        Ok(None) => {
+            requests.network_name.abort_leave();
+            return Err(Failure::NotInNetwork);
+        }
+        Err(err) => {
+            requests.network_name.abort_leave();
+            return Err(leave_failure(err));
+        }
     };
 
     // The code is for this network, and from here this node is leaving it: one used after
@@ -1450,8 +1468,9 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
         )
         .await;
 
-    // The network record and the name it had go together: see `NetworkNameStore::leave`.
-    requests.network_name.leave().map_err(io_failure)?;
+    requests.store.finish_leave();
+    // The name belongs to the network this node left: the new one it joins has its own or none.
+    requests.network_name.finish_leave();
     requests.connections.forget_all();
     // What the members gave was theirs to give as members of the network this node left.
     requests.hardware.forget_all();
@@ -1460,6 +1479,16 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
     requests.names.forget_received();
 
     Ok(())
+}
+
+/// A leave that couldn't save what it had to, `err`, before it changed anything.
+fn leave_failure(err: Error) -> Failure {
+    Failure::Io {
+        message: format!(
+            "could not leave the network: {err}. Nothing changed: this node is still in its \
+             network, and no member was told; fix that and run `noos leave` again"
+        ),
+    }
 }
 
 /// Remove `node` from this node's network: refused in no network, for this node itself, and for

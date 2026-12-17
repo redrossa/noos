@@ -87,7 +87,10 @@ use std::{
     fmt,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, OnceLock},
+    sync::{
+        Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use iroh::{EndpointAddr, EndpointId, TransportAddr};
@@ -126,6 +129,11 @@ pub(crate) struct NetworkStore {
     joining: Mutex<bool>,
     /// Who hears the members after every change: see [`on_members_changed`](Self::on_members_changed).
     members_changed: OnceLock<MembersChanged>,
+    /// Whether this node is leaving: its record without the network is saved, while it tells the
+    /// members from the record it still holds. Changes then stay in memory, so none saves the
+    /// network again: see [`commit_leave`](Self::commit_leave). Only ever changed while `state`
+    /// is locked.
+    leaving: AtomicBool,
 }
 
 /// Something that hears the members there are: see [`NetworkStore::on_members_changed`].
@@ -364,6 +372,7 @@ impl NetworkStore {
             advertised: Mutex::new(None),
             joining: Mutex::new(false),
             members_changed: OnceLock::new(),
+            leaving: AtomicBool::new(false),
         })
     }
 
@@ -804,12 +813,14 @@ impl NetworkStore {
     }
 
     /// Stamp this node's own leave with the next counter value, and keep that counter before
-    /// anyone is told: the stamp has to stay used even if this node stops halfway.
+    /// anyone is told: the stamp has to stay used even if this node stops halfway. What
+    /// [`commit_leave`](Self::commit_leave) does, without saving the leave itself.
     ///
     /// Reports the leave, recorded by this node, and the addresses of the members to tell.
     /// `None`, with nothing changed, when this node is in no network. The network itself is
     /// kept until [`forget_network`](Self::forget_network): the members are told over member
     /// connections, which start with a hello for this network.
+    #[cfg(test)]
     pub(crate) fn stamp_leave(&self) -> Result<Option<(Change, Vec<EndpointAddr>)>> {
         let this_node = self.this_node;
 
@@ -902,14 +913,64 @@ impl NetworkStore {
 
     /// Forget the network: its ID, every entry, removal markers included, and every removal.
     /// The counter is kept, so a later join is stamped above the leave the members hold for
-    /// this node.
+    /// this node. What [`commit_leave`](Self::commit_leave) and
+    /// [`finish_leave`](Self::finish_leave) do together, telling nobody.
+    #[cfg(test)]
     pub(crate) fn forget_network(&self) -> Result<()> {
         self.update(|state| {
-            state.network = None;
-            state.entries.clear();
-            state.removed.clear();
+            forget(state);
             Ok(())
         })
+    }
+
+    /// Leave the network, as far as the saved record goes: stamp this node's leave with the next
+    /// counter value, and save the record without the network, keeping the counter. Reports the
+    /// leave, recorded by this node, and the addresses of the members to tell; `None`, with
+    /// nothing changed, when this node is in no network. Fails, with nothing changed, when the
+    /// record can't be saved.
+    ///
+    /// The network stays in memory until [`finish_leave`](Self::finish_leave): the members are
+    /// told over member connections, which start with a hello for this network. Until then
+    /// changes, such as what that hello learns, stay in memory, so none saves the network again,
+    /// and a node that stops halfway starts out of it.
+    pub(crate) fn commit_leave(&self) -> Result<Option<(Change, Vec<EndpointAddr>)>> {
+        let mut state = self.lock();
+        if state.network.is_none() {
+            return Ok(None);
+        }
+
+        let mut kept = state.clone();
+        let left = Change {
+            stamp: kept.tick(),
+            by: self.this_node,
+            status: Status::Left,
+        };
+        let members = kept
+            .members()
+            .map(|entry| entry.addr.addr.clone())
+            .collect();
+
+        let mut saved = kept.clone();
+        forget(&mut saved);
+        write_record(&self.path, &saved)?;
+        *state = kept;
+        self.leaving.store(true, Ordering::SeqCst);
+
+        Ok(Some((left, members)))
+    }
+
+    /// Forget, in memory too, the network [`commit_leave`](Self::commit_leave) saved the record
+    /// without, once the members were told. The record is saved again for the counter the hello
+    /// may have moved; should that fail, the saved one is already without the network.
+    pub(crate) fn finish_leave(&self) {
+        let mut state = self.lock();
+        self.leaving.store(false, Ordering::SeqCst);
+        forget(&mut state);
+        let _ = write_record(&self.path, &state);
+
+        if let Some(hear) = self.members_changed.get() {
+            (hear.0)(&state.member_ids());
+        }
     }
 
     /// Apply `change` to the record, save it, and report what `change` returned.
@@ -940,7 +1001,11 @@ impl NetworkStore {
         // A change that changed nothing is not written: the file already says it, and a node
         // that has never been in a network keeps having no file.
         if candidate != *state {
-            write_record(&self.path, &candidate)?;
+            // While leaving, the record without the network is the one saved: see
+            // `commit_leave`.
+            if !self.leaving.load(Ordering::SeqCst) {
+                write_record(&self.path, &candidate)?;
+            }
             *state = candidate;
 
             if let Some(hear) = self.members_changed.get() {
@@ -1119,6 +1184,13 @@ fn unreadable_record(message: String) -> Error {
         std::io::ErrorKind::InvalidData,
         message,
     ))
+}
+
+/// Forget the network in `state`, keeping the counter: what leaving does to the record.
+fn forget(state: &mut NetworkState) {
+    state.network = None;
+    state.entries.clear();
+    state.removed.clear();
 }
 
 /// The file a half-finished write leaves behind.
