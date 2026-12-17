@@ -23,9 +23,10 @@
 //! The rule for the ports is fixed at boot while service ports change at runtime: it sends every
 //! TCP port on `127.77.0.N` to `127.0.0.1` at `DNS_SETUP_PROXY_PORT_BASE` plus `N`, and the node
 //! listens on those ports while DNS is on, serving a connection it takes there as a connection to
-//! the port of the name with that address. The rules are added after the ones `/etc/pf.conf` has,
-//! which stay as they were, and `noos dns remove` puts `/etc/pf.conf`'s rules, or none when the
-//! main ruleset had none before the setup, and pf on or off as it was, back.
+//! the port of the name with that address. The rules go in a pf anchor of their own,
+//! `com.apple/noos`, which the main ruleset `/etc/pf.conf` loads evaluates, so every rule there
+//! was stays as it was, and `noos dns remove` empties that anchor and puts pf on or off as it was
+//! back.
 //!
 //! A `sudo` that is refused, one that exits non-zero or is killed, fails the command with `noos
 //! dns <action> needs administrator rights`, changing nothing: the machine work runs only under a
@@ -59,6 +60,14 @@ const LAUNCH_DAEMONS: &str = "/Library/LaunchDaemons";
 
 /// The firewall's settings at boot.
 const PF_CONF: &str = "/etc/pf.conf";
+
+/// The pf anchor the rules for the ports are in. The main ruleset `/etc/pf.conf` loads evaluates
+/// the translation rules of every anchor in `com.apple`, through [`RDR_ANCHOR`].
+const ANCHOR: &str = "com.apple/noos";
+
+/// The rule of the main ruleset that evaluates [`ANCHOR`]'s translation rules, as `pfctl -s nat`
+/// shows it.
+const RDR_ANCHOR: &str = "rdr-anchor \"com.apple/*\"";
 
 /// The folder the state the setup keeps is in, for `noos dns remove` to put the firewall back.
 const STATE_DIR: &str = "/Library/Application Support/noos";
@@ -224,55 +233,93 @@ fn lo0_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
 // --- The firewall --------------------------------------------------------------------------------
 
 /// Set the firewall rule for the ports: every TCP port on `127.77.0.1` to `127.77.0.254` reaches
-/// `127.0.0.1` at `DNS_SETUP_PROXY_PORT_BASE` plus the address's last octet, and pf is on. The
-/// rules are added after the ones `/etc/pf.conf` has, which stay as they were.
+/// `127.0.0.1` at `DNS_SETUP_PROXY_PORT_BASE` plus the address's last octet, and pf is on.
+///
+/// The rules go in an anchor of their own, [`ANCHOR`], which the main ruleset's
+/// `rdr-anchor "com.apple/*"`, from `/etc/pf.conf`, evaluates, so the main ruleset and every other
+/// anchor stay as they were. They can't go after the main ruleset's own rules: pf takes
+/// translation rules only before filter rules, and `/etc/pf.conf` ends with a filter anchor, so
+/// `pfctl -f` refuses such a ruleset. Only when the main ruleset has no rules at all, as when
+/// nothing loaded `/etc/pf.conf` yet, is it loaded with what `/etc/pf.conf` has, the rules macOS
+/// loads at boot, for the anchor to be evaluated.
 fn load_rules() -> io::Result<()> {
-    let mut rules = std::fs::read_to_string(PF_CONF)
-        .map_err(|err| io::Error::other(format!("{PF_CONF}: {err}")))?;
-    if !rules.ends_with('\n') {
-        rules.push('\n');
-    }
-    for octet in u32::from(DNS_SETUP_FIRST_ADDRESS)..=u32::from(DNS_SETUP_LAST_ADDRESS) {
-        let address = Ipv4Addr::from(octet);
-        let port = DNS_SETUP_PROXY_PORT_BASE + u16::from(address.octets()[3]);
-        rules.push_str(&format!(
-            "rdr pass on lo0 inet proto tcp from any to {address} -> 127.0.0.1 port {port}\n"
-        ));
-    }
-    let result = load_ruleset(&rules);
-    // Whether it loaded or not, pf is turned on, so the rule takes effect.
+    let result = ensure_rdr_anchor().and_then(|()| {
+        let mut rules = String::new();
+        for octet in u32::from(DNS_SETUP_FIRST_ADDRESS)..=u32::from(DNS_SETUP_LAST_ADDRESS) {
+            let address = Ipv4Addr::from(octet);
+            let port = DNS_SETUP_PROXY_PORT_BASE + u16::from(address.octets()[3]);
+            rules.push_str(&format!(
+                "rdr pass on lo0 inet proto tcp from any to {address} -> 127.0.0.1 port {port}\n"
+            ));
+        }
+        load_ruleset(Some(ANCHOR), &rules)
+    });
+    // Whether they loaded or not, pf is turned on, so the rules take effect.
     let on = checked("pfctl", &["-E"]);
     result?;
     on
 }
 
-/// Load `rules` as the main ruleset, from a file of its own that goes after it.
-fn load_ruleset(rules: &str) -> io::Result<()> {
+/// Make sure the main ruleset evaluates [`ANCHOR`]'s translation rules: it has
+/// `rdr-anchor "com.apple/*"`, or, when it has no rules at all, it gets `/etc/pf.conf`'s.
+fn ensure_rdr_anchor() -> io::Result<()> {
+    if has_rdr_anchor() {
+        return Ok(());
+    }
+    if !pf_rules(None, "nat").is_empty() || !pf_rules(None, "rules").is_empty() {
+        return Err(io::Error::other(format!(
+            "the firewall's main ruleset has no {RDR_ANCHOR}, which the rules for the ports need"
+        )));
+    }
+    let conf = std::fs::read_to_string(PF_CONF)
+        .map_err(|err| io::Error::other(format!("{PF_CONF}: {err}")))?;
+    load_ruleset(None, &conf)?;
+    if has_rdr_anchor() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{PF_CONF} has no {RDR_ANCHOR}, which the rules for the ports need"
+        )))
+    }
+}
+
+/// Whether the main ruleset has `rdr-anchor "com.apple/*"`, as `pfctl -s nat` shows it.
+fn has_rdr_anchor() -> bool {
+    pf_rules(None, "nat")
+        .iter()
+        .any(|rule| rule.trim().starts_with(RDR_ANCHOR))
+}
+
+/// Load `rules` as the ruleset of `anchor`, or of the main ruleset for `None`, from a file of its
+/// own that goes after it.
+fn load_ruleset(anchor: Option<&str>, rules: &str) -> io::Result<()> {
     let path = std::env::temp_dir().join(format!("noos-pf-{}.conf", std::process::id()));
     std::fs::write(&path, rules)?;
-    let result = checked("pfctl", &["-f", &path.to_string_lossy()]);
+    let file = path.to_string_lossy().into_owned();
+    let mut args = Vec::new();
+    if let Some(anchor) = anchor {
+        args.extend(["-a", anchor]);
+    }
+    args.extend(["-f", &file]);
+    let result = checked("pfctl", &args);
     remove_file(&path);
     result
 }
 
-/// Put the firewall back as the setup found it, when the rule for the ports is there: the rules
-/// `/etc/pf.conf` has, or none when the main ruleset had none before the setup, and pf off when
-/// it was off before the setup.
+/// Put the firewall back as the setup found it: [`ANCHOR`] without rules, the main ruleset
+/// without rules when it had none before the setup, and pf off when it was off before the setup.
 fn restore_firewall(state: Option<&PfState>) -> io::Result<()> {
-    if !pf_rules("nat").iter().any(|rule| rule.contains("127.77.")) {
-        return Ok(());
+    if !pf_rules(Some(ANCHOR), "nat").is_empty() {
+        checked("pfctl", &["-a", ANCHOR, "-F", "nat"])?;
     }
-    match state {
-        // The main ruleset had no rules before the setup: it has none again.
-        Some(state) if !state.had_rules => load_ruleset(""),
-        // The rules `/etc/pf.conf` has are what the main ruleset had, or close to it: they go
-        // back. A `/etc/pf.conf` that can't be read leaves the rules it has.
-        _ => match std::fs::read_to_string(PF_CONF) {
-            Ok(conf) => load_ruleset(&conf),
-            Err(_) => Ok(()),
-        },
-    }?;
-    if state.is_some_and(|state| state.status.eq_ignore_ascii_case("disabled")) {
+    let Some(state) = state else {
+        return Ok(());
+    };
+    if !state.had_rules && has_rdr_anchor() {
+        load_ruleset(None, "")?;
+    }
+    if state.status.eq_ignore_ascii_case("disabled") && pf_status().eq_ignore_ascii_case("enabled")
+    {
         checked("pfctl", &["-d"])?;
     }
     Ok(())
@@ -286,7 +333,7 @@ fn record_pf_state() -> io::Result<()> {
     }
     let state = PfState {
         status: pf_status(),
-        had_rules: !pf_rules("nat").is_empty() || !pf_rules("rules").is_empty(),
+        had_rules: !pf_rules(None, "nat").is_empty() || !pf_rules(None, "rules").is_empty(),
     };
     std::fs::create_dir_all(STATE_DIR)?;
     std::fs::write(
@@ -329,10 +376,15 @@ fn pf_status() -> String {
     }
 }
 
-/// The rules of the main ruleset of the kind `pfctl -s` shows them under, `nat` or `rules`, as
+/// The rules of `anchor`, or of the main ruleset for `None`, of the kind `pfctl -s` shows them under, `nat` or `rules`, as
 /// `pfctl -s nat` and `pfctl -s rules` show them, one line each.
-fn pf_rules(kind: &str) -> Vec<String> {
-    match tool("pfctl", &["-s", kind]) {
+fn pf_rules(anchor: Option<&str>, kind: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(anchor) = anchor {
+        args.extend(["-a", anchor]);
+    }
+    args.extend(["-s", kind]);
+    match tool("pfctl", &args) {
         Ok((_, shown)) => shown
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -520,13 +572,31 @@ fn tool(program: &str, args: &[&str]) -> io::Result<(bool, String)> {
     ))
 }
 
-/// Run `program` with `args`, and fail when it doesn't exit 0.
+/// Run `program` with `args`, and fail when it doesn't exit 0. When it fails, the error says what
+/// the tool wrote to stderr, so a step that fails is diagnosable; its output is captured, never
+/// printed, so the machine work stays quiet while it runs.
 fn checked(program: &str, args: &[&str]) -> io::Result<()> {
-    let (ok, _) = tool(program, args)?;
-    if ok {
-        Ok(())
-    } else {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    // On one line, as every error is.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if stderr.is_empty() {
         Err(io::Error::other(format!("{program} {args:?} failed")))
+    } else {
+        Err(io::Error::other(format!(
+            "{program} {args:?} failed: {stderr}"
+        )))
     }
 }
 
