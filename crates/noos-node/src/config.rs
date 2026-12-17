@@ -521,8 +521,21 @@ impl FromStr for DnsAddress {
 
     /// What [`TreeAddress`] takes; anything else is [`Error::InvalidDnsAddress`], with `value`
     /// as it was given.
-    fn from_str(_value: &str) -> Result<Self> {
-        todo!("#171: parse a loopback <HOST>:<PORT> as TreeAddress does")
+    fn from_str(value: &str) -> Result<Self> {
+        let invalid = || Error::InvalidDnsAddress {
+            value: value.to_owned(),
+        };
+        if !["127.0.0.1:", "[::1]:", "localhost:"]
+            .iter()
+            .any(|host| value.starts_with(host))
+        {
+            return Err(invalid());
+        }
+        let tcp = format!("tcp:{value}").parse().map_err(|_| invalid())?;
+        Ok(DnsAddress {
+            text: value.to_owned(),
+            tcp,
+        })
     }
 }
 
@@ -530,7 +543,12 @@ impl DnsAddress {
     /// The socket addresses it stands for, in the order to listen on them: `localhost` is
     /// 127.0.0.1, then `::1`, as for a [`TreeAddress`].
     pub fn socket_addrs(&self) -> Vec<SocketAddr> {
-        todo!("#171: the addresses the host stands for, as TreeAddress::socket_addrs")
+        self.tcp.socket_addrs()
+    }
+
+    /// Whether its host is `localhost`, which stands for more than one address.
+    pub fn is_localhost(&self) -> bool {
+        self.tcp.is_localhost()
     }
 }
 
@@ -739,6 +757,10 @@ impl Config {
                 _ => return Err(Error::InvalidDnsAddresses { value }),
             },
         };
+        let dns_address = match value(&var, ENV_DNS_ADDRESS) {
+            None => DnsAddress::default(),
+            Some(value) => value.parse()?,
+        };
 
         Ok(Config {
             network,
@@ -748,6 +770,7 @@ impl Config {
             tree_address,
             run_keep,
             dns_addresses,
+            dns_address,
             ..Config::new_on(platform, data_dir)
         })
     }
