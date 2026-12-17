@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.41](https://github.com/redrossa/noos/compare/v0.1.40...v0.1.41) - 2026-12-17
+
+### Added
+
+- give the network a name that every member shares ([#183](https://github.com/redrossa/noos/pull/183))
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
 ## [0.1.40](https://github.com/redrossa/noos/compare/v0.1.39...v0.1.40) - 2026-12-16
 
 ### Added
