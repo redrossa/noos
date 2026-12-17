@@ -431,6 +431,14 @@ pub struct Config {
     /// the same on the wire. Like [`share_runs`](Self::share_runs), it leaves
     /// [`post_quantum`](Self::post_quantum) on, as 0.1.33 has it.
     pub share_names: bool,
+    /// Whether this node knows its network's name, gives it to its members, and takes it from
+    /// them, on a protocol of its own.
+    ///
+    /// `true` unless a test turns it off, which makes the node stand in for a node on noos 0.1.40
+    /// or earlier: one that neither learns the network's name nor passes it on, and is otherwise
+    /// the same on the wire. Like [`share_names`](Self::share_names), it leaves
+    /// [`post_quantum`](Self::post_quantum) on, as 0.1.40 has it.
+    pub share_network_name: bool,
     /// Whether this node gives its members when it exposed and unexposed each name, and takes
     /// theirs, so the name exposed last, wherever it was, is the one the network uses.
     ///
@@ -574,6 +582,7 @@ impl Config {
             share_services: true,
             share_runs: true,
             share_names: true,
+            share_network_name: true,
             share_exposure_times: true,
             bind_port: None,
             post_quantum: true,

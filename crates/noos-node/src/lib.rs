@@ -344,6 +344,14 @@
 //! so [`Client::names`] answers without dialling anyone. A node on noos 0.1.33 or earlier has none.
 //! The `node_name` module says what a name is.
 //!
+//! # The network's name
+//!
+//! A network has a short name too, such as `reno`, which every member shares and `noos net` shows
+//! ([`NetworkName`]). It has none until a member sets one, and any member may set or clear it.
+//! Every member passes on the name it has to the members it reaches, and of changes made apart,
+//! every member ends with the one made last. A node on noos 0.1.40 or earlier neither learns it
+//! nor passes it on. The `network_name` module says how.
+//!
 //! # The network as files
 //!
 //! A node on Linux or macOS also serves its network as a tree of files, over 9P2000.L on
@@ -439,6 +447,7 @@ mod membership;
 mod names;
 mod network;
 mod network_id;
+mod network_name;
 mod network_store;
 mod ninep;
 mod node;
@@ -476,6 +485,7 @@ pub use hardware::{Cpu, Disk, Gpu, GpuMemory, Hardware, MemberHardware, Resource
 pub use invite::Invite;
 pub use network::{Member, Network, Pong, Route};
 pub use network_id::NetworkId;
+pub use network_name::NetworkName;
 pub use node::Node;
 pub use node_id::NodeId;
 pub use node_name::{NamedNode, NodeName};

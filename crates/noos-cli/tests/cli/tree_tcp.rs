@@ -432,7 +432,9 @@ fn the_tree_with_the_token_is_the_same_tree() {
     assert_eq!(client.read_text("self").unwrap(), format!("{this}\n"));
     let network = stdout_of(&mut noos, &["net"])
         .lines()
-        .find_map(|line| line.strip_prefix("network  ").map(str::to_owned))
+        .find_map(|line| line.strip_prefix("network  "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .map(str::to_owned)
         .expect("`noos net` prints a network");
     assert_eq!(client.read_text("network").unwrap(), format!("{network}\n"));
     let mut nodes = vec![this.to_string(), member.to_string()];
