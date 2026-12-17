@@ -401,6 +401,7 @@ fn clean(anchors: &BTreeSet<String>) {
         "-f",
         &format!("{STATE_DIR}/dns-setup.state"),
         &format!("{STATE_DIR}/resolver-noos"),
+        &format!("{STATE_DIR}/dns-setup.lock"),
     ]);
     sudo(&["rm", "-f", RESOLVER]);
     for address in loopback().into_iter().filter(|address| is_noos(*address)) {
