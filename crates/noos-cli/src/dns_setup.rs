@@ -359,8 +359,10 @@ fn undo_work() -> Result<(), Failure> {
         .at(true)?;
     remove_file(&backup_path()).at(true)?;
     remove_file(&state_path()).at(true)?;
+    // The lock file goes while it is held, so whoever waits on it opens the path again.
+    remove_file(&lock_path()).at(true)?;
     drop(lock);
-    remove_file(&lock_path()).at(true)
+    Ok(())
 }
 
 /// The work the launchd job runs at every boot, which is also what the setup does now: the
@@ -462,15 +464,30 @@ impl State {
 /// state again: without the lock, the job that loading it starts runs alongside the setup, or a
 /// second setup, or the removal, and one of them takes a pf enable reference the state then loses,
 /// which keeps pf on for good.
+///
+/// The removal deletes the lock file while it holds it. One who waited on that file then holds a
+/// file no one else can find, so it opens the one at the path again until the file it holds is
+/// that one.
 fn lock() -> io::Result<std::fs::File> {
-    std::fs::create_dir_all(STATE_DIR)?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_path())?;
-    file.lock()?;
-    Ok(file)
+    use std::os::unix::fs::MetadataExt;
+    loop {
+        std::fs::create_dir_all(STATE_DIR)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path())?;
+        file.lock()?;
+        let held = file.metadata()?;
+        match std::fs::metadata(lock_path()) {
+            Ok(there) if there.dev() == held.dev() && there.ino() == held.ino() => {
+                return Ok(file);
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Where the lock of the machine work is.
