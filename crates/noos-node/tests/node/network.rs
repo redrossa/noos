@@ -299,8 +299,17 @@ async fn any_member_can_invite() {
 ///
 /// Being unreachable is not being gone: B is still a member of A's network, and C was told
 /// about it, because membership is stored rather than observed.
+///
+/// What is timed is the whole join, not only A's wait for B: C dialling A, both handshakes,
+/// A writing its record, A's [`ANNOUNCE_LIMIT`] for B, and C writing its own. That work alone
+/// took close to 4 seconds on a busy Windows machine, so the bound is [`NOT_HELD_UP`], which
+/// leaves room for it. Waiting for iroh to give up on B instead takes longer than C's own join
+/// limit, 30 seconds, and fails the join.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_join_is_not_held_up_by_a_member_that_is_not_running() {
+    /// How long the join may take: the 10 seconds anything one node causes on another may.
+    const NOT_HELD_UP: Duration = Duration::from_secs(10);
+
     bounded(async {
         // A is the node doing the announcing, so it is A that gets the short limit.
         let a = spawn_changing_config(|config| config.announce_timeout = ANNOUNCE_LIMIT).await;
@@ -326,7 +335,7 @@ async fn a_join_is_not_held_up_by_a_member_that_is_not_running() {
         let took = started.elapsed();
 
         assert!(
-            took < Duration::from_secs(2),
+            took < NOT_HELD_UP,
             "one member that never answered cost {took:?}, and the announcement limit here \
              is {ANNOUNCE_LIMIT:?} — waiting for iroh to give up on it instead would cost far \
              more",
