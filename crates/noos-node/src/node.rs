@@ -31,7 +31,9 @@ use crate::{
     local::{self, Listener, ServerStream},
     lock::NodeLock,
     names::{self, NamesHandler, NamesStore},
-    network_name::{LeaveFailed, NETWORK_NAME_ALPN, NetworkNameHandler, NetworkNameStore},
+    network_name::{
+        LeaveFailed, NETWORK_NAME_ALPN, NetworkNameHandler, NetworkNameStore, SetFailed,
+    },
     network_store::Failed,
     network_store::NetworkStore,
     network_store::Removal,
@@ -1399,8 +1401,9 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
 
                 let reply = match requests.network_name.set(name) {
                     Ok(()) => Reply::NetworkNameSet,
-                    Err(Error::NotInNetwork) => Reply::Failed(Failure::NotInNetwork),
-                    Err(err) => Reply::Failed(io_failure(err)),
+                    Err(SetFailed::NotInNetwork) => Reply::Failed(Failure::NotInNetwork),
+                    Err(SetFailed::Unsaved(failed)) => Reply::Failed(name_unsaved(*failed)),
+                    Err(SetFailed::Unfinished(err)) => Reply::Failed(name_unfinished(*err)),
                 };
 
                 if frame::send(&mut stream, &reply).await.is_err() {
@@ -1506,6 +1509,30 @@ fn record_not_restored(err: Error, restore: Failed) -> Failure {
              {}. This node has left its network all the same, and its members were told{}",
             restore.err,
             lines(&restore.leftovers)
+        ),
+    }
+}
+
+/// A change to the network's name that couldn't be saved, and left the name as it was: nothing
+/// else changed, unless undoing what came before failed too, which a line for each says.
+fn name_unsaved(failed: Failed) -> Failure {
+    Failure::Io {
+        message: format!(
+            "could not save the network's name: {}. The network's name is unchanged; fix that \
+             and run `noos net name` again{}",
+            failed.err,
+            lines(&failed.leftovers)
+        ),
+    }
+}
+
+/// A change to the network's name whose save failed, `err`, after it replaced the old name: the
+/// name is changed all the same, and saving it again makes sure it is kept.
+fn name_unfinished(err: Error) -> Failure {
+    Failure::Io {
+        message: format!(
+            "could not finish saving the network's name: {err}. The name is changed all the \
+             same, and members learn it; run the same `noos net name` again to save it again"
         ),
     }
 }

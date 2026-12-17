@@ -330,7 +330,7 @@ use crate::{
     Error, NetworkId, NodeId, Result, frame, fs,
     key_exchange::{self, Dialled},
     membership::Change,
-    network_store::{Failed, LeaveSaved, NetworkStore},
+    network_store::{Failed, Fault, LeaveSaved, NetworkStore, Unsaved},
 };
 
 /// The ALPN members exchange the network's name on.
@@ -470,6 +470,10 @@ pub(crate) struct NetworkNameStore {
     /// Whether putting the staged name back fails, as a test asks.
     #[cfg(test)]
     fail_unstage: std::sync::atomic::AtomicBool,
+    /// How the next saves of the name and its history fail, as a test asks: see
+    /// [`fail_next_saves`](NetworkNameStore::fail_next_saves).
+    #[cfg(test)]
+    faults: Mutex<std::collections::VecDeque<Option<Fault>>>,
 }
 
 #[derive(Debug, Default)]
@@ -513,6 +517,19 @@ pub(crate) enum LeaveFailed {
     /// Saving failed, so this node is still in its network. Nothing changed, unless undoing what
     /// came before failed too, which [`Failed::leftovers`] says.
     Failed(Box<Failed>),
+}
+
+/// Why [`NetworkNameStore::set`] failed.
+#[derive(Debug)]
+pub(crate) enum SetFailed {
+    /// This node is in no network, or is leaving it.
+    NotInNetwork,
+    /// Saving the change failed, and the network's name is unchanged. Nothing else changed,
+    /// unless undoing what came before failed too, which [`Failed::leftovers`] says.
+    Unsaved(Box<Failed>),
+    /// Saving the change failed after it replaced the old one, as when syncing the folder fails:
+    /// the name is changed all the same, as a restart reads it, and members learn it.
+    Unfinished(Box<Error>),
 }
 
 /// What [`NetworkNameStore::merge`] did.
@@ -669,6 +686,8 @@ impl NetworkNameStore {
             fail_removal: Default::default(),
             #[cfg(test)]
             fail_unstage: Default::default(),
+            #[cfg(test)]
+            faults: Default::default(),
         }
     }
 
@@ -686,8 +705,8 @@ impl NetworkNameStore {
     ///
     /// The lock is held from reading what this node holds to keeping the change, the file written
     /// in between, so a change merged at the same time can't slip in under it.
-    pub(crate) fn set(&self, name: Option<NetworkName>) -> Result<()> {
-        let network = self.in_network()?;
+    pub(crate) fn set(&self, name: Option<NetworkName>) -> std::result::Result<(), SetFailed> {
+        let network = self.network.network_id().ok_or(SetFailed::NotInNetwork)?;
         self.set_for(network, name)
     }
 
@@ -696,18 +715,31 @@ impl NetworkNameStore {
     /// Fails with [`Error::NotInNetwork`], changing nothing, when this node is no longer in it,
     /// checked under the lock: a request read before a leave and a join can go on after them, and
     /// must not name the network joined since, nor save its name under the old ID.
-    fn set_for(&self, network: NetworkId, name: Option<NetworkName>) -> Result<()> {
+    fn set_for(
+        &self,
+        network: NetworkId,
+        name: Option<NetworkName>,
+    ) -> std::result::Result<(), SetFailed> {
         self.set_at(network, name, now_ms())
     }
 
     /// [`set_for`](Self::set_for), with this node's clock reading `now_ms`.
-    fn set_at(&self, network: NetworkId, name: Option<NetworkName>, now_ms: u64) -> Result<()> {
+    fn set_at(
+        &self,
+        network: NetworkId,
+        name: Option<NetworkName>,
+        now_ms: u64,
+    ) -> std::result::Result<(), SetFailed> {
         // This store's lock first, then the record's, as everywhere.
         let mut kept = self.lock();
         // A node that is leaving its network is as good as out of it.
         if kept.leaving {
-            return Err(Error::NotInNetwork);
+            return Err(SetFailed::NotInNetwork);
         }
+        let unsaved = |unsaved: Unsaved| match unsaved {
+            Unsaved::Before(failed) => SetFailed::Unsaved(Box::new(failed)),
+            Unsaved::After(err) => SetFailed::Unsaved(Box::new(Failed::new(err))),
+        };
         self.network
             .while_member(network, None, || {
                 let before = kept.history.get(&network).cloned().unwrap_or_default();
@@ -719,21 +751,25 @@ impl NetworkNameStore {
                     self.this,
                     name,
                 );
-                // Saved first: a change saved without its stamp and what it had seen could, after
-                // a leave, be followed by one with the same stamp that sees less.
                 let mut history = kept.history.clone();
                 history.insert(network, change.seen.clone());
-                write_history(&self.history_path, change.stamp, &history)?;
+                write_history(
+                    &self.history_path,
+                    change.stamp,
+                    &history,
+                    self.next_fault(),
+                )
+                .map_err(unsaved)?;
                 kept.floor = change.stamp;
                 kept.history = history;
                 let changes = vec![change];
-                self.save(network, &changes)?;
+                self.save(network, &changes).map_err(unsaved)?;
 
                 kept.change = Some((network, changes));
                 kept.generation += 1;
-                Ok::<(), Error>(())
+                Ok(())
             })
-            .ok_or(Error::NotInNetwork)??;
+            .ok_or(SetFailed::NotInNetwork)??;
         drop(kept);
         self.changed.notify_waiters();
 
@@ -774,7 +810,11 @@ impl NetworkNameStore {
                     return Ok(Merged::Unchanged);
                 }
 
-                self.save(network, &merged)?;
+                match self.save(network, &merged) {
+                    // Where a restart reads it, so this node holds it too.
+                    Ok(()) | Err(Unsaved::After(_)) => {}
+                    Err(Unsaved::Before(failed)) => return Err(failed.err),
+                }
 
                 kept.change = Some((network, merged));
                 kept.generation += 1;
@@ -953,7 +993,11 @@ impl NetworkNameStore {
             network: *network.as_bytes(),
             counter,
         };
-        if let Err(mut failed) = save_json(&staged_at, &at) {
+        if let Err(unsaved) = save_json(&staged_at, &at, None) {
+            let mut failed = match unsaved {
+                Unsaved::Before(failed) => failed,
+                Unsaved::After(err) => Failed::new(err),
+            };
             // It may have got where it goes before syncing the folder failed.
             if let Err(err) = fs::remove_if_present(&staged_at) {
                 failed.not_removed(&staged_at, err);
@@ -1039,11 +1083,37 @@ impl NetworkNameStore {
 
     /// Save `changes`, those this node holds for `network`. Files a leave staged and couldn't
     /// move back go once they are saved: see [`commit_leave`](Self::commit_leave).
-    fn save(&self, network: NetworkId, changes: &[NameChange]) -> Result<()> {
-        write_file(&self.path, network, changes)?;
-        let _ = fs::remove_if_present(&leaving_path(&self.path));
-        let _ = fs::remove_if_present(&staged_at_path(&self.path));
-        Ok(())
+    fn save(&self, network: NetworkId, changes: &[NameChange]) -> std::result::Result<(), Unsaved> {
+        let saved = write_file(&self.path, network, changes, self.next_fault());
+        if let Ok(()) | Err(Unsaved::After(_)) = saved {
+            let _ = fs::remove_if_present(&leaving_path(&self.path));
+            let _ = fs::remove_if_present(&staged_at_path(&self.path));
+        }
+        saved
+    }
+
+    /// How the next save of the name or its history fails, as a test asked: see
+    /// [`fail_next_saves`](Self::fail_next_saves).
+    fn next_fault(&self) -> Option<Fault> {
+        #[cfg(test)]
+        return self
+            .faults
+            .lock()
+            .expect("faults lock")
+            .pop_front()
+            .flatten();
+        #[cfg(not(test))]
+        None
+    }
+
+    /// Make the next saves of the name and its history fail, one entry each, in order, `None` for
+    /// one that doesn't.
+    #[cfg(test)]
+    pub(crate) fn fail_next_saves(&self, faults: &[Option<Fault>]) {
+        self.faults
+            .lock()
+            .expect("faults lock")
+            .extend(faults.iter().copied());
     }
 
     /// The change this node shows for the network it is in, if any: see [`shown`].
@@ -1512,8 +1582,13 @@ fn read_staged_at(path: &Path) -> Option<Staged> {
     })
 }
 
-/// Save `changes`, made for `network`, to `path`: see [`write_json`].
-fn write_file(path: &Path, network: NetworkId, changes: &[NameChange]) -> Result<()> {
+/// Save `changes`, made for `network`, to `path`, failing as `fault` says: see [`save_json`].
+fn write_file(
+    path: &Path,
+    network: NetworkId,
+    changes: &[NameChange],
+    fault: Option<Fault>,
+) -> std::result::Result<(), Unsaved> {
     let mut places: HashMap<NodeId, usize> = HashMap::new();
     let mut nodes = Vec::new();
     let mut place = |node: NodeId| {
@@ -1542,7 +1617,7 @@ fn write_file(path: &Path, network: NetworkId, changes: &[NameChange]) -> Result
         nodes,
         changes,
     };
-    write_json(path, &stored)
+    save_json(path, &stored, fault)
 }
 
 /// What this node's changes had seen, as saved at `path`: the highest stamp it gave one, and what
@@ -1567,12 +1642,14 @@ fn read_history(path: &Path) -> Option<History> {
     Some((stored.floor, networks))
 }
 
-/// Save `floor` and `networks` to `path`: see [`read_history`] and [`write_json`].
+/// Save `floor` and `networks` to `path`, failing as `fault` says: see [`read_history`] and
+/// [`save_json`].
 fn write_history(
     path: &Path,
     floor: u64,
     networks: &BTreeMap<NetworkId, BTreeMap<NodeId, u64>>,
-) -> Result<()> {
+    fault: Option<Fault>,
+) -> std::result::Result<(), Unsaved> {
     let stored = StoredHistory {
         version: HISTORY_VERSION,
         floor,
@@ -1587,46 +1664,66 @@ fn write_history(
             })
             .collect(),
     };
-    write_json(path, &stored)
+    save_json(path, &stored, fault)
 }
 
 /// The highest stamp a node gave a change, and what the last one it made in each network had
 /// seen.
 type History = (u64, BTreeMap<NetworkId, BTreeMap<NodeId, u64>>);
 
-/// Save `value` to `path` the way the other files are saved: a private temp file, synced, renamed
-/// over the old one: see [`save_json`].
-fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    save_json(path, value).map_err(|failed| failed.err)
-}
-
-/// [`write_json`], saying when it couldn't remove the temp file a failed save made.
-fn save_json(path: &Path, value: &impl Serialize) -> std::result::Result<(), Failed> {
+/// Save `value` to `path` the way the other files are saved: see [`save_bytes`].
+fn save_json(
+    path: &Path,
+    value: &impl Serialize,
+    fault: Option<Fault>,
+) -> std::result::Result<(), Unsaved> {
     let bytes = serde_json::to_vec(value).map_err(|err| {
-        Failed::new(std::io::Error::new(
+        Unsaved::Before(Failed::new(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{} could not be encoded: {err}", path.display()),
-        ))
+        )))
     })?;
+    save_bytes(path, &bytes, fault)
+}
 
+/// Save `bytes` to `path`: a private temp file, synced, renamed over the old one, and the folder
+/// synced. A failure before the rename leaves the old file, and removes the temp file, saying so
+/// should that fail; a failure after leaves the new one where a reader looks. `fault`, which only
+/// tests give, makes it fail as it says.
+fn save_bytes(path: &Path, bytes: &[u8], fault: Option<Fault>) -> std::result::Result<(), Unsaved> {
+    let fault_error = || Error::Io(std::io::Error::other("a fault a test asked for"));
     let temp = temp_path(path);
-    fs::remove_if_present(&temp).map_err(Failed::new)?;
-    let mut file = fs::create_private_file(&temp).map_err(Failed::new)?;
-    let written = (|| {
-        file.write_all(&bytes)?;
+    fs::remove_if_present(&temp).map_err(|err| Unsaved::Before(Failed::new(err)))?;
+    let mut file =
+        fs::create_private_file(&temp).map_err(|err| Unsaved::Before(Failed::new(err)))?;
+    let written = (|| -> Result<()> {
+        if matches!(fault, Some(Fault::BeforeReplacing | Fault::TempStays)) {
+            file.write_all(&bytes[..bytes.len() / 2])?;
+            return Err(fault_error());
+        }
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temp, path)
+        std::fs::rename(&temp, path)?;
+        Ok(())
     })();
     if let Err(err) = written {
         let mut failed = Failed::new(err);
-        if let Err(err) = fs::remove_if_present(&temp) {
+        let removed = match fault {
+            Some(Fault::TempStays) => Err(fault_error()),
+            _ => fs::remove_if_present(&temp),
+        };
+        if let Err(err) = removed {
             failed.not_removed(&temp, err);
         }
-        return Err(failed);
+        return Err(Unsaved::Before(failed));
+    }
+
+    if fault == Some(Fault::AfterReplacing) {
+        return Err(Unsaved::After(fault_error()));
     }
     if let Some(dir) = path.parent() {
-        fs::sync_dir(dir).map_err(Failed::new)?;
+        fs::sync_dir(dir).map_err(Unsaved::After)?;
     }
 
     Ok(())
@@ -2870,5 +2967,143 @@ mod tests {
                 "the joining node dials: {joining_dials}"
             );
         }
+    }
+
+    /// A store in a network, named "alpha", with its folder and the record's path.
+    fn named_alpha() -> (tempfile::TempDir, PathBuf, NetworkNameStore) {
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let record = dir.path().join("network.json");
+        let store = store_in_network(dir.path(), dir.path().join("network-name.json"), low);
+        store.set(named("alpha")).expect("name it");
+        (dir, record, store)
+    }
+
+    /// A set or a clear whose history, or whose name, can't be saved, failing partway as on a full
+    /// disk, fails saying the name is unchanged: every file is as it was, the history put back,
+    /// and the node shows the name it had, across a restart too.
+    #[test]
+    fn a_set_or_clear_that_cannot_be_saved_changes_nothing() {
+        use crate::network_store::Fault;
+
+        for name in [named("beta"), None] {
+            for faults in [
+                vec![Some(Fault::BeforeReplacing)],
+                vec![None, Some(Fault::BeforeReplacing)],
+            ] {
+                let (dir, record, store) = named_alpha();
+                let before = files_in(dir.path());
+
+                store.fail_next_saves(&faults);
+                let failed = store.set(name.clone());
+                assert!(
+                    matches!(&failed, Err(SetFailed::Unsaved(failed)) if failed.leftovers.is_empty()),
+                    "{name:?} {faults:?}: {failed:?}"
+                );
+                assert_eq!(files_in(dir.path()), before, "{name:?} {faults:?}: files");
+                assert_eq!(store.current().expect("in a network"), named("alpha"));
+                let store = reopened(&store, &record);
+                assert_eq!(
+                    store.current().expect("in a network"),
+                    named("alpha"),
+                    "{name:?} {faults:?}: after a restart"
+                );
+            }
+        }
+    }
+
+    /// A set or a clear whose name can't be saved, and whose history can't be put back, says so,
+    /// naming the history file: the name is unchanged, across a restart too.
+    #[test]
+    fn a_set_or_clear_whose_history_cannot_be_put_back_says_so() {
+        use crate::network_store::Fault;
+
+        for name in [named("beta"), None] {
+            let (dir, record, store) = named_alpha();
+            let before = files_in(dir.path());
+
+            store.fail_next_saves(&[
+                None,
+                Some(Fault::BeforeReplacing),
+                Some(Fault::BeforeReplacing),
+            ]);
+            let failed = store.set(name.clone());
+            let history = store.history_path.display().to_string();
+            assert!(
+                matches!(
+                    &failed,
+                    Err(SetFailed::Unsaved(failed))
+                        if failed.leftovers.len() == 1 && failed.leftovers[0].contains(&history)
+                ),
+                "{name:?}: {failed:?}"
+            );
+            assert_eq!(
+                files_in(dir.path()).get("network-name.json"),
+                before.get("network-name.json"),
+                "{name:?}: the name's file as it was"
+            );
+            assert_eq!(store.current().expect("in a network"), named("alpha"));
+            let store = reopened(&store, &record);
+            assert_eq!(
+                store.current().expect("in a network"),
+                named("alpha"),
+                "{name:?}: after a restart"
+            );
+        }
+    }
+
+    /// A set or a clear whose name replaced the old one before saving it failed, as when syncing
+    /// the folder fails, says the name is changed all the same: the node shows the new one, as a
+    /// restart reads it.
+    #[test]
+    fn a_set_or_clear_saved_but_not_synced_shows_what_was_saved() {
+        use crate::network_store::Fault;
+
+        for name in [named("beta"), None] {
+            let (_dir, record, store) = named_alpha();
+            let generation = store.generation();
+
+            store.fail_next_saves(&[None, Some(Fault::AfterReplacing)]);
+            let failed = store.set(name.clone());
+            assert!(
+                matches!(&failed, Err(SetFailed::Unfinished(_))),
+                "{name:?}: {failed:?}"
+            );
+            assert_eq!(store.current().expect("in a network"), name, "shown");
+            assert!(store.generation() > generation, "shared with members");
+            let store = reopened(&store, &record);
+            assert_eq!(
+                store.current().expect("in a network"),
+                name,
+                "{name:?}: after a restart"
+            );
+        }
+    }
+
+    /// A set whose history can't be saved, and whose part-written history can't be removed, says
+    /// so, naming the file left: everything else is as it was.
+    #[test]
+    fn a_set_that_leaves_a_file_behind_says_so() {
+        use crate::network_store::Fault;
+
+        let (dir, record, store) = named_alpha();
+        let before = files_in(dir.path());
+
+        store.fail_next_saves(&[Some(Fault::TempStays)]);
+        let failed = store.set(named("beta"));
+        let left = "network-name-history.json.tmp";
+        assert!(
+            matches!(
+                &failed,
+                Err(SetFailed::Unsaved(failed))
+                    if failed.leftovers.len() == 1 && failed.leftovers[0].contains(left)
+            ),
+            "names the file left: {failed:?}"
+        );
+        let mut after = files_in(dir.path());
+        assert!(after.remove(left).is_some(), "the file left");
+        assert_eq!(after, before, "every other file as it was");
+        let store = reopened(&store, &record);
+        assert_eq!(store.current().expect("in a network"), named("alpha"));
     }
 }

@@ -199,7 +199,7 @@ impl Failed {
 /// A save that failed: before the new record replaced the old one, so the old one is still
 /// there, or after, so the new one is.
 #[derive(Debug)]
-enum Unsaved {
+pub(crate) enum Unsaved {
     Before(Failed),
     After(Error),
 }
