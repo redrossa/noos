@@ -2296,6 +2296,11 @@ impl App {
     /// changes nothing, DNS on included. On a Mac that isn't set up, it does nothing at all, but
     /// for turning DNS off after a removal whose node step failed. A node step that fails says
     /// the setup is undone and to run it again.
+    ///
+    /// The note that DNS is left to turn off, [`DNS_REMOVE_PENDING`], is written before the
+    /// machine work, so a removal that can't write it fails having changed nothing, and one that
+    /// can always finds it when run again. A `sudo` that fails takes it away again: the Mac is
+    /// still set up then, so the next removal runs the machine work anyway.
     #[cfg(unix)]
     fn dns_remove(&mut self, remove: &DnsRemoveArgs) -> io::Result<()> {
         if !cfg!(target_os = "macos") {
@@ -2320,9 +2325,13 @@ impl App {
             ))
         };
         if set_up {
-            dns_setup::remove(&self.runtime)?;
-            config.create_data_dir().map_err(node_error).map_err(left)?;
-            std::fs::write(&pending, "").map_err(left)?;
+            config.create_data_dir().map_err(node_error)?;
+            std::fs::write(&pending, "")
+                .map_err(|err| io::Error::other(format!("{}: {err}", pending.display())))?;
+            if let Err(err) = dns_setup::remove(&self.runtime) {
+                let _ = std::fs::remove_file(&pending);
+                return Err(err);
+            }
         }
         self.set_dns_on_node(false).map_err(left)?;
         match std::fs::remove_file(&pending) {
