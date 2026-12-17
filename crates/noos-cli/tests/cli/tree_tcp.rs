@@ -266,7 +266,14 @@ fn taken_port() -> (TcpListener, u16) {
 /// Panics with `no port to listen on among <candidates>`, the candidates as `{:?}` shows them
 /// (such as `[20000, 20001]`), when none can be listened on.
 fn hold_port(candidates: &[u16]) -> (TcpListener, u16) {
-    todo!("listen on the first of {candidates:?} that can be listened on, and keep it")
+    for &port in candidates {
+        let Ok(listener) = TcpListener::bind(v4(port)) else {
+            continue;
+        };
+        let held = listener.local_addr().expect("the held address").port();
+        return (listener, held);
+    }
+    panic!("no port to listen on among {candidates:?}")
 }
 
 /// The message of the panic `run` ends in.
