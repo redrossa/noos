@@ -19,7 +19,9 @@
 //!
 //! 1. it keeps what it needs to undo the setup in `/Library/Application Support/noos`: the
 //!    `127.77.0.x` addresses `lo0` had already, a copy of a `/etc/resolver/noos` that was there
-//!    already, and the firewall's enable reference the setup holds;
+//!    already, the firewall's enable reference the setup holds, and the port it picks, the first
+//!    from [`DNS_SETUP_FIRST_PORT`] that no program listens on, on any address, which it keeps
+//!    listening on itself until step 5;
 //! 2. it writes `/etc/resolver/noos`, with the numeric address the node answers DNS queries on,
 //!    `127.0.0.1` for `localhost` and `::1` for `[::1]`;
 //! 3. it adds `127.77.0.1` to `127.77.0.254` to `lo0`, and loads the firewall rules for their
@@ -27,8 +29,9 @@
 //! 4. it copies itself to `/Library/PrivilegedHelperTools/com.github.redrossa.noos.loopback`,
 //!    owned by root, and installs the launchd job `com.github.redrossa.noos.loopback`, which runs
 //!    that copy's `dns setup --boot` at every boot to add the addresses and load the rules again;
-//! 5. it checks that a connection to a port of a setup address reaches that address at
-//!    [`DNS_SETUP_PORT`], and that the system shows the resolver it wrote.
+//! 5. it checks that a connection to a port of a setup address reaches it at the port it picked,
+//!    then writes that port in [`DNS_SETUP_PORT_FILE`] for the node, and checks that the system
+//!    shows the resolver it wrote.
 //!
 //! Then `noos dns setup` starts the node when none is running and turns DNS on. `noos dns remove`
 //! does the same in reverse, puts back what was there before, and turns DNS off; on a Mac that
@@ -42,10 +45,12 @@
 //! # The firewall rules
 //!
 //! Service ports change at runtime while the rules are fixed at boot. So the rules send a
-//! connection to any TCP port on `127.77.0.N` to the same address at [`DNS_SETUP_PORT`], where the
-//! node listens for the name with that address while DNS is on, serving it as a connection to the
-//! name's own port. Those addresses are the `noos dns` range's, so no other program's listener on
-//! `127.0.0.1` gets them.
+//! connection to any TCP port on `127.77.0.N` to the same address at the port the setup picked,
+//! where the node listens for the name with that address while DNS is on, serving it as a
+//! connection to the name's own port. Those addresses are the `noos dns` range's, so no other
+//! program's listener on `127.0.0.1` gets them; and the port is one no program listened on, on
+//! any address, when the setup ran, so a program listening on every address at a port, such as a
+//! system service of root's that the node couldn't listen beside, gets none of them either.
 //!
 //! The rules go in a pf anchor of their own, `com.apple/noos`, which the main ruleset
 //! `/etc/pf.conf` loads evaluates through `nat-anchor "com.apple/*"` and `rdr-anchor
@@ -70,13 +75,14 @@ use tokio::{
 };
 
 use noos_node::{
-    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_PLIST,
-    DNS_SETUP_PORT, DnsAddress,
+    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS,
+    DNS_SETUP_LAST_PORT, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DnsAddress,
 };
 
 /// Makes the machine work fail at the step it names, `resolver`, `addresses`, `firewall`, `job`
 /// or `check` for `noos dns setup`, and `resolver` or `addresses` for `noos dns remove`, as if that
-/// step's system tool had failed. Only for tests, which can't make a system tool fail otherwise.
+/// step's system tool had failed; `pf-show` makes every reading of the firewall's rules fail, for
+/// either. Only for tests, which can't make a system tool fail otherwise.
 /// `sudo` passes it on as `sudo NOOS_TEST_DNS_SETUP_FAIL=<step> ...`.
 pub const ENV_TEST_DNS_SETUP_FAIL: &str = "NOOS_TEST_DNS_SETUP_FAIL";
 
@@ -280,6 +286,12 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
         }
     };
 
+    // The port the rules send the connections to, held until the check, so nothing else takes it
+    // before then.
+    let (setup_port, held) = pick_port().at(true)?;
+    state.port = Some(setup_port);
+    state.write().at(true)?;
+
     fail_point("resolver").at(true)?;
     write_resolver(nameserver, port).at(true)?;
     loopback(&mut state, false).at(true)?;
@@ -287,7 +299,9 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
     install_helper().at(true)?;
     install_job().at(true)?;
     fail_point("check").at(true)?;
-    check_redirect().at(true)?;
+    check_redirect(held, setup_port).at(true)?;
+    // Only now does the node listen there: until the check let go of the port, nothing else could.
+    write_port_file(setup_port).at(true)?;
     flush();
     until_resolver(|resolver| {
         resolver.is_some_and(|resolver| {
@@ -341,6 +355,7 @@ fn undo_work() -> Result<(), Failure> {
     // The job goes first, so it doesn't run again while its work is undone.
     bootout_job().at(true)?;
     remove_file(Path::new(DNS_SETUP_PLIST)).at(true)?;
+    remove_file(Path::new(DNS_SETUP_PORT_FILE)).at(true)?;
     remove_file(Path::new(HELPER)).at(true)?;
     fail_point("resolver").at(true)?;
     // A resolver put back from before the setup is the system's to show.
@@ -390,6 +405,8 @@ struct State {
     /// What the main ruleset was after the setup loaded `/etc/pf.conf` into it, when it had no
     /// rules before: it is emptied again when it still is that.
     loaded_main: Option<String>,
+    /// The port the rules send every TCP port of the setup addresses to, which the setup picked.
+    port: Option<u16>,
 }
 
 impl State {
@@ -430,6 +447,7 @@ impl State {
                 }
                 "boot" => state.boot = value.to_owned(),
                 "token" => state.token = Some(value.to_owned()),
+                "port" => state.port = value.parse().ok(),
                 "loaded-main" => state.loaded_main = Some(value.replace("\\n", "\n")),
                 _ => (),
             }
@@ -446,6 +464,9 @@ impl State {
         text.push_str(&format!("boot {}\n", self.boot));
         if let Some(token) = &self.token {
             text.push_str(&format!("token {token}\n"));
+        }
+        if let Some(port) = self.port {
+            text.push_str(&format!("port {port}\n"));
         }
         if let Some(main) = &self.loaded_main {
             text.push_str(&format!("loaded-main {}\n", main.replace('\n', "\\n")));
@@ -559,13 +580,13 @@ fn lo0_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
 /// macOS to load it instead. A main ruleset with rules but without [`ANCHOR_HOOKS`] is left as it
 /// is, and the setup fails.
 fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
-    if !has_hooks() {
+    if !has_hooks()? {
         let deadline = Instant::now() + if at_boot { BOOT_LIMIT } else { Duration::ZERO };
-        while at_boot && !has_hooks() && Instant::now() < deadline {
+        while at_boot && !has_hooks()? && Instant::now() < deadline {
             thread::sleep(Duration::from_secs(1));
         }
-        if !has_hooks() {
-            if !main_rules().is_empty() {
+        if !has_hooks()? {
+            if !main_rules()?.is_empty() {
                 return Err(io::Error::other(format!(
                     "the firewall's main ruleset has no {} and {}, which the rules for the ports \
                      need; load {PF_CONF} with `sudo pfctl -f {PF_CONF}` and run `noos dns setup` \
@@ -576,9 +597,9 @@ fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
             let conf = std::fs::read_to_string(PF_CONF)
                 .map_err(|err| io::Error::other(format!("{PF_CONF}: {err}")))?;
             pf_load(None, &conf)?;
-            state.loaded_main = Some(main_rules().join("\n"));
+            state.loaded_main = Some(main_rules()?.join("\n"));
             state.write()?;
-            if !has_hooks() {
+            if !has_hooks()? {
                 return Err(io::Error::other(format!(
                     "{PF_CONF} has no {} and {}, which the rules for the ports need",
                     ANCHOR_HOOKS[0], ANCHOR_HOOKS[1]
@@ -592,12 +613,13 @@ fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
     // setup address too, and would be redirected again when it enters `lo0`. Sending from
     // `127.0.0.1` instead keeps the answer clear of the redirect: the state of this translation
     // takes it back to the program before any rule sees it.
+    let setup_port = state.port.unwrap_or(DNS_SETUP_FIRST_PORT);
     let mut rules =
         format!("nat pass on lo0 inet proto tcp from {SETUP_NET} to {SETUP_NET} -> 127.0.0.1\n");
     for address in setup_addresses() {
         rules.push_str(&format!(
             "rdr pass on lo0 inet proto tcp from any to {address} -> {address} port \
-             {DNS_SETUP_PORT}\n"
+             {setup_port}\n"
         ));
     }
     pf_load(Some(ANCHOR), &rules)?;
@@ -644,15 +666,18 @@ fn release(token: &str) -> io::Result<()> {
 /// Put the firewall back as the setup found it: [`ANCHOR`] without rules, the main ruleset without
 /// rules when the setup loaded it and it is still what the setup loaded, and the setup's enable
 /// reference released, so pf goes off when no one else holds it on.
+///
+/// A reading of the rules that fails is the error, rather than taken for no rules: the removal
+/// then keeps its state, and can be run again.
 fn restore_firewall(state: Option<&State>) -> io::Result<()> {
-    if !pf_rules(Some(ANCHOR), "nat").is_empty() {
+    if !anchor_rules()?.is_empty() {
         checked(PFCTL, &["-a", ANCHOR, "-F", "nat"])?;
     }
     let Some(state) = state else {
         return Ok(());
     };
     if let Some(loaded) = &state.loaded_main
-        && *loaded == main_rules().join("\n")
+        && *loaded == main_rules()?.join("\n")
     {
         pf_load(None, "")?;
     }
@@ -666,18 +691,28 @@ fn restore_firewall(state: Option<&State>) -> io::Result<()> {
 }
 
 /// Whether the main ruleset has [`ANCHOR_HOOKS`].
-fn has_hooks() -> bool {
-    let nat = pf_rules(None, "nat");
-    ANCHOR_HOOKS
+fn has_hooks() -> io::Result<bool> {
+    let nat = pf_rules(None, "nat")?;
+    Ok(ANCHOR_HOOKS
         .iter()
-        .all(|hook| nat.iter().any(|rule| rule.trim().starts_with(hook)))
+        .all(|hook| nat.iter().any(|rule| rule.trim().starts_with(hook))))
 }
 
 /// The rules of the main ruleset, translation then filter, as `pfctl -s` shows them.
-fn main_rules() -> Vec<String> {
-    let mut rules = pf_rules(None, "nat");
-    rules.extend(pf_rules(None, "rules"));
-    rules
+fn main_rules() -> io::Result<Vec<String>> {
+    let mut rules = pf_rules(None, "nat")?;
+    rules.extend(pf_rules(None, "rules")?);
+    Ok(rules)
+}
+
+/// The translation rules of [`ANCHOR`]: none when pf has no such anchor, as `pfctl -s Anchors`
+/// shows, such as before the setup loaded its rules.
+fn anchor_rules() -> io::Result<Vec<String>> {
+    let anchors = pf_show(&["-s", "Anchors", "-v"])?;
+    if !anchors.lines().any(|line| line.trim() == ANCHOR) {
+        return Ok(Vec::new());
+    }
+    pf_rules(Some(ANCHOR), "nat")
 }
 
 /// Load `rules` as the ruleset of `anchor`, or of the main ruleset for `None`, from stdin.
@@ -707,22 +742,25 @@ fn pf_load(anchor: Option<&str>, rules: &str) -> io::Result<()> {
 }
 
 /// The rules of `anchor`, or of the main ruleset for `None`, of the kind `pfctl -s` shows them
-/// under, `nat` or `rules`, one line each. None when pfctl can't show them.
-fn pf_rules(anchor: Option<&str>, kind: &str) -> Vec<String> {
+/// under, `nat` or `rules`, one line each. A pfctl that can't show them is the error: no rules
+/// are only what it shows.
+fn pf_rules(anchor: Option<&str>, kind: &str) -> io::Result<Vec<String>> {
     let mut args = Vec::new();
     if let Some(anchor) = anchor {
         args.extend(["-a", anchor]);
     }
     args.extend(["-s", kind]);
-    checked(PFCTL, &args)
-        .map(|shown| {
-            shown
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    Ok(pf_show(&args)?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// What `pfctl <args>` shows of the firewall, or its error.
+fn pf_show(args: &[&str]) -> io::Result<String> {
+    fail_point("pf-show")?;
+    checked(PFCTL, args)
 }
 
 /// This boot, as `sysctl -n kern.bootsessionuuid` shows it, which no change of the clock or the
@@ -733,18 +771,44 @@ fn boot_id() -> String {
         .unwrap_or_default()
 }
 
-/// Check that a connection to a port of a setup address reaches that address at
-/// [`DNS_SETUP_PORT`]: this listens there itself, on the last address the node doesn't listen on
-/// yet, and expects to take the connection.
-fn check_redirect() -> io::Result<()> {
-    let Some((address, listener)) = setup_addresses()
-        .rev()
-        .find_map(|address| Some((address, TcpListener::bind((address, DNS_SETUP_PORT)).ok()?)))
-    else {
-        // The node listens on every one: it takes the connection, and nothing else can.
-        return Ok(());
-    };
+/// Pick the port the rules send every TCP port of the setup addresses to: the first from
+/// [`DNS_SETUP_FIRST_PORT`] to [`DNS_SETUP_LAST_PORT`] this can listen on on every address
+/// without `SO_REUSEADDR`, which no program listens on then, on any address. It returns the
+/// listener too, which holds the port until the check is done with it.
+///
+/// The port the node listens on for an earlier setup isn't free, so a setup run again picks
+/// another, and the node moves to it once [`DNS_SETUP_PORT_FILE`] says so.
+fn pick_port() -> io::Result<(u16, TcpListener)> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    let _entered = runtime.enter();
+    for port in DNS_SETUP_FIRST_PORT..=DNS_SETUP_LAST_PORT {
+        // A socket of its own, rather than `TcpListener::bind`, which sets `SO_REUSEADDR`: with
+        // it, macOS lets a listener on every address share the port with one on an address.
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_reuseaddr(false)?;
+        if socket
+            .bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+            .is_err()
+        {
+            continue;
+        }
+        if let Ok(listener) = socket.listen(16) {
+            return Ok((port, listener.into_std()?));
+        }
+    }
+    Err(io::Error::other(format!(
+        "every port from {DNS_SETUP_FIRST_PORT} to {DNS_SETUP_LAST_PORT} has a program listening \
+         on it, and the connections to the setup addresses need one that doesn't"
+    )))
+}
+
+/// Check that a connection to a port of a setup address reaches that address at `port`, which
+/// `listener`, on every address, holds: no other program can take it there.
+fn check_redirect(listener: TcpListener, port: u16) -> io::Result<()> {
     listener.set_nonblocking(true)?;
+    let address = DNS_SETUP_LAST_ADDRESS;
     let target = SocketAddr::from((address, 9));
     let deadline = Instant::now() + SETTLE_LIMIT;
     let mut last = None;
@@ -766,15 +830,26 @@ fn check_redirect() -> io::Result<()> {
         thread::sleep(Duration::from_millis(200));
     }
     Err(io::Error::other(format!(
-        "a connection to {target} doesn't reach {address}:{DNS_SETUP_PORT} ({})",
+        "a connection to {target} doesn't reach {address}:{port} ({})",
         last.unwrap_or_default()
     )))
+}
+
+/// Tell the node the port the rules send the connections to, in [`DNS_SETUP_PORT_FILE`], which
+/// everyone can read.
+fn write_port_file(port: u16) -> io::Result<()> {
+    let path = Path::new(DNS_SETUP_PORT_FILE);
+    std::fs::create_dir_all(path.parent().expect("a path with a parent"))?;
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, format!("{port}\n"))?;
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644))?;
+    std::fs::rename(&temp, path)
 }
 
 /// Close the check's connection from its client's end first, and the end this took last, once the
 /// client's close arrives. The end that closes first waits out TIME_WAIT on its address and port,
 /// and on macOS that keeps anything else from listening there: the end this took is at a setup
-/// address's [`DNS_SETUP_PORT`], where the node listens next for the name with that address.
+/// address's port the setup picked, where the node listens next for the name with that address.
 fn close_from_the_client(client: TcpStream, accepted: TcpStream) {
     drop(client);
     let mut accepted = accepted;
