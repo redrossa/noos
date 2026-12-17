@@ -106,6 +106,10 @@
 //! <NAME>` sends one, and one no node accepts is closed without any bytes. Like `noos services`,
 //! it starts the node.
 //!
+//! `noos dns setup`, on macOS, sets the Mac up to reach the names by name, at any port, in any
+//! program, with administrator rights from `sudo`, and turns `noos dns` on; `noos dns remove`
+//! undoes it and turns it off. Both print nothing. Linux and Windows don't support them yet.
+//!
 //! Wherever they take a `<PATH>`, `noos expose` and `noos forward` also take a TCP address,
 //! `tcp:<HOST>:<PORT>`; text starting with `tcp:` that isn't one is clap's usage error. `noos
 //! forward` listens on a TCP address only on loopback, `127.0.0.1`, `[::1]` or `localhost`, which
@@ -521,6 +525,11 @@ pub enum DnsAction {
     On,
     /// Stop serving the network's services on this device
     Off,
+    // Help text, as a `///` line: `Undo noos dns setup`. See `App::dns` for what it does.
+    Remove,
+    // Help text, as a `///` line: `Set up this device to reach the network's services by name`.
+    // See `App::dns` for what it does.
+    Setup,
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -1648,10 +1657,39 @@ impl Handler for App {
     /// those plus two, then `listening` or `not listening` (see [`Client::dns`]). With `on` or
     /// `off`, turn it on or off and print nothing (see [`Client::set_dns`]). All three start a
     /// node when none is running, like `noos services`.
+    ///
+    /// With `setup`, on macOS: start the node when none is running, ask for administrator rights
+    /// by running `sudo`, found on `PATH`, with the terminal, so it prompts as it does; then send
+    /// every lookup of a name ending in `.noos` to the address and port `noos dns` shows the node
+    /// answering on, in `/etc/resolver/noos`; add the loopback addresses `127.77.0.1` to
+    /// `127.77.0.254` to `lo0`; and make a connection to any TCP port on one of them reach the
+    /// node, which serves it as a connection to the port of the name with that address. The
+    /// addresses and the rule for the ports are set up now and at every boot by the launchd job
+    /// `com.github.redrossa.noos.loopback`, from a plist in `/Library/LaunchDaemons` with
+    /// `RunAtLoad`. Firewall rules and settings already on the Mac stay as they were. Then turn
+    /// DNS on, and print nothing. Run again, it succeeds and points lookups at the address the
+    /// node answers on now, even while it can't answer there (`on, not answering`), as `noos dns
+    /// on` succeeds then. A refused `sudo`, one that exits non-zero or is killed, fails with `noos
+    /// dns setup needs administrator rights`, changing nothing.
+    ///
+    /// With `remove`, on macOS: ask for administrator rights the same way, undo everything
+    /// `setup` did, the loopback addresses included, turn DNS off, and print nothing. On a Mac that
+    /// isn't set up, it changes nothing and succeeds. A refused `sudo` fails with `noos dns remove
+    /// needs administrator rights`, changing nothing.
+    ///
+    /// On Linux and Windows, both fail with `noos dns <setup|remove> is not supported on this
+    /// system yet` before anything else: they start no node and run no `sudo`.
     fn dns(&mut self, args: &DnsArgs, out: &mut dyn Write) -> io::Result<()> {
+        match args.action {
+            Some(DnsAction::Setup) => todo!("noos dns setup"),
+            Some(DnsAction::Remove) => todo!("noos dns remove"),
+            _ => (),
+        }
+
         let config = self.ensure_node()?;
 
         match args.action {
+            Some(DnsAction::Setup | DnsAction::Remove) => unreachable!("handled above"),
             Some(DnsAction::On) => self.runtime.block_on(async {
                 let mut client = Client::connect(&config).await.map_err(node_error)?;
                 client.set_dns(true).await.map_err(node_error)

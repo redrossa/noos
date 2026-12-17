@@ -222,6 +222,12 @@ pub const SPECS: &[Spec] = &[
                 "Serve each of the network's services on an address of its own on this device",
             ),
             ("off", "Stop serving the network's services on this device"),
+            // The commands #172 adds come after the ones before them, in alphabetical order.
+            ("remove", "Undo noos dns setup"),
+            (
+                "setup",
+                "Set up this device to reach the network's services by name",
+            ),
         ],
         needs_runs: false,
     },
