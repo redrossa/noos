@@ -179,6 +179,7 @@ use tokio::runtime::{Builder, Runtime};
 pub mod node_log;
 pub mod placement;
 
+#[cfg(unix)]
 mod dns_setup;
 
 use node_log::StopReason;
@@ -1691,23 +1692,28 @@ impl Handler for App {
     /// `off`, turn it on or off and print nothing (see [`Client::set_dns`]). All three start a
     /// node when none is running, like `noos services`.
     ///
-    /// With `setup`, on macOS: start the node when none is running, ask for administrator rights
-    /// by running `sudo`, found on `PATH`, with the terminal, so it prompts as it does; then send
+    /// With `setup`, on macOS: first ask for administrator rights by running `sudo`, found on
+    /// `PATH`, with the terminal, so it prompts as it does, saying nothing of what it says on
+    /// stderr; then send
     /// every lookup of a name ending in `.noos` to the address and port `noos dns` shows the node
     /// answering on, in `/etc/resolver/noos`; add the loopback addresses `127.77.0.1` to
     /// `127.77.0.254` to `lo0`; and make a connection to any TCP port on one of them reach the
-    /// node, which serves it as a connection to the port of the name with that address. The
+    /// node, which serves it as a connection to the port of the name with that address, the
+    /// lookups going to the numeric address the node answers on. The
     /// addresses and the rule for the ports are set up now and at every boot by the launchd job
     /// `com.github.redrossa.noos.loopback`, from a plist in `/Library/LaunchDaemons` with
-    /// `RunAtLoad`. Firewall rules and settings already on the Mac stay as they were. Then turn
-    /// DNS on, and print nothing. Run again, it succeeds and points lookups at the address the
+    /// `RunAtLoad`, which runs a copy of this program owned by root. Firewall rules and settings
+    /// already on the Mac stay as they were. Then start the node when none is running, turn DNS
+    /// on, and print nothing. A step of the machine work that fails is the error, with what it
+    /// left and what to run. Run again, it succeeds and points lookups at the address the
     /// node answers on now, even while it can't answer there (`on, not answering`), as `noos dns
     /// on` succeeds then. A refused `sudo`, one that exits non-zero or is killed, fails with `noos
     /// dns setup needs administrator rights`, changing nothing.
     ///
     /// With `remove`, on macOS: ask for administrator rights the same way, undo everything
     /// `setup` did, the loopback addresses included, turn DNS off, and print nothing. On a Mac that
-    /// isn't set up, it changes nothing and succeeds. A refused `sudo` fails with `noos dns remove
+    /// isn't set up, it does nothing at all and succeeds, asking for no rights and starting no
+    /// node. A refused `sudo` fails with `noos dns remove
     /// needs administrator rights`, changing nothing.
     ///
     /// On Linux and Windows, both fail with `noos dns <setup|remove> is not supported on this
@@ -1716,32 +1722,8 @@ impl Handler for App {
         match args.action {
             // Both refuse where they aren't supported yet before anything else: no node is
             // started and no `sudo` is run.
-            Some(DnsAction::Setup(ref setup)) => {
-                if !cfg!(target_os = "macos") {
-                    return Err(dns_not_supported("setup"));
-                }
-                // The machine work itself, as root under a `sudo` that succeeded: when a step
-                // fails, it says what failed on stderr and ends the program with exit 1.
-                if setup.boot {
-                    dns_setup::boot();
-                    return Ok(());
-                }
-                if setup.apply {
-                    dns_setup::apply(setup.nameserver.as_deref(), setup.port);
-                    return Ok(());
-                }
-                return self.dns_setup();
-            }
-            Some(DnsAction::Remove(ref remove)) => {
-                if !cfg!(target_os = "macos") {
-                    return Err(dns_not_supported("remove"));
-                }
-                if remove.apply {
-                    dns_setup::undo();
-                    return Ok(());
-                }
-                return self.dns_remove();
-            }
+            Some(DnsAction::Setup(ref setup)) => return self.dns_setup(setup),
+            Some(DnsAction::Remove(ref remove)) => return self.dns_remove(remove),
             _ => (),
         }
 
@@ -2246,35 +2228,78 @@ impl Handler for App {
 }
 
 impl App {
-    /// `noos dns setup`, on macOS: start the node when none is running, ask for administrator
-    /// rights by running `sudo` once, then turn DNS on, as `App::dns` says. The machine work goes
-    /// first: a refused `sudo` changes nothing, DNS off included.
-    fn dns_setup(&mut self) -> io::Result<()> {
-        let config = self.ensure_node()?;
-        // The address and port the node answers DNS queries on, as it read it when it started:
-        // where `/etc/resolver/noos` sends the lookups, even while the node can't answer there.
-        let address = self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-            let dns = client.dns().await.map_err(node_error)?;
-            Ok::<_, io::Error>(dns.address)
-        })?;
+    /// `noos dns setup`: on macOS, ask for administrator rights by running `sudo` once, before
+    /// anything else, which does the machine work, then start the node when none is running and
+    /// turn DNS on, as `App::dns` says. The lookups go to the address the running node answers
+    /// on, or, with none running, to the one a node started now answers on. A refused `sudo`
+    /// changes nothing: no node is started, and DNS stays as it was.
+    ///
+    /// Under `sudo`, `--apply` is the machine work itself, and `--boot` the work the launchd job
+    /// runs at every boot.
+    #[cfg(unix)]
+    fn dns_setup(&mut self, setup: &DnsSetupArgs) -> io::Result<()> {
+        if !cfg!(target_os = "macos") {
+            return Err(dns_not_supported("setup"));
+        }
+        if setup.boot {
+            dns_setup::boot();
+            return Ok(());
+        }
+        if setup.apply {
+            dns_setup::apply(setup.nameserver.as_deref(), setup.port);
+            return Ok(());
+        }
+        let config = Self::config()?;
+        // The address the node answers DNS queries on, as it read it when it started: where
+        // `/etc/resolver/noos` sends the lookups, even while the node can't answer there.
+        let address = if self.node_answers(&config) {
+            self.runtime.block_on(async {
+                let mut client = Client::connect(&config).await.map_err(node_error)?;
+                let dns = client.dns().await.map_err(node_error)?;
+                Ok::<_, io::Error>(dns.address)
+            })?
+        } else {
+            config.dns_address.clone()
+        };
         dns_setup::setup(&address)?;
+        let config = self.ensure_node()?;
         self.runtime.block_on(async {
             let mut client = Client::connect(&config).await.map_err(node_error)?;
             client.set_dns(true).await.map_err(node_error)
         })
     }
 
-    /// `noos dns remove`, on macOS: undo the machine work through `sudo`, then turn DNS off, as
-    /// `App::dns` says. The machine work goes first: a refused `sudo` changes nothing, DNS on
-    /// included.
-    fn dns_remove(&mut self) -> io::Result<()> {
+    #[cfg(not(unix))]
+    fn dns_setup(&mut self, _setup: &DnsSetupArgs) -> io::Result<()> {
+        Err(dns_not_supported("setup"))
+    }
+
+    /// `noos dns remove`: on macOS, when the Mac is set up, undo the machine work through `sudo`,
+    /// then turn DNS off, as `App::dns` says. The machine work goes first: a refused `sudo`
+    /// changes nothing, DNS on included. On a Mac that isn't set up, it does nothing at all.
+    #[cfg(unix)]
+    fn dns_remove(&mut self, remove: &DnsRemoveArgs) -> io::Result<()> {
+        if !cfg!(target_os = "macos") {
+            return Err(dns_not_supported("remove"));
+        }
+        if remove.apply {
+            dns_setup::undo();
+            return Ok(());
+        }
+        if !dns_setup::is_set_up() {
+            return Ok(());
+        }
         dns_setup::remove()?;
         let config = self.ensure_node()?;
         self.runtime.block_on(async {
             let mut client = Client::connect(&config).await.map_err(node_error)?;
             client.set_dns(false).await.map_err(node_error)
         })
+    }
+
+    #[cfg(not(unix))]
+    fn dns_remove(&mut self, _remove: &DnsRemoveArgs) -> io::Result<()> {
+        Err(dns_not_supported("remove"))
     }
 }
 
