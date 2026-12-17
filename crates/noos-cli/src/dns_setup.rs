@@ -665,10 +665,11 @@ fn check_redirect() -> io::Result<()> {
     let mut last = None;
     while Instant::now() < deadline {
         match TcpStream::connect_timeout(&target, Duration::from_secs(1)) {
-            Ok(_stream) => {
+            Ok(stream) => {
                 let taken = Instant::now() + Duration::from_secs(1);
                 while Instant::now() < taken {
-                    if listener.accept().is_ok() {
+                    if let Ok((accepted, _)) = listener.accept() {
+                        close_from_the_client(stream, accepted);
                         return Ok(());
                     }
                     thread::sleep(Duration::from_millis(20));
@@ -683,6 +684,19 @@ fn check_redirect() -> io::Result<()> {
         "a connection to {target} doesn't reach {address}:{DNS_SETUP_PORT} ({})",
         last.unwrap_or_default()
     )))
+}
+
+/// Close the check's connection from its client's end first, and the end this took last, once the
+/// client's close arrives. The end that closes first waits out TIME_WAIT on its address and port,
+/// and on macOS that keeps anything else from listening there: the end this took is at a setup
+/// address's [`DNS_SETUP_PORT`], where the node listens next for the name with that address.
+fn close_from_the_client(client: TcpStream, accepted: TcpStream) {
+    drop(client);
+    let mut accepted = accepted;
+    let _ = accepted.set_nonblocking(false);
+    let _ = accepted.set_read_timeout(Some(Duration::from_secs(1)));
+    let mut rest = Vec::new();
+    let _ = io::Read::read_to_end(&mut accepted, &mut rest);
 }
 
 // --- The resolver and the DNS cache ---------------------------------------------------------------

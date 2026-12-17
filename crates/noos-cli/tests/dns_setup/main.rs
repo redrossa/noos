@@ -28,8 +28,8 @@
 //! - while the node can't answer on its DNS address, such as when the port is in use, `noos dns
 //!   setup` succeeds all the same and points lookups there, as `noos dns on` succeeds then, and
 //!   lookups work once the node answers;
-//! - a connection to a port on one of the addresses that no name has reaches the node, which
-//!   closes it without any bytes, as it closes one no node accepts;
+//! - a connection to a port on one of the addresses that no name has reaches nothing: the node
+//!   listens only on the addresses of its names, so no program takes it;
 //! - the launchd job's plist is in `/Library/LaunchDaemons`, which is where launchd finds the jobs
 //!   it starts at every boot, with `RunAtLoad`; the tests run the job again as a boot would, by
 //!   `launchctl kickstart`, after taking the loopback addresses away;
@@ -997,8 +997,12 @@ fn each_address_goes_to_its_own_service_at_any_port() {
     };
     let net = Network::start();
     let (a, b) = (Http::serve("a on this node"), Http::serve("b on a member"));
-    // This node learns `a` as it exposes it, and `b` only after: `a` has the first address.
+    // This node learns `a` as it exposes it, and `b` only after `a` has the first address: a
+    // node gives the names it learns in one round addresses in an order of its own.
     net.this.quiet(&["expose", "a", &a.tcp()]);
+    net.this.quiet(&["dns", "on"]);
+    net.this
+        .until_dns(&listing(&net.this.server(), &[("a", FIRST, a.port, false)]));
     net.member.quiet(&["expose", "b", &b.tcp()]);
     net.this.setup();
     let second = Ipv4Addr::new(127, 77, 0, 2);
@@ -1015,8 +1019,8 @@ fn each_address_goes_to_its_own_service_at_any_port() {
 
 /// A connection to any port of a service's address goes to the service as a connection to its own
 /// port does: when no node accepts it, as nothing listens where the service is exposed, it is
-/// closed without any bytes. One to an address no name has reaches the node, which closes it the
-/// same way.
+/// closed without any bytes. One to an address no name has reaches nothing: no program listens
+/// there.
 #[test]
 fn a_connection_no_node_accepts_is_closed_without_any_bytes_at_any_port() {
     let Some(_machine) = Machine::take() else {
@@ -1032,7 +1036,7 @@ fn a_connection_no_node_accepts_is_closed_without_any_bytes_at_any_port() {
 
     for other in [port].into_iter().chain(other_ports()) {
         closed_without_any_bytes(at(FIRST, other));
-        closed_without_any_bytes(at(Ipv4Addr::new(127, 77, 0, 200), other));
+        unreachable(at(Ipv4Addr::new(127, 77, 0, 200), other));
     }
 }
 
