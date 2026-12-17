@@ -71,7 +71,8 @@ use tokio::{
 };
 
 use crate::{
-    Dns, DnsAddress, DnsService, Error, NodeId, Result, SocketName,
+    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_PROXY_PORT_BASE, Dns, DnsAddress,
+    DnsService, Error, NodeId, Result, SocketName,
     forward::{self, FORWARD_ALPN},
     fs,
     key_exchange::Dialled,
@@ -271,6 +272,29 @@ struct Queries {
 /// never removes a newer one's.
 static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
 
+/// One proxy listener: what stops the task that serves it, and what marks its entry in the
+/// proxy map, so the loop of an old listener never removes a newer one's, as for a name's.
+#[derive(Debug)]
+struct ProxyListener {
+    /// Sent, or dropped, to stop the task, which takes it from there.
+    stop: watch::Sender<bool>,
+    id: u64,
+}
+
+/// The proxy listeners the node runs on macOS while DNS is on: one for each address `noos dns
+/// setup` adds, `127.77.0.1` to `127.77.0.254`, on `127.0.0.1` at `DNS_SETUP_PROXY_PORT_BASE`
+/// plus the address's last octet. The rule `noos dns setup` sets sends every TCP port on such an
+/// address to the port the node listens on for it, so a connection to any port of the address
+/// reaches the node there, and is served as a connection to the port of the name with that
+/// address. Elsewhere the node runs none: `noos dns setup` isn't supported there, so nothing
+/// sends connections to them.
+#[derive(Debug, Default)]
+struct Proxies(BTreeMap<u16, ProxyListener>);
+
+/// What marks one proxy listener's entry in the proxy map, so the loop of an old listener
+/// never removes a newer one's.
+static NEXT_PROXY_ID: AtomicU64 = AtomicU64::new(1);
+
 /// The listeners the node runs while DNS is on, by name.
 #[derive(Debug, Default)]
 struct Serving(BTreeMap<SocketName, Served>);
@@ -297,6 +321,8 @@ pub(crate) struct DnsServing {
     serving: Arc<Mutex<Serving>>,
     /// The listeners that answer DNS queries while DNS is on.
     queries: Arc<Mutex<Queries>>,
+    /// The proxy listeners the node runs on macOS while DNS is on, by the port each listens on.
+    proxies: Arc<Mutex<Proxies>>,
     /// Whether DNS is on, as [`set_on`](Self::set_on) sets it: a connection a query listener took
     /// ends when it sees the change, so DNS going off stops it answering, as its listener does.
     /// Only off sends a change: a repeat of `noos dns on` while it is on leaves the connections
@@ -343,6 +369,7 @@ impl DnsServing {
             dns_address,
             serving: Arc::new(Mutex::new(Serving::default())),
             queries: Arc::new(Mutex::new(Queries::default())),
+            proxies: Arc::new(Mutex::new(Proxies::default())),
             dns_on,
             stopping,
             running: Arc::new(AtomicUsize::new(0)),
@@ -422,6 +449,7 @@ impl DnsServing {
         }
 
         self.refresh_queries().await;
+        self.refresh_proxies().await;
     }
 
     /// Give every name the report lists the address it took, stop the listeners of the names
@@ -933,6 +961,119 @@ impl DnsServing {
             .lock()
             .expect("dns queries lock")
             .listening
+            .retain(|_, listener| listener.id != id);
+    }
+
+    /// Bring the proxy listeners into step with DNS on macOS, where `noos dns setup` sends every
+    /// TCP port on a `127.77.0.x` address to one of them: while DNS is on, listen on each port
+    /// the node doesn't listen on yet, and stop listening on all of them while it is off. A
+    /// listener it can't bind is tried again the next round, until it can. Elsewhere the node
+    /// runs none, and this does nothing.
+    async fn refresh_proxies(&self) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+
+        let on = self.store.on();
+        // The ports to bind are decided under the lock, and the binding happens outside it, so
+        // a slow bind holds up no one else, and two rounds at once bind the same port only one
+        // of them can, the other finding it taken. The lock's scope ends before the binding,
+        // for the future to stay Send with the guard nowhere near an await.
+        let wanting: Vec<(u8, u16)> = if on {
+            let proxies = self.proxies.lock().expect("dns proxies lock");
+            let first = DNS_SETUP_FIRST_ADDRESS.octets()[3];
+            let last = DNS_SETUP_LAST_ADDRESS.octets()[3];
+            (first..=last)
+                .filter_map(|last_octet| {
+                    let port = DNS_SETUP_PROXY_PORT_BASE + u16::from(last_octet);
+                    (!proxies.0.contains_key(&port)).then_some((last_octet, port))
+                })
+                .collect()
+        } else {
+            // Nothing takes connections while DNS is off: every listener's task ends with it.
+            let mut proxies = self.proxies.lock().expect("dns proxies lock");
+            for (_, listener) in std::mem::take(&mut proxies.0) {
+                let _ = listener.stop.send(true);
+            }
+            Vec::new()
+        };
+
+        for (last_octet, port) in wanting {
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let bound = timeout(BIND_LIMIT, TcpListener::bind(addr)).await;
+            let listener = match bound {
+                Ok(Ok(listener)) => listener,
+                // A bind that failed or stalled, such as on a port in use: tried again the
+                // next round.
+                _ => continue,
+            };
+            let (stop, stopped) = watch::channel(false);
+            let id = NEXT_PROXY_ID.fetch_add(1, Ordering::SeqCst);
+            let me = self.clone();
+            tokio::spawn(me.proxy_accept_loop(last_octet, listener, stopped, id));
+            self.proxies
+                .lock()
+                .expect("dns proxies lock")
+                .0
+                .entry(port)
+                .or_insert(ProxyListener { stop, id });
+        }
+    }
+
+    /// Take each connection to the proxy listener for the address `127.77.0.<last_octet>`, the
+    /// address the proxy rule for its port sends connections to, and join it to the socket the
+    /// name with that address is exposed at, as a connection to the name's own listener is, or
+    /// close it without any bytes when no name has the address. Until the listener stops or an
+    /// error ends the taking; when the loop ends, the port's entry in the proxy map goes, if it
+    /// is still this loop's, so the next round binds it again.
+    async fn proxy_accept_loop(
+        self,
+        last_octet: u8,
+        listener: TcpListener,
+        stop: watch::Receiver<bool>,
+        id: u64,
+    ) {
+        let stopped = stopped(stop);
+        tokio::pin!(stopped);
+        loop {
+            tokio::select! {
+                () = &mut stopped => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        let me = self.clone();
+                        tokio::spawn(async move {
+                            // The address the rule for this port sends connections to, as the
+                            // setup addresses and rules count from `DNS_SETUP_FIRST_ADDRESS`.
+                            let address = Ipv4Addr::new(127, 77, 0, last_octet);
+                            let name = me
+                                .listed()
+                                .into_iter()
+                                .find(|(_, of_name, _)| *of_name == address)
+                                .map(|(name, _, _)| name);
+                            match name {
+                                Some(name) => me.serve(name, stream).await,
+                                // No name has the address: closed without any bytes, which
+                                // dropping the stream does.
+                                None => drop(stream),
+                            }
+                        });
+                    }
+                    // An error here can be transient, such as too many open files on a busy
+                    // machine: ending the loop lets the next round bind again.
+                    Err(_) => break,
+                },
+            }
+        }
+        self.retire_proxy(id);
+    }
+
+    /// Take the entry of the proxy listener whose loop just ended, if it is still its own: a
+    /// later round may already have replaced it for the same port.
+    fn retire_proxy(&self, id: u64) {
+        self.proxies
+            .lock()
+            .expect("dns proxies lock")
+            .0
             .retain(|_, listener| listener.id != id);
     }
 }

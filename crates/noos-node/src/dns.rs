@@ -47,6 +47,24 @@ use std::net::Ipv4Addr;
 
 use crate::{DnsAddress, SocketName};
 
+/// The first loopback address `noos dns setup` adds to a Mac: `127.77.0.1`.
+pub const DNS_SETUP_FIRST_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 1);
+
+/// The last loopback address `noos dns setup` adds to a Mac: `127.77.0.254`. A name whose address
+/// is above it has no port that reaches the node: the setup adds no address above it, and the
+/// firewall rule for the ports reaches none.
+pub const DNS_SETUP_LAST_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 254);
+
+/// The port a connection to any TCP port on a `noos dns setup` address reaches the node on.
+///
+/// `noos dns setup` sets a firewall rule at boot that sends every TCP port on the address
+/// `DNS_SETUP_FIRST_ADDRESS + N`, `N` from 1 to 254, to `127.0.0.1` at
+/// `DNS_SETUP_PROXY_PORT_BASE + N`, and the node listens on those while DNS is on, serving a
+/// connection it takes there as a connection to the port of the name with that address, as the
+/// `dns` module says. The rule is fixed at boot while service ports change at runtime, so the
+/// node takes the connections at ports of its own rather than at the service's own.
+pub const DNS_SETUP_PROXY_PORT_BASE: u16 = 40_000;
+
 /// What `noos dns` reports: whether this node serves the network's services on addresses of their
 /// own, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
