@@ -237,10 +237,14 @@ pub(crate) fn shown(held: &[NameChange]) -> Option<NameChange> {
 // which doesn't speak it, simply refuses the dial and nothing else changes for it:
 //
 // ```text
-// dialler                                answerer
-// NetworkName { network, changes }  ->   merges them with what it holds, then
-//                                  <-   Answer { changes }
+// dialler                                    answerer
+// NetworkName { network }, Part.., End  ->   merges the changes with what it holds, then
+//                              <-   Answer, Part.., End
 // ```
+//
+// The changes go as one encoding cut into parts, each in a frame of its own, since a node's
+// changes can take more than one frame: see [`send_changes`]. The answerer refuses a dialler that
+// isn't a member before it reads any part.
 //
 // An answerer that isn't a member of the network the dialler claims closes with a reason and
 // sends nothing. A dialler keeps the answer only when the answerer is still a member by the join
@@ -321,6 +325,11 @@ const RETRY: Duration = Duration::from_secs(2);
 
 /// How long one exchange may take, the dial included: what a member that isn't there costs.
 const EXCHANGE_LIMIT: Duration = Duration::from_secs(4);
+
+/// The most bytes the changes one side of an exchange gives may take, encoded: a few hundred
+/// frames, far more than any network's changes need, so a member can't make another hold any
+/// amount.
+const MAX_CHANGES_LEN: usize = 16 * 1024 * 1024;
 
 /// Why a node closed a network name connection: the dialler is not a member of its network.
 const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
@@ -853,11 +862,11 @@ impl NetworkNameHandler {
             .await
             .map_err(AcceptError::from_err)?
         {
-            Answered::Answered => send.finish()?,
-            Answered::NotMember => connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON),
+            Ended::Answered => send.finish()?,
+            Ended::NotMember => connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON),
             // The dialler's changes weren't kept, so the exchange isn't over: no answer, so the
             // dialler tries again.
-            Answered::NotKept => connection.close(CLOSE_DONE, b"not kept"),
+            Ended::NotKept => connection.close(CLOSE_DONE, b"not kept"),
         }
 
         Ok(())
@@ -866,7 +875,7 @@ impl NetworkNameHandler {
 
 /// How the answerer ended an exchange.
 #[derive(Debug, PartialEq, Eq)]
-enum Answered {
+enum Ended {
     /// It sent its answer.
     Answered,
     /// It refused: the dialler isn't a member of the network it claims, or this node isn't in it.
@@ -915,47 +924,60 @@ async fn answer<W, R>(
     send: &mut W,
     recv: &mut R,
     remote: NodeId,
-) -> Result<Answered>
+) -> Result<Ended>
 where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
     let Some(NetworkNameMessage::NetworkName { network }) = frame::recv(recv).await? else {
-        return Ok(Answered::NotMember);
+        return Ok(Ended::NotMember);
     };
     let network = NetworkId::from_bytes(network);
     // Refused before the changes are read, so a node that isn't a member can't make this one take
     // them in.
     if names.network.network_id() != Some(network) || names.network.membership(remote).is_none() {
-        return Ok(Answered::NotMember);
+        return Ok(Ended::NotMember);
     }
 
     // A change that isn't one is nothing to keep, so the exchange isn't over.
     let Ok(incoming) = from_wire(recv_changes(recv).await?) else {
-        return Ok(Answered::NotKept);
+        return Ok(Ended::NotKept);
     };
     let changes = match names.take_request(network, remote, incoming) {
-        Request::NotMember => return Ok(Answered::NotMember),
-        Request::NotKept => return Ok(Answered::NotKept),
+        Request::NotMember => return Ok(Ended::NotMember),
+        Request::NotKept => return Ok(Ended::NotKept),
         Request::Answer(changes) => changes,
     };
 
     frame::send(send, &NetworkNameMessage::Answer).await?;
     send_changes(send, &changes).await?;
-    Ok(Answered::Answered)
+    Ok(Ended::Answered)
 }
 
-/// Send `changes`, encoded, as [`NetworkNameMessage::Part`]s, then [`NetworkNameMessage::End`].
+/// Send `changes`, encoded, as [`NetworkNameMessage::Part`]s of at most [`frame::MAX_PAYLOAD`]
+/// bytes each, then [`NetworkNameMessage::End`].
+///
+/// In pieces, since the changes outgrow a frame: each holds, for every member, the newest change of
+/// that member's it has seen. 50 members naming the network one after another, then 42 of them
+/// naming it apart, leave 42 changes of 50 node IDs each, 67,200 bytes of IDs alone, over the
+/// 65,536 bytes one frame takes.
 async fn send_changes<W>(send: &mut W, changes: &[NameChange]) -> Result<()>
 where
     W: AsyncWrite + Unpin,
 {
     let bytes = postcard::to_allocvec(&to_wire(changes)).map_err(invalid_data)?;
-    frame::send(send, &NetworkNameMessage::Part(bytes)).await?;
+    if bytes.len() > MAX_CHANGES_LEN {
+        return Err(invalid_data(
+            "the network name changes are too large to send",
+        ));
+    }
+    for part in bytes.chunks(frame::MAX_PAYLOAD) {
+        frame::send(send, &NetworkNameMessage::Part(part.to_vec())).await?;
+    }
     frame::send(send, &NetworkNameMessage::End).await
 }
 
-/// Read what [`send_changes`] sent.
+/// Read what [`send_changes`] sent, refusing more than [`MAX_CHANGES_LEN`] bytes in all.
 async fn recv_changes<R>(recv: &mut R) -> Result<Vec<WireChange>>
 where
     R: AsyncRead + Unpin,
@@ -963,7 +985,12 @@ where
     let mut bytes = Vec::new();
     loop {
         match frame::recv(recv).await? {
-            Some(NetworkNameMessage::Part(part)) => bytes.extend(part),
+            Some(NetworkNameMessage::Part(part)) => {
+                if bytes.len() + part.len() > MAX_CHANGES_LEN {
+                    return Err(invalid_data("the network name changes are too large"));
+                }
+                bytes.extend(part);
+            }
             Some(NetworkNameMessage::End) => break,
             _ => return Err(invalid_data("expected a part of the network name changes")),
         }
@@ -1751,7 +1778,7 @@ mod tests {
             },
         );
 
-        assert_eq!(answered, Answered::Answered);
+        assert_eq!(answered, Ended::Answered);
         assert_eq!(given, Some(()), "the exchange finished");
     }
 
