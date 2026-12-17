@@ -479,6 +479,27 @@ async fn members_of(node: &TestNode) -> Vec<NodeId> {
         .collect()
 }
 
+/// The entries of `config`'s data folder that belong to the network or its name, but `folder`, by
+/// name, with what the name's file holds. Not the record's: members may sync it meanwhile.
+fn network_files(config: &Config, folder: &std::path::Path) -> Vec<(String, Option<Vec<u8>>)> {
+    let name_file = config.network_name_path();
+    let mut files: Vec<(String, Option<Vec<u8>>)> = std::fs::read_dir(&config.data_dir)
+        .expect("list the data folder")
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| path != folder)
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("network"))
+        })
+        .map(|path| {
+            let held = (path == name_file).then(|| std::fs::read(&path).expect("read the name"));
+            (path.display().to_string(), held)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
 /// B leaves while a folder stands where the leave has to write the file `in_the_way` gives for
 /// B's config, so the leave can't finish: it fails, saying how to recover, and changes nothing.
 /// B is still in its network with its name, across a restart too, and A, which B didn't tell,
@@ -492,7 +513,13 @@ async fn a_leave_that_cannot_write_changes_nothing(in_the_way: impl Fn(&Config) 
 
     let folder = in_the_way(&b.config);
     std::fs::create_dir_all(folder.join("in-the-way")).expect("a folder in the way");
+    let before = network_files(&b.config, &folder);
     let failed = b.client().await.leave().await.expect_err("the leave fails");
+    assert_eq!(
+        network_files(&b.config, &folder),
+        before,
+        "no file of the network or its name made, moved or changed"
+    );
     assert!(
         failed.to_string().contains("run `noos leave` again"),
         "says how to recover: {failed}"

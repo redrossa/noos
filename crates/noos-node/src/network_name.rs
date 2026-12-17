@@ -2357,10 +2357,16 @@ mod tests {
         let network = store.network.network_id().expect("in a network");
         store.set(named("alpha")).expect("name it");
 
+        let before = files_in(dir.path());
         store
             .fail_removal
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(store.leave().is_err(), "the leave fails");
+        assert_eq!(
+            files_in(dir.path()),
+            before,
+            "every file as it was, and no other"
+        );
         assert_eq!(store.network.network_id(), Some(network), "still in it");
         assert_eq!(store.current().expect("in a network"), named("alpha"));
 
@@ -2474,6 +2480,18 @@ mod tests {
 
         assert_eq!(ended.expect("read"), Ended::NotMember);
         assert_eq!(holding(&b), Vec::new(), "nothing kept");
+    }
+
+    /// Every file in `dir`, by name, with what it holds.
+    fn files_in(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(dir)
+            .expect("list the folder")
+            .map(|entry| {
+                let entry = entry.expect("an entry");
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read(entry.path()).expect("read a file"))
+            })
+            .collect()
     }
 
     /// `store`'s node as it starts again with nothing but what it saved: its network record read
@@ -2590,11 +2608,17 @@ mod tests {
             let network = store.network.network_id().expect("in a network");
             store.set(named("alpha")).expect("name it");
 
+            let before = files_in(dir.path());
             store.network.fail_next_saves(&[fault]);
             let failed = store.commit_leave();
             assert!(
                 matches!(failed, Err(LeaveFailed::Unchanged(_))),
                 "{fault:?}: {failed:?}"
+            );
+            assert_eq!(
+                files_in(dir.path()),
+                before,
+                "{fault:?}: every file as it was, and no other"
             );
             assert_eq!(store.network.network_id(), Some(network), "{fault:?}");
             assert_eq!(store.current().expect("in a network"), named("alpha"));
