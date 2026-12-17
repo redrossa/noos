@@ -34,7 +34,7 @@
 
 use std::net::Ipv4Addr;
 
-use crate::SocketName;
+use crate::{DnsAddress, SocketName};
 
 /// What `noos dns` reports: whether this node serves the network's services on addresses of their
 /// own, and where.
@@ -43,6 +43,15 @@ pub struct Dns {
     /// Whether DNS is on: `noos dns on` turns it on, `noos dns off` off, and it is off until
     /// turned on. Kept across restarts.
     pub on: bool,
+    /// The loopback address and port the node answers DNS queries on, over UDP and TCP, while
+    /// DNS is on: [`Config::dns_address`](crate::Config::dns_address), as the node read it when
+    /// it started, shown as it was given.
+    pub address: DnsAddress,
+    /// Whether the node answers DNS queries on [`address`](Self::address) now, over both UDP and
+    /// TCP, on every address its host stands for: `false` while DNS is off, and while the node
+    /// can't listen on one of them, such as when the port is in use. A transport it can listen on
+    /// answers all the same.
+    pub answering: bool,
     /// One for each name [`Client::services`](crate::Client::services) lists with a port, in its
     /// order, ordered by name. Empty while DNS is off.
     pub services: Vec<DnsService>,

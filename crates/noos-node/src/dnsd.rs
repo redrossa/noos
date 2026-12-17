@@ -358,7 +358,13 @@ impl DnsServing {
             Vec::new()
         };
 
-        Dns { on, services }
+        Dns {
+            on,
+            // Placeholders until #171's DNS server reports where it answers and whether it does.
+            address: crate::DnsAddress::default(),
+            answering: false,
+            services,
+        }
     }
 
     /// Refresh until this node is stopping, so a name is served within a second of appearing.

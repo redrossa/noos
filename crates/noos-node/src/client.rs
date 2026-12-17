@@ -928,7 +928,8 @@ impl Client {
             .collect()
     }
 
-    /// Whether this node serves the network's services on addresses of their own (`noos dns`), and
+    /// Whether this node serves the network's services on addresses of their own (`noos dns`), the
+    /// address and port it answers DNS queries on and whether it answers there now, and
     /// for each name [`Client::services`] lists with a port, in its order, the address the name has
     /// on this device, its port, and whether the node listens there now. No names while it is off.
     ///
@@ -940,6 +941,10 @@ impl Client {
         let dns = match request(&mut self.stream, &self.socket_path, Request::Dns).await? {
             Reply::Dns { on, services } => Dns {
                 on,
+                // Placeholders until #171's DNS server reports where it answers and whether it
+                // does.
+                address: crate::DnsAddress::default(),
+                answering: false,
                 services: services
                     .into_iter()
                     .map(|service| {
