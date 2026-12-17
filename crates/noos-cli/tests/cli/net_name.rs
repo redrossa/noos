@@ -386,6 +386,9 @@ fn net_ends_the_network_row_with_the_name() {
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
     assert_eq!(network_row(&mut nodes.run), format!("network  {id}  reno"));
 
+    // The inviter renames it after it learned "reno", so its rename supersedes it whatever the
+    // two clocks read.
+    until_known(nodes.inviter.node(), Some("reno"));
     nodes.inviter.node().set_network_name(Some("home"));
     let expected = format!("network  {id}  home");
     wait_until("`noos net` to show the member's name", || {
