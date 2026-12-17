@@ -134,6 +134,20 @@ pub(crate) struct NetworkStore {
     /// network again: see [`commit_leave`](Self::commit_leave). Only ever changed while `state`
     /// is locked.
     leaving: AtomicBool,
+    /// How the next saves of a leave fail, as a test asks: see
+    /// [`fail_next_saves`](Self::fail_next_saves).
+    #[cfg(test)]
+    faults: Mutex<std::collections::VecDeque<Fault>>,
+}
+
+/// How a save a test asks to fail fails: see [`NetworkStore::fail_next_saves`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// Before the new record replaced the old one, as on a full disk.
+    BeforeReplacing,
+    /// After the new record replaced the old one, as when syncing the folder fails.
+    AfterReplacing,
 }
 
 /// Something that hears the members there are: see [`NetworkStore::on_members_changed`].
@@ -373,6 +387,8 @@ impl NetworkStore {
             joining: Mutex::new(false),
             members_changed: OnceLock::new(),
             leaving: AtomicBool::new(false),
+            #[cfg(test)]
+            faults: Mutex::default(),
         })
     }
 
@@ -480,9 +496,6 @@ impl NetworkStore {
     }
 
     /// This node's counter: the highest stamp it has given or heard of.
-    ///
-    /// Only tests ask it on its own: a joiner's offer carries the counter
-    /// [`start_join`](Self::start_join) read.
     #[cfg(test)]
     pub(crate) fn counter(&self) -> Stamp {
         self.lock().counter
@@ -957,6 +970,16 @@ impl NetworkStore {
         self.leaving.store(true, Ordering::SeqCst);
 
         Ok(Some((left, members)))
+    }
+
+    /// Make the next saves of a leave fail, one fault each, in order: see
+    /// [`commit_leave`](Self::commit_leave).
+    #[cfg(test)]
+    pub(crate) fn fail_next_saves(&self, faults: &[Fault]) {
+        self.faults
+            .lock()
+            .expect("faults lock")
+            .extend(faults.iter().copied());
     }
 
     /// Forget, in memory too, the network [`commit_leave`](Self::commit_leave) saved the record

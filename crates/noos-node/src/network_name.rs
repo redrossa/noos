@@ -464,6 +464,9 @@ pub(crate) struct NetworkNameStore {
     /// Whether removing the file fails, as a test asks.
     #[cfg(test)]
     fail_removal: std::sync::atomic::AtomicBool,
+    /// Whether putting the staged name back fails, as a test asks.
+    #[cfg(test)]
+    fail_unstage: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -485,6 +488,30 @@ struct Kept {
     /// Whether this node is leaving its network, so saves no change: see
     /// [`NetworkNameStore::begin_leave`].
     leaving: bool,
+}
+
+/// A leave [`NetworkNameStore::commit_leave`] saved: the members are told next.
+#[derive(Debug)]
+pub(crate) struct LeaveCommitted {
+    /// This node's leave, recorded by this node.
+    pub(crate) left: Change,
+    /// The members to tell.
+    pub(crate) members: Vec<EndpointAddr>,
+    /// The error saving the record gave after it replaced the old one, and the error putting the
+    /// old one back gave: the record is saved without the network all the same.
+    pub(crate) unrestored: Option<(Error, Error)>,
+}
+
+/// Why [`NetworkNameStore::commit_leave`] saved no leave.
+#[derive(Debug)]
+pub(crate) enum LeaveFailed {
+    /// This node is in no network, or is leaving it already.
+    NotInNetwork,
+    /// Saving failed, and nothing changed.
+    Unchanged(Error),
+    /// Saving the record failed, so this node is still in its network, and putting its name back
+    /// failed too.
+    NameNotRestored { err: Error, restore: Error },
 }
 
 /// What [`NetworkNameStore::merge`] did.
@@ -572,6 +599,8 @@ impl NetworkNameStore {
             changed: Notify::new(),
             #[cfg(test)]
             fail_removal: Default::default(),
+            #[cfg(test)]
+            fail_unstage: Default::default(),
         }
     }
 
@@ -834,21 +863,44 @@ impl NetworkNameStore {
         self.changed.notify_waiters();
     }
 
-    /// Leave the network, as `noos leave` does, without telling anyone.
-    #[cfg(test)]
-    pub(crate) fn leave(&self) -> Result<()> {
-        self.begin_leave()?;
+    /// Save this node's leave: the name staged, then the network record without the network.
+    pub(crate) fn commit_leave(&self) -> std::result::Result<LeaveCommitted, LeaveFailed> {
+        match self.begin_leave() {
+            Ok(()) => {}
+            Err(Error::NotInNetwork) => return Err(LeaveFailed::NotInNetwork),
+            Err(err) => return Err(LeaveFailed::Unchanged(err)),
+        }
         match self.network.commit_leave() {
-            Ok(_) => {
-                self.network.finish_leave();
-                self.finish_leave();
-                Ok(())
+            Ok(Some((left, members))) => Ok(LeaveCommitted {
+                left,
+                members,
+                unrestored: None,
+            }),
+            Ok(None) => {
+                self.abort_leave();
+                Err(LeaveFailed::NotInNetwork)
             }
             Err(err) => {
                 self.abort_leave();
-                Err(err)
+                Err(LeaveFailed::Unchanged(err))
             }
         }
+    }
+
+    /// Stage the name for a leave of `network`, whose record's counter is `counter`.
+    #[cfg(test)]
+    fn stage(&self, _kept: &Kept, _network: NetworkId, _counter: u64) -> Result<bool> {
+        std::fs::rename(&self.path, leaving_path(&self.path))?;
+        Ok(true)
+    }
+
+    /// Leave the network, as `noos leave` does, without telling anyone.
+    #[cfg(test)]
+    pub(crate) fn leave(&self) -> std::result::Result<(), LeaveFailed> {
+        self.commit_leave()?;
+        self.network.finish_leave();
+        self.finish_leave();
+        Ok(())
     }
 
     /// The change this node shows for the network it is in, if any: see [`shown`].
@@ -2184,5 +2236,270 @@ mod tests {
 
         assert_eq!(ended.expect("read"), Ended::NotMember);
         assert_eq!(holding(&b), Vec::new(), "nothing kept");
+    }
+
+    /// `store`'s node as it starts again with nothing but what it saved: its network record read
+    /// back from `record` too, and no member running to give it anything.
+    fn reopened(store: &NetworkNameStore, record: &Path) -> NetworkNameStore {
+        let network =
+            Arc::new(NetworkStore::open(record.to_owned(), store.this).expect("read the record"));
+        NetworkNameStore::open(
+            store.path.clone(),
+            store.history_path.clone(),
+            store.this,
+            network,
+        )
+    }
+
+    /// A node that stops once its leave staged the name, before the record is saved without the
+    /// network, starts again in its network, and with its name, though no member is there to give
+    /// it: the leave never happened.
+    #[test]
+    fn a_node_stopped_before_its_leave_was_saved_keeps_its_name() {
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let record = dir.path().join("network.json");
+        let store = store_in_network(dir.path(), dir.path().join("network-name.json"), low);
+        let network = store.network.network_id().expect("in a network");
+        store.set(named("alpha")).expect("name it");
+
+        // What the leave does before it saves the record. The node stops there.
+        let counter = store.network.counter();
+        store
+            .stage(&store.lock(), network, counter)
+            .expect("staged");
+
+        let store = reopened(&store, &record);
+        assert_eq!(store.network.network_id(), Some(network), "in its network");
+        assert_eq!(store.current().expect("in a network"), named("alpha"));
+        let store = reopened(&store, &record);
+        assert_eq!(
+            store.current().expect("in a network"),
+            named("alpha"),
+            "and across another restart"
+        );
+    }
+
+    /// A node that stops once its leave is saved, before it told anyone, starts again out of its
+    /// network.
+    #[test]
+    fn a_node_stopped_after_its_leave_was_saved_starts_out_of_its_network() {
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let record = dir.path().join("network.json");
+        let store = store_in_network(dir.path(), dir.path().join("network-name.json"), low);
+        store.set(named("alpha")).expect("name it");
+
+        store.commit_leave().expect("the leave is saved");
+
+        let store = reopened(&store, &record);
+        assert!(
+            matches!(store.current(), Err(Error::NotInNetwork)),
+            "out of its network"
+        );
+    }
+
+    /// A node whose leave was saved, but whose staged name stayed, as when it stopped before it
+    /// removed it, joins the same network again: it takes no name from what it staged, across a
+    /// restart too.
+    #[test]
+    fn a_name_staged_for_a_saved_leave_is_not_taken_after_joining_again() {
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let record = dir.path().join("network.json");
+        let store = store_in_network(dir.path(), dir.path().join("network-name.json"), low);
+        let network = store.network.network_id().expect("in a network");
+        store.set(named("alpha")).expect("name it");
+        store.commit_leave().expect("the leave is saved");
+
+        // It stops, and joins the same network again before anything removed the staged name.
+        let again = Arc::new(NetworkStore::open(record.clone(), low).expect("read the record"));
+        again
+            .record_join(
+                network,
+                1,
+                &[Entry::joined(
+                    EndpointAddr::new(node(MEMBER).into()),
+                    2,
+                    low,
+                )],
+            )
+            .expect("join it again");
+        let store =
+            NetworkNameStore::open(store.path.clone(), store.history_path.clone(), low, again);
+        assert_eq!(store.current().expect("in a network"), None, "no name");
+        let store = reopened(&store, &record);
+        assert_eq!(
+            store.current().expect("in a network"),
+            None,
+            "nor after a restart"
+        );
+    }
+
+    /// A leave whose record can't be saved, whether before the new record replaced the old one or
+    /// after, as when syncing the folder fails, fails and changes nothing: the old record is put
+    /// back. The node is in its network with its name, and can still change it, across a restart
+    /// too.
+    #[test]
+    fn a_leave_whose_record_cannot_be_saved_changes_nothing_across_a_restart() {
+        use crate::network_store::Fault;
+
+        for fault in [Fault::BeforeReplacing, Fault::AfterReplacing] {
+            let (low, _) = ordered_nodes();
+            let dir = tempfile::TempDir::new().expect("a temp dir");
+            let record = dir.path().join("network.json");
+            let store = store_in_network(dir.path(), dir.path().join("network-name.json"), low);
+            let network = store.network.network_id().expect("in a network");
+            store.set(named("alpha")).expect("name it");
+
+            store.network.fail_next_saves(&[fault]);
+            let failed = store.commit_leave();
+            assert!(
+                matches!(failed, Err(LeaveFailed::Unchanged(_))),
+                "{fault:?}: {failed:?}"
+            );
+            assert_eq!(store.network.network_id(), Some(network), "{fault:?}");
+            assert_eq!(store.current().expect("in a network"), named("alpha"));
+            store.set(named("beta")).expect("change it");
+
+            let store = reopened(&store, &record);
+            assert_eq!(
+                store.network.network_id(),
+                Some(network),
+                "{fault:?}: in its network after a restart"
+            );
+            assert_eq!(
+                store.current().expect("in a network"),
+                named("beta"),
+                "{fault:?}: with its name after a restart"
+            );
+        }
+    }
+
+    /// A leave whose record replaced the old one before saving it failed, and whose old record
+    /// can't be put back, has left all the same: it goes on, reports both errors, and the node
+    /// starts again out of its network.
+    #[test]
+    fn a_leave_whose_old_record_cannot_be_put_back_goes_on() {
+        use crate::network_store::Fault;
+
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let record = dir.path().join("network.json");
+        let store = store_in_network(dir.path(), dir.path().join("network-name.json"), low);
+        store.set(named("alpha")).expect("name it");
+
+        store
+            .network
+            .fail_next_saves(&[Fault::AfterReplacing, Fault::BeforeReplacing]);
+        let committed = store.commit_leave().expect("the leave goes on");
+        assert!(committed.unrestored.is_some(), "both errors reported");
+        store.network.finish_leave();
+        store.finish_leave();
+
+        let store = reopened(&store, &record);
+        assert!(
+            matches!(store.current(), Err(Error::NotInNetwork)),
+            "out of its network after a restart"
+        );
+    }
+
+    /// A leave whose record can't be saved, and whose staged name can't be put back, says so:
+    /// the node is still in its network, shows its name, and keeps it across a restart.
+    #[test]
+    fn a_leave_whose_name_cannot_be_put_back_says_so() {
+        use crate::network_store::Fault;
+
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let record = dir.path().join("network.json");
+        let store = store_in_network(dir.path(), dir.path().join("network-name.json"), low);
+        let network = store.network.network_id().expect("in a network");
+        store.set(named("alpha")).expect("name it");
+
+        store.network.fail_next_saves(&[Fault::BeforeReplacing]);
+        store
+            .fail_unstage
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = store.commit_leave();
+        assert!(
+            matches!(failed, Err(LeaveFailed::NameNotRestored { .. })),
+            "{failed:?}"
+        );
+        assert_eq!(store.network.network_id(), Some(network));
+        assert_eq!(store.current().expect("in a network"), named("alpha"));
+
+        let store = reopened(&store, &record);
+        assert_eq!(store.network.network_id(), Some(network));
+        assert_eq!(
+            store.current().expect("in a network"),
+            named("alpha"),
+            "kept across a restart"
+        );
+    }
+
+    /// The changes a network ends with when 700 members named it one after another, then each
+    /// named it apart from the others: 700 changes, each having seen all 700 members.
+    fn crowded_changes() -> Vec<NameChange> {
+        const MEMBERS: usize = 700;
+        const NOW: u64 = 1_800_000_000_000;
+
+        let makers: Vec<NodeId> = (0..MEMBERS)
+            .map(|index| {
+                let mut seed = [0u8; 32];
+                seed[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                seed[31] = 1;
+                NodeId::from(SecretKey::from_bytes(&seed).public())
+            })
+            .collect();
+        let mut last = Vec::new();
+        for (at, maker) in (NOW..).zip(&makers) {
+            last = vec![made(at, &last, *maker, named("one-after-another"))];
+        }
+        (NOW + 10_000..)
+            .zip(&makers)
+            .map(|(at, maker)| made(at, &last, *maker, named("apart")))
+            .collect()
+    }
+
+    /// A member that takes, in batches each within what one exchange used to carry, changes that
+    /// together take more than that, 16 MiB, still gives them all to a node that joins, whether it
+    /// dials the joining node or the joining node dials it.
+    #[tokio::test]
+    async fn a_merged_state_past_one_exchanges_old_limit_reaches_a_joining_node() {
+        const OLD_LIMIT: usize = 16 * 1024 * 1024;
+        let changes = crowded_changes();
+        let encoded = |changes: &[NameChange]| {
+            postcard::to_allocvec(&to_wire(changes))
+                .expect("encode")
+                .len()
+        };
+        assert!(encoded(&changes) > OLD_LIMIT, "more than the old limit");
+        let batches: Vec<&[NameChange]> = changes.chunks(changes.len() / 2).collect();
+        assert!(batches.iter().all(|batch| encoded(batch) < OLD_LIMIT));
+
+        for joining_dials in [true, false] {
+            let dir = tempfile::TempDir::new().expect("a temp dir");
+            let (member, joining) = two_members(dir.path());
+            let network = member.network.network_id().expect("in a network");
+            for batch in &batches {
+                member
+                    .merge(network, None, batch)
+                    .expect("the member takes a batch");
+            }
+            assert_eq!(holding(&member).len(), changes.len(), "all kept");
+
+            if joining_dials {
+                exchange_between(&joining, &member).await;
+            } else {
+                exchange_between(&member, &joining).await;
+            }
+
+            assert_eq!(
+                holding(&joining),
+                holding(&member),
+                "the joining node dials: {joining_dials}"
+            );
+        }
     }
 }
