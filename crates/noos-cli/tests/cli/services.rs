@@ -965,7 +965,9 @@ fn a_join_after_this_node_reached_the_inviter_is_listed_when_it_returns() {
 /// [`until_member`] returns once this node lists the member, and not before.
 #[test]
 fn until_member_returns_once_this_node_lists_the_member() {
-    let nodes = TwoNodes::start();
+    let mut nodes = TwoNodes::start();
+    // The inviter tells this node of the join on a connection the two hold.
+    reach(&mut nodes.run, nodes.inviter.id());
     let second = Member::join(&nodes.inviter);
 
     until_member(&nodes.run, second.id());
