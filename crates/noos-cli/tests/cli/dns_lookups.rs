@@ -53,6 +53,11 @@ use crate::tcp::{free_port, has_ipv6, v4, v6};
 /// How long a test waits for something the node does within 10 seconds, and for an answer.
 const WAIT: Duration = Duration::from_secs(10);
 
+/// How long one attempt of a lookup that is retried may take, a fraction of [`WAIT`]: a query
+/// lost before the node listens, which the system may not report, costs little, and the next
+/// attempt follows, until the deadline passes.
+const PROBE: Duration = Duration::from_secs(1);
+
 /// What a command prints for a value of `NOOS_DNS_ADDRESS` it doesn't take.
 fn invalid(value: &str) -> String {
     format!(
@@ -345,11 +350,13 @@ enum Transport {
 /// Both of them.
 const BOTH: [Transport; 2] = [Transport::Udp, Transport::Tcp];
 
-/// Send `message` to `server` over `transport`, and read the message that answers it.
+/// Send `message` to `server` over `transport`, and read the message that answers it, waiting up
+/// to `timeout` to connect and as long for each read.
 fn exchange(
     transport: Transport,
     server: SocketAddr,
     message: &Message,
+    timeout: Duration,
 ) -> Result<Message, String> {
     let bytes = encode(message);
     let answer = match transport {
@@ -359,7 +366,9 @@ fn exchange(
             socket
                 .connect(server)
                 .map_err(|err| format!("connect to {server}: {err}"))?;
-            socket.set_read_timeout(Some(WAIT)).expect("a read timeout");
+            socket
+                .set_read_timeout(Some(timeout))
+                .expect("a read timeout");
             socket
                 .send(&bytes)
                 .map_err(|err| format!("send to {server}: {err}"))?;
@@ -371,9 +380,11 @@ fn exchange(
             buffer
         }
         Transport::Tcp => {
-            let mut stream = TcpStream::connect_timeout(&server, WAIT)
+            let mut stream = TcpStream::connect_timeout(&server, timeout)
                 .map_err(|err| format!("connect to {server}: {err}"))?;
-            stream.set_read_timeout(Some(WAIT)).expect("a read timeout");
+            stream
+                .set_read_timeout(Some(timeout))
+                .expect("a read timeout");
             let mut framed = (bytes.len() as u16).to_be_bytes().to_vec();
             framed.extend_from_slice(&bytes);
             stream
@@ -435,7 +446,8 @@ fn expected(query: &Message, outcome: Outcome) -> Message {
 }
 
 /// Look `name` up at `server`, as type `qtype`, with RD set when `rd`, over each of `transports`,
-/// and say how an answer differs from `outcome`, if one does.
+/// and say how an answer differs from `outcome`, if one does. Each exchange waits up to
+/// `timeout`.
 fn check(
     server: SocketAddr,
     transports: &[Transport],
@@ -443,10 +455,11 @@ fn check(
     qtype: u16,
     rd: bool,
     outcome: Outcome,
+    timeout: Duration,
 ) -> Result<(), String> {
     for &transport in transports {
         let asked = query(name, qtype, rd);
-        let answer = exchange(transport, server, &asked)
+        let answer = exchange(transport, server, &asked, timeout)
             .map_err(|err| format!("{name:?} type {qtype} over {transport:?}: {err}"))?;
         let expected = expected(&asked, outcome);
         if answer != expected {
@@ -465,13 +478,15 @@ fn check(
 /// UDP and TCP.
 #[track_caller]
 fn assert_lookup(server: SocketAddr, name: &str, qtype: u16, outcome: Outcome) {
-    if let Err(err) = check(server, &BOTH, name, qtype, true, outcome) {
+    if let Err(err) = check(server, &BOTH, name, qtype, true, outcome, WAIT) {
         panic!("{err}");
     }
 }
 
 /// Wait up to 10 seconds for a lookup of `name` at `server`, as type `qtype`, to be answered with
 /// `outcome` over each of `transports`, and fail with how the last answer differed if it never is.
+/// Each attempt waits up to [`PROBE`] or the time left, whichever is less, so a query lost before
+/// the node listens is asked again within the 10 seconds.
 #[track_caller]
 fn until_lookup_over(
     server: SocketAddr,
@@ -481,10 +496,14 @@ fn until_lookup_over(
     outcome: Outcome,
 ) {
     let deadline = Instant::now() + WAIT;
+    let mut last = String::from("no answer yet");
     loop {
-        match check(server, transports, name, qtype, true, outcome) {
+        let now = Instant::now();
+        assert!(now < deadline, "within {WAIT:?}: {last}");
+        let timeout = PROBE.min(deadline.saturating_duration_since(now));
+        match check(server, transports, name, qtype, true, outcome, timeout) {
             Ok(()) => return,
-            Err(err) => assert!(Instant::now() < deadline, "within {WAIT:?}: {err}"),
+            Err(err) => last = err,
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -742,7 +761,7 @@ fn a_services_name_is_answered_with_its_address() {
         ("other.reno.noos", Outcome::NxDomain),
         ("example.com", Outcome::Refused),
     ] {
-        if let Err(err) = check(nodes.server, &BOTH, name, A, false, outcome) {
+        if let Err(err) = check(nodes.server, &BOTH, name, A, false, outcome, WAIT) {
             panic!("with RD clear: {err}");
         }
     }
