@@ -977,8 +977,10 @@ impl Client {
     /// their own on this device (`noos dns on`, `noos dns off`), as it may be already.
     ///
     /// The node keeps the choice across restarts. Once it is on, the node listens on each name's
-    /// address and port within 10 seconds; once it is off, it stops listening within 10 seconds,
-    /// and connections already open stay open. A node on an older noos answers
+    /// address and port within 10 seconds, and answers DNS queries of the names on the address in
+    /// [`Config::dns_address`](crate::Config::dns_address). Turning it off stops the answering at
+    /// once: the query listeners end, and the connections they took end with them, while the
+    /// streams the name listeners forward stay open. A node on an older noos answers
     /// [`Error::NodeOutdated`]. See the `dns` module.
     pub async fn set_dns(&mut self, on: bool) -> Result<()> {
         self.speaks(DNS_PROTOCOL)?;

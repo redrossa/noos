@@ -305,8 +305,10 @@ pub(crate) enum Request {
     /// their own on this device, as it may be already.
     ///
     /// The node keeps the choice across restarts. Once it is on, the node listens on each name's
-    /// address and port within 10 seconds; once it is off, it stops listening within 10 seconds,
-    /// and connections already open stay open. Answered [`Reply::DnsSet`]. See the `dns` module.
+    /// address and port within 10 seconds, and answers DNS queries of the names; turning it off
+    /// stops the answering at once, ending the query listeners and the connections they took,
+    /// while the streams the name listeners forward stay open. Answered [`Reply::DnsSet`]. See
+    /// the `dns` module.
     SetDns {
         /// Whether to serve: `noos dns on` sends `true`, `noos dns off` `false`.
         on: bool,

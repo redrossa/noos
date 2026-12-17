@@ -25,7 +25,10 @@
 //! [`DnsServing`] answers DNS lookups of the names by name too. While DNS is on it listens for
 //! DNS queries, over UDP and TCP, on every address [`Config::dns_address`](crate::Config::dns_address)
 //! stands for, and stops answering the moment DNS goes off: the listeners end, and the connections
-//! they took end with them, so nothing answers there while it is off. A query of type A for `<SERVICE>.<NETWORK>.noos`, in any letter case and with or without
+//! they took end with them, so nothing answers there while it is off. When the node stops, the
+//! listeners and the connections end with it too, and the node waits for them, so the next node
+//! in the same runtime finds the port free and the old state gone, without the choice on disk
+//! changing. A query of type A for `<SERVICE>.<NETWORK>.noos`, in any letter case and with or without
 //! a final `.`, where `<NETWORK>` is the network's name and `<SERVICE>` a name the report lists,
 //! is answered with one A record: the address the report shows for the name, with a TTL of
 //! [`TTL`] seconds; queries of other types for that name are answered with no records and no
@@ -53,7 +56,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -274,7 +277,7 @@ struct Serving(BTreeMap<SocketName, Served>);
 
 /// The listeners this node runs while DNS is on, and the joins each of their connections makes.
 /// See [the module](self).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct DnsServing {
     store: Arc<DnsStore>,
     services: Arc<ServicesStore>,
@@ -296,7 +299,18 @@ pub(crate) struct DnsServing {
     queries: Arc<Mutex<Queries>>,
     /// Whether DNS is on, as [`set_on`](Self::set_on) sets it: a connection a query listener took
     /// ends when it sees the change, so DNS going off stops it answering, as its listener does.
+    /// Only off sends a change: a repeat of `noos dns on` while it is on leaves the connections
+    /// that are answering alone.
     dns_on: watch::Sender<bool>,
+    /// Sent when the node stops: the connections a query listener took end with it, as DNS off
+    /// ends them, without the choice on disk changing.
+    stopping: watch::Sender<bool>,
+    /// The query tasks running now: each listener and each connection it took. Each counts one,
+    /// and [`stop_queries`](Self::stop_queries) waits for the count to reach zero.
+    running: Arc<AtomicUsize>,
+    /// Sent when the last query task ends, which is what [`stop_queries`](Self::stop_queries)
+    /// waits for.
+    drained: watch::Sender<bool>,
 }
 
 impl DnsServing {
@@ -314,6 +328,8 @@ impl DnsServing {
         dns_address: DnsAddress,
     ) -> DnsServing {
         let dns_on = watch::channel(store.on()).0;
+        let (stopping, _) = watch::channel(false);
+        let (drained, _) = watch::channel(false);
         DnsServing {
             store,
             services,
@@ -328,6 +344,9 @@ impl DnsServing {
             serving: Arc::new(Mutex::new(Serving::default())),
             queries: Arc::new(Mutex::new(Queries::default())),
             dns_on,
+            stopping,
+            running: Arc::new(AtomicUsize::new(0)),
+            drained,
         }
     }
 
@@ -337,8 +356,10 @@ impl DnsServing {
     /// round's listeners, as a restarted node's does.
     pub(crate) fn set_on(&self, on: bool) -> Result<()> {
         self.store.set_on(on)?;
-        let _ = self.dns_on.send(on);
         if !on {
+            // Only off notifies: a repeat of `noos dns on` while it is on sends no change, and
+            // the connections that are answering go on.
+            let _ = self.dns_on.send(false);
             self.stop_query_listeners();
         }
         Ok(())
@@ -352,6 +373,23 @@ impl DnsServing {
             let _ = listener.stop.send(true);
         }
         queries.answering = false;
+    }
+
+    /// End the query tasks — the listeners and the connections they took — as the node stops, and
+    /// wait for every one, so the next node in the same runtime finds the port free and the old
+    /// state gone. The choice on disk doesn't change: a node turned on is still on after this.
+    pub(crate) async fn stop_queries(&self) {
+        // The connections take the signal before the listeners stop, so one accepted in between
+        // sees it when it starts, and takes no query.
+        let _ = self.stopping.send(true);
+        self.stop_query_listeners();
+
+        // Every task ends on the signals above, and the last one to end says so; the count is
+        // checked too, for when no task ever ran.
+        let mut drained = self.drained.subscribe();
+        while self.running.load(Ordering::SeqCst) > 0 && !*drained.borrow_and_update() {
+            let _ = drained.changed().await;
+        }
     }
 
     /// Give the names no address yet one, and bring the listeners into step with what is listed
@@ -708,11 +746,19 @@ impl DnsServing {
         match transport {
             Transport::Udp => {
                 let socket = UdpSocket::bind(addr).await?;
-                tokio::spawn(me.serve_udp(socket, stopped, id));
+                let task = QueryTask::new(self);
+                tokio::spawn(async move {
+                    let _task = task;
+                    me.serve_udp(socket, stopped, id).await;
+                });
             }
             Transport::Tcp => {
                 let listener = TcpListener::bind(addr).await?;
-                tokio::spawn(me.serve_tcp(listener, stopped, id));
+                let task = QueryTask::new(self);
+                tokio::spawn(async move {
+                    let _task = task;
+                    me.serve_tcp(listener, stopped, id).await;
+                });
             }
         }
         Ok(QueryListener { stop, id })
@@ -758,7 +804,11 @@ impl DnsServing {
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => {
                         let me = self.clone();
-                        tokio::spawn(async move { me.serve_connection(stream).await });
+                        let task = QueryTask::new(&self);
+                        tokio::spawn(async move {
+                            let _task = task;
+                            me.serve_connection(stream).await;
+                        });
                     }
                     // An error here can be transient: ending the loop lets the next round
                     // bind again.
@@ -773,13 +823,24 @@ impl DnsServing {
     /// connection closes, DNS goes off, a query this node can't read ends it, or writing an
     /// answer fails.
     async fn serve_connection(self, mut stream: TcpStream) {
+        // A connection taken as the node stops sees the signal when it starts, not only on the
+        // next change, and so takes no query.
+        let mut stopping = self.stopping.subscribe();
+        if *stopping.borrow_and_update() {
+            return;
+        }
         let mut dns_on = self.dns_on.subscribe();
         loop {
             // One query, after its two-byte length. DNS going off ends the connection even while
-            // it waits for a query; a read the end cancels leaves the stream half-read, and the
-            // connection ends either way.
+            // it waits for a query, and so does the node stopping; a read the end cancels leaves
+            // the stream half-read, and the connection ends either way. A repeat of `noos dns on`
+            // while it is on sends no change, and the connection goes on.
             let query = tokio::select! {
                 changed = dns_on.changed() => {
+                    let _ = changed;
+                    return;
+                }
+                changed = stopping.changed() => {
                     let _ = changed;
                     return;
                 }
@@ -1094,6 +1155,33 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
         // An error is the sender dropped, which is the entry gone from the serving map.
         if stop.changed().await.is_err() {
             return;
+        }
+    }
+}
+
+/// Counts one query task while it runs: the count goes down, and the node waiting on
+/// [`DnsServing::stop_queries`] wakes, when this drops, whichever way the task ends.
+struct QueryTask {
+    running: Arc<AtomicUsize>,
+    drained: watch::Sender<bool>,
+}
+
+impl QueryTask {
+    /// Count one more query task, to be held until the task ends.
+    fn new(serving: &DnsServing) -> QueryTask {
+        serving.running.fetch_add(1, Ordering::SeqCst);
+        QueryTask {
+            running: serving.running.clone(),
+            drained: serving.drained.clone(),
+        }
+    }
+}
+
+impl Drop for QueryTask {
+    fn drop(&mut self) {
+        if self.running.fetch_sub(1, Ordering::SeqCst) == 1 {
+            // The last query task ended: the node waiting on its shutdown wakes.
+            let _ = self.drained.send(true);
         }
     }
 }

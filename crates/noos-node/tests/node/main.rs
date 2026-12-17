@@ -18,6 +18,8 @@ mod common;
 mod config;
 mod connect;
 mod connections;
+// The DNS query listeners: what ends them when the node stops, and the port they hold.
+mod dnsd;
 mod ids;
 mod invite;
 mod join;

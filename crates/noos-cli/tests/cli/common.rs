@@ -42,7 +42,7 @@ use noos_node::{
 };
 use tempfile::TempDir;
 
-use crate::dns_lookups::answer_on_a_port_of_its_own;
+use crate::dns_lookups::{answer_on_a_port_of_its_own, dns_port};
 use crate::tcp::{free_port, v4};
 
 /// How long a test waits for a node to answer.
@@ -2364,9 +2364,10 @@ impl DnsJoined {
     }
 }
 
-/// Turning DNS off stops the answering at once, on a connection that was working too: a query
-/// over TCP after `noos dns off` gets no reply, and the connection ends with it, with no
-/// `noos dns` command between the off and the query to refresh the node first.
+/// A connection that is working goes on while DNS stays on, and stops at once when it goes off:
+/// a repeat of `noos dns on` leaves the connection answering, and a query over TCP after
+/// `noos dns off` gets no reply, with the connection ending with it and no `noos dns` command
+/// between the off and the query to refresh the node first.
 #[test]
 fn dns_off_stops_a_working_connection_at_once() {
     let mut run = Noos::new();
@@ -2410,6 +2411,27 @@ fn dns_off_stops_a_working_connection_at_once() {
             "example.com is refused while DNS is on"
         );
     }
+
+    // The owner repeats `noos dns on` while it is on: DNS never went off, so the connection
+    // goes on, and the next query on it is answered.
+    dns_command(&mut run, &["dns", "on"]);
+    let query = dns_query("example.com", DNS_A, 0x9abc);
+    let mut framed = (query.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(&query);
+    stream
+        .write_all(&framed)
+        .expect("the query goes on the connection");
+    let mut len = [0; 2];
+    stream
+        .read_exact(&mut len)
+        .expect("an answer after the repeated `dns on`");
+    let mut buffer = vec![0; u16::from_be_bytes(len) as usize];
+    stream.read_exact(&mut buffer).expect("a whole answer");
+    assert_eq!(
+        dns_decode(&buffer).expect("an answer").rcode,
+        DNS_REFUSED,
+        "example.com is still refused while DNS is on"
+    );
 
     // DNS off, and no `noos dns` command since.
     dns_command(&mut run, &["dns", "off"]);
@@ -2561,12 +2583,13 @@ fn dns_lookups_follow_changes_without_a_status_command() {
 }
 
 /// When the port a query listener couldn't bind is freed, the node answers there again within
-/// 10 seconds on its own, with no `noos dns` command to retry the bind: a UDP probe and a TCP
-/// probe, one attempt at a time inside one deadline, get answers first, and `noos dns`, after
-/// them, says the node answers there.
+/// 10 seconds on its own: while the port is held, `noos dns` says `not answering`, which says
+/// the bind was tried and failed; once it is free, a UDP probe and a TCP probe get answers
+/// inside one deadline, before any status command asks the node to try again, and `noos dns`,
+/// after the probes, says the node answers there.
 #[test]
 fn a_freed_port_is_answered_on_without_a_status_command() {
-    let server = v4(free_port());
+    let server = v4(dns_port());
     // Something else holds the port, over UDP and TCP, until the test frees it.
     let held_udp = UdpSocket::bind(server).expect("hold the UDP port");
     let held_tcp = TcpListener::bind(server).expect("hold the TCP port");
@@ -2575,8 +2598,21 @@ fn a_freed_port_is_answered_on_without_a_status_command() {
     run.env(ENV_DNS_ADDRESS, server.to_string());
     dns_command(&mut run, &["dns", "on"]);
 
+    // While the port is held, the node says it isn't answering there: the bind was tried and
+    // failed, and the next round tries again on its own.
+    let first = dns_command(&mut run, &["dns"])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    assert_eq!(
+        first,
+        format!("on, not answering on {server}"),
+        "the status while the port is held"
+    );
+
     // The port is free: the node answers there within 10 seconds, probed directly, over UDP
-    // and TCP.
+    // and TCP, before any status command asks it to try the bind again.
     drop(held_udp);
     drop(held_tcp);
     let deadline = Instant::now() + DNS_WAIT;
