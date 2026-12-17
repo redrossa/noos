@@ -480,7 +480,8 @@ pub use config::{
     NetworkMode, Platform, TreeAddress,
 };
 pub use dns::{
-    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_PROXY_PORT_BASE, Dns, DnsService,
+    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_PLIST,
+    DNS_SETUP_PORT, Dns, DnsService,
 };
 pub use error::{Error, Result};
 pub use forward::join_streams;
