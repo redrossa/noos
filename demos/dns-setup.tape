@@ -16,7 +16,8 @@ Set Height 640
 Set TypingSpeed 35ms
 
 Hide
-Type `export PATH="$PWD/target/debug:$PATH" NOOS_NETWORK=local D="$(mktemp -d)" NOOS_HOME="$D/noos"` Enter
+Type `D="$(mktemp -d)"` Enter
+Type `export PATH="$PWD/target/debug:$PATH" NOOS_NETWORK=local NOOS_HOME="$D/noos"` Enter
 Type `PS1='$ ' && clear` Enter
 Show
 
