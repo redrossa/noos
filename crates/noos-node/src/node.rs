@@ -31,7 +31,7 @@ use crate::{
     local::{self, Listener, ServerStream},
     lock::NodeLock,
     names::{self, NamesHandler, NamesStore},
-    network_name::{NETWORK_NAME_ALPN, NetworkNameHandler, NetworkNameStore},
+    network_name::{LeaveFailed, NETWORK_NAME_ALPN, NetworkNameHandler, NetworkNameStore},
     network_store::NetworkStore,
     network_store::Removal,
     probe::{Meter, Os, Probe},
@@ -1424,33 +1424,27 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
 /// forget it in memory too and hang up on every member.
 ///
 /// The order is the point. Everything saved changes first, and together, so a leave that fails
-/// does so before anyone is told, changing nothing, and says to try again: the saved name is moved
-/// out of the way, the step a file another process holds open makes fail, then the record is
-/// saved without the network, with the leave stamped, and the name put back should that fail.
-/// From there the node has left, even should it stop halfway. The members are told while this
-/// node still holds the network in memory, because a member connection starts with a hello for
-/// it. Telling is best effort, in parallel, each member within the announcement limit: leaving
-/// needs nobody, and a member that missed it learns it from a member that heard it, or from this
-/// node's "not in your network" when it dials this node. Hanging up is what makes a member that
-/// still holds a connection to this node dial it again.
+/// does so before anyone is told, changing nothing, and says to try again: the network's name is
+/// staged out of the way, the step a file another process holds open makes fail, then the record
+/// is saved without the network, with the leave stamped, and the name put back should that fail
+/// ([`NetworkNameStore::commit_leave`]). From there the node has left, even should it stop
+/// halfway. The members are told while this node still holds the network in memory, because a
+/// member connection starts with a hello for it. Telling is best effort, in parallel, each member
+/// within the announcement limit: leaving needs nobody, and a member that missed it learns it
+/// from a member that heard it, or from this node's "not in your network" when it dials this
+/// node. Hanging up is what makes a member that still holds a connection to this node dial it
+/// again.
 async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
     if requests.store.network_id().is_none() {
         return Err(Failure::NotInNetwork);
     }
-    match requests.network_name.begin_leave() {
-        Ok(()) => {}
-        Err(Error::NotInNetwork) => return Err(Failure::NotInNetwork),
-        Err(err) => return Err(leave_failure(err)),
-    }
-    let (left, members) = match requests.store.commit_leave() {
-        Ok(Some(committed)) => committed,
-        Ok(None) => {
-            requests.network_name.abort_leave();
-            return Err(Failure::NotInNetwork);
-        }
-        Err(err) => {
-            requests.network_name.abort_leave();
-            return Err(leave_failure(err));
+    let committed = match requests.network_name.commit_leave() {
+        Ok(committed) => committed,
+        Err(LeaveFailed::NotInNetwork) => return Err(Failure::NotInNetwork),
+        Err(LeaveFailed::Unchanged(err)) => return Err(leave_failure(err)),
+        Err(LeaveFailed::NameNotRestored(errors)) => {
+            let (err, restore) = *errors;
+            return Err(name_not_restored(err, restore));
         }
     };
 
@@ -1462,8 +1456,8 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
         .member
         .leave(
             &requests.endpoint,
-            &members,
-            &left,
+            &committed.members,
+            &committed.left,
             requests.announce_timeout,
         )
         .await;
@@ -1478,7 +1472,13 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
     requests.services.forget_all();
     requests.names.forget_received();
 
-    Ok(())
+    match committed.unrestored {
+        Some(errors) => {
+            let (err, restore) = *errors;
+            Err(record_not_restored(err, restore))
+        }
+        None => Ok(()),
+    }
 }
 
 /// A leave that couldn't save what it had to, `err`, before it changed anything.
@@ -1487,6 +1487,32 @@ fn leave_failure(err: Error) -> Failure {
         message: format!(
             "could not leave the network: {err}. Nothing changed: this node is still in its \
              network, and no member was told; fix that and run `noos leave` again"
+        ),
+    }
+}
+
+/// A leave that couldn't save the network record, `err`, so changed nothing, and then couldn't
+/// put the network's name back where it is saved, `restore`: the node holds the name, and saves it
+/// again with the next change to it, but forgets it should it start again before that, until a
+/// member gives it again.
+fn name_not_restored(err: Error, restore: Error) -> Failure {
+    Failure::Io {
+        message: format!(
+            "could not leave the network: {err}. This node is still in its network, and no \
+             member was told\nnoos: could not put the network's name back: {restore}. This node \
+             still shows it, but forgets it if it starts again before the name changes, until a \
+             member gives it again; fix that and run `noos leave` again"
+        ),
+    }
+}
+
+/// A leave whose record replaced the old one before saving it failed, `err`, and whose old record
+/// couldn't be put back, `restore`: the record is saved without the network, so the leave went on.
+fn record_not_restored(err: Error, restore: Error) -> Failure {
+    Failure::Io {
+        message: format!(
+            "could not leave the network: {err}\nnoos: could not put the network record back: \
+             {restore}. This node has left its network all the same, and its members were told"
         ),
     }
 }

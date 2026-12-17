@@ -242,13 +242,16 @@ pub(crate) fn shown(held: &[NameChange]) -> Option<NameChange> {
 //
 // ```text
 // dialler                                    answerer
-// NetworkName { network }, Part.., End  ->   merges the changes with what it holds, then
-//                              <-   Answer, Part.., End
+// NetworkName { network }, Change.., End  ->   merges the changes with what it holds, then
+//                              <-   Answer, Change.., End
 // ```
 //
-// The changes go as one encoding cut into parts, each in a frame of its own, since a node's
-// changes can take more than one frame: see [`send_changes`]. The answerer refuses a dialler that
-// isn't a member before it reads any part.
+// Each side gives every change it holds, one to a frame, a change too large for one followed by
+// frames of what it had seen, since a node's changes can take any number of frames: see
+// [`send_changes`]. There is no limit on how many, only on how long each frame may take
+// ([`STEP_LIMIT`]): a limit a node's own changes could outgrow would keep it from giving them to
+// a joining node at all. The answerer refuses a dialler that isn't a member before it reads any
+// change.
 //
 // An answerer that isn't a member of the network the dialler claims closes with a reason and
 // sends nothing. A dialler keeps the answer only when the answerer is still a member by the join
@@ -274,7 +277,9 @@ pub(crate) fn shown(held: &[NameChange]) -> Option<NameChange> {
 //
 // The changes a node holds live in [`Config::network_name_path`](crate::Config::network_name_path),
 // with the network it was made for, and is read back only while the node is in that network:
-// leaving removes it, and a network joined after has its own or none.
+// leaving removes it, and a network joined after has its own or none. A leave stages it first,
+// and a node that stopped before its leave was saved takes it back when it starts again: see
+// [`NetworkNameStore::commit_leave`].
 //
 // The highest stamp a node gave a change lives apart, in
 // [`Config::network_name_history_path`](crate::Config::network_name_history_path), and leaving keeps
@@ -325,7 +330,7 @@ use crate::{
     Error, NetworkId, NodeId, Result, frame, fs,
     key_exchange::{self, Dialled},
     membership::Change,
-    network_store::NetworkStore,
+    network_store::{LeaveSaved, NetworkStore},
 };
 
 /// The ALPN members exchange the network's name on.
@@ -338,13 +343,19 @@ const TICK: Duration = Duration::from_secs(1);
 /// How long a node waits before dialling again a member it couldn't exchange the name with.
 const RETRY: Duration = Duration::from_secs(2);
 
-/// How long one exchange may take, the dial included: what a member that isn't there costs.
-const EXCHANGE_LIMIT: Duration = Duration::from_secs(4);
+/// How long one step of an exchange may take: the dial, or sending or reading one frame. What a
+/// member that isn't there costs. A limit on each step, not on the whole: an exchange carries all
+/// the changes a node holds, as many frames as they take, and may take as long as they need while
+/// the other side keeps up.
+const STEP_LIMIT: Duration = Duration::from_secs(4);
 
-/// The most bytes the changes one side of an exchange gives may take, encoded: a few hundred
-/// frames, far more than any network's changes need, so a member can't make another hold any
-/// amount.
-const MAX_CHANGES_LEN: usize = 16 * 1024 * 1024;
+/// The most node IDs, of what a change had seen, one frame carries: 1,024 of at most 42 bytes
+/// each, with the rest of the change, well within [`frame::MAX_PAYLOAD`].
+const SEEN_PER_FRAME: usize = 1024;
+
+/// How many node IDs, of what the changes it read had seen, a node reads before it drops those
+/// that another it read supersedes: see [`Reader`].
+const COMPACT_AFTER: usize = 1 << 18;
 
 /// Why a node closed a network name connection: the dialler is not a member of its network.
 const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
@@ -356,7 +367,7 @@ const NOT_MEMBER_REASON: &[u8] = b"not a member of this node's network";
 const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 
 /// The shape of [`Config::network_name_path`](crate::Config::network_name_path).
-const FILE_VERSION: u32 = 2;
+const FILE_VERSION: u32 = 3;
 
 /// The shape of [`Config::network_name_history_path`](crate::Config::network_name_history_path).
 const HISTORY_VERSION: u32 = 1;
@@ -370,13 +381,16 @@ enum NetworkNameMessage {
     /// What the answerer starts with, once it has kept the dialler's changes. Its own, merged
     /// with them, follow.
     Answer,
-    /// A piece of the changes a side holds, encoded: see [`send_changes`].
-    Part(Vec<u8>),
-    /// The last piece has been sent.
+    /// One of the changes a side holds, with the first [`SEEN_PER_FRAME`] node IDs of what it had
+    /// seen: see [`send_changes`].
+    Change(WireChange),
+    /// The next node IDs of what the last change had seen.
+    Seen(Vec<([u8; 32], u64)>),
+    /// The last change has been sent.
     End,
 }
 
-/// A [`NameChange`] as it travels or is stored.
+/// A [`NameChange`] as it travels.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WireChange {
     stamp: u64,
@@ -402,48 +416,37 @@ impl From<&NameChange> for WireChange {
     }
 }
 
-impl TryFrom<WireChange> for NameChange {
-    type Error = ();
-
-    /// A change whose name isn't a name, or whose node ID isn't an ID, is nothing to merge.
-    fn try_from(wire: WireChange) -> Result<Self, Self::Error> {
-        let name = match &wire.name {
-            Some(text) => Some(text.parse().map_err(|_| ())?),
-            None => None,
-        };
-        let node = |bytes: &[u8; 32]| {
-            EndpointId::from_bytes(bytes)
-                .map(NodeId::from)
-                .map_err(|_| ())
-        };
-        let by = node(&wire.by)?;
-        let seen = wire
-            .seen
-            .iter()
-            .map(|(bytes, stamp)| Ok((node(bytes)?, *stamp)))
-            .collect::<Result<BTreeMap<_, _>, ()>>()?;
-        // A change always counts itself as seen.
-        if seen.get(&by) != Some(&wire.stamp) {
-            return Err(());
-        }
-        Ok(NameChange {
-            stamp: wire.stamp,
-            clock: wire.clock,
-            by,
-            name,
-            seen,
-        })
-    }
+/// The change `wire` gives, or `None` when its name isn't a name, a node ID in it isn't an ID, or
+/// it doesn't count itself as seen. `ids` holds the IDs read so far, since reading one checks it is
+/// a key, and the same few IDs come up in every change.
+fn decode(wire: WireChange, ids: &mut HashMap<[u8; 32], Option<NodeId>>) -> Option<NameChange> {
+    let name = match &wire.name {
+        Some(text) => Some(text.parse().ok()?),
+        None => None,
+    };
+    let mut node = |bytes: [u8; 32]| {
+        *ids.entry(bytes)
+            .or_insert_with(|| EndpointId::from_bytes(&bytes).ok().map(NodeId::from))
+    };
+    let by = node(wire.by)?;
+    let seen = wire
+        .seen
+        .iter()
+        .map(|(bytes, stamp)| Some((node(*bytes)?, *stamp)))
+        .collect::<Option<BTreeMap<_, _>>>()?;
+    (seen.get(&by) == Some(&wire.stamp)).then_some(NameChange {
+        stamp: wire.stamp,
+        clock: wire.clock,
+        by,
+        name,
+        seen,
+    })
 }
 
-/// `changes` as they travel or are stored.
+/// `changes` as they travel, each in one piece.
+#[cfg(test)]
 fn to_wire(changes: &[NameChange]) -> Vec<WireChange> {
     changes.iter().map(WireChange::from).collect()
-}
-
-/// The changes `wire` holds, or `Err` when any of them isn't a change.
-fn from_wire(wire: Vec<WireChange>) -> Result<Vec<NameChange>, ()> {
-    wire.into_iter().map(NameChange::try_from).collect()
 }
 
 /// The changes a node holds for its network, and which members it has exchanged them with.
@@ -486,7 +489,7 @@ struct Kept {
     /// seen, as saved at `history_path`: what [`make_change`] supersedes.
     history: BTreeMap<NetworkId, BTreeMap<NodeId, u64>>,
     /// Whether this node is leaving its network, so saves no change: see
-    /// [`NetworkNameStore::begin_leave`].
+    /// [`NetworkNameStore::commit_leave`].
     leaving: bool,
 }
 
@@ -499,7 +502,7 @@ pub(crate) struct LeaveCommitted {
     pub(crate) members: Vec<EndpointAddr>,
     /// The error saving the record gave after it replaced the old one, and the error putting the
     /// old one back gave: the record is saved without the network all the same.
-    pub(crate) unrestored: Option<(Error, Error)>,
+    pub(crate) unrestored: Option<Box<(Error, Error)>>,
 }
 
 /// Why [`NetworkNameStore::commit_leave`] saved no leave.
@@ -511,7 +514,7 @@ pub(crate) enum LeaveFailed {
     Unchanged(Error),
     /// Saving the record failed, so this node is still in its network, and putting its name back
     /// failed too.
-    NameNotRestored { err: Error, restore: Error },
+    NameNotRestored(Box<(Error, Error)>),
 }
 
 /// What [`NetworkNameStore::merge`] did.
@@ -538,12 +541,40 @@ pub(crate) enum Request {
     Answer(Vec<NameChange>),
 }
 
-/// The file holding the change a node holds for its network.
+/// The file holding the changes a node holds for its network, or that a leave staged: see
+/// [`NetworkNameStore::commit_leave`].
+///
+/// Node IDs are written once each as hex text, and the file without spaces: a network whose
+/// members each named it apart holds as many changes as members, each having seen every one of
+/// them, so a few hundred members already take tens of megabytes.
 #[derive(Serialize, Deserialize)]
 struct StoredFile {
     version: u32,
     network: [u8; NetworkId::LEN],
-    changes: Vec<WireChange>,
+    /// The network record's counter when a leave staged the changes; none for changes saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    counter: Option<u64>,
+    /// Every node ID the changes name, which the changes give by their place here.
+    nodes: Vec<String>,
+    changes: Vec<StoredChange>,
+}
+
+/// A [`NameChange`] as it is saved, its node IDs by their place in [`StoredFile::nodes`].
+#[derive(Serialize, Deserialize)]
+struct StoredChange {
+    stamp: u64,
+    clock: u64,
+    by: usize,
+    name: Option<String>,
+    seen: Vec<(usize, u64)>,
+}
+
+/// What a [`StoredFile`] holds.
+#[derive(Debug, PartialEq, Eq)]
+struct Stored {
+    network: NetworkId,
+    counter: Option<u64>,
+    changes: Vec<NameChange>,
 }
 
 /// The file holding the highest stamp a node gave a change, and what the last one it made in each
@@ -572,12 +603,32 @@ impl NetworkNameStore {
         this: NodeId,
         network: Arc<NetworkStore>,
     ) -> Self {
-        let _ = fs::remove_if_present(&temp_path(&path));
-        let _ = fs::remove_if_present(&temp_path(&history_path));
-        // What a leave moved out of the way is never read back: a leave that stopped halfway left
-        // this node in its network or out of it, and either way its members give it the name.
-        let _ = fs::remove_if_present(&leaving_path(&path));
-        let change = read_file(&path).filter(|(id, _)| network.network_id() == Some(*id));
+        let leaving = leaving_path(&path);
+        for temp in [&path, &history_path, &leaving] {
+            let _ = fs::remove_if_present(&temp_path(temp));
+        }
+        let record = (network.network_id(), network.counter());
+        let saved = read_stored(&path).filter(|stored| record.0 == Some(stored.network));
+        let change = match (saved, read_stored(&leaving)) {
+            // A save after a leave failed to put the staged changes back is the newer.
+            (Some(saved), _) => {
+                let _ = fs::remove_if_present(&leaving);
+                Some(saved)
+            }
+            // A leave that stopped before the record was saved: see `commit_leave`. Should the
+            // move fail, the changes are held all the same, and saved with the next change.
+            (None, Some(staged))
+                if (Some(staged.network), Some(record.1)) == (record.0, staged.counter) =>
+            {
+                let _ = std::fs::rename(&leaving, &path);
+                Some(staged)
+            }
+            _ => {
+                let _ = fs::remove_if_present(&leaving);
+                None
+            }
+        }
+        .map(|stored| (stored.network, stored.changes));
         let held_own = change
             .iter()
             .flat_map(|(_, changes)| changes)
@@ -659,7 +710,7 @@ impl NetworkNameStore {
                 kept.floor = change.stamp;
                 kept.history = history;
                 let changes = vec![change];
-                write_file(&self.path, network, &changes)?;
+                self.save(network, &changes)?;
 
                 kept.change = Some((network, changes));
                 kept.generation += 1;
@@ -706,7 +757,7 @@ impl NetworkNameStore {
                     return Ok(Merged::Unchanged);
                 }
 
-                write_file(&self.path, network, &merged)?;
+                self.save(network, &merged)?;
 
                 kept.change = Some((network, merged));
                 kept.generation += 1;
@@ -806,53 +857,113 @@ impl NetworkNameStore {
         }
     }
 
-    /// Begin leaving the network: move the saved changes out of the way, to
-    /// `network-name.json.leaving`, and save no change until [`finish_leave`](Self::finish_leave)
-    /// or [`abort_leave`](Self::abort_leave). This node still shows the name meanwhile.
+    /// Save this node's leave, as the first step of `noos leave`: stage the changes it holds,
+    /// then save the network record without the network ([`NetworkStore::commit_leave`]). From
+    /// there it has left, even should it stop before [`finish_leave`](Self::finish_leave), and
+    /// saves no change. It still shows the name meanwhile.
     ///
-    /// The step of leaving that fails on a file another process holds open, so it comes before
-    /// anything else changes: it fails, changing nothing, when the file can't be moved. A node
-    /// that left with the file still there would read it back after joining the same network
-    /// again and starting again, and give the forgotten name out again.
+    /// Staging writes the changes, with the network and the record's counter, to
+    /// `network-name.json.leaving`, then removes `network-name.json`. Both happen under the
+    /// record's lock, right before the record is saved, so the counter staged is the one the
+    /// record has until it is saved: a node that starts again with the record still in that
+    /// network at that counter stopped before its leave was saved, and takes the staged changes
+    /// back ([`open`](Self::open)). Any other record, out of the network or in it again, which
+    /// a join stamps above the leave, means the leave was saved, and they are dropped:
     ///
-    /// Fails with [`Error::NotInNetwork`] when this node is leaving already.
-    pub(crate) fn begin_leave(&self) -> Result<()> {
+    /// ```text
+    /// record: network N, counter 7   ->  stage: N, 7   ->   save: no network, counter 8
+    /// starts again with N, 7: stopped before the save, takes the name back
+    /// starts again with none, or with N joined again at 9 or above: the leave was saved
+    /// ```
+    ///
+    /// `network-name.json` goes before the leave is saved because nothing could take it back
+    /// after: a node that left with it still there would read it back after joining the same
+    /// network again and starting again, and give the forgotten name out again. So a file another
+    /// process holds open fails the leave, changing nothing.
+    ///
+    /// Fails, changing nothing, when staging or saving the record fails: the staged changes are
+    /// moved back. Should moving them back fail, [`LeaveFailed::NameNotRestored`] says so; this
+    /// node still holds them, and saves them again with the next change it makes or takes.
+    pub(crate) fn commit_leave(&self) -> std::result::Result<LeaveCommitted, LeaveFailed> {
         let mut kept = self.lock();
         if kept.leaving {
-            return Err(Error::NotInNetwork);
+            return Err(LeaveFailed::NotInNetwork);
         }
+
+        let mut staged = false;
+        let saved = self.network.commit_leave(|network, counter| {
+            staged = self.stage(&kept, network, counter)?;
+            Ok(())
+        });
+        match saved {
+            Ok(LeaveSaved::Saved {
+                left,
+                members,
+                unrestored,
+            }) => {
+                kept.leaving = true;
+                Ok(LeaveCommitted {
+                    left,
+                    members,
+                    unrestored,
+                })
+            }
+            Ok(LeaveSaved::NotInNetwork) => Err(LeaveFailed::NotInNetwork),
+            Err(err) if staged => match self.unstage() {
+                Ok(()) => Err(LeaveFailed::Unchanged(err)),
+                Err(restore) => Err(LeaveFailed::NameNotRestored(Box::new((err, restore)))),
+            },
+            Err(err) => Err(LeaveFailed::Unchanged(err)),
+        }
+    }
+
+    /// Stage the changes `kept` holds for `network`, whose record's counter is `counter`, for a
+    /// leave: see [`commit_leave`](Self::commit_leave). Whether there were any to stage. Fails,
+    /// with nothing staged and `network-name.json` where it was, when either step fails.
+    fn stage(&self, kept: &Kept, network: NetworkId, counter: u64) -> Result<bool> {
+        let leaving = leaving_path(&self.path);
+        let held = held_for(kept, network);
+        let staged = !held.is_empty();
+        if staged {
+            write_file(&leaving, network, Some(counter), &held)?;
+        } else {
+            let _ = fs::remove_if_present(&leaving);
+        }
+
         #[cfg(test)]
-        if self.fail_removal.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(Error::Io(std::io::Error::other("the file is in use")));
+        let removed = if self.fail_removal.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(Error::Io(std::io::Error::other("the file is in use")))
+        } else {
+            fs::remove_if_present(&self.path)
+        };
+        #[cfg(not(test))]
+        let removed = fs::remove_if_present(&self.path);
+        if let Err(err) = removed {
+            if staged {
+                // Should this fail too, `network-name.json` is still there, and wins over it.
+                let _ = fs::remove_if_present(&leaving);
+            }
+            return Err(err);
         }
-        match std::fs::rename(&self.path, leaving_path(&self.path)) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(Error::Io(err)),
+        Ok(staged)
+    }
+
+    /// Move the changes [`stage`](Self::stage) staged back to `network-name.json`.
+    fn unstage(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_unstage.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::Io(std::io::Error::other("the folder is read-only")));
         }
-        kept.leaving = true;
+        std::fs::rename(leaving_path(&self.path), &self.path)?;
         Ok(())
     }
 
-    /// Undo [`begin_leave`](Self::begin_leave), when the leave couldn't go on: save the changes
-    /// this node holds again, and save changes again from here on. Should that save fail, this
-    /// node still holds them, and saves them with the next change it makes or takes; until then,
-    /// a restart forgets them, and the node learns them again from its members.
-    pub(crate) fn abort_leave(&self) {
-        let mut kept = self.lock();
-        kept.leaving = false;
-        if let Some((network, changes)) = &kept.change
-            && write_file(&self.path, *network, changes).is_ok()
-        {
-            let _ = fs::remove_if_present(&leaving_path(&self.path));
-        }
-    }
-
-    /// Finish leaving the network, once the network record no longer holds it: forget the
-    /// changes this node held for it, and everything kept about the exchange. The highest stamp
-    /// it gave a change, and what its changes had seen, stay, so the changes it makes after
-    /// joining again are stamped above the ones it forgot and supersede all they did. The moved
-    /// file is removed; should that fail, it is never read, and the next start removes it.
+    /// Finish leaving the network, once the members were told: forget the changes this node held
+    /// for it, and everything kept about the exchange. The highest stamp it gave a change, and
+    /// what its changes had seen, stay, so the changes it makes after joining again are stamped
+    /// above the ones it forgot and supersede all they did. The staged changes are removed; should
+    /// that fail, they are never read back, since the record no longer has the counter they were
+    /// staged at, and the next start removes them.
     pub(crate) fn finish_leave(&self) {
         let mut kept = self.lock();
         let _ = fs::remove_if_present(&leaving_path(&self.path));
@@ -863,43 +974,20 @@ impl NetworkNameStore {
         self.changed.notify_waiters();
     }
 
-    /// Save this node's leave: the name staged, then the network record without the network.
-    pub(crate) fn commit_leave(&self) -> std::result::Result<LeaveCommitted, LeaveFailed> {
-        match self.begin_leave() {
-            Ok(()) => {}
-            Err(Error::NotInNetwork) => return Err(LeaveFailed::NotInNetwork),
-            Err(err) => return Err(LeaveFailed::Unchanged(err)),
-        }
-        match self.network.commit_leave() {
-            Ok(Some((left, members))) => Ok(LeaveCommitted {
-                left,
-                members,
-                unrestored: None,
-            }),
-            Ok(None) => {
-                self.abort_leave();
-                Err(LeaveFailed::NotInNetwork)
-            }
-            Err(err) => {
-                self.abort_leave();
-                Err(LeaveFailed::Unchanged(err))
-            }
-        }
-    }
-
-    /// Stage the name for a leave of `network`, whose record's counter is `counter`.
-    #[cfg(test)]
-    fn stage(&self, _kept: &Kept, _network: NetworkId, _counter: u64) -> Result<bool> {
-        std::fs::rename(&self.path, leaving_path(&self.path))?;
-        Ok(true)
-    }
-
     /// Leave the network, as `noos leave` does, without telling anyone.
     #[cfg(test)]
     pub(crate) fn leave(&self) -> std::result::Result<(), LeaveFailed> {
         self.commit_leave()?;
         self.network.finish_leave();
         self.finish_leave();
+        Ok(())
+    }
+
+    /// Save `changes`, those this node holds for `network`. Changes a leave staged and couldn't
+    /// put back go once they are saved: see [`commit_leave`](Self::commit_leave).
+    fn save(&self, network: NetworkId, changes: &[NameChange]) -> Result<()> {
+        write_file(&self.path, network, None, changes)?;
+        let _ = fs::remove_if_present(&leaving_path(&self.path));
         Ok(())
     }
 
@@ -1003,9 +1091,7 @@ impl NetworkNameHandler {
                 dialling.insert(member);
                 let me = self.clone();
                 attempts.spawn(async move {
-                    let exchanged = timeout(EXCHANGE_LIMIT, me.exchange(addr, join))
-                        .await
-                        .is_ok_and(|done| done.is_some());
+                    let exchanged = me.exchange(addr, join).await.is_some();
                     (member, exchanged)
                 });
             }
@@ -1024,13 +1110,13 @@ impl NetworkNameHandler {
     async fn exchange(&self, member: EndpointAddr, join: Change) -> Option<()> {
         let network = self.network.network_id()?;
 
-        let connection =
-            key_exchange::connect(&self.endpoint, &self.dialled, member, NETWORK_NAME_ALPN)
-                .await
-                .ok()?;
+        let connect =
+            key_exchange::connect(&self.endpoint, &self.dialled, member, NETWORK_NAME_ALPN);
+        let connection = timeout(STEP_LIMIT, connect).await.ok()?.ok()?;
         let remote = NodeId::from(connection.remote_id());
         let done = async {
-            let (mut send, mut recv) = connection.open_bi().await.ok()?;
+            let (mut send, mut recv) =
+                timeout(STEP_LIMIT, connection.open_bi()).await.ok()?.ok()?;
             give(&self.names, &mut send, &mut recv, remote, network, join).await
         }
         .await;
@@ -1043,7 +1129,7 @@ impl NetworkNameHandler {
     async fn answer(&self, connection: &Connection) -> Result<(), AcceptError> {
         let remote = NodeId::from(connection.remote_id());
 
-        let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+        let Ok(Ok((mut send, mut recv))) = timeout(STEP_LIMIT, connection.accept_bi()).await else {
             return Ok(());
         };
         match answer(&self.names, &mut send, &mut recv, remote)
@@ -1092,15 +1178,15 @@ where
     let head = NetworkNameMessage::NetworkName {
         network: *network.as_bytes(),
     };
-    frame::send(send, &head).await.ok()?;
+    step(frame::send(send, &head)).await.ok()?;
     send_changes(send, &changes).await.ok()?;
-    send.shutdown().await.ok()?;
+    step(async { Ok(send.shutdown().await?) }).await.ok()?;
 
-    let Some(NetworkNameMessage::Answer) = frame::recv(recv).await.ok()? else {
+    let Some(NetworkNameMessage::Answer) = step(frame::recv(recv)).await.ok()? else {
         return None;
     };
     // An answer with a change that isn't one isn't an answer: the member is dialled again.
-    let changes = from_wire(recv_changes(recv).await.ok()?).ok()?;
+    let changes = recv_changes(recv).await.ok()??;
     names.take_answer(member, network, join, generation, changes)
 }
 
@@ -1117,7 +1203,7 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
-    let Some(NetworkNameMessage::NetworkName { network }) = frame::recv(recv).await? else {
+    let Some(NetworkNameMessage::NetworkName { network }) = step(frame::recv(recv)).await? else {
         return Ok(Ended::NotMember);
     };
     let network = NetworkId::from_bytes(network);
@@ -1132,7 +1218,7 @@ where
     };
 
     // A change that isn't one is nothing to keep, so the exchange isn't over.
-    let Ok(incoming) = from_wire(recv_changes(recv).await?) else {
+    let Some(incoming) = recv_changes(recv).await? else {
         return Ok(Ended::NotKept);
     };
     let changes = match names.take_request(network, remote, join, incoming) {
@@ -1141,53 +1227,139 @@ where
         Request::Answer(changes) => changes,
     };
 
-    frame::send(send, &NetworkNameMessage::Answer).await?;
+    step(frame::send(send, &NetworkNameMessage::Answer)).await?;
     send_changes(send, &changes).await?;
     Ok(Ended::Answered)
 }
 
-/// Send `changes`, encoded, as [`NetworkNameMessage::Part`]s of at most [`frame::MAX_PAYLOAD`]
-/// bytes each, then [`NetworkNameMessage::End`].
+/// `fut`, one step of an exchange, or a timeout once it took [`STEP_LIMIT`].
+async fn step<T>(fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    timeout(STEP_LIMIT, fut).await.map_err(|_| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the member took too long to exchange the network's name",
+        ))
+    })?
+}
+
+/// Send `changes`, every one of them, as the frames [`frames`] cuts them into, then
+/// [`NetworkNameMessage::End`].
 ///
-/// In pieces, since the changes outgrow a frame: each holds, for every member, the newest change of
-/// that member's it has seen. 50 members naming the network one after another, then 42 of them
-/// naming it apart, leave 42 changes of 50 node IDs each, 67,200 bytes of IDs alone, over the
-/// 65,536 bytes one frame takes.
+/// One change to a frame, and a change that had seen more nodes than [`SEEN_PER_FRAME`] over more
+/// frames, since they can outgrow a frame and more: each holds, for every member, the newest
+/// change of that member's it has seen. 700 members naming the network one after another, then
+/// each naming it apart, leave 700 changes of 700 node IDs each, 18 MB. What a node holds is what
+/// it gives, however large, so a joining node learns the name the network has.
 async fn send_changes<W>(send: &mut W, changes: &[NameChange]) -> Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    let bytes = postcard::to_allocvec(&to_wire(changes)).map_err(invalid_data)?;
-    if bytes.len() > MAX_CHANGES_LEN {
-        return Err(invalid_data(
-            "the network name changes are too large to send",
-        ));
+    for message in frames(changes) {
+        step(frame::send(send, &message)).await?;
     }
-    for part in bytes.chunks(frame::MAX_PAYLOAD) {
-        frame::send(send, &NetworkNameMessage::Part(part.to_vec())).await?;
-    }
-    frame::send(send, &NetworkNameMessage::End).await
+    step(frame::send(send, &NetworkNameMessage::End)).await
 }
 
-/// Read what [`send_changes`] sent, refusing more than [`MAX_CHANGES_LEN`] bytes in all.
-async fn recv_changes<R>(recv: &mut R) -> Result<Vec<WireChange>>
+/// `changes` as the frames that carry them: each as a [`NetworkNameMessage::Change`], followed by
+/// a [`NetworkNameMessage::Seen`] for every [`SEEN_PER_FRAME`] node IDs of what it had seen past
+/// the first.
+fn frames(changes: &[NameChange]) -> impl Iterator<Item = NetworkNameMessage> + '_ {
+    changes.iter().flat_map(|change| {
+        let mut wire = WireChange::from(change);
+        let mut rest: Vec<NetworkNameMessage> = wire
+            .seen
+            .split_off(wire.seen.len().min(SEEN_PER_FRAME))
+            .chunks(SEEN_PER_FRAME)
+            .map(|seen| NetworkNameMessage::Seen(seen.to_vec()))
+            .collect();
+        rest.insert(0, NetworkNameMessage::Change(wire));
+        rest
+    })
+}
+
+/// Read what [`send_changes`] sent: the changes, none superseding another, or `None` when one of
+/// them isn't a change.
+async fn recv_changes<R>(recv: &mut R) -> Result<Option<Vec<NameChange>>>
 where
     R: AsyncRead + Unpin,
 {
-    let mut bytes = Vec::new();
+    let mut reader = Reader::default();
     loop {
-        match frame::recv(recv).await? {
-            Some(NetworkNameMessage::Part(part)) => {
-                if bytes.len() + part.len() > MAX_CHANGES_LEN {
-                    return Err(invalid_data("the network name changes are too large"));
-                }
-                bytes.extend(part);
-            }
-            Some(NetworkNameMessage::End) => break,
-            _ => return Err(invalid_data("expected a part of the network name changes")),
+        match step(frame::recv(recv)).await? {
+            Some(NetworkNameMessage::Change(wire)) => reader.start(wire),
+            Some(NetworkNameMessage::Seen(seen)) => reader.more(seen)?,
+            Some(NetworkNameMessage::End) => return Ok(reader.finish()),
+            _ => return Err(invalid_data("expected a network name change")),
         }
     }
-    postcard::from_bytes(&bytes).map_err(invalid_data)
+}
+
+/// The changes a node reads in an exchange, as it reads them.
+///
+/// There is no limit on how many: a node gives every change it holds, and holding them all is how
+/// every member ends with the same name. Only a member gives any, and a member can make another
+/// hold more changes anyway, by making them, a frame never takes more than a frame, and what was
+/// read is compacted every [`COMPACT_AFTER`] node IDs, the changes another one supersedes dropped,
+/// so a node holds, while it reads, the changes it would keep and one batch more. Since a change
+/// supersedes the earlier ones of its maker, that is at most a change for each member that made
+/// one.
+#[derive(Default)]
+struct Reader {
+    /// The node IDs read so far: see [`decode`].
+    ids: HashMap<[u8; 32], Option<NodeId>>,
+    /// The change whose node IDs are being read.
+    current: Option<WireChange>,
+    /// The changes read, compacted.
+    read: Vec<NameChange>,
+    /// The changes read since they were compacted, and the node IDs of what they had seen.
+    pending: Vec<NameChange>,
+    pending_seen: usize,
+    /// Whether a change read isn't one.
+    invalid: bool,
+}
+
+impl Reader {
+    /// A change begins.
+    fn start(&mut self, wire: WireChange) {
+        self.close();
+        self.current = Some(wire);
+    }
+
+    /// More of what the change being read had seen.
+    fn more(&mut self, seen: Vec<([u8; 32], u64)>) -> Result<()> {
+        let current = self
+            .current
+            .as_mut()
+            .ok_or_else(|| invalid_data("node IDs of no network name change"))?;
+        current.seen.extend(seen);
+        Ok(())
+    }
+
+    /// The change being read is whole.
+    fn close(&mut self) {
+        let Some(wire) = self.current.take() else {
+            return;
+        };
+        if self.invalid {
+            return;
+        }
+        let Some(change) = decode(wire, &mut self.ids) else {
+            self.invalid = true;
+            return;
+        };
+        self.pending_seen += change.seen.len();
+        self.pending.push(change);
+        if self.pending_seen > COMPACT_AFTER {
+            self.read = merge_frontier(&self.read, &std::mem::take(&mut self.pending));
+            self.pending_seen = 0;
+        }
+    }
+
+    /// The changes read, or `None` when one of them isn't a change.
+    fn finish(mut self) -> Option<Vec<NameChange>> {
+        self.close();
+        (!self.invalid).then(|| merge_frontier(&self.read, &self.pending))
+    }
 }
 
 /// An exchange that broke the protocol.
@@ -1197,14 +1369,11 @@ fn invalid_data(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Err
 
 impl ProtocolHandler for NetworkNameHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let answered = timeout(EXCHANGE_LIMIT, self.answer(&connection)).await;
-        if let Ok(Err(err)) = answered {
-            return Err(err);
-        }
+        self.answer(&connection).await?;
 
         // Held until the dialler hangs up, which it does once it has the answer: closing first
         // is how an answer that was sent turns into one that never arrived.
-        let _ = timeout(EXCHANGE_LIMIT, connection.closed()).await;
+        let _ = timeout(STEP_LIMIT, connection.closed()).await;
 
         Ok(())
     }
@@ -1227,25 +1396,93 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// What the file at `path` holds: the changes and the network they are for, or `None` when there
-/// is no file, it can't be read, or a change in it isn't one.
-fn read_file(path: &Path) -> Option<(NetworkId, Vec<NameChange>)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let stored: StoredFile = serde_json::from_str(&text).ok()?;
+/// What the file at `path` holds, or `None` when there is no file, it can't be read, or a change
+/// in it isn't one.
+fn read_stored(path: &Path) -> Option<Stored> {
+    let bytes = std::fs::read(path).ok()?;
+    let stored: StoredFile = serde_json::from_slice(&bytes).ok()?;
     if stored.version != FILE_VERSION {
         return None;
     }
 
-    let changes = from_wire(stored.changes).ok()?;
-    Some((NetworkId::from_bytes(stored.network), changes))
+    let nodes = stored
+        .nodes
+        .iter()
+        .map(|text| text.parse::<NodeId>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let node = |index: usize| nodes.get(index).copied();
+    let changes = stored
+        .changes
+        .into_iter()
+        .map(|change| {
+            let name = match change.name {
+                Some(text) => Some(text.parse().ok()?),
+                None => None,
+            };
+            let by = node(change.by)?;
+            let seen = change
+                .seen
+                .iter()
+                .map(|(index, stamp)| Some((node(*index)?, *stamp)))
+                .collect::<Option<BTreeMap<_, _>>>()?;
+            (seen.get(&by) == Some(&change.stamp)).then_some(NameChange {
+                stamp: change.stamp,
+                clock: change.clock,
+                by,
+                name,
+                seen,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Stored {
+        network: NetworkId::from_bytes(stored.network),
+        counter: stored.counter,
+        changes,
+    })
 }
 
-/// Save the changes to `path`: see [`write_json`].
-fn write_file(path: &Path, network: NetworkId, changes: &[NameChange]) -> Result<()> {
+/// The changes and network the file at `path` holds: see [`read_stored`].
+#[cfg(test)]
+fn read_file(path: &Path) -> Option<(NetworkId, Vec<NameChange>)> {
+    read_stored(path).map(|stored| (stored.network, stored.changes))
+}
+
+/// Save `changes`, made for `network`, to `path`, with the record's `counter` when a leave stages
+/// them: see [`write_json`].
+fn write_file(
+    path: &Path,
+    network: NetworkId,
+    counter: Option<u64>,
+    changes: &[NameChange],
+) -> Result<()> {
+    let mut places: HashMap<NodeId, usize> = HashMap::new();
+    let mut nodes = Vec::new();
+    let mut place = |node: NodeId| {
+        *places.entry(node).or_insert_with(|| {
+            nodes.push(node.to_string());
+            nodes.len() - 1
+        })
+    };
+    let changes = changes
+        .iter()
+        .map(|change| StoredChange {
+            stamp: change.stamp,
+            clock: change.clock,
+            by: place(change.by),
+            name: change.name.as_ref().map(NetworkName::to_string),
+            seen: change
+                .seen
+                .iter()
+                .map(|(node, stamp)| (place(*node), *stamp))
+                .collect(),
+        })
+        .collect();
     let stored = StoredFile {
         version: FILE_VERSION,
         network: *network.as_bytes(),
-        changes: to_wire(changes),
+        counter,
+        nodes,
+        changes,
     };
     write_json(path, &stored)
 }
@@ -1300,9 +1537,9 @@ fn write_history(
 type History = (u64, BTreeMap<NetworkId, BTreeMap<NodeId, u64>>);
 
 /// Save `value` to `path` the way the other files are saved: a private temp file, synced, renamed
-/// over the old one.
+/// over the old one. A temp file a failed save made goes.
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|err| {
+    let bytes = serde_json::to_vec(value).map_err(|err| {
         Error::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{} could not be encoded: {err}", path.display()),
@@ -1312,11 +1549,16 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let temp = temp_path(path);
     fs::remove_if_present(&temp)?;
     let mut file = fs::create_private_file(&temp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-
-    std::fs::rename(&temp, path)?;
+    let written = (|| {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if let Err(err) = written {
+        let _ = fs::remove_if_present(&temp);
+        return Err(Error::Io(err));
+    }
     if let Some(dir) = path.parent() {
         fs::sync_dir(dir)?;
     }
@@ -1324,7 +1566,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-/// Where a leave moves the saved changes: see [`NetworkNameStore::begin_leave`].
+/// Where a leave stages the saved changes: see [`NetworkNameStore::commit_leave`].
 fn leaving_path(path: &Path) -> PathBuf {
     path.with_extension("json.leaving")
 }
@@ -2198,7 +2440,7 @@ mod tests {
         let (a, b) = two_members(dir.path());
         let network = b.network.network_id().expect("in a network");
         let first_join = join_of(&b, a.this);
-        let bytes = postcard::to_allocvec(&to_wire(&many_changes())).expect("encode");
+        let changes = many_changes();
         let (mut request_tx, mut request_rx) = tokio::io::duplex(1 << 20);
         let (mut answer_tx, _answer_rx) = tokio::io::duplex(1 << 20);
 
@@ -2207,11 +2449,9 @@ mod tests {
                 network: *network.as_bytes(),
             };
             frame::send(&mut request_tx, &head).await.expect("send");
-            let mut parts = bytes.chunks(frame::MAX_PAYLOAD);
-            let first = parts.next().expect("a first part").to_vec();
-            frame::send(&mut request_tx, &NetworkNameMessage::Part(first))
-                .await
-                .expect("send");
+            let mut parts = frames(&changes);
+            let first = parts.next().expect("a first frame");
+            frame::send(&mut request_tx, &first).await.expect("send");
             tokio::time::sleep(Duration::from_millis(100)).await;
 
             b.network.record_left(a.this, 5).expect("A leaves");
@@ -2222,9 +2462,7 @@ mod tests {
             assert!(b.network.membership(a.this).is_some(), "a member again");
 
             for part in parts {
-                frame::send(&mut request_tx, &NetworkNameMessage::Part(part.to_vec()))
-                    .await
-                    .expect("send");
+                frame::send(&mut request_tx, &part).await.expect("send");
             }
             frame::send(&mut request_tx, &NetworkNameMessage::End)
                 .await
@@ -2423,7 +2661,7 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let failed = store.commit_leave();
         assert!(
-            matches!(failed, Err(LeaveFailed::NameNotRestored { .. })),
+            matches!(failed, Err(LeaveFailed::NameNotRestored(_))),
             "{failed:?}"
         );
         assert_eq!(store.network.network_id(), Some(network));

@@ -150,6 +150,40 @@ pub(crate) enum Fault {
     AfterReplacing,
 }
 
+/// What [`NetworkStore::commit_leave`] saved.
+#[derive(Debug)]
+pub(crate) enum LeaveSaved {
+    /// Nothing: this node is in no network.
+    NotInNetwork,
+    /// The record without the network.
+    Saved {
+        /// This node's leave, recorded by this node.
+        left: Change,
+        /// The addresses of the members to tell.
+        members: Vec<EndpointAddr>,
+        /// The error saving the record gave after it replaced the old one, and the error putting
+        /// the old one back gave, should both have failed: the record is saved without the
+        /// network all the same.
+        unrestored: Option<Box<(Error, Error)>>,
+    },
+}
+
+/// A save that failed: before the new record replaced the old one, so the old one is still
+/// there, or after, so the new one is.
+#[derive(Debug)]
+enum Unsaved {
+    Before(Error),
+    After(Error),
+}
+
+impl Unsaved {
+    fn into_error(self) -> Error {
+        match self {
+            Unsaved::Before(err) | Unsaved::After(err) => err,
+        }
+    }
+}
+
 /// Something that hears the members there are: see [`NetworkStore::on_members_changed`].
 type HearMembers = dyn Fn(&BTreeSet<NodeId>) + Send + Sync;
 
@@ -496,7 +530,6 @@ impl NetworkStore {
     }
 
     /// This node's counter: the highest stamp it has given or heard of.
-    #[cfg(test)]
     pub(crate) fn counter(&self) -> Stamp {
         self.lock().counter
     }
@@ -937,20 +970,31 @@ impl NetworkStore {
     }
 
     /// Leave the network, as far as the saved record goes: stamp this node's leave with the next
-    /// counter value, and save the record without the network, keeping the counter. Reports the
-    /// leave, recorded by this node, and the addresses of the members to tell; `None`, with
-    /// nothing changed, when this node is in no network. Fails, with nothing changed, when the
-    /// record can't be saved.
+    /// counter value, and save the record without the network, keeping the counter. Before the
+    /// record is saved, `stage` runs with the network and the counter as they are saved now,
+    /// under the record's lock, so neither changes in between: what is saved with the network
+    /// and must be put out of the way of a later join first, as its name is.
+    ///
+    /// Reports the leave, recorded by this node, and the addresses of the members to tell, or
+    /// [`LeaveSaved::NotInNetwork`], with nothing changed and `stage` not run, when this node is
+    /// in no network. Fails, with the record as it was, when `stage` fails or the record can't be
+    /// saved: a save that fails after the new record replaced the old one, as when syncing the
+    /// folder fails, puts the old one back. Should that fail too, the record is saved without the
+    /// network, so the leave goes on, with both errors in [`LeaveSaved::Saved::unrestored`].
     ///
     /// The network stays in memory until [`finish_leave`](Self::finish_leave): the members are
     /// told over member connections, which start with a hello for this network. Until then
     /// changes, such as what that hello learns, stay in memory, so none saves the network again,
     /// and a node that stops halfway starts out of it.
-    pub(crate) fn commit_leave(&self) -> Result<Option<(Change, Vec<EndpointAddr>)>> {
+    pub(crate) fn commit_leave(
+        &self,
+        stage: impl FnOnce(NetworkId, Stamp) -> Result<()>,
+    ) -> Result<LeaveSaved> {
         let mut state = self.lock();
-        if state.network.is_none() {
-            return Ok(None);
-        }
+        let Some(network) = state.network else {
+            return Ok(LeaveSaved::NotInNetwork);
+        };
+        stage(network, state.counter)?;
 
         let mut kept = state.clone();
         let left = Change {
@@ -965,11 +1009,41 @@ impl NetworkStore {
 
         let mut saved = kept.clone();
         forget(&mut saved);
-        write_record(&self.path, &saved)?;
+        let unrestored = match self.save_leave(&saved) {
+            Ok(()) => None,
+            Err(Unsaved::Before(err)) => return Err(err),
+            // The old record went back where a reader looks, synced or not: as good as unchanged.
+            Err(Unsaved::After(err)) => match self.save_leave(&state) {
+                Ok(()) | Err(Unsaved::After(_)) => return Err(err),
+                Err(Unsaved::Before(restore)) => Some(Box::new((err, restore))),
+            },
+        };
         *state = kept;
         self.leaving.store(true, Ordering::SeqCst);
 
-        Ok(Some((left, members)))
+        Ok(LeaveSaved::Saved {
+            left,
+            members,
+            unrestored,
+        })
+    }
+
+    /// Save `state` for a leave: [`save_record`], or the next fault a test asked for.
+    fn save_leave(&self, state: &NetworkState) -> std::result::Result<(), Unsaved> {
+        #[cfg(test)]
+        {
+            let fault = self.faults.lock().expect("faults lock").pop_front();
+            let failed = || Error::Io(std::io::Error::other("a fault a test asked for"));
+            match fault {
+                Some(Fault::BeforeReplacing) => return Err(Unsaved::Before(failed())),
+                Some(Fault::AfterReplacing) => {
+                    save_record(&self.path, state)?;
+                    return Err(Unsaved::After(failed()));
+                }
+                None => {}
+            }
+        }
+        save_record(&self.path, state)
     }
 
     /// Make the next saves of a leave fail, one fault each, in order: see
@@ -1054,25 +1128,31 @@ impl NetworkStore {
 /// A leftover `temp_path` is cleared first: `create_private_file` refuses a name that is
 /// already taken, and a previous run killed part-way is exactly how it can be.
 fn write_record(path: &Path, state: &NetworkState) -> Result<()> {
+    save_record(path, state).map_err(Unsaved::into_error)
+}
+
+/// [`write_record`], telling a failure before the new record replaced the old one from one after.
+fn save_record(path: &Path, state: &NetworkState) -> std::result::Result<(), Unsaved> {
     let bytes = serde_json::to_vec_pretty(&to_stored(state)).map_err(|err| {
-        Error::Io(std::io::Error::new(
+        Unsaved::Before(Error::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{} could not be encoded: {err}", path.display()),
-        ))
+        )))
     })?;
+    let before = |err: std::io::Error| Unsaved::Before(Error::Io(err));
 
     let temp = temp_path(path);
-    fs::remove_if_present(&temp)?;
+    fs::remove_if_present(&temp).map_err(Unsaved::Before)?;
 
-    let mut file = fs::create_private_file(&temp)?;
-    file.write_all(&bytes)?;
+    let mut file = fs::create_private_file(&temp).map_err(Unsaved::Before)?;
+    file.write_all(&bytes).map_err(before)?;
     // The contents are durable before the rename puts them where a reader looks.
-    file.sync_all()?;
+    file.sync_all().map_err(before)?;
     drop(file);
 
-    std::fs::rename(&temp, path)?;
+    std::fs::rename(&temp, path).map_err(before)?;
     if let Some(dir) = path.parent() {
-        fs::sync_dir(dir)?;
+        fs::sync_dir(dir).map_err(Unsaved::After)?;
     }
 
     Ok(())
