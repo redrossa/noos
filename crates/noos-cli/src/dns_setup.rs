@@ -571,10 +571,12 @@ fn restore_firewall(state: Option<&State>) -> io::Result<()> {
     {
         pf_load(None, "")?;
     }
+    // A reference that is gone already, as after `pfctl -d`, which drops them all, has nothing
+    // left to release.
     if let Some(token) = &state.token
         && state.boot == boot_time()
     {
-        checked(PFCTL, &["-X", token])?;
+        let _ = checked(PFCTL, &["-X", token]);
     }
     Ok(())
 }
