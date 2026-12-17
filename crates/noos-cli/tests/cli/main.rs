@@ -49,6 +49,9 @@ mod leftover;
 // `noos name`, and a node's name wherever a command takes a node.
 mod name;
 mod net;
+// `noos net name`, the name every member of a network shares, and the end of `noos net`'s network
+// row.
+mod net_name;
 // A 9P2000.L client, for the tests of the file tree a node serves.
 mod ninep;
 // A test whose node fails to start shows that node's log.

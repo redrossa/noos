@@ -161,8 +161,9 @@ use std::{
 use clap::{Args, Parser, Subcommand};
 pub use noos_node::{Address, TcpAddress, format_rtt, format_size};
 use noos_node::{
-    Client, Config, ConnectEvent, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Node, NodeId,
-    NodeName, Route, RunEvent, SocketName, exposed_text, ping_line, resources_text, route_word,
+    Client, Config, ConnectEvent, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, NetworkName,
+    Node, NodeId, NodeName, Route, RunEvent, SocketName, exposed_text, ping_line, resources_text,
+    route_word,
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -284,7 +285,9 @@ pub enum Command {
     #[command(override_usage = "noos name [OPTIONS] [NAME]")]
     Name(NameArgs),
     /// Show this node's network and the members in it.
-    Net,
+    // `noos net name`, and not `noos net help`: `noos net --help` is the help.
+    #[command(disable_help_subcommand = true)]
+    Net(NetArgs),
     /// Ping another node in the network and wait for its pong.
     ///
     /// Prints the node, the round trip, and whether the pong came direct or relayed.
@@ -527,6 +530,37 @@ pub struct NameArgs {
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct NetArgs {
+    #[command(subcommand)]
+    pub action: Option<NetAction>,
+}
+
+/// What `noos net` does other than show the network, if anything.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum NetAction {
+    /// Show or set this network's name.
+    ///
+    /// With no name, prints this network's name, or nothing when it has none. Any member may set
+    /// or clear it, and every member learns it.
+    // The usage line its usage errors print too, which clap otherwise gives with only the
+    // arguments that were given.
+    #[command(override_usage = "noos net name [OPTIONS] [NAME]")]
+    Name(NetNameArgs),
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct NetNameArgs {
+    /// Name to give this network: 1 to 32 lowercase letters, digits and -
+    // Taken as it is given, so that the handler, not clap, refuses a name that isn't valid, in the
+    // words `noos net name` uses for it.
+    #[arg(value_name = "NAME", conflicts_with = "clear")]
+    pub name: Option<String>,
+    /// Remove this network's name
+    #[arg(long)]
+    pub clear: bool,
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct RunArgs {
     /// Full ID or name of the member, as `noos net` prints them. Without it, noos chooses a node
     /// with room
@@ -716,6 +750,7 @@ pub trait Handler {
     fn leave(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn name(&mut self, args: &NameArgs, out: &mut dyn Write) -> io::Result<()>;
     fn net(&mut self, out: &mut dyn Write) -> io::Result<()>;
+    fn net_name(&mut self, args: &NetNameArgs, out: &mut dyn Write) -> io::Result<()>;
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()>;
     fn remove(&mut self, args: &RemoveArgs, out: &mut dyn Write) -> io::Result<()>;
     fn resources(&mut self, out: &mut dyn Write) -> io::Result<()>;
@@ -740,7 +775,10 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
         Command::Join(args) => handler.join(&args, out),
         Command::Leave => handler.leave(out),
         Command::Name(args) => handler.name(&args, out),
-        Command::Net => handler.net(out),
+        Command::Net(args) => match args.action {
+            None => handler.net(out),
+            Some(NetAction::Name(args)) => handler.net_name(&args, out),
+        },
         Command::Ping(args) => handler.ping(&args, out),
         Command::Remove(args) => handler.remove(&args, out),
         Command::Resources => handler.resources(out),
@@ -1844,7 +1882,8 @@ impl Handler for App {
     /// Print the network of a node that is already running, in rows.
     ///
     /// A network, this node's own ID, and then one row per member: what that member's link looks
-    /// like from this node right now. The `self` row and every `member` row end with two spaces and
+    /// like from this node right now. The `network` row ends with two spaces and the network's name,
+    /// from [`Client::network_name`], or `-` for a network with none, and the `self` row and every `member` row end with two spaces and
     /// that node's name, from [`Client::names`], or `-` for a node with none. Nothing here dials anyone to find out, because a link is a
     /// fact about a connection this node already has, and `noos ping` is the command that makes one.
     fn net(&mut self, out: &mut dyn Write) -> io::Result<()> {
@@ -1853,13 +1892,25 @@ impl Handler for App {
         // empty report.
         let config = Self::config()?;
 
-        let (this_node, network, names) = self.runtime.block_on(async {
+        let (this_node, network, names, network_name) = self.runtime.block_on(async {
             let mut client = Client::connect(&config).await.map_err(node_error)?;
             let this_node = client.node_id();
             let network = client.network().await.map_err(node_error)?;
             let names = client.names().await.map_err(node_error)?;
+            // Only a node in a network has one to show; a node in none says so below.
+            let network_name = if network.network.is_some() {
+                match client.network_name().await {
+                    Ok(name) => name,
+                    // A node on noos 0.1.40 or earlier has no network names: its networks show
+                    // without one, as they did before.
+                    Err(NodeError::NodeOutdated { .. }) => None,
+                    Err(err) => return Err(node_error(err)),
+                }
+            } else {
+                None
+            };
 
-            Ok::<_, io::Error>((this_node, network, names))
+            Ok::<_, io::Error>((this_node, network, names, network_name))
         })?;
 
         // Not being in a network is a state, not a failure, and it says so on stdout.
@@ -1874,7 +1925,12 @@ impl Handler for App {
                 .map_or("-".to_owned(), |named| named.name.to_string())
         };
 
-        writeln!(out, "{:NET_COLUMNS$}{network_id}", "network")?;
+        writeln!(
+            out,
+            "{:NET_COLUMNS$}{network_id}  {}",
+            "network",
+            network_name.map_or("-".to_owned(), |name| name.to_string())
+        )?;
         writeln!(
             out,
             "{:NET_COLUMNS$}{this_node}  {}",
@@ -1896,6 +1952,45 @@ impl Handler for App {
         }
 
         Ok(())
+    }
+
+    /// `noos net name`: print this node's network's name and a newline, or nothing when it has
+    /// none; with a name, give the network that name; with `--clear`, remove its name. The last two
+    /// print nothing. All three start a node when none is running, like `noos name`, and fail with
+    /// `this node is not in a network` when it is in none.
+    ///
+    /// A name that isn't valid is a [`UsageError`], `'<NAME>' is not a valid name; it takes 1 to 32
+    /// lowercase letters, digits and -, not starting or ending with -`, found before a node is
+    /// started or anything is created, whether or not the node is in a network.
+    fn net_name(&mut self, args: &NetNameArgs, out: &mut dyn Write) -> io::Result<()> {
+        let name = match &args.name {
+            Some(text) => Some(
+                text.parse::<NetworkName>()
+                    .map_err(|err: NodeError| usage_error(&err.to_string()))?,
+            ),
+            None => None,
+        };
+
+        let config = self.ensure_node()?;
+
+        self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+
+            match (name, args.clear) {
+                (Some(name), false) => client
+                    .set_network_name(Some(&name))
+                    .await
+                    .map_err(node_error),
+                (None, true) => client.set_network_name(None).await.map_err(node_error),
+                (None, false) => match client.network_name().await {
+                    Ok(Some(name)) => writeln!(out, "{name}"),
+                    Ok(None) => Ok(()),
+                    Err(err) => Err(node_error(err)),
+                },
+                // A name with `--clear` is clap's usage error, so this cannot happen.
+                (Some(_), true) => Ok(()),
+            }
+        })
     }
 
     /// Ask this node to ping a member, and print the one line its pong is worth.

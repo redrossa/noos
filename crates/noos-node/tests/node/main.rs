@@ -27,6 +27,8 @@ mod lifecycle;
 // A node's name, which it takes from its hostname or its owner, and gives its members.
 mod names;
 mod network;
+// The network's name, which every member shares.
+mod network_name;
 mod ping;
 mod protocols;
 mod remove;

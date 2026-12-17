@@ -46,6 +46,10 @@
 //!
 //! - **`removed`** holds every node removed from the network that this node knows of, and is
 //!   left out when there is none: see [removals](#removals).
+//! - **`network_name`** holds the latest change to the network's name this node knows of, its
+//!   name or `null` for a clear, its stamp and the node that made it, and is left out when there
+//!   is none: see [`network_name`](crate::network_name). It goes with the network, so leaving
+//!   forgets it in the same write.
 //!
 //! A node that has never been in a network writes no file at all, so the file's absence
 //! means **no network and a counter of 0**. Mode `0600`, like the secret key: the record
@@ -93,6 +97,7 @@ use std::{
 use iroh::{EndpointAddr, EndpointId, TransportAddr};
 use serde::{Deserialize, Serialize};
 
+use crate::network_name::{self, NameChange, NetworkName};
 use crate::{
     Error, Member, Network, NetworkId, NodeId, Result, fs,
     membership::{self, Addr, Change, Entry, Stamp, Status},
@@ -167,6 +172,9 @@ pub(crate) struct NetworkState {
     entries: Vec<Entry>,
     /// Every node removed from the network that this node knows of: see [removals](self#removals).
     removed: BTreeSet<NodeId>,
+    /// The latest change to the network's name this node knows of, or `None` when it knows of
+    /// none: see [`network_name`](crate::network_name). Only ever held with a network.
+    name: Option<NameChange>,
 }
 
 impl NetworkState {
@@ -177,6 +185,7 @@ impl NetworkState {
             network: None,
             entries: Vec::new(),
             removed: BTreeSet::new(),
+            name: None,
         }
     }
 
@@ -306,6 +315,19 @@ struct StoredRecord {
     /// ignoring them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     removed: Vec<EndpointId>,
+    /// The latest change to the network's name, left out when there is none, so an older build
+    /// reads the record by ignoring it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network_name: Option<StoredName>,
+}
+
+/// A change to the network's name as the file holds it: the name, or `null` for a clear, its
+/// stamp, and the node that made it.
+#[derive(Serialize, Deserialize)]
+struct StoredName {
+    name: Option<String>,
+    stamp: u64,
+    by: EndpointId,
 }
 
 /// One [`Entry`] as the file holds it.
@@ -883,7 +905,58 @@ impl NetworkStore {
             state.network = None;
             state.entries.clear();
             state.removed.clear();
+            // The name belongs to the network left: the next one has its own, or none.
+            state.name = None;
             Ok(())
+        })
+    }
+
+    /// This node's network and the latest change to its name this node holds, or `None` in no
+    /// network.
+    pub(crate) fn network_name(&self) -> Option<(NetworkId, Option<NameChange>)> {
+        let state = self.lock();
+        state.network.map(|network| (network, state.name.clone()))
+    }
+
+    /// Set the network's name to `name`, or clear it with `None`, as a change this node makes
+    /// while its clock reads `now_ms`, stamped above the change it holds: see
+    /// [`next_stamp`](crate::network_name::next_stamp).
+    ///
+    /// Fails with [`Error::NotInNetwork`] in no network. Saved before it is held, like every
+    /// change to the record, so a change that can't be saved changes nothing.
+    pub(crate) fn set_network_name(&self, name: Option<NetworkName>, now_ms: u64) -> Result<()> {
+        let by = self.this_node;
+        self.update(|state| {
+            if state.network.is_none() {
+                return Err(Error::NotInNetwork);
+            }
+            let stamp = network_name::next_stamp(now_ms, state.name.as_ref());
+            state.name = Some(NameChange { name, stamp, by });
+            Ok(())
+        })
+    }
+
+    /// Keep `change`, which `from` gave for `network`, when this node is in that network, `from` is
+    /// still a member by `join`, and `change` beats the one held. `true` when it was kept.
+    ///
+    /// The membership is checked under the record's lock, in the step that saves the change, so a
+    /// member removed, or that left and joined again, while the change was on its way can't have
+    /// it kept.
+    pub(crate) fn take_network_name(
+        &self,
+        network: NetworkId,
+        from: NodeId,
+        join: Change,
+        change: NameChange,
+    ) -> Result<bool> {
+        self.update(|state| {
+            let member = state.member(from).map(|entry| entry.change);
+            let newer = state.name.as_ref().is_none_or(|held| change.beats(held));
+            if state.network != Some(network) || member != Some(join) || !newer {
+                return Ok(false);
+            }
+            state.name = Some(change);
+            Ok(true)
         })
     }
 
@@ -1047,11 +1120,29 @@ fn from_stored(stored: StoredRecord) -> Result<NetworkState> {
         })
         .collect();
 
+    // A name that isn't one is a change to forget: the next exchange brings the network's back.
+    // One held with no network is dropped too, as no record of this build saves one.
+    let name = stored
+        .network_name
+        .filter(|_| network.is_some())
+        .and_then(|stored| {
+            let name = match stored.name {
+                Some(text) => Some(text.parse::<NetworkName>().ok()?),
+                None => None,
+            };
+            Some(NameChange {
+                name,
+                stamp: stored.stamp,
+                by: NodeId::from(stored.by),
+            })
+        });
+
     let mut state = NetworkState {
         counter: stored.counter,
         network,
         entries: Vec::new(),
         removed: stored.removed.into_iter().map(NodeId::from).collect(),
+        name,
     };
     // Through the merge, which sorts the entries, keeps one per node, and moves the counter.
     state.absorb(&entries);
@@ -1085,6 +1176,11 @@ fn to_stored(state: &NetworkState) -> StoredRecord {
             })
             .collect(),
         removed: state.removed.iter().map(|node| (*node).into()).collect(),
+        network_name: state.name.as_ref().map(|change| StoredName {
+            name: change.name.as_ref().map(NetworkName::to_string),
+            stamp: change.stamp,
+            by: change.by.into(),
+        }),
     }
 }
 
@@ -1197,6 +1293,165 @@ mod tests {
                 Ok(())
             })
             .expect("save a network record");
+    }
+
+    /// The name `store` holds for its network, as text, or `None` for none.
+    fn held_name(store: &NetworkStore) -> Option<String> {
+        store
+            .network_name()
+            .and_then(|(_, change)| change)
+            .and_then(|change| change.name)
+            .map(|name| name.to_string())
+    }
+
+    fn named(text: &str) -> Option<NetworkName> {
+        Some(text.parse().expect("a valid name"))
+    }
+
+    /// The change `by` makes, with `stamp`, setting `text`.
+    fn name_change(text: &str, stamp: u64, by: NodeId) -> NameChange {
+        NameChange {
+            name: named(text),
+            stamp,
+            by,
+        }
+    }
+
+    /// The join a member of `store` is one by.
+    fn join_of(store: &NetworkStore, member: NodeId) -> Change {
+        store.membership(member).expect("a member")
+    }
+
+    /// The network's name is kept in the record, across a restart, and a clear too.
+    #[test]
+    fn the_network_name_is_kept_in_the_record() {
+        let dir = Dir::new();
+        let store = dir.open();
+        fill(&store);
+        store
+            .set_network_name(named("reno"), 1000)
+            .expect("name the network");
+        assert!(dir.text().contains("\"network_name\""), "{}", dir.text());
+        assert_eq!(held_name(&dir.open()).as_deref(), Some("reno"));
+
+        store.set_network_name(None, 2000).expect("clear it");
+        let again = dir.open();
+        assert_eq!(held_name(&again), None);
+        assert!(
+            again.network_name().expect("in a network").1.is_some(),
+            "the clear is a change the record keeps"
+        );
+    }
+
+    /// A record with no change to the name has no `network_name`, so an older build reads it as
+    /// before, and a node in no network can't name one.
+    #[test]
+    fn a_record_without_a_name_has_none_and_no_network_has_no_name() {
+        let dir = Dir::new();
+        let store = dir.open();
+        assert!(store.network_name().is_none());
+        assert!(matches!(
+            store.set_network_name(named("reno"), 1000),
+            Err(Error::NotInNetwork)
+        ));
+        fill(&store);
+        assert_eq!(store.network_name(), Some((network_id(7), None)));
+        assert!(!dir.text().contains("network_name"), "{}", dir.text());
+    }
+
+    /// A change this node makes is stamped with its clock, or above the change it holds when that
+    /// is ahead of the clock, so it wins over the change it replaces.
+    #[test]
+    fn a_change_made_after_learning_one_from_a_fast_clock_still_wins() {
+        let dir = Dir::new();
+        let store = dir.open();
+        fill(&store);
+        let member = node(1);
+        let fast = name_change("fast", 9000, member);
+        assert!(
+            store
+                .take_network_name(network_id(7), member, join_of(&store, member), fast)
+                .expect("take it")
+        );
+
+        store
+            .set_network_name(named("mine"), 5000)
+            .expect("rename it");
+        let (_, held) = store.network_name().expect("in a network");
+        let held = held.expect("a change");
+        assert_eq!(held.name, named("mine"));
+        assert_eq!(held.stamp, 9001);
+    }
+
+    /// A member's change is kept only when it beats the one held, for this node's network, from a
+    /// node that is still a member by the join it gave it by.
+    #[test]
+    fn a_change_is_taken_only_from_a_member_for_this_network_when_newer() {
+        let dir = Dir::new();
+        let store = dir.open();
+        fill(&store);
+        let member = node(1);
+        let join = join_of(&store, member);
+        let take = |network, from, join, change| {
+            store
+                .take_network_name(network, from, join, change)
+                .expect("the record saves")
+        };
+
+        assert!(take(
+            network_id(7),
+            member,
+            join,
+            name_change("reno", 2000, member)
+        ));
+        assert!(!take(
+            network_id(7),
+            member,
+            join,
+            name_change("older", 1000, member)
+        ));
+        assert!(!take(
+            network_id(8),
+            member,
+            join,
+            name_change("other", 3000, member)
+        ));
+        assert!(!take(
+            network_id(7),
+            node(9),
+            join,
+            name_change("stranger", 3000, node(9))
+        ));
+        let stale = Change {
+            stamp: join.stamp + 1,
+            ..join
+        };
+        assert!(!take(
+            network_id(7),
+            member,
+            stale,
+            name_change("rejoined", 3000, member)
+        ));
+        assert_eq!(held_name(&store).as_deref(), Some("reno"));
+    }
+
+    /// Leaving forgets the name in the same write that forgets the network.
+    #[test]
+    fn forgetting_the_network_forgets_its_name() {
+        let dir = Dir::new();
+        let store = dir.open();
+        fill(&store);
+        store
+            .set_network_name(named("reno"), 1000)
+            .expect("name the network");
+        store.forget_network().expect("leave");
+        assert!(store.network_name().is_none());
+        assert!(!dir.text().contains("network_name"), "{}", dir.text());
+
+        store
+            .record_join(network_id(8), 0, &[])
+            .expect("join another network");
+        assert_eq!(store.network_name(), Some((network_id(8), None)));
     }
 
     #[test]

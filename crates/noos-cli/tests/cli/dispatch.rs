@@ -11,8 +11,8 @@ use std::ffi::OsString;
 
 use noos_cli::{
     AcceptRunsAction, AcceptRunsArgs, AcceptRunsNode, Address, Cli, ConnectArgs, DnsAction,
-    DnsArgs, ExposeArgs, ForwardArgs, ForwardTarget, Handler, JoinArgs, NameArgs, NodeArg,
-    PingArgs, RemoveArgs, RunArgs, StartArgs, UnexposeArgs, run,
+    DnsArgs, ExposeArgs, ForwardArgs, ForwardTarget, Handler, JoinArgs, NameArgs, NetNameArgs,
+    NodeArg, PingArgs, RemoveArgs, RunArgs, StartArgs, UnexposeArgs, run,
 };
 
 use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_with_addr};
@@ -31,6 +31,7 @@ enum Call {
     Leave,
     Name(NameArgs),
     Net,
+    NetName(NetNameArgs),
     Ping(PingArgs),
     Remove(RemoveArgs),
     Resources,
@@ -55,7 +56,7 @@ impl Call {
             Call::Join(_) => "join",
             Call::Leave => "leave",
             Call::Name(_) => "name",
-            Call::Net => "net",
+            Call::Net | Call::NetName(_) => "net",
             Call::Ping(_) => "ping",
             Call::Remove(_) => "remove",
             Call::Resources => "resources",
@@ -133,6 +134,11 @@ impl Handler for Recorder {
 
     fn net(&mut self, _out: &mut dyn Write) -> io::Result<()> {
         self.calls.push(Call::Net);
+        Ok(())
+    }
+
+    fn net_name(&mut self, args: &NetNameArgs, _out: &mut dyn Write) -> io::Result<()> {
+        self.calls.push(Call::NetName(args.clone()));
         Ok(())
     }
 
@@ -292,6 +298,14 @@ fn run_anywhere_call(
 /// The call `noos name [<name>] [--clear]` should make.
 fn name_call(name: Option<&str>, clear: bool) -> Call {
     Call::Name(NameArgs {
+        name: name.map(str::to_owned),
+        clear,
+    })
+}
+
+/// The call `noos net name [<name>] [--clear]` should make.
+fn net_name_call(name: Option<&str>, clear: bool) -> Call {
+    Call::NetName(NetNameArgs {
         name: name.map(str::to_owned),
         clear,
     })
@@ -1243,6 +1257,62 @@ fn name_refuses_a_name_with_clear_or_two_names() {
         assert_eq!(
             err.exit_code(),
             USAGE_ERROR,
+            "`noos {}`: {err}",
+            args.join(" ")
+        );
+    }
+}
+
+/// `noos net` alone shows the network, as before, and `noos net name` reaches its own handler: with
+/// no name, with a name, and with `--clear`. The name is passed as it was given, so that the
+/// handler, not clap, refuses one that isn't valid, in the words `noos net name` has for it.
+#[test]
+fn net_name_runs_its_own_handler() {
+    assert_eq!(calls_for(&["net"]), [Call::Net]);
+    assert_eq!(calls_for(&["net", "name"]), [net_name_call(None, false)]);
+    assert_eq!(
+        calls_for(&["net", "name", "reno"]),
+        [net_name_call(Some("reno"), false)]
+    );
+    assert_eq!(
+        calls_for(&["net", "name", "--clear"]),
+        [net_name_call(None, true)]
+    );
+    for name in ["Reno", "reno-", "my_net", ""] {
+        assert_eq!(
+            calls_for(&["net", "name", name]),
+            [net_name_call(Some(name), false)],
+            "`noos net name {name:?}`"
+        );
+    }
+    assert_eq!(
+        calls_for(&["net", "name", "--", "-reno"]),
+        [net_name_call(Some("-reno"), false)]
+    );
+}
+
+/// Anything else given to `noos net` or `noos net name` is clap's usage error, exit 2, before a
+/// handler or a node is involved: a word that isn't a command of `noos net`, `noos net help`, a
+/// name with `--clear`, and a second name.
+#[test]
+fn anything_else_given_to_net_is_a_usage_error() {
+    for args in [
+        &["net", "names"][..],
+        &["net", "help"],
+        &["net", "reno"],
+        &["net", "name", "reno", "--clear"],
+        &["net", "name", "--clear", "reno"],
+        &["net", "name", "reno", "home"],
+        &["net", "name", "--bogus"],
+    ] {
+        let err = Cli::try_parse_from(std::iter::once("noos").chain(args.iter().copied()))
+            .expect_err(&format!("`noos {}` is a usage error", args.join(" ")));
+        assert_eq!(err.exit_code(), 2, "`noos {}`: {err}", args.join(" "));
+        assert!(
+            !matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ),
             "`noos {}`: {err}",
             args.join(" ")
         );
