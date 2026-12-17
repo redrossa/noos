@@ -56,5 +56,14 @@ check "no runners value" 1 "" "runners is ''; it takes github or self-hosted" "$
 check "the platforms are checked before the runners" 1 "" \
     "platforms is 'bsd'; it takes a comma-separated list of linux, macos and windows, each at most once" "$sha" "bsd" "mine"
 
+# Only the Gate workflow may run on the owner's self-hosted runners: anything a pull request
+# starts would run a stranger's code on them.
+total=$((total + 1))
+others=$(grep -l -i 'self-hosted\|noos-gate' "$root"/.github/workflows/*.yml | grep -v '/gate\.yml$')
+if [ -n "$others" ]; then
+    failures=$((failures + 1))
+    printf 'FAIL: only gate.yml may use self-hosted runners, not:\n%s\n' "$others"
+fi
+
 printf '%s checks, %s failed\n' "$total" "$failures"
 [ "$failures" -eq 0 ]
