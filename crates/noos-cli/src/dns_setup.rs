@@ -151,6 +151,7 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> io::Result<()> {
     }
     loopback()?;
     install_job()?;
+    check_redirect()?;
     flush(
         nameserver
             .zip(port)
@@ -258,6 +259,67 @@ fn load_rules() -> io::Result<()> {
     let on = checked("pfctl", &["-E"]);
     result?;
     on
+}
+
+/// How long [`check_redirect`] tries to reach the node through the rule for the ports.
+const CHECK_LIMIT: Duration = Duration::from_secs(5);
+
+/// Check that a connection to a port of the last setup address reaches `127.0.0.1` at its port
+/// for the node, which this listens on itself when the node doesn't yet. When it doesn't within
+/// [`CHECK_LIMIT`], the error says so, with what pf shows of the rules, what is left, and what to
+/// run to undo it: a setup whose ports reach nothing isn't a setup that worked.
+fn check_redirect() -> io::Result<()> {
+    let port = DNS_SETUP_PROXY_PORT_BASE + u16::from(DNS_SETUP_LAST_ADDRESS.octets()[3]);
+    // Held for as long as the check runs; when the node holds the port, it takes the connection.
+    let _listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+    let target = std::net::SocketAddr::from((DNS_SETUP_LAST_ADDRESS, 9));
+    let deadline = Instant::now() + CHECK_LIMIT;
+    let error = loop {
+        match std::net::TcpStream::connect_timeout(&target, Duration::from_secs(1)) {
+            Ok(_) => return Ok(()),
+            Err(err) if Instant::now() >= deadline => break err,
+            Err(_) => thread::sleep(Duration::from_millis(200)),
+        }
+    };
+    Err(io::Error::other(format!(
+        "a connection to {target} doesn't reach 127.0.0.1:{port} ({error}); this Mac is left set \
+         up, run `noos dns remove` to undo it; {}",
+        pf_report()
+    )))
+}
+
+/// What pf shows of the rule for the ports, on one line: its status, the main ruleset's
+/// translation rules and anchors, and the rule for the last setup address with its counts.
+fn pf_report() -> String {
+    let last = DNS_SETUP_LAST_ADDRESS.to_string();
+    let shown = |args: &[&str]| -> Vec<String> {
+        tool("pfctl", args)
+            .map(|(_, shown)| {
+                shown
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let main = shown(&["-v", "-s", "nat"]);
+    let anchors = shown(&["-s", "Anchors", "-v"]);
+    let rules = shown(&["-a", ANCHOR, "-v", "-s", "nat"]);
+    let rule: Vec<String> = rules
+        .iter()
+        .position(|line| line.contains(&format!("to {last} ")))
+        .map(|at| rules[at..rules.len().min(at + 2)].to_vec())
+        .unwrap_or_default();
+    format!(
+        "pf status {}; main nat: {}; anchors: {}; {} rules in {ANCHOR}: {}",
+        pf_status(),
+        main.join(" | "),
+        anchors.join(" "),
+        rules.iter().filter(|line| line.starts_with("rdr")).count(),
+        rule.join(" | ")
+    )
 }
 
 /// Make sure the main ruleset evaluates [`ANCHOR`]'s translation rules: it has
