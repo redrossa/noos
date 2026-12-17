@@ -27,10 +27,13 @@ Type `D=$(mktemp -d)` Enter
 Type `for i in $(seq 1 20); do cargo test --workspace --locked >"$D/run-$i.log" 2>&1; status=$?; echo "$status" >"$D/run-$i.status"; echo "run $i of 20: exit $status"; done` Sleep 300ms Enter
 # Each run is the whole suite; wait for the last one to finish.
 Wait+Screen@150m /run 20 of 20: exit 0/
+# The workflow's summary over the runs: the job summary of a run in which nothing failed.
 Type `sh scripts/flaky-summary.sh "$D"` Enter
-Type `rm -rf "$D"` Enter
-# The four tests that failed by chance, by name, at this head.
-Type `cargo test -p noos-cli --test cli -- --exact tree_tcp::a_port_in_use_fails_a_start_in_the_background tree_tcp::a_port_in_use_fails_a_start_in_the_foreground 2>/dev/null | grep '^test '` Enter
-Type `cargo test -p noos-node --test node -- --exact key_exchange::a_restarted_node_hears_at_once_that_a_member_on_0_1_12_does_not_expose network::a_join_is_not_held_up_by_a_member_that_is_not_running 2>/dev/null | grep '^test '` Enter
-Wait+Screen@5m /a_join_is_not_held_up_by_a_member_that_is_not_running \.\.\. ok/
+Wait+Screen@5m /No test failed in 20 runs/
+Type `rm -rf "$D"` Enter Sleep 1s
+# The four tests that failed by chance, by name, at this head: each after the one before.
+Type `cargo test -p noos-cli --test cli -- --exact tree_tcp::a_port_in_use_fails_a_start_in_the_background tree_tcp::a_port_in_use_fails_a_start_in_the_foreground 2>/dev/null | grep '^test '` Sleep 300ms Enter
+Wait+Screen@10m /tree_tcp::a_port_in_use_fails_a_start_in_the_foreground \.\.\. ok/
+Type `cargo test -p noos-node --test node -- --exact key_exchange::a_restarted_node_hears_at_once_that_a_member_on_0_1_12_does_not_expose network::a_join_is_not_held_up_by_a_member_that_is_not_running 2>/dev/null | grep '^test '` Sleep 300ms Enter
+Wait+Screen@10m /a_join_is_not_held_up_by_a_member_that_is_not_running \.\.\. ok/
 Sleep 4s
