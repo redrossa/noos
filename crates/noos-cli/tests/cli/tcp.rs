@@ -70,8 +70,39 @@ pub(crate) fn free_port() -> u16 {
 /// connect: a refused connection there takes about a second, which every test that takes a port
 /// would pay.
 pub(crate) fn free_port_probing(bind: impl Fn(SocketAddr) -> std::io::Result<TcpListener>) -> u16 {
-    let _ = bind;
-    todo!("probe ports with `bind`, passing over one a copy of a probe still listens on")
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    const FIRST: u16 = 20_000;
+    const COUNT: u16 = 12_000;
+
+    let ipv6 = has_ipv6();
+    let start = std::process::id() as u16 % COUNT;
+    loop {
+        let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst)) % COUNT;
+        let mut addrs = vec![v4(port)];
+        if ipv6 {
+            addrs.push(v6(port));
+        }
+        let free = addrs.iter().all(|addr| bind(*addr).is_ok());
+        if free && !copy_still_listens(&addrs) {
+            return port;
+        }
+    }
+}
+
+/// Whether something still accepts connections at any of `addrs`, whose probes this process has
+/// let go of: a copy of a probe that a process another test is starting holds.
+#[cfg(unix)]
+fn copy_still_listens(addrs: &[SocketAddr]) -> bool {
+    addrs.iter().any(|addr| match TcpStream::connect(addr) {
+        Err(err) => err.kind() != std::io::ErrorKind::ConnectionRefused,
+        Ok(_) => true,
+    })
+}
+
+/// On Windows, a process doesn't inherit sockets, so no copy can listen: see [`free_port_probing`].
+#[cfg(windows)]
+fn copy_still_listens(_addrs: &[SocketAddr]) -> bool {
+    false
 }
 
 /// Whether this machine can listen on `::1`. Some containers have no IPv6 at all, and there
