@@ -298,6 +298,18 @@ fn unreachable(addr: SocketAddr) {
     );
 }
 
+/// Expect a connection to `addr` not to reach the server that answers with `label`: refused,
+/// never answered, or taken by another program, such as one listening on every address at
+/// that port, as `sshd` does at 22.
+#[track_caller]
+fn not_reached(addr: SocketAddr, label: &str) {
+    assert_ne!(
+        get(addr).as_deref(),
+        Ok(label),
+        "a connection to {addr} reaches {label:?}"
+    );
+}
+
 // --- The Mac, one test at a time --------------------------------------------------------------
 
 /// Held by each test for as long as it runs: see the module's documentation.
@@ -1416,8 +1428,10 @@ fn an_address_above_127_77_0_254_is_not_listening_on_a_mac() {
     for port in [last.port].into_iter().chain(other_ports()) {
         until_answered(at(LAST, port), "the last address");
     }
+    // `lo0` has the address, so a program listening on every address at a port, such as `sshd`
+    // at 22, takes a connection to it there; none reaches the name's server.
     for port in [above.port].into_iter().chain(other_ports()) {
-        unreachable(at(beyond, port));
+        not_reached(at(beyond, port), "above it");
     }
     assert_eq!(net.this.dns(), expected);
 }
