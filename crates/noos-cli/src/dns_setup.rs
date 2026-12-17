@@ -252,6 +252,7 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
         .parse()
         .map_err(|_| io::Error::other(format!("{nameserver} is not a numeric address")))
         .at(false)?;
+    let _lock = lock().at(false)?;
 
     // What undoes the setup is kept before anything changes, so `noos dns remove` can undo a
     // setup that fails halfway. A setup over a setup keeps what the first one kept.
@@ -292,10 +293,17 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
 /// and the firewall rules for their ports, on a Mac that is set up. It says what failed on stderr,
 /// which launchd keeps, and exits 1.
 pub fn boot() {
-    let result = State::read().and_then(|state| match state {
-        Some(mut state) => loopback(&mut state, true),
-        None => Ok(()),
-    });
+    let result = (|| {
+        // A Mac that isn't set up has nothing to do at boot, and gets no lock file either.
+        if !state_path().exists() {
+            return Ok(());
+        }
+        let _lock = lock()?;
+        match State::read()? {
+            Some(mut state) => loopback(&mut state, true),
+            None => Ok(()),
+        }
+    })();
     if let Err(err) = result {
         eprintln!("noos: noos dns setup --boot: {err}");
         std::process::exit(1);
@@ -310,10 +318,11 @@ pub fn undo() {
 }
 
 fn undo_work() -> Result<(), Failure> {
-    let state = State::read().at(false)?;
-    if state.is_none() && !Path::new(DNS_SETUP_PLIST).exists() && !job_loaded() {
+    if !state_path().exists() && !Path::new(DNS_SETUP_PLIST).exists() && !job_loaded() {
         return Ok(());
     }
+    let lock = lock().at(false)?;
+    let state = State::read().at(false)?;
     // The job goes first, so it doesn't run again while its work is undone.
     bootout_job().at(true)?;
     remove_file(Path::new(DNS_SETUP_PLIST)).at(true)?;
@@ -332,7 +341,9 @@ fn undo_work() -> Result<(), Failure> {
     until_resolver(|resolver| resolver.is_none() || put_back)
         .map_err(|()| io::Error::other("the system still sends lookups of .noos names to noos"))
         .at(true)?;
-    remove_file(&state_path()).at(true)
+    remove_file(&state_path()).at(true)?;
+    drop(lock);
+    remove_file(&lock_path()).at(true)
 }
 
 /// The work the launchd job runs at every boot, which is also what the setup does now: the
@@ -425,6 +436,29 @@ impl State {
         std::fs::write(&temp, text)?;
         std::fs::rename(&temp, state_path())
     }
+}
+
+/// Take the lock of the machine work, waiting for whoever holds it, and hold it until the file
+/// this returns is dropped.
+///
+/// The setup, its job at boot and the removal each read the state, change the Mac, and write the
+/// state again: without the lock, the job that loading it starts runs alongside the setup, or a
+/// second setup, or the removal, and one of them takes a pf enable reference the state then loses,
+/// which keeps pf on for good.
+fn lock() -> io::Result<std::fs::File> {
+    std::fs::create_dir_all(STATE_DIR)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path())?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Where the lock of the machine work is.
+fn lock_path() -> PathBuf {
+    Path::new(STATE_DIR).join("dns-setup.lock")
 }
 
 /// Where the state the setup keeps is.
