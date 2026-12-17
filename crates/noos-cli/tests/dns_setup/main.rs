@@ -50,6 +50,7 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::unix::fs::PermissionsExt,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
@@ -357,11 +358,6 @@ impl Machine {
 impl Drop for Machine {
     fn drop(&mut self) {
         clean(&self.before.rules.keys().cloned().collect());
-        // pf on or off as it was, whatever the test left: a reference the setup held is gone
-        // with the state that kept it.
-        if self.before.pf_status == "Disabled" && pf_status() == "Enabled" {
-            sudo(&["pfctl", "-d"]);
-        }
     }
 }
 
@@ -388,7 +384,14 @@ fn pf_status() -> String {
 /// Take away whatever `noos dns setup` left on the Mac: the launchd job and its plist, the
 /// resolver, the loopback addresses, and the rules on `127.77.x.x` addresses in any pf anchor that
 /// isn't one of `anchors`; then empty the system's DNS cache, so no test sees another's answers.
+///
+/// The setup's own undo runs first, as root, when its state is there: it releases the pf enable
+/// reference the setup holds and puts back the main ruleset and the resolver it found, which no
+/// one else knows. What is left after it, as after a failed test, goes by hand.
 fn clean(anchors: &BTreeSet<String>) {
+    if Path::new(STATE_DIR).join("dns-setup.state").exists() {
+        sudo(&[env!("CARGO_BIN_EXE_noos"), "dns", "remove", "--apply"]);
+    }
     let plist = job_path();
     sudo(&["launchctl", "bootout", &format!("system/{LABEL}")]);
     if let Some(plist) = plist {
@@ -891,6 +894,9 @@ enum Refusal {
     WrongPassword,
     /// It is ended by SIGINT, as by Ctrl+C at its prompt.
     Cancelled,
+    /// It waits at its prompt until it is interrupted, and then exits 1, as `sudo` does when
+    /// Ctrl+C interrupts the terminal's foreground group.
+    AtThePrompt,
 }
 
 impl SudoStub {
@@ -899,6 +905,7 @@ impl SudoStub {
         let refuse = match refusal {
             Refusal::WrongPassword => "exit 1",
             Refusal::Cancelled => "kill -INT $$",
+            Refusal::AtThePrompt => "trap 'exit 1' INT\nwhile :; do sleep 0.1; done",
         };
         let script = dir.path().join("sudo");
         std::fs::write(
@@ -1671,18 +1678,20 @@ fn a_node_with_256_files_serves_with_dns_on_and_after_setup() {
     let net = Network::start_with(|node| node.files = Some(256));
     let next = Http::serve("few files");
     net.this.quiet(&["expose", "next", &next.tcp()]);
+    // The ports of 127.0.0.1 the node took for setup connections before: those free now stay
+    // free.
+    let free: Vec<u16> = (40_000..=40_254)
+        .filter(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok())
+        .collect();
     net.this.quiet(&["dns", "on"]);
     net.this
         .until_dns_first_line(&format!("on, answering on {}", net.this.server()));
     thread::sleep(Duration::from_secs(2));
-    for port in 40_000..=40_254 {
-        if let Err(err) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
-            assert_ne!(
-                err.kind(),
-                std::io::ErrorKind::AddrInUse,
-                "something holds 127.0.0.1:{port}"
-            );
-        }
+    for port in free {
+        assert!(
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok(),
+            "something holds 127.0.0.1:{port}"
+        );
     }
 
     net.this.setup();
@@ -1718,4 +1727,282 @@ fn a_failing_step_says_what_is_left_and_remove_undoes_it() {
     net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "");
     net.this.quiet(&["dns", "remove"]);
     assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
+}
+
+/// Run `noos <args>` for `node` in a process group of its own, as a terminal's foreground group,
+/// wait for it to run `sudo`, then interrupt the whole group, as Ctrl+C at `sudo`'s prompt does;
+/// expect it to exit 1, print nothing, and say exactly `stderr`.
+#[track_caller]
+fn interrupted_at_the_prompt(node: &Node, sudo: &SudoStub, args: &[&str], stderr: &str) {
+    let mut command = node.command(args);
+    command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command.spawn().expect("run the noos binary");
+    let deadline = Instant::now() + WAIT;
+    while !sudo.ran() {
+        assert!(
+            Instant::now() < deadline,
+            "`noos {}` ran sudo",
+            args.join(" ")
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        run("kill", &["-s", "INT", "--", &format!("-{}", child.id())]).0,
+        "interrupt the group"
+    );
+    let output = child.wait_with_output().expect("wait for noos");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        stderr,
+        "`noos {}` said",
+        args.join(" ")
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "`noos {}` exit code",
+        args.join(" ")
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "",
+        "`noos {}` printed",
+        args.join(" ")
+    );
+}
+
+/// Ctrl+C at `sudo`'s prompt, which interrupts the terminal's whole foreground group, noos with
+/// `sudo`, is a refusal: `noos dns setup` and `noos dns remove` each fail with their own
+/// `needs administrator rights`, exit 1, and change nothing.
+#[test]
+fn ctrl_c_at_the_prompt_is_a_refusal() {
+    let Some(machine) = Machine::take() else {
+        return;
+    };
+    let mut net = Network::start();
+    let next = Http::serve("interrupted");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let refusing = SudoStub::new(Refusal::AtThePrompt);
+    refusing.put_on(&mut net.this);
+
+    interrupted_at_the_prompt(
+        &net.this,
+        &refusing,
+        &["dns", "setup"],
+        &needs_rights("setup"),
+    );
+    assert_eq!(net.this.dns(), "off\n");
+    assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
+
+    let set_up = Network::start();
+    let kept = Http::serve("still set up");
+    set_up.this.quiet(&["expose", "kept", &kept.tcp()]);
+    set_up.this.setup();
+    let expected = listing(&set_up.this.server(), &[("kept", FIRST, kept.port, true)]);
+    set_up.this.until_dns(&expected);
+    let before = Snapshot::take();
+    let mut this = set_up.this;
+    let refusing = SudoStub::new(Refusal::AtThePrompt);
+    refusing.put_on(&mut this);
+
+    interrupted_at_the_prompt(
+        &this,
+        &refusing,
+        &["dns", "remove"],
+        &needs_rights("remove"),
+    );
+    assert_eq!(this.dns(), expected);
+    assert_eq!(Snapshot::take(), before, "the Mac is still set up");
+}
+
+/// Changing the time zone, which a laptop does as it travels, doesn't keep `noos dns remove`
+/// from releasing the pf enable reference the setup holds: pf goes back to how it was.
+#[test]
+fn remove_releases_pf_after_the_time_zone_changes() {
+    let Some(machine) = Machine::take() else {
+        return;
+    };
+    let zone = TimeZone::take();
+    let net = Network::start();
+    let next = Http::serve("elsewhere");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+    net.this.setup();
+    until_curl("http://next.reno.noos/", "elsewhere");
+
+    zone.change();
+    net.this.quiet(&["dns", "remove"]);
+
+    assert_eq!(pf_status(), machine.before.pf_status, "pf is as it was");
+    assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
+}
+
+/// The Mac's time zone, `/etc/localtime`, as it was when taken, put back when dropped.
+struct TimeZone {
+    before: PathBuf,
+}
+
+impl TimeZone {
+    fn take() -> Self {
+        Self {
+            before: std::fs::read_link("/etc/localtime").expect("/etc/localtime is a link"),
+        }
+    }
+
+    /// Change it to a zone other than the one it was.
+    fn change(&self) {
+        let zone = if self.before.to_string_lossy().contains("Tokyo") {
+            "/usr/share/zoneinfo/America/New_York"
+        } else {
+            "/usr/share/zoneinfo/Asia/Tokyo"
+        };
+        assert!(
+            sudo(&["ln", "-sf", zone, "/etc/localtime"]).0,
+            "change the time zone"
+        );
+    }
+}
+
+impl Drop for TimeZone {
+    fn drop(&mut self) {
+        sudo(&[
+            "ln",
+            "-sf",
+            &self.before.to_string_lossy(),
+            "/etc/localtime",
+        ]);
+    }
+}
+
+/// Make the node of `node` fail to start, as a broken network record does, and return what puts
+/// it back.
+fn break_the_node(node: &Node) -> impl FnOnce() {
+    let record = node.noos_home().join("network.json");
+    let saved = std::fs::read(&record).expect("read the network record");
+    std::fs::write(&record, "not a record").expect("break the network record");
+    move || std::fs::write(&record, saved).expect("put the network record back")
+}
+
+/// Expect `noos <args>` for `node` to exit 1 and print nothing, and its error to be that the node
+/// failed to start, followed by `then`.
+#[track_caller]
+fn fails_to_start_the_node(node: &Node, args: &[&str], then: &str) {
+    let output = node.output(args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = format!(
+        "noos: the node failed to start; see {}; {then}\n",
+        node.noos_home().join("node.log").display()
+    );
+    assert_eq!(stderr, expected, "`noos {}` said", args.join(" "));
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+}
+
+/// When the node can't start after `noos dns setup` set the Mac up, it says the Mac is set up but
+/// DNS isn't on, and what to run; once the node can start, `noos dns setup` again turns it on.
+#[test]
+fn setup_whose_node_cannot_start_says_so_and_runs_again() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    let net = Network::start();
+    let next = Http::serve("after a retry");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+    net.this.stop();
+    let put_back = break_the_node(&net.this);
+
+    fails_to_start_the_node(
+        &net.this,
+        &["dns", "setup"],
+        "this Mac is set up, but noos dns isn't on; run `noos dns setup` again once the node \
+         starts, or `noos dns remove` to undo the setup",
+    );
+    assert!(job().is_some(), "the Mac is set up");
+
+    put_back();
+    net.this.setup();
+    net.this.until_dns(&listing(
+        &net.this.server(),
+        &[("next", FIRST, next.port, true)],
+    ));
+    until_curl("http://next.reno.noos/", "after a retry");
+}
+
+/// When the node can't start after `noos dns remove` undid the Mac's setup, it says DNS may still
+/// be on, and what to run; once the node can start, `noos dns remove` again turns DNS off.
+#[test]
+fn remove_whose_node_cannot_start_says_so_and_runs_again() {
+    let Some(machine) = Machine::take() else {
+        return;
+    };
+    let net = Network::start();
+    let next = Http::serve("before a retry");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+    net.this.setup();
+    until_curl("http://next.reno.noos/", "before a retry");
+    net.this.stop();
+    let put_back = break_the_node(&net.this);
+
+    fails_to_start_the_node(
+        &net.this,
+        &["dns", "remove"],
+        "this Mac's setup is undone, but noos dns may still be on; run `noos dns remove` again \
+         once the node starts",
+    );
+    assert!(job().is_none(), "the Mac's setup is undone");
+
+    put_back();
+    net.this.quiet(&["dns", "remove"]);
+    assert_eq!(net.this.dns(), "off\n");
+    assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
+}
+
+/// A removal that fails after it put a `/etc/resolver/noos` that was there before back leaves it
+/// there, and so does the removal run again, which finishes.
+#[test]
+fn remove_run_again_after_a_failure_keeps_the_resolver_that_was_there() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    let theirs = "nameserver 127.0.0.53\nport 53\n";
+    assert!(sudo(&["mkdir", "-p", "/etc/resolver"]).0);
+    assert!(
+        sudo(&[
+            "sh",
+            "-c",
+            &format!("printf '{}' > {RESOLVER}", theirs.replace('\n', "\\n"))
+        ])
+        .0,
+        "write {RESOLVER}"
+    );
+    let before = Snapshot::take();
+    let mut net = Network::start();
+    let next = Http::serve("twice");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+    net.this.setup();
+    until_curl("http://next.reno.noos/", "twice");
+
+    net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "addresses");
+    net.this.fails(
+        &["dns", "remove"],
+        "noos: the addresses step failed, as NOOS_TEST_DNS_SETUP_FAIL asks; this Mac is left \
+         partly set up; run `noos dns remove` again to finish\n",
+    );
+    assert_eq!(
+        std::fs::read_to_string(RESOLVER).ok().as_deref(),
+        Some(theirs),
+        "{RESOLVER} is back"
+    );
+
+    net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "");
+    net.this.quiet(&["dns", "remove"]);
+    assert_eq!(
+        std::fs::read_to_string(RESOLVER).ok().as_deref(),
+        Some(theirs),
+        "{RESOLVER} is as it was"
+    );
+    assert_eq!(Snapshot::take(), before, "the Mac is as it was");
 }
