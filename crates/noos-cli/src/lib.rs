@@ -1720,8 +1720,8 @@ impl Handler for App {
                 if !cfg!(target_os = "macos") {
                     return Err(dns_not_supported("setup"));
                 }
-                // The machine work itself, as root under a `sudo` that succeeded: it ends the
-                // program with exit 1 and nothing printed when a step fails.
+                // The machine work itself, as root under a `sudo` that succeeded: when a step
+                // fails, it says what failed on stderr and ends the program with exit 1.
                 if setup.boot {
                     dns_setup::boot();
                     return Ok(());

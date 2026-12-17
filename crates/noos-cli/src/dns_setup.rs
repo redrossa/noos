@@ -29,8 +29,9 @@
 //!
 //! A `sudo` that is refused, one that exits non-zero or is killed, fails the command with `noos
 //! dns <action> needs administrator rights`, changing nothing: the machine work runs only under a
-//! `sudo` that succeeded. The machine work itself says nothing and exits 1 when a step fails, for
-//! the command to report the same way, since nothing else is printed on stderr.
+//! `sudo` that succeeded. When a step of the machine work fails, it says what failed on stderr and
+//! exits 1, so the `sudo` that ran it shows what went wrong; the command reports the refusal of
+//! administrator rights the same way, since `sudo`'s own exit says no more than that.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -112,11 +113,12 @@ fn run(command: &mut Command, action: &str) -> io::Result<()> {
 /// `noos dns setup --boot`: the work the launchd job runs at every boot, and nothing else: the
 /// loopback addresses and the firewall rule for their ports.
 ///
-/// A step that fails ends the program with exit 1 and nothing printed, for the command to report
-/// a refusal of administrator rights, which is what a failure of the machine work looks like to
-/// the `sudo` that ran it.
+/// A step that fails ends the program with exit 1, after what failed is said on stderr, for the
+/// command to report a refusal of administrator rights, which is what a failure of the machine
+/// work looks like to the `sudo` that ran it.
 pub fn boot() {
-    if loopback().is_err() {
+    if let Err(err) = loopback() {
+        eprintln!("noos dns setup --boot: {err}");
         std::process::exit(1);
     }
 }
@@ -124,7 +126,8 @@ pub fn boot() {
 /// `noos dns setup --apply [NAMESERVER] [PORT]`: set the Mac up now, with the nameserver and
 /// port of `/etc/resolver/noos` when both are given, which is what the user's command passes.
 pub fn apply(nameserver: Option<&str>, port: Option<u16>) {
-    if apply_work(nameserver, port).is_err() {
+    if let Err(err) = apply_work(nameserver, port) {
+        eprintln!("noos dns setup: {err}");
         std::process::exit(1);
     }
 }
@@ -150,7 +153,8 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> io::Result<()> {
 /// `noos dns remove --apply`: undo everything `noos dns setup` did, the loopback addresses
 /// included, and leave the firewall as the setup found it.
 pub fn undo() {
-    if undo_work().is_err() {
+    if let Err(err) = undo_work() {
+        eprintln!("noos dns remove: {err}");
         std::process::exit(1);
     }
 }
@@ -414,10 +418,13 @@ fn install_job() -> io::Result<()> {
     std::fs::write(plist_path(), plist()?)?;
     // A job already loaded is taken out first, so the new one loads in its place.
     let _ = tool("launchctl", &["bootout", &format!("system/{LABEL}")]);
-    checked(
-        "launchctl",
-        &["bootstrap", "system", &plist_path().to_string_lossy()],
-    )
+    let path = plist_path().to_string_lossy().into_owned();
+    // `bootstrap` is how launchd loads a job now; where it refuses, the older `load` does the
+    // same.
+    if checked("launchctl", &["bootstrap", "system", &path]).is_ok() {
+        return Ok(());
+    }
+    checked("launchctl", &["load", "-w", &path])
 }
 
 /// Take the job out of launchd and away with its plist, wherever it is loaded from.
