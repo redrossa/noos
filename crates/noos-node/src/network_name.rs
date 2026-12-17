@@ -168,20 +168,24 @@ pub(crate) fn next_stamp(now_ms: u64, newest_seen: u64) -> u64 {
 }
 
 /// The change `by` makes when it sets the name to `name`, or clears it with `None`, while its clock
-/// reads `now_ms` and it holds `held`: a change that supersedes every one of them, stamped above
-/// `floor`, the highest stamp `by` gave a change before.
+/// reads `now_ms` and it holds `held`: a change that supersedes every one of them, and every one
+/// `before` records, stamped above `floor`, the highest stamp `by` gave a change before.
 ///
-/// `held` alone isn't enough: a node that left forgot its changes, which members may still hold.
-/// Stamped only above `held`, a change it makes after joining again could take the stamp of one it
-/// made before, which a member saw, and that member's changes would wrongly supersede it.
+/// `before` is what the last change `by` made in this network had seen, and `held` alone isn't
+/// enough: a node that left forgot its changes, which members may still hold. Stamped only above
+/// `held`, a change it makes after joining again could take the stamp of one it made before, which
+/// a member saw, and that member's changes would wrongly supersede it. And it supersedes its
+/// own earlier change, so it must supersede all that one did: else a copy of a name that change
+/// cleared would come back, or not, by the order changes arrive in.
 pub(crate) fn make_change(
     floor: u64,
+    before: &BTreeMap<NodeId, u64>,
     now_ms: u64,
     held: &[NameChange],
     by: NodeId,
     name: Option<NetworkName>,
 ) -> NameChange {
-    let mut seen: BTreeMap<NodeId, u64> = BTreeMap::new();
+    let mut seen: BTreeMap<NodeId, u64> = before.clone();
     for change in held {
         for (node, stamp) in &change.seen {
             let newest = seen.entry(*node).or_default();
@@ -282,6 +286,17 @@ pub(crate) fn shown(held: &[NameChange]) -> Option<NameChange> {
 // stamped above what A holds (nothing): 4000, which B's clear has seen  ->  the clear wins
 // stamped above 5000 too: 5001, which B's clear hasn't seen  ->  made apart, A's 4000 wins
 // ```
+//
+// With it lives, for each network the node changed the name of, what its last change there had
+// seen, and a new change there sees all of that too. A change supersedes its maker's earlier
+// ones, so it has to supersede all they did:
+//
+// ```text
+// C names it "old" at 5000; A takes it and clears it at 3000, its clear having seen "old"
+// A leaves, starts again, joins again, and names it "new" at 4000: "new" supersedes the clear
+// "new" seeing only itself: "old" arriving after "new" isn't superseded, and wins by its clock
+// "new" seeing what the clear saw: "old" is superseded, whatever order the three arrive in
+// ```
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -344,7 +359,7 @@ const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 const FILE_VERSION: u32 = 2;
 
 /// The shape of [`Config::network_name_history_path`](crate::Config::network_name_history_path).
-const FLOOR_VERSION: u32 = 1;
+const HISTORY_VERSION: u32 = 1;
 
 /// A message on `noos/netname/1`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -464,6 +479,21 @@ struct Kept {
     /// The highest stamp this node gave a change it made, in any network, as saved at
     /// `history_path`: what [`make_change`] stamps above.
     floor: u64,
+    /// For each network this node changed the name of, what the last change it made there had
+    /// seen, as saved at `history_path`: what [`make_change`] supersedes.
+    history: BTreeMap<NetworkId, BTreeMap<NodeId, u64>>,
+}
+
+/// What [`NetworkNameStore::merge`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Merged {
+    /// It kept the changes, which changed what this node holds.
+    Changed,
+    /// It held them all already, or newer ones.
+    Unchanged,
+    /// It kept nothing: this node isn't in the network, or the member that gave them is no longer
+    /// a member by the join it gave them by.
+    NotMember,
 }
 
 /// What a node does with a member's request.
@@ -486,12 +516,21 @@ struct StoredFile {
     changes: Vec<WireChange>,
 }
 
-/// The file holding the highest stamp a node gave a change: see
+/// The file holding the highest stamp a node gave a change, and what the last one it made in each
+/// network had seen: see
 /// [`Config::network_name_history_path`](crate::Config::network_name_history_path).
 #[derive(Serialize, Deserialize)]
-struct StoredFloor {
+struct StoredHistory {
     version: u32,
-    stamp: u64,
+    floor: u64,
+    networks: Vec<StoredSeen>,
+}
+
+/// What the last change a node made in `network` had seen.
+#[derive(Serialize, Deserialize)]
+struct StoredSeen {
+    network: [u8; NetworkId::LEN],
+    seen: Vec<([u8; 32], u64)>,
 }
 
 impl NetworkNameStore {
@@ -510,11 +549,8 @@ impl NetworkNameStore {
             .iter()
             .flat_map(|(_, changes)| changes)
             .filter_map(|change| change.seen.get(&this).copied());
-        let floor = read_floor(&history_path)
-            .into_iter()
-            .chain(held_own)
-            .max()
-            .unwrap_or(0);
+        let (floor, history) = read_history(&history_path).unwrap_or_default();
+        let floor = held_own.fold(floor, u64::max);
 
         NetworkNameStore {
             path,
@@ -524,6 +560,7 @@ impl NetworkNameStore {
             kept: Mutex::new(Kept {
                 change,
                 floor,
+                history,
                 ..Kept::default()
             }),
             changed: Notify::new(),
@@ -562,25 +599,34 @@ impl NetworkNameStore {
 
     /// [`set_for`](Self::set_for), with this node's clock reading `now_ms`.
     fn set_at(&self, network: NetworkId, name: Option<NetworkName>, now_ms: u64) -> Result<()> {
+        // This store's lock first, then the record's, as everywhere.
         let mut kept = self.lock();
-        if self.network.network_id() != Some(network) {
-            return Err(Error::NotInNetwork);
-        }
-        let change = make_change(
-            kept.floor,
-            now_ms,
-            &held_for(&kept, network),
-            self.this,
-            name,
-        );
-        // Saved first: a change saved without its stamp could be stamped again after a leave.
-        write_floor(&self.history_path, change.stamp)?;
-        kept.floor = change.stamp;
-        let changes = vec![change];
-        write_file(&self.path, network, &changes)?;
+        self.network
+            .while_member(network, None, || {
+                let before = kept.history.get(&network).cloned().unwrap_or_default();
+                let change = make_change(
+                    kept.floor,
+                    &before,
+                    now_ms,
+                    &held_for(&kept, network),
+                    self.this,
+                    name,
+                );
+                // Saved first: a change saved without its stamp and what it had seen could, after
+                // a leave, be followed by one with the same stamp that sees less.
+                let mut history = kept.history.clone();
+                history.insert(network, change.seen.clone());
+                write_history(&self.history_path, change.stamp, &history)?;
+                kept.floor = change.stamp;
+                kept.history = history;
+                let changes = vec![change];
+                write_file(&self.path, network, &changes)?;
 
-        kept.change = Some((network, changes));
-        kept.generation += 1;
+                kept.change = Some((network, changes));
+                kept.generation += 1;
+                Ok::<(), Error>(())
+            })
+            .ok_or(Error::NotInNetwork)??;
         drop(kept);
         self.changed.notify_waiters();
 
@@ -588,46 +634,57 @@ impl NetworkNameStore {
     }
 
     /// Merge `incoming`, changes made for `network`, with the changes this node holds
-    /// ([`merge_frontier`]), and note it when that changed them. Whether it changed them, or the
-    /// error saving them gave, in which case nothing changed.
+    /// ([`merge_frontier`]), and note it when that changed them. What it did, or the error saving
+    /// them gave, in which case nothing changed.
     ///
-    /// Nothing is kept when this node is no longer in `network`, checked under the lock, so a
-    /// change for a network it left is never kept as the name of the one it is in now.
+    /// `from` is the member that gave them, with the join it was a member by when it began the
+    /// exchange, or `None` for changes no member gave. Nothing is kept when this node is no longer
+    /// in `network`, or that member no longer a member by that join, so a change for a network
+    /// this node left is never kept as the name of the one it is in now, nor one from a member
+    /// removed while it waited.
     ///
-    /// Comparing, saving and keeping happen under one lock: two members that dial this node at
-    /// once each bring a change, and without it the older could be saved, or kept, after the
-    /// newer, and the two writes would share one temp file.
+    /// Comparing, saving and keeping happen under this store's lock, and the record's, so neither
+    /// a membership nor what this node holds can change in between: two members that dial this
+    /// node at once each bring a change, and without it the older could be saved, or kept, after
+    /// the newer, and a member removed while its change waited behind a write would still have it
+    /// kept.
     pub(crate) fn merge(
         &self,
         network: NetworkId,
         from: Option<(NodeId, Change)>,
         incoming: &[NameChange],
-    ) -> Result<bool> {
-        let _ = from;
+    ) -> Result<Merged> {
         let mut kept = self.lock();
-        if self.network.network_id() != Some(network) {
-            return Ok(false);
-        }
-        let held = held_for(&kept, network);
-        let merged = merge_frontier(&held, incoming);
-        if merged == held {
-            return Ok(false);
-        }
+        let merged = self
+            .network
+            .while_member(network, from, || -> Result<Merged> {
+                let held = held_for(&kept, network);
+                let merged = merge_frontier(&held, incoming);
+                if merged == held {
+                    return Ok(Merged::Unchanged);
+                }
 
-        write_file(&self.path, network, &merged)?;
+                write_file(&self.path, network, &merged)?;
 
-        kept.change = Some((network, merged));
-        kept.generation += 1;
+                kept.change = Some((network, merged));
+                kept.generation += 1;
+                Ok(Merged::Changed)
+            })
+            .unwrap_or(Ok(Merged::NotMember))?;
         drop(kept);
-        self.changed.notify_waiters();
+        if merged == Merged::Changed {
+            self.changed.notify_waiters();
+        }
 
-        Ok(true)
+        Ok(merged)
     }
 
     /// Take `member`'s answer, `changes`, to an exchange this node started at `generation` with
     /// `member` a member of `network` by `join`: when this node is still in that network and the
-    /// member still a member by that join, merge them, and note the member as exchanged with. `None` when the exchange isn't over, so the member is dialled again, or
-    /// when either moved on, so nothing it gave is kept.
+    /// member still a member by that join, merge them, and note the member as exchanged with.
+    /// `None` when the exchange isn't over, so the member is dialled again, or when either moved
+    /// on, so nothing it gave is kept: a node removed while the exchange was in flight still
+    /// thinks it is in the network, so it answers.
     pub(crate) fn take_answer(
         &self,
         member: NodeId,
@@ -636,26 +693,18 @@ impl NetworkNameStore {
         generation: u64,
         changes: Vec<NameChange>,
     ) -> Option<()> {
-        // Still a member, by the same join, now that it has answered: a node removed while the
-        // exchange was in flight still thinks it is in the network, so it answers.
-        if self.network.network_id() != Some(network)
-            || self.network.membership(member) != Some(join)
-        {
-            return None;
-        }
-
         match self.merge(network, Some((member, join)), &changes) {
-            // What was merged is newer than the generation read above, so this member is
-            // exchanged with again at the new one.
-            Ok(true) => return Some(()),
-            Ok(false) => {}
-            // Not kept, so not exchanged: the member is dialled again after a while.
-            Err(_) => return None,
+            // What was merged is newer than `generation`, so this member is exchanged with again
+            // at the new one.
+            Ok(Merged::Changed) => Some(()),
+            Ok(Merged::Unchanged) => {
+                self.mark_given(member, generation);
+                Some(())
+            }
+            // Not kept, so not exchanged: the member is dialled again after a while, or, no
+            // longer a member, not at all.
+            Ok(Merged::NotMember) | Err(_) => None,
         }
-
-        self.mark_given(member, generation);
-
-        Some(())
     }
 
     /// What to give `member`, a member by `join` of `network`, in an exchange this node starts: the
@@ -677,8 +726,10 @@ impl NetworkNameStore {
         Some((kept.generation, held_for(&kept, network)))
     }
 
-    /// Take `member`'s request, made as a member of `network` and giving `incoming`, the changes it
-    /// holds: what to answer it.
+    /// Take `member`'s request, made as a member of `network` by `join`, the join it had when the
+    /// request began, and giving `incoming`, the changes it holds: what to answer it. Refused when
+    /// it isn't a member by that join any more, as when it was removed, or left and joined again,
+    /// while its request was read.
     pub(crate) fn take_request(
         &self,
         network: NetworkId,
@@ -686,44 +737,54 @@ impl NetworkNameStore {
         join: Change,
         incoming: Vec<NameChange>,
     ) -> Request {
-        let _ = join;
-        let Some(join) = self.network.membership(member) else {
-            return Request::NotMember;
-        };
-        if self.network.network_id() != Some(network) {
-            return Request::NotMember;
-        }
-        if self
-            .merge(network, Some((member, join)), &incoming)
-            .is_err()
-        {
-            return Request::NotKept;
+        match self.merge(network, Some((member, join)), &incoming) {
+            Ok(Merged::NotMember) => return Request::NotMember,
+            Err(_) => return Request::NotKept,
+            Ok(Merged::Changed | Merged::Unchanged) => {}
         }
 
         let mut kept = self.lock();
-        // The node may have left, or the member been removed, while the change was merged.
-        if self.network.network_id() != Some(network)
-            || self.network.membership(member) != Some(join)
-        {
-            return Request::NotMember;
+        // The node may have left, or the member been removed, since the change was merged.
+        let held = self
+            .network
+            .while_member(network, Some((member, join)), || {
+                let held = held_for(&kept, network);
+                // The answer is only queued, and may never arrive, so it is no sign the member has
+                // what it says. That the member gave the same changes is: then it is up to date.
+                if merge_frontier(&[], &incoming) == held {
+                    let generation = kept.generation;
+                    let given = kept.given.entry(member).or_default();
+                    *given = (*given).max(generation);
+                }
+                held
+            });
+        match held {
+            Some(held) => Request::Answer(held),
+            None => Request::NotMember,
         }
-        let held = held_for(&kept, network);
-        // The answer is only queued, and may never arrive, so it is no sign the member has what
-        // it says. That the member gave the same changes is: then it is up to date.
-        if merge_frontier(&[], &incoming) == held {
-            let generation = kept.generation;
-            let given = kept.given.entry(member).or_default();
-            *given = (*given).max(generation);
-        }
-        Request::Answer(held)
     }
 
-    /// Leave the network: forget it in the network record, and the changes this node holds for
-    /// it.
+    /// Leave the network: forget the changes this node holds for it, and everything kept about
+    /// the exchange, then the network itself in the record. The highest stamp it gave a change,
+    /// and what its changes had seen, stay, so the changes it makes after joining again are
+    /// stamped above the ones it forgot and supersede all they did.
+    ///
+    /// Fails, changing nothing, when the saved changes can't be removed, as when another process
+    /// holds the file open: a node that left with the file still there would read it back after
+    /// joining the same network again and starting again, and give the forgotten name out again.
+    /// Removed first, under this store's lock, so no change is saved again before the record
+    /// forgets the network. Should the record then fail to forget it, the node is still in it,
+    /// holding no change, and exchanges with every member again.
     pub(crate) fn leave(&self) -> Result<()> {
-        self.network.forget_network()?;
-        self.forget();
-        Ok(())
+        let mut kept = self.lock();
+        self.remove_file()?;
+        kept.change = None;
+        kept.given.clear();
+        let left = self.network.forget_network();
+        drop(kept);
+        self.changed.notify_waiters();
+
+        left
     }
 
     /// Remove the file holding the changes, or fail as a test asks it to.
@@ -733,19 +794,6 @@ impl NetworkNameStore {
             return Err(Error::Io(std::io::Error::other("the file is in use")));
         }
         fs::remove_if_present(&self.path)
-    }
-
-    /// Forget the changes this node holds and everything kept about the exchange: what leaving
-    /// does. The highest stamp it gave a change stays, so the changes it makes after joining again
-    /// are stamped above the ones it forgot.
-    pub(crate) fn forget(&self) {
-        // Under the lock, so a change merged at the same time isn't saved again after it.
-        let mut kept = self.lock();
-        let _ = self.remove_file();
-        kept.change = None;
-        kept.given.clear();
-        drop(kept);
-        self.changed.notify_waiters();
     }
 
     /// The change this node shows for the network it is in, if any: see [`shown`].
@@ -1095,22 +1143,54 @@ fn write_file(path: &Path, network: NetworkId, changes: &[NameChange]) -> Result
     write_json(path, &stored)
 }
 
-/// The highest stamp this node gave a change, as saved at `path`, or `None` when there is no file
-/// or it can't be read.
-fn read_floor(path: &Path) -> Option<u64> {
+/// What this node's changes had seen, as saved at `path`: the highest stamp it gave one, and what
+/// the last one in each network had seen. `None` when there is no file or it can't be read.
+fn read_history(path: &Path) -> Option<History> {
     let text = std::fs::read_to_string(path).ok()?;
-    let stored: StoredFloor = serde_json::from_str(&text).ok()?;
-    (stored.version == FLOOR_VERSION).then_some(stored.stamp)
+    let stored: StoredHistory = serde_json::from_str(&text).ok()?;
+    if stored.version != HISTORY_VERSION {
+        return None;
+    }
+    let mut networks = BTreeMap::new();
+    for StoredSeen { network, seen } in stored.networks {
+        let seen = seen
+            .into_iter()
+            .map(|(bytes, stamp)| {
+                let node = EndpointId::from_bytes(&bytes).ok()?;
+                Some((NodeId::from(node), stamp))
+            })
+            .collect::<Option<BTreeMap<_, _>>>()?;
+        networks.insert(NetworkId::from_bytes(network), seen);
+    }
+    Some((stored.floor, networks))
 }
 
-/// Save `stamp` as the highest stamp this node gave a change, to `path`: see [`write_json`].
-fn write_floor(path: &Path, stamp: u64) -> Result<()> {
-    let stored = StoredFloor {
-        version: FLOOR_VERSION,
-        stamp,
+/// Save `floor` and `networks` to `path`: see [`read_history`] and [`write_json`].
+fn write_history(
+    path: &Path,
+    floor: u64,
+    networks: &BTreeMap<NetworkId, BTreeMap<NodeId, u64>>,
+) -> Result<()> {
+    let stored = StoredHistory {
+        version: HISTORY_VERSION,
+        floor,
+        networks: networks
+            .iter()
+            .map(|(network, seen)| StoredSeen {
+                network: *network.as_bytes(),
+                seen: seen
+                    .iter()
+                    .map(|(node, stamp)| (*EndpointId::from(*node).as_bytes(), *stamp))
+                    .collect(),
+            })
+            .collect(),
     };
     write_json(path, &stored)
 }
+
+/// The highest stamp a node gave a change, and what the last one it made in each network had
+/// seen.
+type History = (u64, BTreeMap<NetworkId, BTreeMap<NodeId, u64>>);
 
 /// Save `value` to `path` the way the other files are saved: a private temp file, synced, renamed
 /// over the old one.
@@ -1403,7 +1483,7 @@ mod tests {
 
     /// The change `by` makes, never having made one before: see [`make_change`].
     fn made(now_ms: u64, held: &[NameChange], by: NodeId, name: Option<NetworkName>) -> NameChange {
-        make_change(0, now_ms, held, by, name)
+        make_change(0, &BTreeMap::new(), now_ms, held, by, name)
     }
 
     fn named(text: &str) -> Option<NetworkName> {

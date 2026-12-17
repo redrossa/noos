@@ -393,6 +393,31 @@ impl NetworkStore {
         act(&state.member_ids())
     }
 
+    /// Run `act` while this node is in `network` and, when `member` is given, that node is a member
+    /// by that join, holding the record's lock for as long as it runs, so neither can change in
+    /// between: what keeping something a member gave does. `None`, without running `act`, when
+    /// either isn't so.
+    ///
+    /// `act` must not call back into this store, and may take a lock of its own only when it is
+    /// always taken after the record's, as [`with_members`](Self::with_members) says.
+    pub(crate) fn while_member<T>(
+        &self,
+        network: NetworkId,
+        member: Option<(NodeId, Change)>,
+        act: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let state = self.lock();
+        if state.network != Some(network) {
+            return None;
+        }
+        if let Some((node, join)) = member
+            && state.member(node).map(|entry| entry.change) != Some(join)
+        {
+            return None;
+        }
+        Some(act())
+    }
+
     /// What this node's network is, as `noos net` reports it.
     ///
     /// Only members are reported: a node that left is a removal marker in the record, and
