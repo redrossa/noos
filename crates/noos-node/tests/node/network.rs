@@ -303,8 +303,8 @@ async fn any_member_can_invite() {
 /// What is timed is A's wait for B, not the whole join. The whole join also holds C dialling
 /// A, both handshakes and A writing its record, and on a busy Windows machine that work alone
 /// took close to 4 seconds, past the 2 seconds the whole join used to get. A writes C into its
-/// record, then tells its members, then answers C, so the wait starts when A first lists C and
-/// ends when C's join returns: A's [`ANNOUNCE_LIMIT`] for B, A's answer and C writing its own
+/// record, then tells its members, then answers C, so the wait starts no later than when A lists C
+/// and ends when C's join returns: A's [`ANNOUNCE_LIMIT`] for B, A's answer and C writing its own
 /// record. It must stay under [`NOT_HELD_UP`], half the default limit: an inviter that waited
 /// the default for B instead, or for iroh to give up on it, fails.
 #[tokio::test(flavor = "multi_thread")]
@@ -335,23 +335,28 @@ async fn a_join_is_not_held_up_by_a_member_that_is_not_running() {
         let mut client_c = c.client().await;
         let mut watching_a = a.client().await;
 
+        // A lists C once it has written C into its record, which is just before it tells B. The
+        // wait is timed from the start of the last read that still found C missing, which is no
+        // later than when A listed it: a read that answers late, or a join that ends before a read
+        // sees C, can only make the time measured longer, never hide A's wait.
+        let mut not_yet_listed = Instant::now();
         let joining = tokio::spawn(async move {
             let joined = client_c.join(&invite_c).await;
             (Instant::now(), joined, client_c)
         });
-
-        // A lists C once it has written C into its record, which is just before it tells B.
-        let listed_at = loop {
+        loop {
+            let read_at = Instant::now();
             let network = watching_a.network().await.expect("network on A");
             if network.is_member(c_id) || joining.is_finished() {
-                break Instant::now();
+                break;
             }
+            not_yet_listed = read_at;
             tokio::time::sleep(POLL).await;
-        };
+        }
 
         let (joined_at, joined, mut client_c) = joining.await.expect("C's join ran");
         joined.expect("C joins while the other member is offline");
-        let took = joined_at.saturating_duration_since(listed_at);
+        let took = joined_at.saturating_duration_since(not_yet_listed);
 
         assert!(
             took < NOT_HELD_UP,
