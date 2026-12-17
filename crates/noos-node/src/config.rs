@@ -787,6 +787,17 @@ impl Config {
         self.data_dir.join("network-name.json")
     }
 
+    /// Path of the highest stamp this node gave a change to its network's name,
+    /// `<data_dir>/network-name-stamp.json`.
+    ///
+    /// Kept when the node leaves, unlike [`network_name_path`](Self::network_name_path), so a
+    /// change it makes after joining again is stamped above every one it made before, even those
+    /// its members still hold and it has forgotten. JSON, mode `0600`. Its absence means the node
+    /// never set or cleared a network's name.
+    pub fn network_name_stamp_path(&self) -> PathBuf {
+        self.data_dir.join("network-name-stamp.json")
+    }
+
     /// Path of the record of the commands members ran on this node, `<data_dir>/runs.log`.
     ///
     /// One line for each run this node refused, started, or saw end. Appended to, never shortened

@@ -280,6 +280,7 @@ use iroh::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::Notify,
     task::JoinSet,
     time::{Instant, timeout},
@@ -320,14 +321,16 @@ const FILE_VERSION: u32 = 2;
 /// A message on `noos/netname/1`.
 #[derive(Debug, Serialize, Deserialize)]
 enum NetworkNameMessage {
-    /// What the dialler sends: the network it claims to be a member of, and the changes it holds
-    /// for it, none when it has no name.
-    NetworkName {
-        network: [u8; NetworkId::LEN],
-        changes: Vec<WireChange>,
-    },
-    /// The answerer's changes, merged with the dialler's, once it has kept the dialler's.
-    Answer { changes: Vec<WireChange> },
+    /// What the dialler starts with: the network it claims to be a member of. The changes it
+    /// holds for it follow.
+    NetworkName { network: [u8; NetworkId::LEN] },
+    /// What the answerer starts with, once it has kept the dialler's changes. Its own, merged
+    /// with them, follow.
+    Answer,
+    /// A piece of the changes a side holds, encoded: see [`send_changes`].
+    Part(Vec<u8>),
+    /// The last piece has been sent.
+    End,
 }
 
 /// A [`NameChange`] as it travels or is stored.
@@ -405,6 +408,9 @@ fn from_wire(wire: Vec<WireChange>) -> Result<Vec<NameChange>, ()> {
 pub(crate) struct NetworkNameStore {
     /// `<data_dir>/network-name.json`: the changes this node holds, with the network they're for.
     path: PathBuf,
+    /// `<data_dir>/network-name-stamp.json`: the highest stamp this node gave a change it made,
+    /// which leaving doesn't forget.
+    stamp_path: PathBuf,
     /// This node, which stamps the changes it makes.
     this: NodeId,
     /// The network record, whose ID the kept change belongs to.
@@ -449,12 +455,18 @@ struct StoredFile {
 impl NetworkNameStore {
     /// The store for a node whose record is `network`: the changes the file at `path` holds, when
     /// they are for the network this node is in.
-    pub(crate) fn open(path: PathBuf, this: NodeId, network: Arc<NetworkStore>) -> Self {
+    pub(crate) fn open(
+        path: PathBuf,
+        stamp_path: PathBuf,
+        this: NodeId,
+        network: Arc<NetworkStore>,
+    ) -> Self {
         let _ = fs::remove_if_present(&temp_path(&path));
         let change = read_file(&path).filter(|(id, _)| network.network_id() == Some(*id));
 
         NetworkNameStore {
             path,
+            stamp_path,
             this,
             network,
             kept: Mutex::new(Kept {
@@ -490,11 +502,16 @@ impl NetworkNameStore {
     /// checked under the lock: a request read before a leave and a join can go on after them, and
     /// must not name the network joined since, nor save its name under the old ID.
     fn set_for(&self, network: NetworkId, name: Option<NetworkName>) -> Result<()> {
+        self.set_at(network, name, now_ms())
+    }
+
+    /// [`set_for`](Self::set_for), with this node's clock reading `now_ms`.
+    fn set_at(&self, network: NetworkId, name: Option<NetworkName>, now_ms: u64) -> Result<()> {
         let mut kept = self.lock();
         if self.network.network_id() != Some(network) {
             return Err(Error::NotInNetwork);
         }
-        let changes = vec![made(now_ms(), &held_for(&kept, network), self.this, name)];
+        let changes = vec![made(now_ms, &held_for(&kept, network), self.this, name)];
         write_file(&self.path, network, &changes)?;
 
         kept.change = Some((network, changes));
@@ -762,81 +779,149 @@ impl NetworkNameHandler {
             key_exchange::connect(&self.endpoint, &self.dialled, member, NETWORK_NAME_ALPN)
                 .await
                 .ok()?;
-        let done = self.give(&connection, network, join).await;
+        let remote = NodeId::from(connection.remote_id());
+        let done = async {
+            let (mut send, mut recv) = connection.open_bi().await.ok()?;
+            give(&self.names, &mut send, &mut recv, remote, network, join).await
+        }
+        .await;
         connection.close(CLOSE_DONE, b"done");
 
         done
     }
 
-    /// The dialler's half of [the protocol](self#sharing-it).
-    async fn give(&self, connection: &Connection, network: NetworkId, join: Change) -> Option<()> {
-        let member = NodeId::from(connection.remote_id());
-        let (generation, changes) = self.names.outgoing(network, member, join)?;
-
-        let (mut send, mut recv) = connection.open_bi().await.ok()?;
-        let message = NetworkNameMessage::NetworkName {
-            network: *network.as_bytes(),
-            changes: to_wire(&changes),
-        };
-        frame::send(&mut send, &message).await.ok()?;
-        send.finish().ok()?;
-
-        let Some(NetworkNameMessage::Answer { changes }) = frame::recv(&mut recv).await.ok()?
-        else {
-            return None;
-        };
-        // An answer with a change that isn't one isn't an answer: the member is dialled again.
-        let changes = from_wire(changes).ok()?;
-        self.names
-            .take_answer(member, network, join, generation, changes)
-    }
-
-    /// The answerer's half of [the protocol](self#sharing-it).
+    /// The answerer's half of [the protocol](self#sharing-it), on `connection`.
     async fn answer(&self, connection: &Connection) -> Result<(), AcceptError> {
         let remote = NodeId::from(connection.remote_id());
 
         let Ok((mut send, mut recv)) = connection.accept_bi().await else {
             return Ok(());
         };
-        let message = frame::recv(&mut recv)
+        match answer(&self.names, &mut send, &mut recv, remote)
             .await
-            .map_err(AcceptError::from_err)?;
-        let Some(NetworkNameMessage::NetworkName { network, changes }) = message else {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
-            return Ok(());
-        };
-
-        let network = NetworkId::from_bytes(network);
-        // A change that isn't one is nothing to keep, so the exchange isn't over.
-        let Ok(incoming) = from_wire(changes) else {
-            connection.close(CLOSE_DONE, b"not kept");
-            return Ok(());
-        };
-        let changes = match self.names.take_request(network, remote, incoming) {
-            Request::NotMember => {
-                connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
-                return Ok(());
-            }
-            // The dialler's change wasn't kept, so the exchange isn't over: no answer, so the
+            .map_err(AcceptError::from_err)?
+        {
+            Answered::Answered => send.finish()?,
+            Answered::NotMember => connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON),
+            // The dialler's changes weren't kept, so the exchange isn't over: no answer, so the
             // dialler tries again.
-            Request::NotKept => {
-                connection.close(CLOSE_DONE, b"not kept");
-                return Ok(());
-            }
-            Request::Answer(changes) => changes,
-        };
-        frame::send(
-            &mut send,
-            &NetworkNameMessage::Answer {
-                changes: to_wire(&changes),
-            },
-        )
-        .await
-        .map_err(AcceptError::from_err)?;
-        send.finish()?;
+            Answered::NotKept => connection.close(CLOSE_DONE, b"not kept"),
+        }
 
         Ok(())
     }
+}
+
+/// How the answerer ended an exchange.
+#[derive(Debug, PartialEq, Eq)]
+enum Answered {
+    /// It sent its answer.
+    Answered,
+    /// It refused: the dialler isn't a member of the network it claims, or this node isn't in it.
+    NotMember,
+    /// It hung up without an answer: the dialler's changes couldn't be kept.
+    NotKept,
+}
+
+/// The dialler's half of [the protocol](self#sharing-it), with `member`, a member of `network` by
+/// `join`, over `send` and `recv`: it gives the changes `names` holds, then takes the answer.
+/// `None` when that didn't finish.
+async fn give<W, R>(
+    names: &NetworkNameStore,
+    send: &mut W,
+    recv: &mut R,
+    member: NodeId,
+    network: NetworkId,
+    join: Change,
+) -> Option<()>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let (generation, changes) = names.outgoing(network, member, join)?;
+
+    let head = NetworkNameMessage::NetworkName {
+        network: *network.as_bytes(),
+    };
+    frame::send(send, &head).await.ok()?;
+    send_changes(send, &changes).await.ok()?;
+    send.shutdown().await.ok()?;
+
+    let Some(NetworkNameMessage::Answer) = frame::recv(recv).await.ok()? else {
+        return None;
+    };
+    // An answer with a change that isn't one isn't an answer: the member is dialled again.
+    let changes = from_wire(recv_changes(recv).await.ok()?).ok()?;
+    names.take_answer(member, network, join, generation, changes)
+}
+
+/// The answerer's half of [the protocol](self#sharing-it), with `remote`, over `send` and `recv`:
+/// it takes the changes the dialler gives, then answers with those `names` holds. The caller
+/// finishes `send` once it answered.
+async fn answer<W, R>(
+    names: &NetworkNameStore,
+    send: &mut W,
+    recv: &mut R,
+    remote: NodeId,
+) -> Result<Answered>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let Some(NetworkNameMessage::NetworkName { network }) = frame::recv(recv).await? else {
+        return Ok(Answered::NotMember);
+    };
+    let network = NetworkId::from_bytes(network);
+    // Refused before the changes are read, so a node that isn't a member can't make this one take
+    // them in.
+    if names.network.network_id() != Some(network) || names.network.membership(remote).is_none() {
+        return Ok(Answered::NotMember);
+    }
+
+    // A change that isn't one is nothing to keep, so the exchange isn't over.
+    let Ok(incoming) = from_wire(recv_changes(recv).await?) else {
+        return Ok(Answered::NotKept);
+    };
+    let changes = match names.take_request(network, remote, incoming) {
+        Request::NotMember => return Ok(Answered::NotMember),
+        Request::NotKept => return Ok(Answered::NotKept),
+        Request::Answer(changes) => changes,
+    };
+
+    frame::send(send, &NetworkNameMessage::Answer).await?;
+    send_changes(send, &changes).await?;
+    Ok(Answered::Answered)
+}
+
+/// Send `changes`, encoded, as [`NetworkNameMessage::Part`]s, then [`NetworkNameMessage::End`].
+async fn send_changes<W>(send: &mut W, changes: &[NameChange]) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let bytes = postcard::to_allocvec(&to_wire(changes)).map_err(invalid_data)?;
+    frame::send(send, &NetworkNameMessage::Part(bytes)).await?;
+    frame::send(send, &NetworkNameMessage::End).await
+}
+
+/// Read what [`send_changes`] sent.
+async fn recv_changes<R>(recv: &mut R) -> Result<Vec<WireChange>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut bytes = Vec::new();
+    loop {
+        match frame::recv(recv).await? {
+            Some(NetworkNameMessage::Part(part)) => bytes.extend(part),
+            Some(NetworkNameMessage::End) => break,
+            _ => return Err(invalid_data("expected a part of the network name changes")),
+        }
+    }
+    postcard::from_bytes(&bytes).map_err(invalid_data)
+}
+
+/// An exchange that broke the protocol.
+fn invalid_data(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
+    Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
 impl ProtocolHandler for NetworkNameHandler {
@@ -1023,7 +1108,8 @@ mod tests {
                 &[Entry::joined(EndpointAddr::new(member.into()), 1, this)],
             )
             .expect("a network with a member");
-        NetworkNameStore::open(path, this, network)
+        let stamp_path = path.with_file_name("network-name-stamp.json");
+        NetworkNameStore::open(path, stamp_path, this, network)
     }
 
     /// Changes that reach a node at once, as they do when several members dial it together, all
@@ -1421,7 +1507,12 @@ mod tests {
                     &[Entry::joined(EndpointAddr::new(other.into()), 1, this)],
                 )
                 .expect("a network with the other member");
-            NetworkNameStore::open(dir.join(format!("{name}-network-name.json")), this, record)
+            NetworkNameStore::open(
+                dir.join(format!("{name}-network-name.json")),
+                dir.join(format!("{name}-network-name-stamp.json")),
+                this,
+                record,
+            )
         };
         (open(a, b, "a"), open(b, a, "b"))
     }
@@ -1481,5 +1572,138 @@ mod tests {
         assert_eq!(next_stamp(1_000, 999), 1_000, "the clock is ahead");
         assert_eq!(next_stamp(1_000, 1_000), 1_001, "the clock is level");
         assert_eq!(next_stamp(1_000, 5_000), 5_001, "the clock is behind");
+    }
+
+    /// `store` as its node finds it when it starts again.
+    fn restarted(store: NetworkNameStore) -> NetworkNameStore {
+        NetworkNameStore::open(
+            store.path.clone(),
+            store.stamp_path.clone(),
+            store.this,
+            Arc::clone(&store.network),
+        )
+    }
+
+    /// A, its clock ahead, names the network at 5000, and B takes it. A leaves, starts again,
+    /// and joins the network again through another member, its clock now right. While apart,
+    /// B clears the name at 3000, and A names it at 4000 before it learned anything. Neither saw
+    /// the other's change, so A's, made later by its clock, wins everywhere: that A once made a
+    /// change at 5000 that B saw doesn't make B's clear supersede the one A made after joining.
+    #[test]
+    fn a_change_made_after_leaving_and_joining_again_goes_by_its_clock() {
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let (a, b) = two_members(dir.path());
+        let network = a.network.network_id().expect("in a network");
+
+        a.set_at(network, named("fast"), 5_000).expect("A names it");
+        b.merge(network, &holding(&a)).expect("B takes it");
+
+        a.network.forget_network().expect("A leaves");
+        a.forget();
+        let a = restarted(a);
+        a.network
+            .record_join(
+                network,
+                2,
+                &[Entry::joined(EndpointAddr::new(b.this.into()), 2, a.this)],
+            )
+            .expect("A joins again");
+        assert_eq!(a.current().expect("in a network"), None, "A forgot it");
+
+        b.set_at(network, None, 3_000).expect("B clears it");
+        a.set_at(network, named("later"), 4_000)
+            .expect("A names it again");
+
+        b.merge(network, &holding(&a)).expect("B takes A's");
+        a.merge(network, &holding(&b)).expect("A takes B's");
+        assert_eq!(b.current().expect("in a network"), named("later"), "B");
+        assert_eq!(a.current().expect("in a network"), named("later"), "A");
+    }
+
+    /// The changes a network ends with when 50 members named it one after another, then 42 of
+    /// them named it apart from each other: 42 changes, each having seen all 50 members, more
+    /// than one frame holds.
+    fn many_changes() -> Vec<NameChange> {
+        const MEMBERS: u8 = 50;
+        const APART: u8 = 42;
+        // Clocks as they read today, so their stamps take as many bytes as they do.
+        const NOW: u64 = 1_800_000_000_000;
+
+        let makers: Vec<NodeId> = (0..MEMBERS).map(|seed| node(100 + seed)).collect();
+        let mut last = Vec::new();
+        for (at, maker) in (NOW..).zip(&makers) {
+            last = vec![made(at, &last, *maker, named("one-after-another"))];
+        }
+        let changes: Vec<NameChange> = (NOW + 1_000..)
+            .zip(&makers[..usize::from(APART)])
+            .map(|(at, maker)| made(at, &last, *maker, named(&format!("apart-{at}"))))
+            .collect();
+
+        let bytes = postcard::to_allocvec(&to_wire(&changes)).expect("encode");
+        assert!(bytes.len() > frame::MAX_PAYLOAD, "more than one frame");
+        changes
+    }
+
+    /// One exchange, `dialler` giving to `answerer` and taking its answer, over in-memory streams.
+    async fn exchange_between(dialler: &NetworkNameStore, answerer: &NetworkNameStore) {
+        let network = dialler.network.network_id().expect("in a network");
+        let join = dialler
+            .network
+            .membership(answerer.this)
+            .expect("the answerer is a member");
+        let (mut request_tx, mut request_rx) = tokio::io::duplex(16 * 1024);
+        let (mut answer_tx, mut answer_rx) = tokio::io::duplex(16 * 1024);
+
+        let (given, answered) = tokio::join!(
+            give(
+                dialler,
+                &mut request_tx,
+                &mut answer_rx,
+                answerer.this,
+                network,
+                join
+            ),
+            async {
+                let answered = answer(answerer, &mut answer_tx, &mut request_rx, dialler.this)
+                    .await
+                    .expect("answered");
+                answer_tx.shutdown().await.expect("finish the answer");
+                answered
+            },
+        );
+
+        assert_eq!(answered, Answered::Answered);
+        assert_eq!(given, Some(()), "the exchange finished");
+    }
+
+    /// A node that joins a network whose member holds more changes than one frame takes learns
+    /// the name the network shows, whether it dials the member or the member dials it.
+    #[tokio::test]
+    async fn a_joining_node_learns_the_name_from_more_than_one_frame_of_changes() {
+        let changes = many_changes();
+        let winner = shown(&merge_frontier(&[], &changes)).and_then(|change| change.name);
+        assert!(winner.is_some());
+
+        for joining_dials in [true, false] {
+            let dir = tempfile::TempDir::new().expect("a temp dir");
+            let (member, joining) = two_members(dir.path());
+            let network = member.network.network_id().expect("in a network");
+            member
+                .merge(network, &changes)
+                .expect("the member holds them");
+
+            if joining_dials {
+                exchange_between(&joining, &member).await;
+            } else {
+                exchange_between(&member, &joining).await;
+            }
+
+            assert_eq!(
+                joining.current().expect("in a network"),
+                winner,
+                "the joining node dials: {joining_dials}"
+            );
+            assert_eq!(holding(&joining), holding(&member), "the same changes");
+        }
     }
 }

@@ -348,6 +348,7 @@ impl Node {
         // set or cleared it in, for that same network and no other.
         let network_name = Arc::new(NetworkNameStore::open(
             config.network_name_path(),
+            config.network_name_stamp_path(),
             NodeId::from(secret_key.public()),
             Arc::clone(&network),
         ));
