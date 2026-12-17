@@ -9,9 +9,12 @@
 //! [`Config::bind_port`]: noos_node::Config::bind_port
 //! [`Config::share_network_name`]: noos_node::Config::share_network_name
 
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
-use noos_node::{Client, Config, Error, NetworkName};
+use noos_node::{Client, Config, Error, NetworkName, NodeId};
 
 use crate::common::{
     SETTLE_TIMEOUT, TRIO_ANNOUNCE_LIMIT, TestNode, bounded, issue, spawn_changing_config,
@@ -460,6 +463,88 @@ async fn leaving_forgets_the_name() {
             "the network B left keeps its name"
         );
     })
+    .await
+}
+
+/// The members `node` lists.
+async fn members_of(node: &TestNode) -> Vec<NodeId> {
+    node.client()
+        .await
+        .network()
+        .await
+        .expect("the node lists its network")
+        .members
+        .iter()
+        .map(|member| member.node)
+        .collect()
+}
+
+/// B leaves while a folder stands where the leave has to write the file `in_the_way` gives for
+/// B's config, so the leave can't finish: it fails, saying how to recover, and changes nothing.
+/// B is still in its network with its name, across a restart too, and A, which B didn't tell,
+/// still lists it. With the folder gone, B leaves.
+async fn a_leave_that_cannot_write_changes_nothing(in_the_way: impl Fn(&Config) -> PathBuf) {
+    let mut nodes = network_of(&[NEW, NEW]).await;
+    let b = nodes.pop().expect("B");
+    let a = nodes.pop().expect("A");
+    set(&a, Some("reno")).await;
+    until_named(&b, "B learns the name", Some("reno")).await;
+
+    let folder = in_the_way(&b.config);
+    std::fs::create_dir_all(folder.join("in-the-way")).expect("a folder in the way");
+    let failed = b.client().await.leave().await.expect_err("the leave fails");
+    assert!(
+        failed.to_string().contains("run `noos leave` again"),
+        "says how to recover: {failed}"
+    );
+    assert_eq!(
+        name_of(&b).await.as_deref(),
+        Some("reno"),
+        "B keeps the name"
+    );
+    assert_eq!(
+        members_of(&b).await,
+        vec![a.id()],
+        "B is still in the network"
+    );
+    tokio::time::sleep(QUIET).await;
+    assert!(members_of(&a).await.contains(&b.id()), "A wasn't told");
+
+    std::fs::remove_dir_all(&folder).expect("clear the way");
+    let b = b.restart().await;
+    assert_eq!(
+        name_of(&b).await.as_deref(),
+        Some("reno"),
+        "kept across a restart"
+    );
+    assert_eq!(
+        members_of(&b).await,
+        vec![a.id()],
+        "in the network across a restart"
+    );
+
+    let mut on_b = b.client().await;
+    on_b.leave().await.expect("B leaves");
+    expect_not_in_network(&mut on_b).await;
+}
+
+/// A leave that can't move the saved name out of the way, as when another process holds the file
+/// open, changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leave_that_cannot_forget_the_name_changes_nothing() {
+    bounded(a_leave_that_cannot_write_changes_nothing(|config| {
+        config.network_name_path().with_extension("json.leaving")
+    }))
+    .await
+}
+
+/// A leave that can't save the network record without the network changes nothing: not the name
+/// either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leave_that_cannot_save_the_record_changes_nothing() {
+    bounded(a_leave_that_cannot_write_changes_nothing(|config| {
+        config.network_path().with_extension("json.tmp")
+    }))
     .await
 }
 
