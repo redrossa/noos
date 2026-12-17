@@ -32,6 +32,7 @@ use crate::{
     lock::NodeLock,
     names::{self, NamesHandler, NamesStore},
     network_name::{LeaveFailed, NETWORK_NAME_ALPN, NetworkNameHandler, NetworkNameStore},
+    network_store::Failed,
     network_store::NetworkStore,
     network_store::Removal,
     probe::{Meter, Os, Probe},
@@ -1441,11 +1442,7 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
     let committed = match requests.network_name.commit_leave() {
         Ok(committed) => committed,
         Err(LeaveFailed::NotInNetwork) => return Err(Failure::NotInNetwork),
-        Err(LeaveFailed::Unchanged(err)) => return Err(leave_failure(err)),
-        Err(LeaveFailed::NameNotRestored(errors)) => {
-            let (err, restore) = *errors;
-            return Err(name_not_restored(err, restore));
-        }
+        Err(LeaveFailed::Failed(failed)) => return Err(leave_failure(*failed)),
     };
 
     // The code is for this network, and from here this node is leaving it: one used after
@@ -1481,40 +1478,44 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
     }
 }
 
-/// A leave that couldn't save what it had to, `err`, before it changed anything.
-fn leave_failure(err: Error) -> Failure {
-    Failure::Io {
-        message: format!(
+/// A leave that couldn't save what it had to, and undid what it did before it told anyone: it
+/// changed nothing, unless undoing failed too, which a line for each says.
+fn leave_failure(failed: Failed) -> Failure {
+    let Failed { err, leftovers } = failed;
+    let message = if leftovers.is_empty() {
+        format!(
             "could not leave the network: {err}. Nothing changed: this node is still in its \
              network, and no member was told; fix that and run `noos leave` again"
-        ),
-    }
-}
-
-/// A leave that couldn't save the network record, `err`, so changed nothing, and then couldn't
-/// put the network's name back where it is saved, `restore`: the node holds the name, and saves it
-/// again with the next change to it, but forgets it should it start again before that, until a
-/// member gives it again.
-fn name_not_restored(err: Error, restore: Error) -> Failure {
-    Failure::Io {
-        message: format!(
+        )
+    } else {
+        format!(
             "could not leave the network: {err}. This node is still in its network, and no \
-             member was told\nnoos: could not put the network's name back: {restore}. This node \
-             still shows it, but forgets it if it starts again before the name changes, until a \
-             member gives it again; fix that and run `noos leave` again"
-        ),
-    }
+             member was told; fix that and run `noos leave` again{}",
+            lines(&leftovers)
+        )
+    };
+    Failure::Io { message }
 }
 
 /// A leave whose record replaced the old one before saving it failed, `err`, and whose old record
 /// couldn't be put back, `restore`: the record is saved without the network, so the leave went on.
-fn record_not_restored(err: Error, restore: Error) -> Failure {
+fn record_not_restored(err: Error, restore: Failed) -> Failure {
     Failure::Io {
         message: format!(
             "could not leave the network: {err}\nnoos: could not put the network record back: \
-             {restore}. This node has left its network all the same, and its members were told"
+             {}. This node has left its network all the same, and its members were told{}",
+            restore.err,
+            lines(&restore.leftovers)
         ),
     }
+}
+
+/// `leftovers` as error lines of their own, after the one they follow.
+fn lines(leftovers: &[String]) -> String {
+    leftovers
+        .iter()
+        .map(|line| format!("\nnoos: {line}"))
+        .collect()
 }
 
 /// Remove `node` from this node's network: refused in no network, for this node itself, and for

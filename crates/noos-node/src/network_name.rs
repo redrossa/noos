@@ -330,7 +330,7 @@ use crate::{
     Error, NetworkId, NodeId, Result, frame, fs,
     key_exchange::{self, Dialled},
     membership::Change,
-    network_store::{LeaveSaved, NetworkStore},
+    network_store::{Failed, LeaveSaved, NetworkStore},
 };
 
 /// The ALPN members exchange the network's name on.
@@ -464,7 +464,7 @@ pub(crate) struct NetworkNameStore {
     kept: Mutex<Kept>,
     /// Woken when the change changes, so every member is exchanged with again.
     changed: Notify,
-    /// Whether removing the file fails, as a test asks.
+    /// Whether moving the saved name aside for a leave fails, as a test asks.
     #[cfg(test)]
     fail_removal: std::sync::atomic::AtomicBool,
     /// Whether putting the staged name back fails, as a test asks.
@@ -500,9 +500,9 @@ pub(crate) struct LeaveCommitted {
     pub(crate) left: Change,
     /// The members to tell.
     pub(crate) members: Vec<EndpointAddr>,
-    /// The error saving the record gave after it replaced the old one, and the error putting the
-    /// old one back gave: the record is saved without the network all the same.
-    pub(crate) unrestored: Option<Box<(Error, Error)>>,
+    /// The error saving the record gave after it replaced the old one, and how putting the old
+    /// one back failed: the record is saved without the network all the same.
+    pub(crate) unrestored: Option<Box<(Error, Failed)>>,
 }
 
 /// Why [`NetworkNameStore::commit_leave`] saved no leave.
@@ -510,11 +510,9 @@ pub(crate) struct LeaveCommitted {
 pub(crate) enum LeaveFailed {
     /// This node is in no network, or is leaving it already.
     NotInNetwork,
-    /// Saving failed, and nothing changed.
-    Unchanged(Error),
-    /// Saving the record failed, so this node is still in its network, and putting its name back
-    /// failed too.
-    NameNotRestored(Box<(Error, Error)>),
+    /// Saving failed, so this node is still in its network. Nothing changed, unless undoing what
+    /// came before failed too, which [`Failed::leftovers`] says.
+    Failed(Box<Failed>),
 }
 
 /// What [`NetworkNameStore::merge`] did.
@@ -551,9 +549,6 @@ pub(crate) enum Request {
 struct StoredFile {
     version: u32,
     network: [u8; NetworkId::LEN],
-    /// The network record's counter when a leave staged the changes; none for changes saved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    counter: Option<u64>,
     /// Every node ID the changes name, which the changes give by their place here.
     nodes: Vec<String>,
     changes: Vec<StoredChange>,
@@ -573,8 +568,22 @@ struct StoredChange {
 #[derive(Debug, PartialEq, Eq)]
 struct Stored {
     network: NetworkId,
-    counter: Option<u64>,
     changes: Vec<NameChange>,
+}
+
+/// The file holding the network and the network record's counter a leave staged the saved name
+/// at: see [`NetworkNameStore::commit_leave`].
+#[derive(Serialize, Deserialize)]
+struct StagedAt {
+    version: u32,
+    network: [u8; NetworkId::LEN],
+    counter: u64,
+}
+
+/// What a [`StagedAt`] holds.
+struct Staged {
+    network: NetworkId,
+    counter: u64,
 }
 
 /// The file holding the highest stamp a node gave a change, and what the last one it made in each
@@ -603,28 +612,36 @@ impl NetworkNameStore {
         this: NodeId,
         network: Arc<NetworkStore>,
     ) -> Self {
-        let leaving = leaving_path(&path);
-        for temp in [&path, &history_path, &leaving] {
+        let (leaving, staged_at) = (leaving_path(&path), staged_at_path(&path));
+        for temp in [&path, &history_path, &leaving, &staged_at] {
             let _ = fs::remove_if_present(&temp_path(temp));
         }
+        let forget_staged = || {
+            let _ = fs::remove_if_present(&leaving);
+            let _ = fs::remove_if_present(&staged_at);
+        };
         let record = (network.network_id(), network.counter());
         let saved = read_stored(&path).filter(|stored| record.0 == Some(stored.network));
-        let change = match (saved, read_stored(&leaving)) {
-            // A save after a leave failed to put the staged changes back is the newer.
-            (Some(saved), _) => {
-                let _ = fs::remove_if_present(&leaving);
+        let change = match (saved, read_staged_at(&staged_at), read_stored(&leaving)) {
+            // A leave that stopped before it moved the file, or a save after a leave failed to
+            // put the staged file back: the saved file is the newer.
+            (Some(saved), _, _) => {
+                forget_staged();
                 Some(saved)
             }
             // A leave that stopped before the record was saved: see `commit_leave`. Should the
             // move fail, the changes are held all the same, and saved with the next change.
-            (None, Some(staged))
-                if (Some(staged.network), Some(record.1)) == (record.0, staged.counter) =>
+            (None, Some(at), Some(staged))
+                if (record.0, record.1) == (Some(at.network), at.counter)
+                    && staged.network == at.network =>
             {
-                let _ = std::fs::rename(&leaving, &path);
+                if std::fs::rename(&leaving, &path).is_ok() {
+                    let _ = fs::remove_if_present(&staged_at);
+                }
                 Some(staged)
             }
             _ => {
-                let _ = fs::remove_if_present(&leaving);
+                forget_staged();
                 None
             }
         }
@@ -857,18 +874,18 @@ impl NetworkNameStore {
         }
     }
 
-    /// Save this node's leave, as the first step of `noos leave`: stage the changes it holds,
-    /// then save the network record without the network ([`NetworkStore::commit_leave`]). From
-    /// there it has left, even should it stop before [`finish_leave`](Self::finish_leave), and
-    /// saves no change. It still shows the name meanwhile.
+    /// Save this node's leave, as the first step of `noos leave`: stage the saved name, then save
+    /// the network record without the network ([`NetworkStore::commit_leave`]). From there it has
+    /// left, even should it stop before [`finish_leave`](Self::finish_leave), and saves no change.
+    /// It still shows the name meanwhile.
     ///
-    /// Staging writes the changes, with the network and the record's counter, to
-    /// `network-name.json.leaving`, then removes `network-name.json`. Both happen under the
+    /// Staging writes the network and the record's counter to `network-name.json.staged-at`, then
+    /// moves `network-name.json`, as it is, to `network-name.json.leaving`. Both happen under the
     /// record's lock, right before the record is saved, so the counter staged is the one the
     /// record has until it is saved: a node that starts again with the record still in that
-    /// network at that counter stopped before its leave was saved, and takes the staged changes
-    /// back ([`open`](Self::open)). Any other record, out of the network or in it again, which
-    /// a join stamps above the leave, means the leave was saved, and they are dropped:
+    /// network at that counter stopped before its leave was saved, and moves the name back
+    /// ([`open`](Self::open)). Any other record, out of the network or in it again, which a join
+    /// stamps above the leave, means the leave was saved, and the staged files are dropped:
     ///
     /// ```text
     /// record: network N, counter 7   ->  stage: N, 7   ->   save: no network, counter 8
@@ -876,14 +893,15 @@ impl NetworkNameStore {
     /// starts again with none, or with N joined again at 9 or above: the leave was saved
     /// ```
     ///
-    /// `network-name.json` goes before the leave is saved because nothing could take it back
+    /// `network-name.json` moves before the leave is saved because nothing could take it back
     /// after: a node that left with it still there would read it back after joining the same
     /// network again and starting again, and give the forgotten name out again. So a file another
     /// process holds open fails the leave, changing nothing.
     ///
-    /// Fails, changing nothing, when staging or saving the record fails: the staged changes are
-    /// moved back. Should moving them back fail, [`LeaveFailed::NameNotRestored`] says so; this
-    /// node still holds them, and saves them again with the next change it makes or takes.
+    /// Fails when staging or saving the record fails, undoing what it did: the name is moved back,
+    /// as it was, and the files it made removed. What it couldn't undo is in
+    /// [`Failed::leftovers`]; this node still holds the name meanwhile, and saves it again with
+    /// the next change it makes or takes.
     pub(crate) fn commit_leave(&self) -> std::result::Result<LeaveCommitted, LeaveFailed> {
         let mut kept = self.lock();
         if kept.leaving {
@@ -892,7 +910,7 @@ impl NetworkNameStore {
 
         let mut staged = false;
         let saved = self.network.commit_leave(|network, counter| {
-            staged = self.stage(&kept, network, counter)?;
+            staged = self.stage(network, counter)?;
             Ok(())
         });
         match saved {
@@ -909,64 +927,100 @@ impl NetworkNameStore {
                 })
             }
             Ok(LeaveSaved::NotInNetwork) => Err(LeaveFailed::NotInNetwork),
-            Err(err) if staged => match self.unstage() {
-                Ok(()) => Err(LeaveFailed::Unchanged(err)),
-                Err(restore) => Err(LeaveFailed::NameNotRestored(Box::new((err, restore)))),
-            },
-            Err(err) => Err(LeaveFailed::Unchanged(err)),
+            Err(mut failed) => {
+                if staged {
+                    failed.leftovers.extend(self.unstage());
+                }
+                Err(LeaveFailed::Failed(Box::new(failed)))
+            }
         }
     }
 
-    /// Stage the changes `kept` holds for `network`, whose record's counter is `counter`, for a
-    /// leave: see [`commit_leave`](Self::commit_leave). Whether there were any to stage. Fails,
-    /// with nothing staged and `network-name.json` where it was, when either step fails.
-    fn stage(&self, kept: &Kept, network: NetworkId, counter: u64) -> Result<bool> {
-        let leaving = leaving_path(&self.path);
-        let held = held_for(kept, network);
-        let staged = !held.is_empty();
-        if staged {
-            write_file(&leaving, network, Some(counter), &held)?;
-        } else {
-            let _ = fs::remove_if_present(&leaving);
+    /// Stage the saved name for a leave of `network`, whose record's counter is `counter`: see
+    /// [`commit_leave`](Self::commit_leave). Whether there was one to stage. Fails, undoing what it
+    /// did, when either step fails.
+    fn stage(&self, network: NetworkId, counter: u64) -> std::result::Result<bool, Failed> {
+        let (leaving, staged_at) = (leaving_path(&self.path), staged_at_path(&self.path));
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(_) => {}
+            // No name saved, so none to forget.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(Failed::new(err)),
+        }
+
+        let at = StagedAt {
+            version: FILE_VERSION,
+            network: *network.as_bytes(),
+            counter,
+        };
+        if let Err(mut failed) = save_json(&staged_at, &at) {
+            // It may have got where it goes before syncing the folder failed.
+            if let Err(err) = fs::remove_if_present(&staged_at) {
+                failed.not_removed(&staged_at, err);
+            }
+            return Err(failed);
         }
 
         #[cfg(test)]
-        let removed = if self.fail_removal.load(std::sync::atomic::Ordering::SeqCst) {
-            Err(Error::Io(std::io::Error::other("the file is in use")))
+        let moved = if self.fail_removal.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(std::io::Error::other("the file is in use"))
         } else {
-            fs::remove_if_present(&self.path)
+            std::fs::rename(&self.path, &leaving)
         };
         #[cfg(not(test))]
-        let removed = fs::remove_if_present(&self.path);
-        if let Err(err) = removed {
-            if staged {
-                // Should this fail too, `network-name.json` is still there, and wins over it.
-                let _ = fs::remove_if_present(&leaving);
+        let moved = std::fs::rename(&self.path, &leaving);
+        if let Err(err) = moved {
+            let mut failed = Failed::new(err);
+            if let Err(err) = fs::remove_if_present(&staged_at) {
+                failed.not_removed(&staged_at, err);
             }
-            return Err(err);
+            return Err(failed);
         }
-        Ok(staged)
+        Ok(true)
     }
 
-    /// Move the changes [`stage`](Self::stage) staged back to `network-name.json`.
-    fn unstage(&self) -> Result<()> {
+    /// Undo [`stage`](Self::stage): move the name back, then remove the network and counter it
+    /// staged. What it couldn't undo, a line for each.
+    ///
+    /// Should the name not move back, the network and counter stay: a restart before the record's
+    /// counter moves on takes the name back, as after a leave that stopped before it was saved.
+    fn unstage(&self) -> Vec<String> {
+        let (leaving, staged_at) = (leaving_path(&self.path), staged_at_path(&self.path));
         #[cfg(test)]
-        if self.fail_unstage.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(Error::Io(std::io::Error::other("the folder is read-only")));
+        let moved = if self.fail_unstage.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(std::io::Error::other("the folder is read-only"))
+        } else {
+            std::fs::rename(&leaving, &self.path)
+        };
+        #[cfg(not(test))]
+        let moved = std::fs::rename(&leaving, &self.path);
+        if let Err(err) = moved {
+            return vec![format!(
+                "could not move the network's name back from {}: {err}. This node still shows \
+                 it, but may forget it if it starts again before the name changes, until a \
+                 member gives it again",
+                leaving.display()
+            )];
         }
-        std::fs::rename(leaving_path(&self.path), &self.path)?;
-        Ok(())
+        match fs::remove_if_present(&staged_at) {
+            Ok(()) => Vec::new(),
+            Err(err) => vec![format!(
+                "could not remove {}: {err}; remove it",
+                staged_at.display()
+            )],
+        }
     }
 
     /// Finish leaving the network, once the members were told: forget the changes this node held
     /// for it, and everything kept about the exchange. The highest stamp it gave a change, and
     /// what its changes had seen, stay, so the changes it makes after joining again are stamped
-    /// above the ones it forgot and supersede all they did. The staged changes are removed; should
+    /// above the ones it forgot and supersede all they did. The staged files are removed; should
     /// that fail, they are never read back, since the record no longer has the counter they were
     /// staged at, and the next start removes them.
     pub(crate) fn finish_leave(&self) {
         let mut kept = self.lock();
         let _ = fs::remove_if_present(&leaving_path(&self.path));
+        let _ = fs::remove_if_present(&staged_at_path(&self.path));
         kept.change = None;
         kept.given.clear();
         kept.leaving = false;
@@ -983,11 +1037,12 @@ impl NetworkNameStore {
         Ok(())
     }
 
-    /// Save `changes`, those this node holds for `network`. Changes a leave staged and couldn't
-    /// put back go once they are saved: see [`commit_leave`](Self::commit_leave).
+    /// Save `changes`, those this node holds for `network`. Files a leave staged and couldn't
+    /// move back go once they are saved: see [`commit_leave`](Self::commit_leave).
     fn save(&self, network: NetworkId, changes: &[NameChange]) -> Result<()> {
-        write_file(&self.path, network, None, changes)?;
+        write_file(&self.path, network, changes)?;
         let _ = fs::remove_if_present(&leaving_path(&self.path));
+        let _ = fs::remove_if_present(&staged_at_path(&self.path));
         Ok(())
     }
 
@@ -1436,7 +1491,6 @@ fn read_stored(path: &Path) -> Option<Stored> {
         .collect::<Option<Vec<_>>>()?;
     Some(Stored {
         network: NetworkId::from_bytes(stored.network),
-        counter: stored.counter,
         changes,
     })
 }
@@ -1447,14 +1501,19 @@ fn read_file(path: &Path) -> Option<(NetworkId, Vec<NameChange>)> {
     read_stored(path).map(|stored| (stored.network, stored.changes))
 }
 
-/// Save `changes`, made for `network`, to `path`, with the record's `counter` when a leave stages
-/// them: see [`write_json`].
-fn write_file(
-    path: &Path,
-    network: NetworkId,
-    counter: Option<u64>,
-    changes: &[NameChange],
-) -> Result<()> {
+/// What the file at `path`, as [`NetworkNameStore::commit_leave`] staged it, holds, or `None` when
+/// there is no file or it can't be read.
+fn read_staged_at(path: &Path) -> Option<Staged> {
+    let bytes = std::fs::read(path).ok()?;
+    let at: StagedAt = serde_json::from_slice(&bytes).ok()?;
+    (at.version == FILE_VERSION).then(|| Staged {
+        network: NetworkId::from_bytes(at.network),
+        counter: at.counter,
+    })
+}
+
+/// Save `changes`, made for `network`, to `path`: see [`write_json`].
+fn write_file(path: &Path, network: NetworkId, changes: &[NameChange]) -> Result<()> {
     let mut places: HashMap<NodeId, usize> = HashMap::new();
     let mut nodes = Vec::new();
     let mut place = |node: NodeId| {
@@ -1480,7 +1539,6 @@ fn write_file(
     let stored = StoredFile {
         version: FILE_VERSION,
         network: *network.as_bytes(),
-        counter,
         nodes,
         changes,
     };
@@ -1537,18 +1595,23 @@ fn write_history(
 type History = (u64, BTreeMap<NetworkId, BTreeMap<NodeId, u64>>);
 
 /// Save `value` to `path` the way the other files are saved: a private temp file, synced, renamed
-/// over the old one. A temp file a failed save made goes.
+/// over the old one: see [`save_json`].
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    save_json(path, value).map_err(|failed| failed.err)
+}
+
+/// [`write_json`], saying when it couldn't remove the temp file a failed save made.
+fn save_json(path: &Path, value: &impl Serialize) -> std::result::Result<(), Failed> {
     let bytes = serde_json::to_vec(value).map_err(|err| {
-        Error::Io(std::io::Error::new(
+        Failed::new(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{} could not be encoded: {err}", path.display()),
         ))
     })?;
 
     let temp = temp_path(path);
-    fs::remove_if_present(&temp)?;
-    let mut file = fs::create_private_file(&temp)?;
+    fs::remove_if_present(&temp).map_err(Failed::new)?;
+    let mut file = fs::create_private_file(&temp).map_err(Failed::new)?;
     let written = (|| {
         file.write_all(&bytes)?;
         file.sync_all()?;
@@ -1556,14 +1619,23 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
         std::fs::rename(&temp, path)
     })();
     if let Err(err) = written {
-        let _ = fs::remove_if_present(&temp);
-        return Err(Error::Io(err));
+        let mut failed = Failed::new(err);
+        if let Err(err) = fs::remove_if_present(&temp) {
+            failed.not_removed(&temp, err);
+        }
+        return Err(failed);
     }
     if let Some(dir) = path.parent() {
-        fs::sync_dir(dir)?;
+        fs::sync_dir(dir).map_err(Failed::new)?;
     }
 
     Ok(())
+}
+
+/// Where a leave stages the network and counter it staged the saved changes at: see
+/// [`NetworkNameStore::commit_leave`].
+fn staged_at_path(path: &Path) -> PathBuf {
+    path.with_extension("json.staged-at")
 }
 
 /// Where a leave stages the saved changes: see [`NetworkNameStore::commit_leave`].
@@ -2521,9 +2593,7 @@ mod tests {
 
         // What the leave does before it saves the record. The node stops there.
         let counter = store.network.counter();
-        store
-            .stage(&store.lock(), network, counter)
-            .expect("staged");
+        store.stage(network, counter).expect("staged");
 
         let store = reopened(&store, &record);
         assert_eq!(store.network.network_id(), Some(network), "in its network");
@@ -2612,8 +2682,8 @@ mod tests {
             store.network.fail_next_saves(&[fault]);
             let failed = store.commit_leave();
             assert!(
-                matches!(failed, Err(LeaveFailed::Unchanged(_))),
-                "{fault:?}: {failed:?}"
+                matches!(&failed, Err(LeaveFailed::Failed(failed)) if failed.leftovers.is_empty()),
+                "{fault:?}: nothing left: {failed:?}"
             );
             assert_eq!(
                 files_in(dir.path()),
@@ -2636,6 +2706,38 @@ mod tests {
                 "{fault:?}: with its name after a restart"
             );
         }
+    }
+
+    /// A leave whose record can't be saved, and whose part-written record can't be removed, says
+    /// so, naming the file left: everything else is as it was.
+    #[test]
+    fn a_leave_that_leaves_a_file_behind_says_so() {
+        use crate::network_store::Fault;
+
+        let (low, _) = ordered_nodes();
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let store = store_in_network(dir.path(), dir.path().join("network-name.json"), low);
+        let network = store.network.network_id().expect("in a network");
+        store.set(named("alpha")).expect("name it");
+        let before = files_in(dir.path());
+
+        store.network.fail_next_saves(&[Fault::TempStays]);
+        let failed = store.commit_leave();
+        let left = dir.path().join("network.json.tmp");
+        assert!(
+            matches!(
+                &failed,
+                Err(LeaveFailed::Failed(failed))
+                    if failed.leftovers.len() == 1
+                        && failed.leftovers[0].contains(&left.display().to_string())
+            ),
+            "names the file left: {failed:?}"
+        );
+        let mut after = files_in(dir.path());
+        assert!(after.remove("network.json.tmp").is_some(), "the file left");
+        assert_eq!(after, before, "every other file as it was");
+        assert_eq!(store.network.network_id(), Some(network));
+        assert_eq!(store.current().expect("in a network"), named("alpha"));
     }
 
     /// A leave whose record replaced the old one before saving it failed, and whose old record
@@ -2685,8 +2787,13 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let failed = store.commit_leave();
         assert!(
-            matches!(failed, Err(LeaveFailed::NameNotRestored(_))),
-            "{failed:?}"
+            matches!(
+                &failed,
+                Err(LeaveFailed::Failed(failed))
+                    if failed.leftovers.len() == 1
+                        && failed.leftovers[0].contains("could not move the network's name back")
+            ),
+            "says the name wasn't moved back: {failed:?}"
         );
         assert_eq!(store.network.network_id(), Some(network));
         assert_eq!(store.current().expect("in a network"), named("alpha"));

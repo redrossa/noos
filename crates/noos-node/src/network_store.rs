@@ -141,11 +141,13 @@ pub(crate) struct NetworkStore {
 }
 
 /// How a save a test asks to fail fails: see [`NetworkStore::fail_next_saves`].
-#[cfg(test)]
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fault {
-    /// Before the new record replaced the old one, as on a full disk.
+    /// Writing the new record fails partway, before it replaced the old one, as on a full disk.
     BeforeReplacing,
+    /// As [`BeforeReplacing`](Self::BeforeReplacing), and removing the part written fails too.
+    TempStays,
     /// After the new record replaced the old one, as when syncing the folder fails.
     AfterReplacing,
 }
@@ -161,25 +163,52 @@ pub(crate) enum LeaveSaved {
         left: Change,
         /// The addresses of the members to tell.
         members: Vec<EndpointAddr>,
-        /// The error saving the record gave after it replaced the old one, and the error putting
-        /// the old one back gave, should both have failed: the record is saved without the
-        /// network all the same.
-        unrestored: Option<Box<(Error, Error)>>,
+        /// The error saving the record gave after it replaced the old one, and how putting the
+        /// old one back failed, should both have failed: the record is saved without the network
+        /// all the same.
+        unrestored: Option<Box<(Error, Failed)>>,
     },
+}
+
+/// A step that failed, `err`, and what it, or undoing what came before it, left behind: a line
+/// for each, saying what is left and how to recover. None when nothing changed.
+#[derive(Debug)]
+pub(crate) struct Failed {
+    pub(crate) err: Error,
+    pub(crate) leftovers: Vec<String>,
+}
+
+impl Failed {
+    /// `err`, which left nothing behind.
+    pub(crate) fn new(err: impl Into<Error>) -> Self {
+        Failed {
+            err: err.into(),
+            leftovers: Vec::new(),
+        }
+    }
+
+    /// Note that removing `path`, which this step made, failed with `err`.
+    pub(crate) fn not_removed(&mut self, path: &Path, err: Error) {
+        self.leftovers.push(format!(
+            "could not remove {}: {err}; remove it",
+            path.display()
+        ));
+    }
 }
 
 /// A save that failed: before the new record replaced the old one, so the old one is still
 /// there, or after, so the new one is.
 #[derive(Debug)]
 enum Unsaved {
-    Before(Error),
+    Before(Failed),
     After(Error),
 }
 
 impl Unsaved {
     fn into_error(self) -> Error {
         match self {
-            Unsaved::Before(err) | Unsaved::After(err) => err,
+            Unsaved::Before(failed) => failed.err,
+            Unsaved::After(err) => err,
         }
     }
 }
@@ -988,8 +1017,8 @@ impl NetworkStore {
     /// and a node that stops halfway starts out of it.
     pub(crate) fn commit_leave(
         &self,
-        stage: impl FnOnce(NetworkId, Stamp) -> Result<()>,
-    ) -> Result<LeaveSaved> {
+        stage: impl FnOnce(NetworkId, Stamp) -> std::result::Result<(), Failed>,
+    ) -> std::result::Result<LeaveSaved, Failed> {
         let mut state = self.lock();
         let Some(network) = state.network else {
             return Ok(LeaveSaved::NotInNetwork);
@@ -1011,10 +1040,10 @@ impl NetworkStore {
         forget(&mut saved);
         let unrestored = match self.save_leave(&saved) {
             Ok(()) => None,
-            Err(Unsaved::Before(err)) => return Err(err),
+            Err(Unsaved::Before(failed)) => return Err(failed),
             // The old record went back where a reader looks, synced or not: as good as unchanged.
             Err(Unsaved::After(err)) => match self.save_leave(&state) {
-                Ok(()) | Err(Unsaved::After(_)) => return Err(err),
+                Ok(()) | Err(Unsaved::After(_)) => return Err(Failed::new(err)),
                 Err(Unsaved::Before(restore)) => Some(Box::new((err, restore))),
             },
         };
@@ -1028,22 +1057,13 @@ impl NetworkStore {
         })
     }
 
-    /// Save `state` for a leave: [`save_record`], or the next fault a test asked for.
+    /// Save `state` for a leave: [`save_record`], failing as a test asked.
     fn save_leave(&self, state: &NetworkState) -> std::result::Result<(), Unsaved> {
         #[cfg(test)]
-        {
-            let fault = self.faults.lock().expect("faults lock").pop_front();
-            let failed = || Error::Io(std::io::Error::other("a fault a test asked for"));
-            match fault {
-                Some(Fault::BeforeReplacing) => return Err(Unsaved::Before(failed())),
-                Some(Fault::AfterReplacing) => {
-                    save_record(&self.path, state)?;
-                    return Err(Unsaved::After(failed()));
-                }
-                None => {}
-            }
-        }
-        save_record(&self.path, state)
+        let fault = self.faults.lock().expect("faults lock").pop_front();
+        #[cfg(not(test))]
+        let fault = None;
+        save_record_failing(&self.path, state, fault)
     }
 
     /// Make the next saves of a leave fail, one fault each, in order: see
@@ -1132,25 +1152,57 @@ fn write_record(path: &Path, state: &NetworkState) -> Result<()> {
 }
 
 /// [`write_record`], telling a failure before the new record replaced the old one from one after.
+/// A failure before removes the part written; should that fail, it says so.
 fn save_record(path: &Path, state: &NetworkState) -> std::result::Result<(), Unsaved> {
+    save_record_failing(path, state, None)
+}
+
+/// [`save_record`], failing as `fault` says, which only tests give.
+fn save_record_failing(
+    path: &Path,
+    state: &NetworkState,
+    fault: Option<Fault>,
+) -> std::result::Result<(), Unsaved> {
     let bytes = serde_json::to_vec_pretty(&to_stored(state)).map_err(|err| {
-        Unsaved::Before(Error::Io(std::io::Error::new(
+        Unsaved::Before(Failed::new(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{} could not be encoded: {err}", path.display()),
         )))
     })?;
-    let before = |err: std::io::Error| Unsaved::Before(Error::Io(err));
+    let fault_error = || Error::Io(std::io::Error::other("a fault a test asked for"));
 
     let temp = temp_path(path);
-    fs::remove_if_present(&temp).map_err(Unsaved::Before)?;
+    fs::remove_if_present(&temp).map_err(|err| Unsaved::Before(Failed::new(err)))?;
 
-    let mut file = fs::create_private_file(&temp).map_err(Unsaved::Before)?;
-    file.write_all(&bytes).map_err(before)?;
-    // The contents are durable before the rename puts them where a reader looks.
-    file.sync_all().map_err(before)?;
-    drop(file);
+    let mut file =
+        fs::create_private_file(&temp).map_err(|err| Unsaved::Before(Failed::new(err)))?;
+    let written = (|| -> Result<()> {
+        if matches!(fault, Some(Fault::BeforeReplacing | Fault::TempStays)) {
+            file.write_all(&bytes[..bytes.len() / 2])?;
+            return Err(fault_error());
+        }
+        file.write_all(&bytes)?;
+        // The contents are durable before the rename puts them where a reader looks.
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if let Err(err) = written {
+        let mut failed = Failed::new(err);
+        let removed = match fault {
+            Some(Fault::TempStays) => Err(fault_error()),
+            _ => fs::remove_if_present(&temp),
+        };
+        if let Err(err) = removed {
+            failed.not_removed(&temp, err);
+        }
+        return Err(Unsaved::Before(failed));
+    }
 
-    std::fs::rename(&temp, path).map_err(before)?;
+    if fault == Some(Fault::AfterReplacing) {
+        return Err(Unsaved::After(fault_error()));
+    }
     if let Some(dir) = path.parent() {
         fs::sync_dir(dir).map_err(Unsaved::After)?;
     }
