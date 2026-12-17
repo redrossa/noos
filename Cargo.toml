@@ -96,6 +96,12 @@ features = [
 [patch.crates-io]
 netwatch = { path = "vendor/netwatch" }
 
+# Every dependency optimized in dev builds, which `cargo test` uses too. A node that joins sets
+# off about twenty post-quantum handshakes at once, and built unoptimized they took a busy CI
+# runner past the 4 seconds a node gives one exchange of the network's name.
+[profile.dev.package."*"]
+opt-level = 2
+
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
