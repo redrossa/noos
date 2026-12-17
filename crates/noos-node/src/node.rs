@@ -401,6 +401,7 @@ impl Node {
             member.clone(),
             NodeId::from(endpoint.id()),
             config.ping_limit,
+            config.dns_address.clone(),
         );
 
         // A node on noos 0.1.0 has no resources protocol, so one that stands in for it in a test
@@ -1333,6 +1334,8 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                 let dns = requests.dns_serving.report();
                 let reply = Reply::Dns {
                     on: dns.on,
+                    address: dns.address.to_string(),
+                    answering: dns.answering,
                     services: dns
                         .services
                         .into_iter()

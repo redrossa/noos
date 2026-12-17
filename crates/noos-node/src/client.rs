@@ -936,15 +936,20 @@ impl Client {
     /// Answered from what the node has, without dialling anybody. A node on an older noos answers
     /// [`Error::NodeOutdated`]. See the `dns` module.
     pub async fn dns(&mut self) -> Result<Dns> {
-        self.speaks(DNS_PROTOCOL)?;
+        self.speaks(DNS_LOOKUPS_PROTOCOL)?;
 
         let dns = match request(&mut self.stream, &self.socket_path, Request::Dns).await? {
-            Reply::Dns { on, services } => Dns {
+            Reply::Dns {
                 on,
-                // Placeholders until #171's DNS server reports where it answers and whether it
-                // does.
-                address: crate::DnsAddress::default(),
-                answering: false,
+                address,
+                answering,
+                services,
+            } => Dns {
+                on,
+                address: address.parse().map_err(|err| {
+                    invalid_answer_str(format!("the node reported a bad DNS address: {err}"))
+                })?,
+                answering,
                 services: services
                     .into_iter()
                     .map(|service| {
@@ -1199,6 +1204,10 @@ const NAMES_PROTOCOL: u32 = 16;
 
 /// The first protocol version a node answers [`Request::Dns`] and [`Request::SetDns`] in.
 const DNS_PROTOCOL: u32 = 17;
+
+/// The first protocol version a node answers [`Request::Dns`] with the address and port it
+/// answers DNS queries on, and whether it answers them now.
+const DNS_LOOKUPS_PROTOCOL: u32 = 19;
 
 /// The first protocol version a node answers [`Request::NetworkName`] and
 /// [`Request::SetNetworkName`] in.

@@ -27,6 +27,17 @@
 //! address this device doesn't have, is tried again until it can: macOS has only `127.0.0.1` until
 //! more loopback addresses are added.
 //!
+//! While DNS is on, the node answers DNS lookups of the names by name too, over UDP and TCP on
+//! [`Config::dns_address`]'s address and port, `127.0.0.1:5380` unless `NOOS_DNS_ADDRESS` says
+//! otherwise, and stops answering within 10 seconds of DNS going off. A query of type A for
+//! `<SERVICE>.<NETWORK>.noos`, in any letter case and with or without a final `.`, where
+//! `<NETWORK>` is the network's name and `<SERVICE>` a name it lists with a port, is answered
+//! with one A record: the address `noos dns` shows for the name, with a TTL of 10 seconds;
+//! queries of other types for that name are answered with no records and no error. Every other
+//! name ending in `.noos`, and every name ending in `.noos` while the network has no name, is
+//! answered NXDOMAIN; a name that doesn't end in `.noos` is answered REFUSED. Answers follow the
+//! network's name, the services and their ports. The `dnsd` module says how.
+//!
 //! It listens on these loopback addresses alone, so only programs on this device reach them.
 //!
 //! [`Client::services`]: crate::Client::services

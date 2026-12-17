@@ -192,10 +192,12 @@ pub const SPECS: &[Spec] = &[
     Spec {
         name: "dns",
         about: "Serve the network's services on addresses of their own on this device",
-        long_about: "With no command, prints off, or on and, for each service in the network with \
-                     a port, the address and port this device serves it on and whether it listens \
-                     there. Each connection there goes to the node that exposes the service. It is \
-                     off until turned on, and stays on or off across restarts.",
+        long_about: "With no command, prints off, or on, answering on the loopback address and \
+                     port it answers DNS queries on, or not answering there, and, for each \
+                     service in the network with a port, the address and port this device \
+                     serves it on and whether it listens there. Each connection there goes to \
+                     the node that exposes the service. It is off until turned on, and stays \
+                     on or off across restarts.",
         positionals: &[],
         options: &[],
         // What it shows, which is `off` on a node it was never turned on for.

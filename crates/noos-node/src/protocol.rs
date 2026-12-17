@@ -60,7 +60,11 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///
 /// # Versions
 ///
-/// - **18**, today: [`Request::NetworkName`], [`Request::SetNetworkName`],
+/// - **19**, today: [`Reply::Dns`] gained the address and port the node answers DNS queries on
+///   and whether it answers there now, so it changed shape: a command on protocol 18 or below
+///   cannot read it, which is why [`Client::dns`](crate::Client::dns) says the node is outdated
+///   rather than failing on the frame. Nothing older moved.
+/// - **18**: [`Request::NetworkName`], [`Request::SetNetworkName`],
 ///   [`Reply::NetworkName`] and [`Reply::NetworkNameSet`] were added, each after the last
 ///   variant, so nothing older moved.
 /// - **17**: [`Request::Dns`], [`Request::SetDns`], [`Reply::Dns`] and
@@ -111,7 +115,7 @@ use crate::{Hardware, Invite, NetworkId, Route, Usage};
 ///   answers from this node.
 /// - **1**: [`Request::Hello`], [`Request::Shutdown`], [`Request::Invite`] and
 ///   [`Request::Network`].
-pub(crate) const PROTOCOL_VERSION: u32 = 18;
+pub(crate) const PROTOCOL_VERSION: u32 = 19;
 
 /// A request from [`Client`](crate::Client) to [`Node`](crate::Node).
 #[derive(Debug, Serialize, Deserialize)]
@@ -515,6 +519,12 @@ pub(crate) enum Reply {
     Dns {
         /// Whether DNS is on: `noos dns on` turns it on, `noos dns off` off.
         on: bool,
+        /// The loopback address and port the node answers DNS queries on, over UDP and TCP,
+        /// while DNS is on, as it read it when it started: shown as it was given.
+        address: String,
+        /// Whether the node answers DNS queries on `address` now, over both UDP and TCP, on
+        /// every address its host stands for.
+        answering: bool,
         /// Ordered by name.
         services: Vec<ReportedDnsService>,
     },
