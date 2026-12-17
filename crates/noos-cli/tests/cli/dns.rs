@@ -11,6 +11,10 @@
 //! listening`, so what a test expects for each line is whether the test itself can listen on that
 //! address ([`exists`]).
 //!
+//! Each node answers DNS queries on `127.0.0.1` at a port of its own, in `NOOS_DNS_ADDRESS`
+//! ([`dns_port`]), so no two tests' nodes take the same one; `noos dns`'s first line names it
+//! ([`listing`]). The lookups themselves are `dns_lookups.rs`'s.
+//!
 //! The servers behind the names ([`Backend`]) listen on `127.0.0.1`, but on macOS on `[::1]`, so
 //! that they don't hold the address and port the node serves the name on there.
 //!
@@ -37,6 +41,7 @@ use noos_node::NodeId;
 use tempfile::TempDir;
 
 use crate::common::{Inviter, LocalNode, Noos, node_id, node_running};
+use crate::dns_lookups::{answer_on_a_port_of_its_own, dns_at, dns_port};
 use crate::services::{Member, listing as services_listing, until_services};
 use crate::tcp::{echoes, free_port, has_ipv6, read_to_close};
 
@@ -198,10 +203,12 @@ fn until_not_listening(addr: SocketAddr) {
     }
 }
 
-/// This node, run by the `noos` binary in a data directory of its own, counting up from [`FIRST`].
+/// This node, run by the `noos` binary in a data directory of its own, counting up from [`FIRST`]
+/// and answering DNS queries at a port of its own.
 fn this_node() -> Noos {
     let mut run = Noos::new();
     run.env(DNS_VAR, FIRST.to_string());
+    answer_on_a_port_of_its_own(&mut run);
     run
 }
 
@@ -250,10 +257,11 @@ fn served(name: &str, k: u32, port: u16) -> Line<'_> {
     (name, nth(k), port, exists(nth(k)))
 }
 
-/// `noos dns`'s output while on, with `lines` in the order given: `on`, then each name padded with
-/// spaces to the longest name's length plus two, then `<ADDRESS>:<PORT>` padded to the longest of
-/// those plus two, then `listening` or `not listening`.
-fn listing(lines: &[Line]) -> String {
+/// `noos dns`'s output while on and answering DNS queries on `server`, with `lines` in the order
+/// given: `on, answering on <server>`, then each name padded with spaces to the longest name's
+/// length plus two, then `<ADDRESS>:<PORT>` padded to the longest of those plus two, then
+/// `listening` or `not listening`.
+fn listing(server: &str, lines: &[Line]) -> String {
     let width = lines.iter().map(|(name, ..)| name.len()).max().unwrap_or(0) + 2;
     let addresses: Vec<String> = lines
         .iter()
@@ -261,7 +269,7 @@ fn listing(lines: &[Line]) -> String {
         .collect();
     let address_width = addresses.iter().map(String::len).max().unwrap_or(0) + 2;
 
-    let mut text = "on\n".to_owned();
+    let mut text = format!("on, answering on {server}\n");
     for ((name, _, _, listening), address) in lines.iter().zip(&addresses) {
         let state = if *listening {
             "listening"
@@ -306,6 +314,7 @@ impl TwoNodes {
         let home = tempfile::tempdir().expect("temp NOOS_HOME");
         let mut run = Noos::in_dir(&home);
         run.env(DNS_VAR, FIRST.to_string());
+        answer_on_a_port_of_its_own(&mut run);
         quiet(&mut run, &["join", &inviter.invite().to_string()]);
         Self {
             run,
@@ -330,16 +339,17 @@ fn dns_is_off_until_turned_on_and_starts_the_node() {
 }
 
 /// `noos dns on` and `noos dns off` print nothing, also when it already is so, and each starts the
-/// node when it isn't running. With no names, `noos dns` prints `on` alone.
+/// node when it isn't running. With no names, `noos dns` prints its first line alone.
 #[test]
 fn on_and_off_print_nothing_and_start_the_node() {
     let mut run = this_node();
+    let server = dns_at(&run);
 
     quiet(&mut run, &["dns", "on"]);
     assert!(node_running(run.config()), "`noos dns on` started the node");
-    assert_eq!(dns(&mut run), "on\n");
+    until_dns(&mut run, &listing(&server, &[]));
     quiet(&mut run, &["dns", "on"]);
-    assert_eq!(dns(&mut run), "on\n");
+    assert_eq!(dns(&mut run), listing(&server, &[]));
 
     quiet(&mut run, &["stop"]);
     assert!(!node_running(run.config()));
@@ -359,9 +369,10 @@ fn on_and_off_print_nothing_and_start_the_node() {
 fn on_and_off_are_kept_across_restarts() {
     let backend = Backend::serve("this node");
     let mut run = this_node();
+    let server = dns_at(&run);
     quiet(&mut run, &["expose", "web", &tcp(backend.port)]);
     quiet(&mut run, &["dns", "on"]);
-    let expected = listing(&[served("web", 0, backend.port)]);
+    let expected = listing(&server, &[served("web", 0, backend.port)]);
     until_dns(&mut run, &expected);
 
     quiet(&mut run, &["stop"]);
@@ -392,6 +403,7 @@ fn dns_prints_each_name_with_its_address_and_port_padded() {
     let mut run = Noos::new();
     // Addresses that differ in length.
     run.env(DNS_VAR, "127.77.0.254");
+    let server = answer_on_a_port_of_its_own(&mut run);
     quiet(&mut run, &["expose", "web", &tcp(web)]);
     quiet(&mut run, &["expose", "a-much-longer-name", &tcp(long)]);
     quiet(&mut run, &["expose", "db", &tcp(db)]);
@@ -410,7 +422,7 @@ fn dns_prints_each_name_with_its_address_and_port_padded() {
     until_dns(
         &mut run,
         &format!(
-            "on\n\
+            "on, answering on {server}\n\
              a-much-longer-name  127.77.0.255:{long}  listening\n\
              db                  127.77.1.0:{db}    listening\n\
              web                 127.77.0.254:{web}  listening\n"
@@ -429,12 +441,16 @@ fn the_first_address_is_127_77_0_1() {
         if empty {
             run.env(DNS_VAR, "");
         }
+        let server = answer_on_a_port_of_its_own(&mut run);
         quiet(&mut run, &["expose", "web", &tcp(port)]);
         quiet(&mut run, &["dns", "on"]);
 
         until_dns(
             &mut run,
-            &listing(&[("web", DEFAULT_FIRST, port, exists(DEFAULT_FIRST))]),
+            &listing(
+                &server,
+                &[("web", DEFAULT_FIRST, port, exists(DEFAULT_FIRST))],
+            ),
         );
     }
 }
@@ -446,6 +462,7 @@ fn addresses_count_through_every_address_from_the_test_variable() {
     let (a, b, c) = (free_port(), free_port(), free_port());
     let mut run = Noos::new();
     run.env(DNS_VAR, "127.77.0.254");
+    let server = answer_on_a_port_of_its_own(&mut run);
     quiet(&mut run, &["expose", "a", &tcp(a)]);
     quiet(&mut run, &["expose", "b", &tcp(b)]);
     quiet(&mut run, &["expose", "c", &tcp(c)]);
@@ -454,11 +471,14 @@ fn addresses_count_through_every_address_from_the_test_variable() {
     let line = |name, address: Ipv4Addr, port| (name, address, port, exists(address));
     until_dns(
         &mut run,
-        &listing(&[
-            line("a", Ipv4Addr::new(127, 77, 0, 254), a),
-            line("b", Ipv4Addr::new(127, 77, 0, 255), b),
-            line("c", Ipv4Addr::new(127, 77, 1, 0), c),
-        ]),
+        &listing(
+            &server,
+            &[
+                line("a", Ipv4Addr::new(127, 77, 0, 254), a),
+                line("b", Ipv4Addr::new(127, 77, 0, 255), b),
+                line("c", Ipv4Addr::new(127, 77, 1, 0), c),
+            ],
+        ),
     );
 }
 
@@ -468,12 +488,16 @@ fn addresses_count_through_every_address_from_the_test_variable() {
 fn names_take_addresses_in_the_order_the_node_learns_them() {
     let (zeta, alpha, mid) = (free_port(), free_port(), free_port());
     let mut run = this_node();
+    let server = dns_at(&run);
     quiet(&mut run, &["expose", "zeta", &tcp(zeta)]);
     quiet(&mut run, &["expose", "alpha", &tcp(alpha)]);
     quiet(&mut run, &["dns", "on"]);
     until_dns(
         &mut run,
-        &listing(&[served("alpha", 1, alpha), served("zeta", 0, zeta)]),
+        &listing(
+            &server,
+            &[served("alpha", 1, alpha), served("zeta", 0, zeta)],
+        ),
     );
 
     quiet(&mut run, &["dns", "off"]);
@@ -481,11 +505,14 @@ fn names_take_addresses_in_the_order_the_node_learns_them() {
     quiet(&mut run, &["dns", "on"]);
     until_dns(
         &mut run,
-        &listing(&[
-            served("alpha", 1, alpha),
-            served("mid", 2, mid),
-            served("zeta", 0, zeta),
-        ]),
+        &listing(
+            &server,
+            &[
+                served("alpha", 1, alpha),
+                served("mid", 2, mid),
+                served("zeta", 0, zeta),
+            ],
+        ),
     );
 }
 
@@ -494,6 +521,7 @@ fn names_take_addresses_in_the_order_the_node_learns_them() {
 #[test]
 fn a_name_with_no_port_takes_an_address_and_has_no_line() {
     let mut nodes = TwoNodes::start();
+    let server = dns_at(&nodes.run);
     let old = Member::join_with(&nodes.inviter, |config| {
         config.share_exposure_times = false;
     });
@@ -506,13 +534,13 @@ fn a_name_with_no_port_takes_an_address_and_has_no_line() {
     let web = free_port();
     quiet(&mut nodes.run, &["expose", "web", &tcp(web)]);
     quiet(&mut nodes.run, &["dns", "on"]);
-    until_dns(&mut nodes.run, &listing(&[served("web", 1, web)]));
+    until_dns(&mut nodes.run, &listing(&server, &[served("web", 1, web)]));
 
     let newer = free_port();
     nodes.inviter.node().expose_tcp("old", &tcp(newer));
     until_dns(
         &mut nodes.run,
-        &listing(&[served("old", 0, newer), served("web", 1, web)]),
+        &listing(&server, &[served("old", 0, newer), served("web", 1, web)]),
     );
 }
 
@@ -522,18 +550,19 @@ fn a_name_with_no_port_takes_an_address_and_has_no_line() {
 fn a_name_keeps_its_address_while_unexposed_and_across_restarts() {
     let (web, api, db) = (free_port(), free_port(), free_port());
     let mut run = this_node();
+    let server = dns_at(&run);
     quiet(&mut run, &["expose", "web", &tcp(web)]);
     quiet(&mut run, &["expose", "api", &tcp(api)]);
     quiet(&mut run, &["dns", "on"]);
     until_dns(
         &mut run,
-        &listing(&[served("api", 1, api), served("web", 0, web)]),
+        &listing(&server, &[served("api", 1, api), served("web", 0, web)]),
     );
 
     quiet(&mut run, &["unexpose", "web"]);
-    until_dns(&mut run, &listing(&[served("api", 1, api)]));
+    until_dns(&mut run, &listing(&server, &[served("api", 1, api)]));
     quiet(&mut run, &["expose", "db", &tcp(db)]);
-    let without_web = listing(&[served("api", 1, api), served("db", 2, db)]);
+    let without_web = listing(&server, &[served("api", 1, api), served("db", 2, db)]);
     until_dns(&mut run, &without_web);
 
     quiet(&mut run, &["stop"]);
@@ -541,11 +570,14 @@ fn a_name_keeps_its_address_while_unexposed_and_across_restarts() {
     quiet(&mut run, &["expose", "web", &tcp(web)]);
     until_dns(
         &mut run,
-        &listing(&[
-            served("api", 1, api),
-            served("db", 2, db),
-            served("web", 0, web),
-        ]),
+        &listing(
+            &server,
+            &[
+                served("api", 1, api),
+                served("db", 2, db),
+                served("web", 0, web),
+            ],
+        ),
     );
 }
 
@@ -556,6 +588,7 @@ fn a_name_keeps_its_address_while_unexposed_and_across_restarts() {
 #[test]
 fn connections_go_to_the_node_that_exposes_the_name_and_follow_its_port() {
     let mut nodes = TwoNodes::start();
+    let server = dns_at(&nodes.run);
     let this = nodes.this();
     let member = nodes.inviter.id();
     quiet(&mut nodes.run, &["dns", "on"]);
@@ -566,7 +599,10 @@ fn connections_go_to_the_node_that_exposes_the_name_and_follow_its_port() {
         &mut nodes.run,
         &services_listing(&[("web", Some(theirs.port), &[member])]),
     );
-    until_dns(&mut nodes.run, &listing(&[served("web", 0, theirs.port)]));
+    until_dns(
+        &mut nodes.run,
+        &listing(&server, &[served("web", 0, theirs.port)]),
+    );
 
     let mut first = connect(at(0, theirs.port));
     assert_eq!(label(&mut first), "member");
@@ -583,7 +619,10 @@ fn connections_go_to_the_node_that_exposes_the_name_and_follow_its_port() {
         &mut nodes.run,
         &services_listing(&[("web", Some(ours.port), &[this])]),
     );
-    until_dns(&mut nodes.run, &listing(&[served("web", 0, ours.port)]));
+    until_dns(
+        &mut nodes.run,
+        &listing(&server, &[served("web", 0, ours.port)]),
+    );
     until_not_listening(at(0, theirs.port));
 
     let mut new = connect(at(0, ours.port));
@@ -597,9 +636,13 @@ fn connections_go_to_the_node_that_exposes_the_name_and_follow_its_port() {
 fn this_nodes_own_names_are_served_outside_a_network() {
     let backend = Backend::serve("this node");
     let mut run = this_node();
+    let server = dns_at(&run);
     quiet(&mut run, &["expose", "web", &tcp(backend.port)]);
     quiet(&mut run, &["dns", "on"]);
-    until_dns(&mut run, &listing(&[served("web", 0, backend.port)]));
+    until_dns(
+        &mut run,
+        &listing(&server, &[served("web", 0, backend.port)]),
+    );
 
     let mut stream = connect(at(0, backend.port));
     assert_eq!(label(&mut stream), "this node");
@@ -612,9 +655,10 @@ fn this_nodes_own_names_are_served_outside_a_network() {
 fn a_connection_no_node_accepts_is_closed_without_any_bytes() {
     let port = free_port();
     let mut run = this_node();
+    let server = dns_at(&run);
     quiet(&mut run, &["expose", "web", &tcp(port)]);
     quiet(&mut run, &["dns", "on"]);
-    let expected = listing(&[served("web", 0, port)]);
+    let expected = listing(&server, &[served("web", 0, port)]);
     until_dns(&mut run, &expected);
 
     for _ in 0..2 {
@@ -627,15 +671,18 @@ fn a_connection_no_node_accepts_is_closed_without_any_bytes() {
 /// A connection for a name whose node can't be reached is closed without any bytes.
 #[test]
 fn a_connection_for_a_node_that_cannot_be_reached_is_closed_without_any_bytes() {
+    let port = dns_port();
     let inviter = Inviter::spawn();
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
     // A node of the test's own, so it gives up on a member sooner than a person's would.
     let node = LocalNode::in_dir_with(&home, |config| {
         config.ping_limit = Duration::from_secs(2);
         config.dns_addresses = FIRST;
+        config.dns_address = format!("127.0.0.1:{port}").parse().expect("a DNS address");
     });
     node.join(&inviter);
     let mut run = Noos::in_dir(&home);
+    let server = format!("127.0.0.1:{port}");
     let member = Member::join(&inviter);
     let backend = Backend::serve("member");
     member.node.expose_tcp("web", &tcp(backend.port));
@@ -645,7 +692,10 @@ fn a_connection_for_a_node_that_cannot_be_reached_is_closed_without_any_bytes() 
         &services_listing(&[("web", Some(backend.port), &[gone])]),
     );
     quiet(&mut run, &["dns", "on"]);
-    until_dns(&mut run, &listing(&[served("web", 0, backend.port)]));
+    until_dns(
+        &mut run,
+        &listing(&server, &[served("web", 0, backend.port)]),
+    );
 
     // It goes away, and is still listed with the name it gave.
     drop(member);
@@ -660,14 +710,18 @@ fn a_connection_for_a_node_that_cannot_be_reached_is_closed_without_any_bytes() 
 fn unexposing_a_name_stops_listening_and_open_connections_stay_open() {
     let backend = Backend::serve("this node");
     let mut run = this_node();
+    let server = dns_at(&run);
     quiet(&mut run, &["expose", "web", &tcp(backend.port)]);
     quiet(&mut run, &["dns", "on"]);
-    until_dns(&mut run, &listing(&[served("web", 0, backend.port)]));
+    until_dns(
+        &mut run,
+        &listing(&server, &[served("web", 0, backend.port)]),
+    );
     let mut open = connect(at(0, backend.port));
     assert_eq!(label(&mut open), "this node");
 
     quiet(&mut run, &["unexpose", "web"]);
-    until_dns(&mut run, "on\n");
+    until_dns(&mut run, &listing(&server, &[]));
     until_not_listening(at(0, backend.port));
 
     echoes(&mut open, b"still open");
@@ -679,9 +733,13 @@ fn unexposing_a_name_stops_listening_and_open_connections_stay_open() {
 fn dns_off_stops_listening_and_open_connections_stay_open() {
     let backend = Backend::serve("this node");
     let mut run = this_node();
+    let server = dns_at(&run);
     quiet(&mut run, &["expose", "web", &tcp(backend.port)]);
     quiet(&mut run, &["dns", "on"]);
-    until_dns(&mut run, &listing(&[served("web", 0, backend.port)]));
+    until_dns(
+        &mut run,
+        &listing(&server, &[served("web", 0, backend.port)]),
+    );
     let mut open = connect(at(0, backend.port));
     assert_eq!(label(&mut open), "this node");
 
@@ -699,13 +757,20 @@ fn a_port_in_use_shows_not_listening_until_it_is_free() {
     let backend = Backend::serve("this node");
     let taken = TcpListener::bind(at(0, backend.port)).expect("take the name's address and port");
     let mut run = this_node();
+    let server = dns_at(&run);
     quiet(&mut run, &["expose", "web", &tcp(backend.port)]);
     quiet(&mut run, &["dns", "on"]);
 
-    until_dns(&mut run, &listing(&[("web", FIRST, backend.port, false)]));
+    until_dns(
+        &mut run,
+        &listing(&server, &[("web", FIRST, backend.port, false)]),
+    );
 
     drop(taken);
-    until_dns(&mut run, &listing(&[("web", FIRST, backend.port, true)]));
+    until_dns(
+        &mut run,
+        &listing(&server, &[("web", FIRST, backend.port, true)]),
+    );
     let mut stream = connect(at(0, backend.port));
     assert_eq!(label(&mut stream), "this node");
     echoes(&mut stream, b"now it's free");
@@ -717,9 +782,10 @@ fn a_port_in_use_shows_not_listening_until_it_is_free() {
 fn the_node_listens_only_on_the_names_own_address() {
     let port = free_port();
     let mut run = this_node();
+    let server = dns_at(&run);
     quiet(&mut run, &["expose", "web", &tcp(port)]);
     quiet(&mut run, &["dns", "on"]);
-    until_dns(&mut run, &listing(&[served("web", 0, port)]));
+    until_dns(&mut run, &listing(&server, &[served("web", 0, port)]));
     assert!(
         listens(at(0, port)),
         "the node listens at the name's address"

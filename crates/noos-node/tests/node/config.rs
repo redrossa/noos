@@ -1,5 +1,5 @@
-//! Where a node's state comes from before it runs: `NOOS_HOME`, `NOOS_NETWORK` and
-//! `NOOS_9P_ADDRESS`.
+//! Where a node's state comes from before it runs: `NOOS_HOME`, `NOOS_NETWORK`,
+//! `NOOS_9P_ADDRESS` and `NOOS_DNS_ADDRESS`.
 //!
 //! [`noos_node::Config::from_vars`] is [`noos_node::Config::from_env`] with the
 //! variable lookup supplied by the caller, so these tests never touch the process
@@ -12,8 +12,9 @@ use std::time::Duration;
 use std::net::Ipv4Addr;
 
 use noos_node::{
-    Config, DEFAULT_DNS_ADDRESSES, DEFAULT_RUN_KEEP, ENV_9P_ADDRESS, ENV_HOME, ENV_NETWORK,
-    ENV_TEST_DNS_ADDRESSES, ENV_TEST_HOSTNAME, ENV_TEST_RUN_KEEP, Error, NetworkMode, Platform,
+    Config, DEFAULT_DNS_ADDRESSES, DEFAULT_RUN_KEEP, DnsAddress, ENV_9P_ADDRESS, ENV_DNS_ADDRESS,
+    ENV_HOME, ENV_NETWORK, ENV_TEST_DNS_ADDRESSES, ENV_TEST_HOSTNAME, ENV_TEST_RUN_KEEP, Error,
+    NetworkMode, Platform,
 };
 
 /// A variable lookup over a fixed set of variables.
@@ -193,6 +194,87 @@ fn an_invalid_tree_address_is_reported() {
         match err {
             Error::InvalidTreeAddress { value: got } => assert_eq!(got, value),
             other => panic!("expected InvalidTreeAddress for {value:?}, got {other:?}"),
+        }
+    }
+}
+
+/// A node answers DNS queries on `127.0.0.1:5380` unless `NOOS_DNS_ADDRESS` says otherwise, and
+/// empty is unset. The variable takes `<HOST>:<PORT>` with a loopback host, as `NOOS_9P_ADDRESS`
+/// does, shown as it was given: `localhost` stays `localhost`, and stands for 127.0.0.1, then
+/// `::1`.
+#[test]
+fn the_dns_address_is_127_0_0_1_5380_unless_the_variable_says() {
+    assert_eq!(ENV_DNS_ADDRESS, "NOOS_DNS_ADDRESS");
+    let default = DnsAddress::default();
+    assert_eq!(default.to_string(), "127.0.0.1:5380");
+    assert_eq!(
+        default.socket_addrs(),
+        ["127.0.0.1:5380".parse::<std::net::SocketAddr>().unwrap()]
+    );
+    assert_eq!(Config::new("/srv/noos-home").dns_address, default);
+    for pairs in [
+        &[(ENV_HOME, "/srv/noos-home")][..],
+        &[(ENV_HOME, "/srv/noos-home"), (ENV_DNS_ADDRESS, "")],
+    ] {
+        let config = Config::from_vars(vars(pairs)).expect("no address given");
+        assert_eq!(config.dns_address, default, "{pairs:?}");
+    }
+
+    for (value, addrs) in [
+        ("127.0.0.1:53", &["127.0.0.1:53"][..]),
+        ("127.0.0.1:5380", &["127.0.0.1:5380"]),
+        ("[::1]:1", &["[::1]:1"]),
+        ("localhost:65535", &["127.0.0.1:65535", "[::1]:65535"]),
+    ] {
+        let config = Config::from_vars(vars(&[
+            (ENV_HOME, "/srv/noos-home"),
+            (ENV_DNS_ADDRESS, value),
+        ]))
+        .expect("a loopback address");
+        assert_eq!(config.dns_address.to_string(), value);
+        let expected: Vec<std::net::SocketAddr> =
+            addrs.iter().map(|addr| addr.parse().unwrap()).collect();
+        assert_eq!(config.dns_address.socket_addrs(), expected, "{value}");
+        assert_eq!(value.parse::<DnsAddress>().ok(), Some(config.dns_address));
+    }
+}
+
+/// Any other `NOOS_DNS_ADDRESS` is reported with the value, in the words every command prints, as
+/// an invalid `NOOS_9P_ADDRESS` is.
+#[test]
+fn an_invalid_dns_address_is_reported() {
+    for value in [
+        "127.0.0.1",
+        "127.0.0.1:0",
+        "127.0.0.1:05380",
+        "127.0.0.1:65536",
+        "0.0.0.0:5380",
+        "127.0.0.2:5380",
+        "[0:0::1]:5380",
+        "LOCALHOST:5380",
+        "tcp:127.0.0.1:5380",
+        "localhost:5380/",
+        " localhost:5380",
+        "127.0.0.1:5380 ",
+    ] {
+        let err = Config::from_vars(vars(&[
+            (ENV_HOME, "/srv/noos-home"),
+            (ENV_DNS_ADDRESS, value),
+        ]))
+        .expect_err("not a DNS address");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "NOOS_DNS_ADDRESS is '{value}'; it takes a loopback address such as 127.0.0.1:5380"
+            )
+        );
+        match err {
+            Error::InvalidDnsAddress { value: got } => assert_eq!(got, value),
+            other => panic!("expected InvalidDnsAddress for {value:?}, got {other:?}"),
+        }
+        match value.parse::<DnsAddress>() {
+            Err(Error::InvalidDnsAddress { value: got }) => assert_eq!(got, value),
+            other => panic!("expected InvalidDnsAddress for {value:?}, got {other:?}"),
         }
     }
 }

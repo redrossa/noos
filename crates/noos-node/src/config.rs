@@ -29,6 +29,14 @@ pub const ENV_NETWORK: &str = "NOOS_NETWORK";
 /// can't put the tree somewhere else.
 pub const ENV_9P_ADDRESS: &str = "NOOS_9P_ADDRESS";
 
+/// Environment variable naming the loopback address and port a node answers DNS queries on, over
+/// UDP and TCP, while `noos dns` is on.
+///
+/// `<HOST>:<PORT>`, as [`ENV_9P_ADDRESS`] takes it: `<HOST>` `127.0.0.1`, `[::1]` or `localhost`
+/// and `<PORT>` 1 to 65535. Read when the node starts: [`Config::dns_address`]. Unset (or empty)
+/// is `127.0.0.1:5380`, and anything else is [`Error::InvalidDnsAddress`]. See the `dns` module.
+pub const ENV_DNS_ADDRESS: &str = "NOOS_DNS_ADDRESS";
+
 /// Environment variable naming a directory a node reads its system files inside, for tests.
 ///
 /// With it set, a node that reads its hardware or measures its usage reads `/proc/cpuinfo` as
@@ -488,6 +496,77 @@ pub struct Config {
     /// on this device, for `noos dns`: [`DEFAULT_DNS_ADDRESSES`], `127.77.0.1`, or
     /// [`ENV_TEST_DNS_ADDRESSES`] for tests. See the `dns` module.
     pub dns_addresses: Ipv4Addr,
+    /// The loopback address and port this node answers DNS queries on, over UDP and TCP, while
+    /// `noos dns` is on: [`DnsAddress::default`], `127.0.0.1:5380`, or [`ENV_DNS_ADDRESS`]. See
+    /// the `dns` module.
+    pub dns_address: DnsAddress,
+}
+
+/// A loopback address and port a node answers DNS queries on, as [`ENV_DNS_ADDRESS`] takes it:
+/// `<HOST>:<PORT>`.
+///
+/// The same as a [`TreeAddress`]: `<HOST>` is `127.0.0.1`, `[::1]` or `localhost`, written just
+/// so, and `<PORT>` is 1 to 65535, without leading zeros. It is shown as it was given, so
+/// `localhost:5380` is shown as `localhost:5380`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsAddress {
+    /// The address as it was given.
+    text: String,
+    /// The same address, which says what it stands for.
+    tcp: TcpAddress,
+}
+
+impl FromStr for DnsAddress {
+    type Err = Error;
+
+    /// What [`TreeAddress`] takes; anything else is [`Error::InvalidDnsAddress`], with `value`
+    /// as it was given.
+    fn from_str(value: &str) -> Result<Self> {
+        let invalid = || Error::InvalidDnsAddress {
+            value: value.to_owned(),
+        };
+        if !["127.0.0.1:", "[::1]:", "localhost:"]
+            .iter()
+            .any(|host| value.starts_with(host))
+        {
+            return Err(invalid());
+        }
+        let tcp = format!("tcp:{value}").parse().map_err(|_| invalid())?;
+        Ok(DnsAddress {
+            text: value.to_owned(),
+            tcp,
+        })
+    }
+}
+
+impl DnsAddress {
+    /// The socket addresses it stands for, in the order to listen on them: `localhost` is
+    /// 127.0.0.1, then `::1`, as for a [`TreeAddress`].
+    pub fn socket_addrs(&self) -> Vec<SocketAddr> {
+        self.tcp.socket_addrs()
+    }
+
+    /// Whether its host is `localhost`, which stands for more than one address.
+    pub fn is_localhost(&self) -> bool {
+        self.tcp.is_localhost()
+    }
+}
+
+impl Default for DnsAddress {
+    /// `127.0.0.1:5380`, where a node answers DNS queries without [`ENV_DNS_ADDRESS`].
+    fn default() -> Self {
+        let text = "127.0.0.1:5380";
+        DnsAddress {
+            text: text.to_owned(),
+            tcp: format!("tcp:{text}").parse().expect("a TCP address"),
+        }
+    }
+}
+
+impl fmt::Display for DnsAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 /// A loopback TCP address a node serves its 9P file tree on, as [`ENV_9P_ADDRESS`] takes it:
@@ -592,6 +671,7 @@ impl Config {
             test_hostname: None,
             test_exposed_at: None,
             dns_addresses: DEFAULT_DNS_ADDRESSES,
+            dns_address: DnsAddress::default(),
         }
     }
 
@@ -614,6 +694,9 @@ impl Config {
     /// - [`ENV_TEST_DNS_ADDRESSES`]: [`Config::dns_addresses`], for tests. Unset (or empty) is
     ///   [`DEFAULT_DNS_ADDRESSES`], and anything but an IPv4 loopback address, written as four
     ///   decimal numbers such as `127.0.0.1`, is [`Error::InvalidDnsAddresses`].
+    /// - [`ENV_DNS_ADDRESS`]: [`Config::dns_address`]. Unset (or empty) is
+    ///   [`DnsAddress::default`], `127.0.0.1:5380`, and anything but a [`DnsAddress`] is
+    ///   [`Error::InvalidDnsAddress`].
     ///
     /// Nothing is created or checked here: it is paths and a mode only, and
     /// [`Node::spawn`](crate::Node::spawn) is what creates the directory.
@@ -674,6 +757,10 @@ impl Config {
                 _ => return Err(Error::InvalidDnsAddresses { value }),
             },
         };
+        let dns_address = match value(&var, ENV_DNS_ADDRESS) {
+            None => DnsAddress::default(),
+            Some(value) => value.parse()?,
+        };
 
         Ok(Config {
             network,
@@ -683,6 +770,7 @@ impl Config {
             tree_address,
             run_keep,
             dns_addresses,
+            dns_address,
             ..Config::new_on(platform, data_dir)
         })
     }

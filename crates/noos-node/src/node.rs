@@ -156,6 +156,9 @@ pub struct Node {
     /// The task that looks for names to give addresses to and for listeners to start or stop,
     /// for as long as this node runs: see [`dns`](crate::dns).
     dnsd: JoinHandle<()>,
+    /// The DNS listeners this node runs, which [`shutdown`](Self::shutdown_then) stops and waits
+    /// for, so the next node in this runtime finds the port free: see [`dns`](crate::dns).
+    dns: DnsServing,
     /// The task that gives this node's network's name to every member and takes theirs, for as
     /// long as this node runs, or `None` for a node that does not share it.
     net_named: Option<JoinHandle<()>>,
@@ -401,6 +404,7 @@ impl Node {
             member.clone(),
             NodeId::from(endpoint.id()),
             config.ping_limit,
+            config.dns_address.clone(),
         );
 
         // A node on noos 0.1.0 has no resources protocol, so one that stands in for it in a test
@@ -601,7 +605,6 @@ impl Node {
             accept_runs,
             services,
             names,
-            dns,
             dns_serving: dns_serving.clone(),
             network_name,
             network: config.network,
@@ -628,6 +631,9 @@ impl Node {
         let measuring = usage_handler.map(|(handler, meter)| tokio::spawn(handler.share(meter)));
         let naming = services_handler.map(|handler| tokio::spawn(handler.share()));
         let named = names_handler.map(|handler| tokio::spawn(handler.share()));
+        // The node keeps a handle of its own on the DNS listeners, to stop them and wait for
+        // them when it stops: see [`shutdown`](Self::shutdown_then).
+        let dns = dns_serving.clone();
         let dnsd = tokio::spawn(dns_serving.run());
         let net_named = network_name_handler.map(|handler| tokio::spawn(handler.share()));
 
@@ -649,6 +655,7 @@ impl Node {
             naming,
             named,
             dnsd,
+            dns,
             net_named,
             #[cfg(unix)]
             tree: Some(tree),
@@ -752,6 +759,10 @@ impl Node {
             named.abort();
         }
         self.dnsd.abort();
+        // The query listeners and the connections they took are tasks of their own, which the
+        // refresh loop's end doesn't reach: signal them and wait, so the next node in this
+        // runtime finds the port free and the old state gone. The choice on disk doesn't change.
+        let _ = timeout(CLOSE_WAIT, self.dns.stop_queries()).await;
         if let Some(net_named) = &self.net_named {
             net_named.abort();
         }
@@ -833,10 +844,8 @@ struct LocalRequests {
     names: Arc<NamesStore>,
     /// This node's network's name.
     network_name: Arc<NetworkNameStore>,
-    /// Whether this node serves the network's services on addresses of their own, and the
-    /// address each name took: see [`dns`](crate::dns).
-    dns: Arc<DnsStore>,
     /// The listeners that serve the names while DNS is on, and the joins their connections make.
+    /// `noos dns` reads them through this, and `noos dns on` and `off` turn DNS through it too.
     dns_serving: DnsServing,
     /// How this node reaches other nodes, which decides what its own address can advertise.
     network: NetworkMode,
@@ -1333,6 +1342,8 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                 let dns = requests.dns_serving.report();
                 let reply = Reply::Dns {
                     on: dns.on,
+                    address: dns.address.to_string(),
+                    answering: dns.answering,
                     services: dns
                         .services
                         .into_iter()
@@ -1350,7 +1361,7 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
                 }
             }
             Request::SetDns { on } => {
-                let reply = match requests.dns.set_on(on) {
+                let reply = match requests.dns_serving.set_on(on) {
                     Ok(()) => Reply::DnsSet,
                     Err(err) => Reply::Failed(io_failure(err)),
                 };
