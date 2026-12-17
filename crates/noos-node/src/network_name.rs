@@ -736,44 +736,102 @@ impl NetworkNameStore {
         if kept.leaving {
             return Err(SetFailed::NotInNetwork);
         }
-        let unsaved = |unsaved: Unsaved| match unsaved {
-            Unsaved::Before(failed) => SetFailed::Unsaved(Box::new(failed)),
-            Unsaved::After(err) => SetFailed::Unsaved(Box::new(Failed::new(err))),
-        };
-        self.network
+        let saved = self
+            .network
             .while_member(network, None, || {
-                let before = kept.history.get(&network).cloned().unwrap_or_default();
-                let change = make_change(
-                    kept.floor,
-                    &before,
-                    now_ms,
-                    &held_for(&kept, network),
-                    self.this,
-                    name,
-                );
-                let mut history = kept.history.clone();
-                history.insert(network, change.seen.clone());
-                write_history(
-                    &self.history_path,
-                    change.stamp,
-                    &history,
-                    self.next_fault(),
-                )
-                .map_err(unsaved)?;
-                kept.floor = change.stamp;
-                kept.history = history;
-                let changes = vec![change];
-                self.save(network, &changes).map_err(unsaved)?;
-
-                kept.change = Some((network, changes));
-                kept.generation += 1;
-                Ok(())
+                self.make_and_save(&mut kept, network, name, now_ms)
             })
-            .ok_or(SetFailed::NotInNetwork)??;
+            .ok_or(SetFailed::NotInNetwork)?;
         drop(kept);
-        self.changed.notify_waiters();
+        // A change saved, even unsynced, is the name this node has now: its members learn it.
+        if let Ok(()) | Err(SetFailed::Unfinished(_)) = saved {
+            self.changed.notify_waiters();
+        }
 
-        Ok(())
+        saved
+    }
+
+    /// Make and save the change [`set_at`](Self::set_at) makes, keeping in `kept` what is saved.
+    ///
+    /// The history is saved first: a change saved without its stamp and what it had seen could,
+    /// after a leave, be followed by one with the same stamp that sees less. Then the name. Should
+    /// the name fail before it replaced the old one, the history is put back as it was, so
+    /// nothing changed; should putting it back fail too, this node keeps the history that is
+    /// saved, which only stamps its next change higher, and says so. Should the name fail after
+    /// it replaced the old one, the new name is the one a restart reads, so this node holds it
+    /// too, and says saving it didn't finish:
+    ///
+    /// ```text
+    /// history  name               ->  saved, and held
+    /// fails    -                  ->  the old history and name
+    /// saved    fails before       ->  the old history, put back, and name
+    /// saved    fails after        ->  the new history and name, unsynced
+    /// ```
+    fn make_and_save(
+        &self,
+        kept: &mut Kept,
+        network: NetworkId,
+        name: Option<NetworkName>,
+        now_ms: u64,
+    ) -> std::result::Result<(), SetFailed> {
+        let unsaved = |failed: Failed| SetFailed::Unsaved(Box::new(failed));
+        let before = kept.history.get(&network).cloned().unwrap_or_default();
+        let change = make_change(
+            kept.floor,
+            &before,
+            now_ms,
+            &held_for(kept, network),
+            self.this,
+            name,
+        );
+        let stamp = change.stamp;
+        let mut history = kept.history.clone();
+        history.insert(network, change.seen.clone());
+
+        let old_history = match std::fs::read(&self.history_path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(unsaved(Failed::new(err))),
+        };
+        match write_history(&self.history_path, stamp, &history, self.next_fault()) {
+            // Where a restart reads it, synced or not.
+            Ok(()) | Err(Unsaved::After(_)) => {}
+            Err(Unsaved::Before(failed)) => return Err(unsaved(failed)),
+        }
+
+        let changes = vec![change];
+        let unfinished = match self.save(network, &changes) {
+            Ok(()) => None,
+            Err(Unsaved::After(err)) => Some(err),
+            Err(Unsaved::Before(mut failed)) => {
+                let restored = match &old_history {
+                    Some(bytes) => save_bytes(&self.history_path, bytes, self.next_fault()),
+                    None => fs::remove_if_present(&self.history_path)
+                        .map_err(|err| Unsaved::Before(Failed::new(err))),
+                };
+                if let Err(Unsaved::Before(restore)) = restored {
+                    kept.floor = stamp;
+                    kept.history = history;
+                    failed.leftovers.push(format!(
+                        "could not put {} back: {}. It keeps the stamp of a change that wasn't \
+                         made, which only stamps the next change higher: nothing needs to be run",
+                        self.history_path.display(),
+                        restore.err
+                    ));
+                    failed.leftovers.extend(restore.leftovers);
+                }
+                return Err(unsaved(failed));
+            }
+        };
+
+        kept.floor = stamp;
+        kept.history = history;
+        kept.change = Some((network, changes));
+        kept.generation += 1;
+        match unfinished {
+            Some(err) => Err(SetFailed::Unfinished(Box::new(err))),
+            None => Ok(()),
+        }
     }
 
     /// Merge `incoming`, changes made for `network`, with the changes this node holds
