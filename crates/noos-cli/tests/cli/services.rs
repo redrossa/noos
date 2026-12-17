@@ -194,6 +194,32 @@ pub(crate) fn until_services(noos: &mut Noos, expected: &str) {
     }
 }
 
+/// Run `noos ping <member>` on `noos`'s node, and expect it to exit 0 and say nothing on stderr,
+/// so that from then on this node and `member` hold a connection to each other, for the 30 seconds
+/// either keeps one nobody uses.
+///
+/// What either then tells the other, such as a join the inviter admitted or the member's own
+/// leave, is one message on that connection. Without it, the node telling has to dial first, with
+/// a handshake, a hello and a sync with a record write on each side, all within the 5 seconds it
+/// gives one member to take an announcement or a leave, which a busy machine doesn't always
+/// finish: the other node is then never told, and nothing else tells it within the 10 seconds a
+/// test waits. The ping is bounded by the node's own 10 second ping limit instead.
+pub(crate) fn reach(noos: &mut Noos, member: NodeId) {
+    let _ = (noos, member);
+    todo!("run `noos ping <member>` with `stdout_of`")
+}
+
+/// Wait up to 10 seconds for `noos`'s node to list `member` in its network, as `noos net` does,
+/// and fail with `timed out waiting for this node to list <member>` if it never does.
+///
+/// A node doesn't count a member it hasn't heard joined as one, and takes nothing from it: a test
+/// that expects `noos services` to show a member's names waits for this first, so that the 10
+/// seconds it gives the names to arrive start once the member can give them.
+pub(crate) fn until_member(noos: &Noos, member: NodeId) {
+    let _ = (noos, member);
+    todo!("`wait_until` `listed(&network(noos.config()))` contains `member`")
+}
+
 /// Run `noos forward <name> tcp:127.0.0.1:<port>`, wait until it accepts connections there, and
 /// return it with that first connection, which is joined like any other.
 fn forward_name(noos: &mut Noos, name: &str, port: u16) -> (Running, TcpStream) {
@@ -450,13 +476,18 @@ fn a_member_that_cannot_be_reached_is_listed_with_the_names_it_last_gave() {
 #[test]
 fn a_member_that_leaves_is_no_longer_listed() {
     let mut nodes = TwoNodes::start();
+    // The inviter tells this node of the join on a connection the two hold.
+    reach(&mut nodes.run, nodes.inviter.id());
     let second = Member::join(&nodes.inviter);
+    until_member(&nodes.run, second.id());
     let port = free_port();
     second.node.expose_tcp("web", &tcp(port));
     until_services(
         &mut nodes.run,
         &listing(&[("web", Some(port), &[second.id()])]),
     );
+    // The member tells this node it leaves on a connection the two hold.
+    reach(&mut nodes.run, second.id());
 
     second.node.leave();
 
@@ -660,8 +691,13 @@ fn forward_by_name_tries_each_previous_release_member_in_turn() {
     let old = |inviter: &Inviter| {
         Member::join_with(inviter, |config| config.share_exposure_times = false)
     };
+    // The inviter tells this node of each join on a connection the two hold.
+    reach(&mut nodes.run, nodes.inviter.id());
     let mut members = [old(&nodes.inviter), old(&nodes.inviter)];
     members.sort_by_key(Member::id);
+    for member in &members {
+        until_member(&nodes.run, member.id());
+    }
     let port = free_port();
     let _server = Labelled::serve(port, "second");
     // Nothing listens at the first's.
@@ -888,4 +924,78 @@ fn a_previous_release_members_names_are_shown_with_a_dash() {
 
     nodes.inviter.node().unexpose("web");
     until_services(&mut nodes.run, &listing(&[("web", None, &[old.id()])]));
+}
+
+/// Once [`reach`] returns, this node and the member hold a connection to each other.
+#[test]
+fn reach_leaves_this_node_and_the_member_holding_a_connection() {
+    let mut nodes = TwoNodes::start();
+    let (this, member) = (nodes.this(), nodes.inviter.id());
+
+    reach(&mut nodes.run, member);
+
+    let ours = network(nodes.run.config());
+    assert!(
+        ours.member(member)
+            .is_some_and(|member| member.connection.is_some()),
+        "this node holds a connection to the member: {ours:?}"
+    );
+    let theirs = network(nodes.inviter.config());
+    assert!(
+        theirs
+            .member(this)
+            .is_some_and(|member| member.connection.is_some()),
+        "the member holds a connection to this node: {theirs:?}"
+    );
+}
+
+/// Once this node has [reached](reach) the inviter, it lists a member that joins as soon as the
+/// join returns: the inviter told it on the connection the two hold.
+#[test]
+fn a_join_after_this_node_reached_the_inviter_is_listed_when_it_returns() {
+    let mut nodes = TwoNodes::start();
+    reach(&mut nodes.run, nodes.inviter.id());
+
+    let second = Member::join(&nodes.inviter);
+
+    let ours = network(nodes.run.config());
+    assert!(ours.is_member(second.id()), "{ours:?}");
+}
+
+/// [`until_member`] returns once this node lists the member, and not before.
+#[test]
+fn until_member_returns_once_this_node_lists_the_member() {
+    let nodes = TwoNodes::start();
+    let second = Member::join(&nodes.inviter);
+
+    until_member(&nodes.run, second.id());
+
+    assert!(listed(&network(nodes.run.config())).contains(&second.id()));
+}
+
+/// [`until_member`] fails, naming the node, when this node doesn't list it within 10 seconds.
+#[test]
+#[should_panic(expected = "timed out waiting for this node to list ")]
+fn until_member_fails_for_a_node_this_node_never_lists() {
+    let nodes = TwoNodes::start();
+    let stranger = LocalNode::spawn();
+
+    until_member(&nodes.run, stranger.id());
+}
+
+/// A member that this node has [reached](reach) has told this node it leaves when its leave
+/// returns: this node lists it nowhere.
+#[test]
+fn a_member_this_node_reached_has_told_it_of_its_leave_when_leave_returns() {
+    let mut nodes = TwoNodes::start();
+    reach(&mut nodes.run, nodes.inviter.id());
+    let second = Member::join(&nodes.inviter);
+    until_member(&nodes.run, second.id());
+    reach(&mut nodes.run, second.id());
+
+    second.node.leave();
+
+    let ours = network(nodes.run.config());
+    assert!(!ours.is_member(second.id()), "{ours:?}");
+    assert!(ours.is_member(nodes.inviter.id()), "{ours:?}");
 }
