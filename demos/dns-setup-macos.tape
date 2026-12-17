@@ -1,7 +1,8 @@
 # On a Mac, `noos dns setup` sets the Mac up to reach the network's services by name, at any
 # port, in any program: a service `next` exposed on a member is reached with `curl` at
 # `http://next.reno.noos/`, at its own port and at another, and `noos dns remove` undoes it all.
-# It needs a Mac, and `sudo` there, which asks for the password once.
+# It needs a Mac, and `sudo` there that doesn't ask for a password, as on GitHub's macOS runners,
+# since VHS can't type one.
 #
 # Record from the repo root on macOS, after `cargo build -p noos-cli`:
 #   mise x -- vhs demos/dns-setup-macos.tape
@@ -27,13 +28,15 @@ Type `laptop expose next tcp:127.0.0.1:3000` Enter
 Type `PS1='$ ' && clear` Enter
 Show
 
-Type "desktop dns setup" Sleep 300ms Enter Sleep 4s
-Type "desktop dns" Sleep 300ms Enter Sleep 2s
-Type "curl http://next.reno.noos/" Sleep 300ms Enter Sleep 2s
-Type "curl http://next.reno.noos:3000/" Sleep 300ms Enter Sleep 2s
-Type "curl http://next.reno.noos:8080/" Sleep 300ms Enter Sleep 2s
-Type "desktop dns remove" Sleep 300ms Enter Sleep 3s
-Type "desktop dns" Sleep 300ms Enter Sleep 2s
+# Each command is given until the prompt is back, up to 30 seconds: setup and removal wait for the
+# system's resolver, and a first request for a name waits for its lookup.
+Type "desktop dns setup" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 1s
+Type "desktop dns" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 2s
+Type "curl http://next.reno.noos/" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 2s
+Type "curl http://next.reno.noos:3000/" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 2s
+Type "curl http://next.reno.noos:8080/" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 2s
+Type "desktop dns remove" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 1s
+Type "desktop dns" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 3s
 
 Hide
 Type `kill %1; laptop stop; desktop stop; rm -rf "$D"` Enter
