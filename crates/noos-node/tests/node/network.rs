@@ -300,18 +300,21 @@ async fn any_member_can_invite() {
 /// Being unreachable is not being gone: B is still a member of A's network, and C was told
 /// about it, because membership is stored rather than observed.
 ///
-/// A join's own work, apart from A's wait for B, is C dialling A, both handshakes, A writing
-/// its record and C writing its own, and that took close to 4 seconds on a busy Windows
-/// machine. So what is checked is what B costs C's join on top of that work: C's join, less
-/// B's, made on the same machine just before, when A had no member to tell. That cost is A's
-/// [`ANNOUNCE_LIMIT`] for B, and must stay under [`NOT_HELD_UP`], half the default limit: an
-/// inviter that waited the default for B instead, or for iroh to give up on it, fails.
+/// What is timed is A's wait for B, not the whole join. The whole join also holds C dialling
+/// A, both handshakes and A writing its record, and on a busy Windows machine that work alone
+/// took close to 4 seconds, past the 2 seconds the whole join used to get. A writes C into its
+/// record, then tells its members, then answers C, so the wait starts when A first lists C and
+/// ends when C's join returns: A's [`ANNOUNCE_LIMIT`] for B, A's answer and C writing its own
+/// record. It must stay under [`NOT_HELD_UP`], half the default limit: an inviter that waited
+/// the default for B instead, or for iroh to give up on it, fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_join_is_not_held_up_by_a_member_that_is_not_running() {
-    /// What a member that is not running may add to a join: half the default announcement
-    /// limit, well above [`ANNOUNCE_LIMIT`] and well below the default.
+    /// How long A's wait for a member that is not running may hold C's join up: half the
+    /// default announcement limit, well above [`ANNOUNCE_LIMIT`] and well below the default.
     const NOT_HELD_UP: Duration =
         Duration::from_millis(DEFAULT_ANNOUNCE_TIMEOUT.as_millis() as u64 / 2);
+    /// How often A's network is read while C joins.
+    const POLL: Duration = Duration::from_millis(10);
 
     bounded(async {
         // A is the node doing the announcing, so it is A that gets the short limit.
@@ -320,25 +323,35 @@ async fn a_join_is_not_held_up_by_a_member_that_is_not_running() {
 
         let invite_b = issue(&a).await;
         let mut client_b = b.client().await;
-        // A has no member to tell yet, so B's join is a join's own work alone.
-        let started = Instant::now();
         client_b.join(&invite_b).await.expect("B joins A");
-        let own_work = started.elapsed();
         let b_id = b.id();
 
         // B is offline while C joins: A has one member to tell, and cannot.
         let _b_offline = b.stop().await;
 
         let c = TestNode::spawn().await;
+        let c_id = c.id();
         let invite_c = issue(&a).await;
         let mut client_c = c.client().await;
+        let mut watching_a = a.client().await;
 
-        let started = Instant::now();
-        client_c
-            .join(&invite_c)
-            .await
-            .expect("C joins while the other member is offline");
-        let took = started.elapsed().saturating_sub(own_work);
+        let joining = tokio::spawn(async move {
+            let joined = client_c.join(&invite_c).await;
+            (Instant::now(), joined, client_c)
+        });
+
+        // A lists C once it has written C into its record, which is just before it tells B.
+        let listed_at = loop {
+            let network = watching_a.network().await.expect("network on A");
+            if network.is_member(c_id) || joining.is_finished() {
+                break Instant::now();
+            }
+            tokio::time::sleep(POLL).await;
+        };
+
+        let (joined_at, joined, mut client_c) = joining.await.expect("C's join ran");
+        joined.expect("C joins while the other member is offline");
+        let took = joined_at.saturating_duration_since(listed_at);
 
         assert!(
             took < NOT_HELD_UP,
