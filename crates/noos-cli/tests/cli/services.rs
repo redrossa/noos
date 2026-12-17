@@ -205,8 +205,7 @@ pub(crate) fn until_services(noos: &mut Noos, expected: &str) {
 /// finish: the other node is then never told, and nothing else tells it within the 10 seconds a
 /// test waits. The ping is bounded by the node's own 10 second ping limit instead.
 pub(crate) fn reach(noos: &mut Noos, member: NodeId) {
-    let _ = (noos, member);
-    todo!("run `noos ping <member>` with `stdout_of`")
+    stdout_of(noos, &["ping", &member.to_string()]);
 }
 
 /// Wait up to 10 seconds for `noos`'s node to list `member` in its network, as `noos net` does,
@@ -216,8 +215,9 @@ pub(crate) fn reach(noos: &mut Noos, member: NodeId) {
 /// that expects `noos services` to show a member's names waits for this first, so that the 10
 /// seconds it gives the names to arrive start once the member can give them.
 pub(crate) fn until_member(noos: &Noos, member: NodeId) {
-    let _ = (noos, member);
-    todo!("`wait_until` `listed(&network(noos.config()))` contains `member`")
+    wait_until(&format!("this node to list {member}"), || {
+        listed(&network(noos.config())).contains(&member)
+    });
 }
 
 /// Run `noos forward <name> tcp:127.0.0.1:<port>`, wait until it accepts connections there, and
