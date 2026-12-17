@@ -25,7 +25,7 @@
 use std::time::{Duration, Instant};
 
 use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
-use noos_node::{Error, Member, Network, NetworkId, NodeId, Route};
+use noos_node::{DEFAULT_ANNOUNCE_TIMEOUT, Error, Member, Network, NetworkId, NodeId, Route};
 
 use crate::common::{
     Status, TRIO_ANNOUNCE_LIMIT, TestNode, bounded, connected_trio, issue, joined_trio,
@@ -300,15 +300,18 @@ async fn any_member_can_invite() {
 /// Being unreachable is not being gone: B is still a member of A's network, and C was told
 /// about it, because membership is stored rather than observed.
 ///
-/// What is timed is the whole join, not only A's wait for B: C dialling A, both handshakes,
-/// A writing its record, A's [`ANNOUNCE_LIMIT`] for B, and C writing its own. That work alone
-/// took close to 4 seconds on a busy Windows machine, so the bound is [`NOT_HELD_UP`], which
-/// leaves room for it. Waiting for iroh to give up on B instead takes longer than C's own join
-/// limit, 30 seconds, and fails the join.
+/// A join's own work, apart from A's wait for B, is C dialling A, both handshakes, A writing
+/// its record and C writing its own, and that took close to 4 seconds on a busy Windows
+/// machine. So what is checked is what B costs C's join on top of that work: C's join, less
+/// B's, made on the same machine just before, when A had no member to tell. That cost is A's
+/// [`ANNOUNCE_LIMIT`] for B, and must stay under [`NOT_HELD_UP`], half the default limit: an
+/// inviter that waited the default for B instead, or for iroh to give up on it, fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_join_is_not_held_up_by_a_member_that_is_not_running() {
-    /// How long the join may take: the 10 seconds anything one node causes on another may.
-    const NOT_HELD_UP: Duration = Duration::from_secs(10);
+    /// What a member that is not running may add to a join: half the default announcement
+    /// limit, well above [`ANNOUNCE_LIMIT`] and well below the default.
+    const NOT_HELD_UP: Duration =
+        Duration::from_millis(DEFAULT_ANNOUNCE_TIMEOUT.as_millis() as u64 / 2);
 
     bounded(async {
         // A is the node doing the announcing, so it is A that gets the short limit.
@@ -317,7 +320,10 @@ async fn a_join_is_not_held_up_by_a_member_that_is_not_running() {
 
         let invite_b = issue(&a).await;
         let mut client_b = b.client().await;
+        // A has no member to tell yet, so B's join is a join's own work alone.
+        let started = Instant::now();
         client_b.join(&invite_b).await.expect("B joins A");
+        let own_work = started.elapsed();
         let b_id = b.id();
 
         // B is offline while C joins: A has one member to tell, and cannot.
@@ -332,7 +338,7 @@ async fn a_join_is_not_held_up_by_a_member_that_is_not_running() {
             .join(&invite_c)
             .await
             .expect("C joins while the other member is offline");
-        let took = started.elapsed();
+        let took = started.elapsed().saturating_sub(own_work);
 
         assert!(
             took < NOT_HELD_UP,
