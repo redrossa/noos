@@ -5,6 +5,7 @@
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
+    sync::atomic::{AtomicU16, Ordering},
     time::{Duration, Instant},
 };
 
@@ -17,24 +18,42 @@ const PROBE: Duration = Duration::from_millis(250);
 /// listener that is gone refuses the connection, so an answer that comes at all comes at once.
 const QUIET: Duration = Duration::from_millis(500);
 
-/// A port nothing listens on over TCP and UDP on 127.0.0.1, for the node's DNS address: it is
-/// bound, released, and the node binds it again.
+/// A port nothing listens on over TCP and UDP on 127.0.0.1, for the node's DNS address.
+///
+/// It comes from 20000–31999, below the range the system gives sockets bound to port 0 on Linux,
+/// macOS and Windows, as the CLI tests' ports do: a port from that range, released before the node
+/// binds it, could go to any socket bound to port 0 meanwhile, such as the query socket of
+/// [`udp_answers`], which would then send its query to itself.
 fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    const FIRST: u16 = 20_000;
+    const COUNT: u16 = 12_000;
+
+    let start = std::process::id() as u16 % COUNT;
     loop {
-        let probe = TcpListener::bind("127.0.0.1:0").expect("probe a free port");
-        let port = probe.local_addr().expect("the probe's address").port();
-        drop(probe);
-        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+        let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst)) % COUNT;
+        let free = TcpListener::bind(("127.0.0.1", port)).is_ok()
+            && UdpSocket::bind(("127.0.0.1", port)).is_ok();
+        if free {
             return port;
         }
     }
+}
+
+/// The ID [`query`] sends, which an answer copies.
+const ID: [u8; 2] = [0x12, 0x34];
+
+/// Whether `message` answers [`query`]: it has the query's ID and QR (the response bit) set, so a
+/// query that came back to its sender, or anything else, doesn't count.
+fn is_answer(message: &[u8]) -> bool {
+    message.len() >= 12 && message[..2] == ID && message[2] & 0x80 != 0
 }
 
 /// The query for `example.com`, as type A, as a lookup sends one: an answer to it says a
 /// listener is there, whatever the node answers.
 fn query() -> Vec<u8> {
     let mut bytes = vec![
-        0x12, 0x34, // the ID, which an answer copies
+        ID[0], ID[1], // the ID, which an answer copies
         0x01, 0x00, // RD set
         0x00, 0x01, // one question
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // no records
@@ -57,13 +76,13 @@ fn udp_answers(server: SocketAddr, timeout: Duration) -> bool {
         .set_read_timeout(Some(timeout))
         .expect("a read timeout");
     socket.send(&query()).expect("send the query");
-    let mut buffer = [0; 64];
-    matches!(socket.recv(&mut buffer), Ok(len) if len >= 12)
+    let mut buffer = [0; 512];
+    matches!(socket.recv(&mut buffer), Ok(len) if is_answer(&buffer[..len]))
 }
 
-/// Whether a query to `server` over TCP gets an answer within `timeout`: an answer starts with
-/// its two-byte length, which a refused connection, one closed, or one left waiting doesn't
-/// give.
+/// Whether a query to `server` over TCP gets an answer within `timeout`: a message after its
+/// two-byte length that answers the query, which a refused connection, one closed, or one left
+/// waiting doesn't give.
 fn tcp_answers(server: SocketAddr, timeout: Duration) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&server, timeout) else {
         return false;
@@ -78,7 +97,11 @@ fn tcp_answers(server: SocketAddr, timeout: Duration) -> bool {
         return false;
     }
     let mut len = [0; 2];
-    stream.read_exact(&mut len).is_ok()
+    if stream.read_exact(&mut len).is_err() {
+        return false;
+    }
+    let mut message = vec![0; u16::from_be_bytes(len) as usize];
+    stream.read_exact(&mut message).is_ok() && is_answer(&message)
 }
 
 /// Until a query to `server` gets an answer over UDP and TCP, within ten seconds: the node's
