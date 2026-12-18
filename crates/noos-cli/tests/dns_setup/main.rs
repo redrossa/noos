@@ -606,6 +606,8 @@ struct Node {
     exe: PathBuf,
     /// The most files each of its commands, and the node they start, may have open.
     files: Option<u32>,
+    /// The umask its commands, and the node they start, run with, and `sudo` passes on.
+    umask: Option<u32>,
 }
 
 impl Node {
@@ -616,6 +618,7 @@ impl Node {
             envs: Vec::new(),
             exe: PathBuf::from(env!("CARGO_BIN_EXE_noos")),
             files: None,
+            umask: None,
         };
         node.answer_on(free_port());
         node
@@ -651,16 +654,22 @@ impl Node {
 
     /// `noos <args>` for this node.
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = match self.files {
-            None => Command::new(&self.exe),
-            Some(files) => {
-                let mut command = Command::new("/bin/sh");
-                command
-                    .arg("-c")
-                    .arg(format!("ulimit -n {files} && exec \"$0\" \"$@\""))
-                    .arg(&self.exe);
-                command
-            }
+        let mut limits = Vec::new();
+        if let Some(files) = self.files {
+            limits.push(format!("ulimit -n {files}"));
+        }
+        if let Some(umask) = self.umask {
+            limits.push(format!("umask {umask:03o}"));
+        }
+        let mut command = if limits.is_empty() {
+            Command::new(&self.exe)
+        } else {
+            let mut command = Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(format!("{} && exec \"$0\" \"$@\"", limits.join(" && ")))
+                .arg(&self.exe);
+            command
         };
         command
             .args(args)
@@ -2254,22 +2263,24 @@ fn remove_refused_leaves_the_data_directory_as_it_was() {
 /// kern.bootsessionuuid` shows, so a test can act as if the Mac had restarted.
 const TEST_BOOT: &str = "NOOS_TEST_DNS_SETUP_BOOT";
 
-/// The numbers `pfctl -s References` shows: the pf enable references held, and maybe other
-/// numbers beside them, which releasing takes no harm from.
-fn pf_references() -> BTreeSet<String> {
-    sudo(&["pfctl", "-s", "References"])
-        .1
-        .split_whitespace()
-        .filter(|word| word.len() >= 10 && word.bytes().all(|byte| byte.is_ascii_digit()))
-        .map(str::to_owned)
-        .collect()
+/// Whether this Mac may have its firewall's main ruleset emptied and loaded again, which can
+/// lose rules a system service added to it while the test runs: only a runner thrown away after
+/// its job, GitHub's own (`RUNNER_ENVIRONMENT=github-hosted`), or one a person marks so with
+/// `NOOS_TEST_DISPOSABLE_MAC=1`.
+fn is_disposable() -> bool {
+    std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+        || std::env::var("NOOS_TEST_DISPOSABLE_MAC").as_deref() == Ok("1")
 }
 
-/// Release every pf enable reference held now that wasn't in `before`, as a restart drops them.
-fn release_references_since(before: &BTreeSet<String>) {
-    for token in pf_references().difference(before) {
-        sudo(&["pfctl", "-X", token]);
-    }
+/// The pf enable reference the setup holds, from what it keeps to undo itself.
+fn setup_token() -> String {
+    let state = Path::new(STATE_DIR).join("dns-setup.state");
+    sudo(&["cat", &state.to_string_lossy()])
+        .1
+        .lines()
+        .find_map(|line| line.strip_prefix("token "))
+        .map(str::to_owned)
+        .expect("the setup keeps its pf enable reference")
 }
 
 /// Wait up to 10 seconds for the launchd job to have run to its end, with exit code 0, since it
@@ -2292,84 +2303,112 @@ fn until_job_ran() {
 }
 
 /// The firewall's main ruleset, emptied as on a Mac where nothing loaded `/etc/pf.conf`, and put
-/// back as it was when dropped: empty again, or loaded from `/etc/pf.conf`.
+/// back when dropped as the rules it had, as `pfctl -s` showed them.
 struct EmptyMainRules {
-    had_rules: bool,
+    rules: String,
 }
 
 impl EmptyMainRules {
     fn take() -> Self {
-        let had_rules = !pf_rules("").is_empty();
+        let mut rules = String::new();
+        for kind in ["nat", "rules"] {
+            for line in sudo(&["pfctl", "-s", kind]).1.lines() {
+                rules.push_str(line);
+                rules.push('\n');
+            }
+        }
         assert!(
             sudo(&["pfctl", "-f", "/dev/null"]).0,
             "empty the main ruleset"
         );
         assert!(pf_rules("").is_empty(), "the main ruleset is empty");
-        Self { had_rules }
+        Self { rules }
     }
 }
 
 impl Drop for EmptyMainRules {
     fn drop(&mut self) {
-        let from = if self.had_rules {
-            "/etc/pf.conf"
-        } else {
-            "/dev/null"
-        };
-        sudo(&["pfctl", "-f", from]);
+        let file = tempfile::NamedTempFile::new().expect("a file for the rules");
+        std::fs::write(file.path(), &self.rules).expect("write the rules");
+        sudo(&["pfctl", "-f", &file.path().to_string_lossy()]);
     }
 }
 
 /// The main ruleset the setup loaded from `/etc/pf.conf`, when it had none, is the setup's only
 /// in the boot it loaded it in. After a restart, macOS loads the same rules itself, and `noos dns
-/// remove` keeps them, whether it runs before the job at boot or after `noos dns setup` again.
+/// remove`, run before the job at boot does, keeps them. Whether a setup or the job after a
+/// restart lets go of the rules of the boot before is the unit tests' of `State`, which need no
+/// Mac.
+///
+/// It empties the main ruleset for a while, so it runs only on a Mac that is thrown away after
+/// it: see [`is_disposable`].
 #[test]
 fn remove_after_a_restart_keeps_the_main_rules_macos_loaded() {
     let Some(machine) = Machine::take() else {
         return;
     };
-    for setup_again in [false, true] {
-        let references = pf_references();
-        let empty = EmptyMainRules::take();
-        let mut net = Network::start();
-        let next = Http::serve("across a restart");
-        net.this.quiet(&["expose", "next", &next.tcp()]);
-        // The setup, in this boot, and the job that loading it runs, which acts in this boot too:
-        // only what comes after the restart below is told of another.
-        net.this.setup();
-        until_job_ran();
-        until_curl("http://next.reno.noos/", "across a restart");
-        let loaded = pf_rules("");
-        assert!(!loaded.is_empty(), "the setup loaded {}", "/etc/pf.conf");
-
-        // The restart: the references held go with the boot before, and macOS loads
-        // `/etc/pf.conf` itself, the same rules the setup loaded.
-        release_references_since(&references);
-        assert!(sudo(&["pfctl", "-f", "/etc/pf.conf"]).0);
-        assert_eq!(pf_rules(""), loaded, "macOS loaded the same rules");
-        net.this.env(TEST_BOOT, "after-the-restart");
-        if setup_again {
-            net.this.setup();
-            // The job that loading it runs again knows only the Mac's own boot, not the one this
-            // test tells the commands of; what it holds goes with the rest below.
-            until_job_ran();
-            until_curl("http://next.reno.noos/", "across a restart");
-        }
-
-        net.this.quiet(&["dns", "remove"]);
-
-        assert_eq!(
-            pf_rules(""),
-            loaded,
-            "setup_again {setup_again}: the main rules macOS loaded are kept"
+    if !is_disposable() {
+        eprintln!(
+            "skipped: this test empties the firewall's main ruleset, which only a Mac thrown \
+             away after it may have done: set NOOS_TEST_DISPOSABLE_MAC=1 on one"
         );
-        assert_eq!(net.this.dns(), "off\n");
-        release_references_since(&references);
-        drop(empty);
-        assert_eq!(
-            Snapshot::take(),
-            machine.before,
-            "setup_again {setup_again}: the Mac is as it was"
+        return;
+    }
+    let empty = EmptyMainRules::take();
+    let mut net = Network::start();
+    let next = Http::serve("across a restart");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+    // The setup, in this boot, and the job that loading it runs, which acts in this boot too and
+    // holds the setup's pf enable reference once it's done.
+    net.this.setup();
+    until_job_ran();
+    until_curl("http://next.reno.noos/", "across a restart");
+    let loaded = pf_rules("");
+    assert!(!loaded.is_empty(), "the setup loaded {}", "/etc/pf.conf");
+
+    // The restart: the setup's reference goes with the boot before, and macOS loads
+    // `/etc/pf.conf` itself, the same rules the setup loaded.
+    assert!(sudo(&["pfctl", "-X", &setup_token()]).0);
+    assert!(sudo(&["pfctl", "-f", "/etc/pf.conf"]).0);
+    assert_eq!(pf_rules(""), loaded, "macOS loaded the same rules");
+    net.this.env(TEST_BOOT, "after-the-restart");
+
+    net.this.quiet(&["dns", "remove"]);
+
+    assert_eq!(pf_rules(""), loaded, "the main rules macOS loaded are kept");
+    assert_eq!(net.this.dns(), "off\n");
+    drop(empty);
+    assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
+}
+
+/// With a restrictive umask, which `sudo` passes on to the machine work, `noos dns setup` on a
+/// fresh Mac still lets the node read the port the rules send the connections to: `curl` reaches
+/// the service by name at any port.
+#[test]
+fn setup_with_a_restrictive_umask_reaches_a_service_at_any_port() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    // A fresh Mac has no such folder; one an earlier test left empty goes.
+    sudo(&["rmdir", STATE_DIR]);
+    assert!(
+        !Path::new(STATE_DIR).exists(),
+        "a fresh Mac has no {STATE_DIR}"
+    );
+    let net = Network::start_with(|node| node.umask = Some(0o077));
+    let next = Http::serve("private by default");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+
+    net.this.setup();
+
+    net.this.until_dns(&listing(
+        &net.this.server(),
+        &[("next", FIRST, next.port, true)],
+    ));
+    for port in [next.port].into_iter().chain(other_ports()) {
+        until_curl(
+            &format!("http://next.reno.noos:{port}/"),
+            "private by default",
         );
     }
 }
