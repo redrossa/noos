@@ -47,6 +47,44 @@ use std::net::Ipv4Addr;
 
 use crate::{DnsAddress, SocketName};
 
+/// The first loopback address `noos dns setup` adds to a Mac: `127.77.0.1`.
+pub const DNS_SETUP_FIRST_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 1);
+
+/// The last loopback address `noos dns setup` adds to a Mac: `127.77.0.254`. A name whose address
+/// is above it has no port that reaches the node: the setup adds no address above it, and the
+/// firewall rule for the ports reaches none. On a Mac, a node listens on no address above it, even
+/// one `lo0` has for some other reason, so the name's lines in `noos dns` show `not listening`.
+pub const DNS_SETUP_LAST_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 254);
+
+/// The first of the ports `noos dns setup` picks from for every TCP port of its addresses to
+/// reach: see [`DNS_SETUP_PORT_FILE`].
+pub const DNS_SETUP_FIRST_PORT: u16 = 40_000;
+
+/// The last of the ports `noos dns setup` picks from: see [`DNS_SETUP_PORT_FILE`].
+pub const DNS_SETUP_LAST_PORT: u16 = 40_999;
+
+/// The file `noos dns setup` writes the port it picked in, as a number, readable by everyone.
+///
+/// `noos dns setup` sets a firewall rule, fixed at boot, that sends a connection to any TCP port
+/// on `127.77.0.N`, `N` from 1 to 254, to the same address at one port, and while DNS is on the
+/// node listens there for each name with such an address, serving a connection it takes as a
+/// connection to the name's own port. Service ports change at runtime while the rule doesn't, so
+/// the node takes the connections at one port of its own on each address rather than at the
+/// service's own port.
+///
+/// That port is the first from [`DNS_SETUP_FIRST_PORT`] to [`DNS_SETUP_LAST_PORT`] that no
+/// program listens on, on any address, when the setup runs: a program listening on every address
+/// at a port, such as a system service of root's, would otherwise be sent the connections, and
+/// could keep the node from listening there at all.
+pub const DNS_SETUP_PORT_FILE: &str = "/Library/Application Support/noos/dns-setup-port";
+
+/// The launchd job `noos dns setup` installs on a Mac.
+pub const DNS_SETUP_JOB: &str = "com.github.redrossa.noos.loopback";
+
+/// The plist of [`DNS_SETUP_JOB`]: while it is there, with [`DNS_SETUP_PORT_FILE`], the Mac is
+/// set up, and a node listens at that file's port on the addresses of its names.
+pub const DNS_SETUP_PLIST: &str = "/Library/LaunchDaemons/com.github.redrossa.noos.loopback.plist";
+
 /// What `noos dns` reports: whether this node serves the network's services on addresses of their
 /// own, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]

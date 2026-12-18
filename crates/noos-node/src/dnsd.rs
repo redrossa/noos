@@ -71,7 +71,8 @@ use tokio::{
 };
 
 use crate::{
-    Dns, DnsAddress, DnsService, Error, NodeId, Result, SocketName,
+    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, Dns,
+    DnsAddress, DnsService, Error, NodeId, Result, SocketName,
     forward::{self, FORWARD_ALPN},
     fs,
     key_exchange::Dialled,
@@ -271,6 +272,32 @@ struct Queries {
 /// never removes a newer one's.
 static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
 
+/// One proxy listener, for one name: the address and the setup's port it listens on, what stops
+/// the task that serves it, and what marks its entry in the proxy map, so the loop of an old
+/// listener never removes a newer one's, as for a name's.
+#[derive(Debug)]
+struct ProxyListener {
+    address: Ipv4Addr,
+    port: u16,
+    /// Sent, or dropped, to stop the task, which takes it from there.
+    stop: watch::Sender<bool>,
+    id: u64,
+}
+
+/// The proxy listeners the node runs on a Mac set up with `noos dns setup` while DNS is on, by
+/// name: one for each name whose address is one the setup adds, `127.77.0.1` to `127.77.0.254`,
+/// on that address at the port the setup picked, in [`DNS_SETUP_PORT_FILE`]. The rule the setup
+/// sets sends every TCP port on such an address there, so a connection to any port of the address
+/// reaches the node, and is served as a connection to the name's own port. A name exposed at that
+/// port itself needs none: its own listener is there. Elsewhere, and on a Mac that isn't set up,
+/// the node runs none.
+#[derive(Debug, Default)]
+struct Proxies(BTreeMap<SocketName, ProxyListener>);
+
+/// What marks one proxy listener's entry in the proxy map, so the loop of an old listener
+/// never removes a newer one's.
+static NEXT_PROXY_ID: AtomicU64 = AtomicU64::new(1);
+
 /// The listeners the node runs while DNS is on, by name.
 #[derive(Debug, Default)]
 struct Serving(BTreeMap<SocketName, Served>);
@@ -297,6 +324,8 @@ pub(crate) struct DnsServing {
     serving: Arc<Mutex<Serving>>,
     /// The listeners that answer DNS queries while DNS is on.
     queries: Arc<Mutex<Queries>>,
+    /// The proxy listeners the node runs on a Mac set up with `noos dns setup`, by name.
+    proxies: Arc<Mutex<Proxies>>,
     /// Whether DNS is on, as [`set_on`](Self::set_on) sets it: a connection a query listener took
     /// ends when it sees the change, so DNS going off stops it answering, as its listener does.
     /// Only off sends a change: a repeat of `noos dns on` while it is on leaves the connections
@@ -343,6 +372,7 @@ impl DnsServing {
             dns_address,
             serving: Arc::new(Mutex::new(Serving::default())),
             queries: Arc::new(Mutex::new(Queries::default())),
+            proxies: Arc::new(Mutex::new(Proxies::default())),
             dns_on,
             stopping,
             running: Arc::new(AtomicUsize::new(0)),
@@ -422,6 +452,7 @@ impl DnsServing {
         }
 
         self.refresh_queries().await;
+        self.refresh_proxies().await;
     }
 
     /// Give every name the report lists the address it took, stop the listeners of the names
@@ -454,6 +485,7 @@ impl DnsServing {
             for service in &report {
                 if let Some(port) = service.port
                     && let Some(address) = self.store.address(&service.name)
+                    && !above_mac_limit(address)
                 {
                     desired.insert(service.name.clone(), (address, port));
                 }
@@ -484,6 +516,7 @@ impl DnsServing {
     /// [`Client::dns`]: crate::Client::dns
     pub(crate) fn report(&self) -> Dns {
         let on = self.store.on();
+        let setup_port = mac_setup_port();
         let services = if on {
             self.listed()
                 .into_iter()
@@ -492,7 +525,17 @@ impl DnsServing {
                     let listening = serving
                         .0
                         .get(&name)
-                        .is_some_and(|served| served.address == address && served.port == port);
+                        .is_some_and(|served| served.address == address && served.port == port)
+                        && (!needs_proxy(setup_port, address, port)
+                            || self
+                                .proxies
+                                .lock()
+                                .expect("dns proxies lock")
+                                .0
+                                .get(&name)
+                                .is_some_and(|proxy| {
+                                    proxy.address == address && Some(proxy.port) == setup_port
+                                }));
                     drop(serving);
                     DnsService {
                         name,
@@ -935,6 +978,138 @@ impl DnsServing {
             .listening
             .retain(|_, listener| listener.id != id);
     }
+
+    /// Bring the proxy listeners into step with what is listed on a Mac set up with `noos dns
+    /// setup`, while DNS is on: listen for each name that needs one, as [`Proxies`] says, and stop
+    /// the listeners of names that no longer do, or of DNS off. A listener it can't bind, such as
+    /// one another program holds, is tried again the next round, until it can, and until then the
+    /// name shows `not listening`, since its ports don't reach the node. Elsewhere, and on a Mac
+    /// that isn't set up, the node runs none, and this does nothing.
+    async fn refresh_proxies(&self) {
+        let setup_port = mac_setup_port().filter(|_| self.store.on());
+        let desired: BTreeMap<SocketName, (Ipv4Addr, u16)> = match setup_port {
+            Some(proxy_port) => self
+                .listed()
+                .into_iter()
+                .filter(|(_, address, port)| needs_proxy(setup_port, *address, *port))
+                .map(|(name, address, _)| (name, (address, proxy_port)))
+                .collect(),
+            None => BTreeMap::new(),
+        };
+
+        // The listeners to start are decided under the lock, and the binding happens outside it,
+        // so a slow bind holds up no one else.
+        let wanting: Vec<(SocketName, (Ipv4Addr, u16))> = {
+            let mut proxies = self.proxies.lock().expect("dns proxies lock");
+            proxies.0.retain(|name, proxy| {
+                let kept = desired.get(name) == Some(&(proxy.address, proxy.port));
+                if !kept {
+                    let _ = proxy.stop.send(true);
+                }
+                kept
+            });
+            desired
+                .into_iter()
+                .filter(|(name, _)| !proxies.0.contains_key(name))
+                .collect()
+        };
+
+        for (name, (address, port)) in wanting {
+            let addr = SocketAddr::from((address, port));
+            let bound = timeout(BIND_LIMIT, TcpListener::bind(addr)).await;
+            let listener = match bound {
+                Ok(Ok(listener)) => listener,
+                // A bind that failed or stalled, such as on an address and port in use: tried
+                // again the next round.
+                _ => continue,
+            };
+            let (stop, stopped) = watch::channel(false);
+            let id = NEXT_PROXY_ID.fetch_add(1, Ordering::SeqCst);
+            let me = self.clone();
+            tokio::spawn(me.proxy_accept_loop(name.clone(), listener, stopped, id));
+            self.proxies
+                .lock()
+                .expect("dns proxies lock")
+                .0
+                .entry(name)
+                .or_insert(ProxyListener {
+                    address,
+                    port,
+                    stop,
+                    id,
+                });
+        }
+    }
+
+    /// Take each connection to the proxy listener of `name` and join it to the socket the name is
+    /// exposed at, as a connection to the name's own listener is. Until the listener stops or an
+    /// error ends the taking; when the loop ends, the name's entry in the proxy map goes, if it is
+    /// still this loop's, so the next round binds it again.
+    async fn proxy_accept_loop(
+        self,
+        name: SocketName,
+        listener: TcpListener,
+        stop: watch::Receiver<bool>,
+        id: u64,
+    ) {
+        let stopped = stopped(stop);
+        tokio::pin!(stopped);
+        loop {
+            tokio::select! {
+                () = &mut stopped => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        let me = self.clone();
+                        let name = name.clone();
+                        tokio::spawn(async move { me.serve(name, stream).await });
+                    }
+                    // An error here can be transient, such as too many open files on a busy
+                    // machine: ending the loop lets the next round bind again.
+                    Err(_) => break,
+                },
+            }
+        }
+        self.retire_proxy(id);
+    }
+
+    /// Take the entry of the proxy listener whose loop just ended, if it is still its own: a
+    /// later round may already have replaced it for the same port.
+    fn retire_proxy(&self, id: u64) {
+        self.proxies
+            .lock()
+            .expect("dns proxies lock")
+            .0
+            .retain(|_, listener| listener.id != id);
+    }
+}
+
+/// The port the setup's rule sends every TCP port of its addresses to, on a Mac set up with `noos
+/// dns setup`: the plist of its launchd job is there, and [`DNS_SETUP_PORT_FILE`] has the port.
+/// `None` elsewhere, and on a Mac that isn't set up.
+fn mac_setup_port() -> Option<u16> {
+    if !cfg!(target_os = "macos") || !Path::new(DNS_SETUP_PLIST).exists() {
+        return None;
+    }
+    std::fs::read_to_string(DNS_SETUP_PORT_FILE)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether a name at `address` and `port` needs a proxy listener, on a Mac set up with the setup
+/// port `setup_port`: its address is one the setup adds, and its own listener isn't at that port
+/// already.
+fn needs_proxy(setup_port: Option<u16>, address: Ipv4Addr, port: u16) -> bool {
+    setup_port.is_some_and(|setup_port| {
+        (DNS_SETUP_FIRST_ADDRESS..=DNS_SETUP_LAST_ADDRESS).contains(&address) && port != setup_port
+    })
+}
+
+/// Whether `address` is above the last address `noos dns setup` adds, on a Mac, where a node
+/// listens on none such: see [`DNS_SETUP_LAST_ADDRESS`].
+fn above_mac_limit(address: Ipv4Addr) -> bool {
+    cfg!(target_os = "macos") && address > DNS_SETUP_LAST_ADDRESS
 }
 
 /// One query on a TCP connection: the two-byte length, then the message.
