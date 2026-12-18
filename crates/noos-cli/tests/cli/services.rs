@@ -9,13 +9,14 @@
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
+    panic::{self, AssertUnwindSafe},
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use noos_node::NodeId;
@@ -983,6 +984,34 @@ fn until_member_fails_for_a_node_this_node_never_lists() {
     let stranger = LocalNode::spawn();
 
     until_member(&nodes.run, stranger.id());
+}
+
+/// [`until_member`] gives up within its own 10 seconds, naming the node, when this node never
+/// answers at all: what it asks the node counts against those same 10 seconds, rather than
+/// starting a wait of its own.
+#[test]
+fn until_member_gives_up_within_10_seconds_when_this_node_never_answers() {
+    // No node runs in this one's `NOOS_HOME`.
+    let noos = Noos::new();
+    let stranger = LocalNode::spawn();
+    let started = Instant::now();
+
+    let failed = panic::catch_unwind(AssertUnwindSafe(|| {
+        until_member(&noos, stranger.id());
+    }));
+
+    let took = started.elapsed();
+    let failure = failed.expect_err("until_member fails when this node never answers");
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(
+        message.starts_with("timed out waiting for this node to list "),
+        "{message}"
+    );
+    assert!(took < Duration::from_secs(11), "took {took:?}");
 }
 
 /// A member that this node has [reached](reach) has told this node it leaves when its leave
