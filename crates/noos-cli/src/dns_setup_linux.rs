@@ -549,8 +549,17 @@ fn write_dropin(nameserver: IpAddr, port: u16, state: &mut State) -> io::Result<
 }
 
 /// Read the settings again, so the lookups go to the node now, and at every start from here.
+///
+/// A restart the system's start rate limit refuses — after many restarts in quick succession, as
+/// when setups and removals run one after another — leaves systemd-resolved stopped and failed,
+/// since the restart's stop ran before the start was refused. Reset the failed state and start it
+/// again, as systemd's own error says to, so the settings are read either way.
 fn restart_resolved() -> io::Result<()> {
-    checked(SYSTEMCTL, &["restart", "systemd-resolved.service"]).map(|_| ())
+    if checked(SYSTEMCTL, &["restart", "systemd-resolved.service"]).is_ok() {
+        return Ok(());
+    }
+    checked(SYSTEMCTL, &["reset-failed", "systemd-resolved.service"])?;
+    checked(SYSTEMCTL, &["start", "systemd-resolved.service"]).map(|_| ())
 }
 
 /// Wait up to [`SETTLE_LIMIT`] for systemd-resolved to route the names ending in `.noos` to the
