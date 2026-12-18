@@ -22,17 +22,17 @@
 //! 1. it keeps what it needs to undo the setup in `/var/lib/noos`: which folders it made, and
 //!    the port it picks, the first from [`DNS_SETUP_FIRST_PORT`] that no program listens on, on
 //!    any address, which it keeps bound itself, without listening, until the work is done;
-//! 2. it writes `/etc/systemd/resolved.conf.d/noos.conf`, sending every lookup of a name ending
-//!    in `.noos` to the numeric address the node answers DNS queries on, `127.0.0.1` for
-//!    `localhost` and `[::1]` for `[::1]`, at its port, and restarts systemd-resolved, so the
-//!    rule is kept across a restart of it and across a boot;
+//! 2. it gives systemd-resolved a resolver of its own for `.noos` names, on the network link
+//!    `noos-dns`, as the next section says, sending every lookup of a name ending in `.noos` to
+//!    the numeric address the node answers DNS queries on, `127.0.0.1` for `localhost` and
+//!    `[::1]` for `[::1]`, at its port;
 //! 3. it loads the nftables table `ip noos`, whose rule sends a connection to any TCP port on
 //!    `127.77.0.0/16`, the range the `noos dns` addresses count in, to the same address at the
 //!    port the setup picked, where the node listens for the name with that address while DNS is
 //!    on, serving it as a connection to the name's own port;
 //! 4. it copies itself to `/usr/local/libexec/noos-dns`, owned by root, and installs the systemd
 //!    unit `noos-dns.service`, enabled, which runs that copy's `dns setup --boot` at every boot
-//!    to load the table again.
+//!    to load the table and set up the link again.
 //!
 //! Then `noos dns setup` starts the node when none is running and turns DNS on. `noos dns remove`
 //! does the same in reverse, and turns DNS off; on a device that isn't set up it does nothing at
@@ -43,6 +43,32 @@
 //! recover. A `sudo` that fails without such a line, by exiting non-zero or being killed, is a
 //! refusal of administrator rights. The machinery is the Mac's and the Linux's alike, in the
 //! `dns_setup_shared` module.
+//!
+//! # The resolver of `.noos` names
+//!
+//! systemd-resolved sends a lookup to the scopes whose routing domains match the name: the
+//! global one, from its settings files, and one for each network link. A scope sends it to one of
+//! its DNS servers, the current one. So the node's server can't simply join the global settings:
+//!
+//! ```text
+//! /etc/systemd/resolved.conf      DNS=1.1.1.1
+//! resolved.conf.d/noos.conf       DNS=127.0.0.1:5353  Domains=~noos
+//! ```
+//!
+//! gives the global scope both servers and the domain `~noos`, and `next.reno.noos` goes to its
+//! current server, `1.1.1.1`, which answers that no such name exists.
+//!
+//! So the setup gives the node's server a scope of its own: a link of its own, `noos-dns`, a
+//! dummy link that carries no traffic, whose only DNS server is the node's, whose only routing
+//! domain is `~noos`, and which is no default route, so no other name goes there. systemd-resolved
+//! gives a link a DNS scope only while it is up with an address it deems routable, of a scope
+//! wider than the link's, so the link has `127.77.255.255/32`, the last address of the `noos dns`
+//! block, which no name has, with the scope `site`: wide enough for systemd-resolved, and too
+//! narrow for the kernel to pick it as the source of any connection to another host. The
+//! address is on the loopback already, so the link changes no connection.
+//!
+//! systemd-resolved keeps a link's settings across its own restart, in `/run`; the link and
+//! the settings are gone at a boot, and the unit sets them up again.
 //!
 //! # The firewall rule
 //!
@@ -84,11 +110,10 @@ use crate::dns_setup_shared::{
 /// systemd-resolved or `nft` away otherwise.
 pub const ENV_TEST_DNS_SETUP_SYSTEM: &str = "NOOS_TEST_DNS_SETUP_SYSTEM";
 
-/// The folder the systemd-resolved settings the setup keeps are in, and the settings themselves:
-/// every lookup of a name ending in `.noos` goes to the node's DNS address, in a file systemd
-/// reads at every start, so the rule is kept across a restart of systemd-resolved and a boot.
-const DROPIN_DIR: &str = "/etc/systemd/resolved.conf.d";
-const DROPIN: &str = "/etc/systemd/resolved.conf.d/noos.conf";
+/// The network link whose DNS scope sends every lookup of a name ending in `.noos` to the node,
+/// and its address: see the module's documentation.
+const LINK: &str = "noos-dns";
+const LINK_ADDRESS: &str = "127.77.255.255/32";
 
 /// The folder the state the setup keeps is in, for `noos dns remove` to undo it: the state
 /// itself, the port the node reads, and the lock of the machine work.
@@ -111,6 +136,15 @@ const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const NFT: &str = "/usr/sbin/nft";
 const RESOLVECTL: &str = "/usr/bin/resolvectl";
 
+/// iproute2's `ip`, at the first of its usual paths that is there: distributions put it in
+/// `/usr/sbin` or `/usr/bin`, or in `/sbin` or `/bin` where those aren't merged into `/usr`.
+fn ip() -> &'static str {
+    ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"]
+        .into_iter()
+        .find(|path| Path::new(path).exists())
+        .unwrap_or("/usr/sbin/ip")
+}
+
 /// The addresses the rule for the ports covers: the `noos dns` range's, `127.77.0.1` to
 /// `127.77.255.254`, the whole `127.77` block, which a Linux device has on its loopback already.
 const SETUP_NET: &str = "127.77.0.0/16";
@@ -124,16 +158,16 @@ const REMOVE_LEFT: &str =
 
 // --- What the user's commands run ----------------------------------------------------------------
 
-/// Whether this device is set up, as far as a user can tell: the state the setup keeps, the unit,
-/// or the systemd-resolved settings is there. The nftables table isn't checked: reading it needs
-/// root, and the files are enough to tell.
+/// Whether this device is set up, as far as a user can tell: the state the setup keeps or the
+/// unit is there. The nftables table and the link aren't checked: the setup keeps its state
+/// before it makes either, and takes it away only once both are gone.
 pub fn is_set_up() -> bool {
-    Path::new(STATE_FILE).exists() || Path::new(UNIT_FILE).exists() || Path::new(DROPIN).exists()
+    Path::new(STATE_FILE).exists() || Path::new(UNIT_FILE).exists()
 }
 
-/// `noos dns setup`'s machine work, through one `sudo`, with `/etc/systemd/resolved.conf.d`
-/// sending the lookups of `.noos` names to `address`, the address the node answers DNS queries
-/// on: its first numeric address, as the node listens there first.
+/// `noos dns setup`'s machine work, through one `sudo`, with the link `noos-dns` sending the
+/// lookups of `.noos` names to `address`, the address the node answers DNS queries on: its first
+/// numeric address, as the node listens there first.
 pub fn setup(runtime: &Runtime, address: &DnsAddress) -> io::Result<()> {
     let at = address
         .socket_addrs()
@@ -262,17 +296,31 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
         .parse()
         .map_err(|_| io::Error::other(format!("{nameserver} is not a numeric address")))
         .at(false)?;
+    // Whether the state's folder was there before the setup, which takes its lock in it: a
+    // folder that was there stays, as it was.
+    let had_state_dir = Path::new(STATE_DIR).exists();
     let lock = lock().at(false)?;
     let kept = State::read().at(false)?;
-    // A table the setup doesn't own stays as it is: the setup doesn't start, and on a device
-    // that wasn't set up, it leaves nothing, not even its lock file.
-    if kept.is_none() && table_exists().at(false)? {
-        remove_lock(lock);
-        return Err(io::Error::other(
-            "the nftables table ip noos has rules noos dns setup didn't load, which it won't \
-             replace",
-        ))
-        .at(false);
+    // A table or a link the setup doesn't own stays as it is: the setup doesn't start, and on a
+    // device that wasn't set up, it leaves nothing, not even its lock file.
+    if kept.is_none() {
+        let theirs = if table_exists().at(false)? {
+            Some(
+                "the nftables table ip noos has rules noos dns setup didn't load, which it won't \
+                 replace",
+            )
+        } else if link_exists().at(false)? {
+            Some(
+                "the network link noos-dns is there, which noos dns setup didn't make and won't \
+                 replace",
+            )
+        } else {
+            None
+        };
+        if let Some(theirs) = theirs {
+            remove_lock(lock, !had_state_dir);
+            return Err(io::Error::other(theirs)).at(false);
+        }
     }
 
     // What undoes the setup is kept before anything changes, so `noos dns remove` can undo a
@@ -280,16 +328,21 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
     let mut state = match kept {
         Some(state) => state,
         None => {
-            let state = State::default();
+            let state = State {
+                made_state_dir: !had_state_dir,
+                ..State::default()
+            };
             state.write().at(true)?;
             state
         }
     };
 
     fail_point("resolver").at(true)?;
-    write_dropin(nameserver, port, &mut state).at(true)?;
-    restart_resolved().at(true)?;
-    until_resolved_routes().at(true)?;
+    let server = server_text(nameserver, port);
+    state.server = Some(server.clone());
+    state.write().at(true)?;
+    set_up_link(&server).at(true)?;
+    until_resolved_routes(&server).at(true)?;
 
     // The port the rules send the connections to, held until the work is done, so nothing else
     // takes it before then.
@@ -333,7 +386,11 @@ pub fn boot() {
         if table_exists()? {
             checked(NFT, &["delete", "table", "ip", "noos"])?;
         }
-        nft_load(&table_rules(setup_port))
+        nft_load(&table_rules(setup_port))?;
+        let server = state
+            .server
+            .ok_or_else(|| io::Error::other(format!("{STATE_FILE} has no DNS server")))?;
+        set_up_link(&server)
     })();
     if let Err(err) = result {
         eprintln!("noos: noos dns setup --boot: {err}");
@@ -366,11 +423,10 @@ fn undo_work() -> Result<(), Failure> {
     if table_exists().at(true)? {
         checked(NFT, &["delete", "table", "ip", "noos"]).at(true)?;
     }
-    remove_file(Path::new(DROPIN)).at(true)?;
-    if state.as_ref().is_some_and(|state| state.made_dropin_dir) {
-        let _ = std::fs::remove_dir(DROPIN_DIR);
+    // systemd-resolved forgets a link's settings once the link is gone.
+    if link_exists().at(true)? {
+        checked(ip(), &["link", "delete", LINK]).at(true)?;
     }
-    restart_resolved().at(true)?;
     until_resolved_stops_routing().at(true)?;
     remove_file(Path::new(PORT_FILE)).at(true)?;
     // The state the setup kept goes last, once everything else is undone, so a removal that
@@ -379,8 +435,11 @@ fn undo_work() -> Result<(), Failure> {
     // The lock file goes while it is held, so whoever waits on it opens the path again.
     remove_file(Path::new(LOCK_FILE)).at(true)?;
     drop(lock);
-    // The folders go too once they're empty, as they are unless something else was put in them.
-    let _ = std::fs::remove_dir(STATE_DIR);
+    // The folders the setup made go too once they're empty, as they are unless something else
+    // was put in them.
+    if state.as_ref().is_some_and(|state| state.made_state_dir) {
+        let _ = std::fs::remove_dir(STATE_DIR);
+    }
     if state.as_ref().is_some_and(|state| state.made_helper_dir) {
         let _ = std::fs::remove_dir(helper_dir());
     }
@@ -397,10 +456,11 @@ fn undo_work() -> Result<(), Failure> {
 struct State {
     /// The port the rules send every TCP port of the setup addresses to, which the setup picked.
     port: Option<u16>,
-    /// The folders the setup made, which the removal takes away once they're empty: the
-    /// systemd-resolved settings' folder is under one the removal must put back as it was, and
-    /// the others go only when the setup made them.
-    made_dropin_dir: bool,
+    /// The DNS server the link sends the lookups of `.noos` names to, as `resolvectl dns` takes
+    /// it, such as `127.0.0.1:5353`, for the unit to set the link up again at boot.
+    server: Option<String>,
+    /// The folders the setup made, which the removal takes away once they're empty: a folder
+    /// that was there before the setup stays.
     made_state_dir: bool,
     made_helper_dir: bool,
     made_unit_dir: bool,
@@ -424,8 +484,8 @@ impl State {
             let (key, value) = line.split_once(' ').unwrap_or((line, ""));
             match key {
                 "port" => state.port = value.parse().ok(),
+                "server" => state.server = Some(value.to_owned()).filter(|value| !value.is_empty()),
                 "made" => match value {
-                    "dropin-dir" => state.made_dropin_dir = true,
                     "state-dir" => state.made_state_dir = true,
                     "helper-dir" => state.made_helper_dir = true,
                     "unit-dir" => state.made_unit_dir = true,
@@ -453,8 +513,10 @@ impl State {
         if let Some(port) = self.port {
             text.push_str(&format!("port {port}\n"));
         }
+        if let Some(server) = &self.server {
+            text.push_str(&format!("server {server}\n"));
+        }
         for (made, name) in [
-            (self.made_dropin_dir, "dropin-dir"),
             (self.made_state_dir, "state-dir"),
             (self.made_helper_dir, "helper-dir"),
             (self.made_unit_dir, "unit-dir"),
@@ -497,19 +559,30 @@ fn lock() -> io::Result<std::fs::File> {
     }
 }
 
-/// Take the lock file away while `lock` holds it, so whoever waits on it opens the path again.
-fn remove_lock(lock: std::fs::File) {
+/// Take the lock file away while `lock` holds it, so whoever waits on it opens the path again,
+/// and the state's folder too when `made_dir`, the setup having made it.
+fn remove_lock(lock: std::fs::File, made_dir: bool) {
     let _ = remove_file(Path::new(LOCK_FILE));
     drop(lock);
-    let _ = std::fs::remove_dir(STATE_DIR);
+    if made_dir {
+        let _ = std::fs::remove_dir(STATE_DIR);
+    }
 }
 
-/// Make [`STATE_DIR`], which every user may pass through and read, whatever umask the machine
-/// work runs with: the node reads [`PORT_FILE`] in it as its own user. Only root writes in it,
-/// and what the setup keeps to undo itself in it is root's alone to read.
+/// Make [`STATE_DIR`] when it isn't there, which every user may pass through and read, whatever
+/// umask the machine work runs with: the node reads [`PORT_FILE`] in it as its own user. Only
+/// root writes in it, and what the setup keeps to undo itself in it is root's alone to read. A
+/// folder that is there already keeps its permissions.
 fn make_state_dir() -> io::Result<()> {
-    std::fs::create_dir_all(STATE_DIR)?;
-    std::fs::set_permissions(STATE_DIR, std::fs::Permissions::from_mode(0o755))
+    match std::fs::create_dir(STATE_DIR) {
+        Ok(()) => std::fs::set_permissions(STATE_DIR, std::fs::Permissions::from_mode(0o755)),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(STATE_DIR)?;
+            std::fs::set_permissions(STATE_DIR, std::fs::Permissions::from_mode(0o755))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// The folder the copy of the program the unit runs is in.
@@ -530,64 +603,118 @@ fn unit_dir() -> PathBuf {
 
 // --- systemd-resolved ------------------------------------------------------------------------------
 
-/// Send every lookup of a name ending in `.noos` to `nameserver` at `port`, in
-/// `/etc/systemd/resolved.conf.d/noos.conf`.
-fn write_dropin(nameserver: IpAddr, port: u16, state: &mut State) -> io::Result<()> {
-    let dir = Path::new(DROPIN_DIR);
-    if !dir.exists() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
-        state.made_dropin_dir = true;
-        state.write()?;
-    }
-    let server = match nameserver {
+/// The DNS server at `nameserver` and `port`, as `resolvectl dns` takes it.
+fn server_text(nameserver: IpAddr, port: u16) -> String {
+    match nameserver {
         IpAddr::V6(nameserver) => format!("[{nameserver}]:{port}"),
         IpAddr::V4(nameserver) => format!("{nameserver}:{port}"),
-    };
-    std::fs::write(DROPIN, format!("[Resolve]\nDNS={server}\nDomains=~noos\n"))?;
-    std::fs::set_permissions(DROPIN, std::fs::Permissions::from_mode(0o644))
-}
-
-/// Read the settings again, so the lookups go to the node now, and at every start from here.
-///
-/// A restart the system's start rate limit refuses — after many restarts in quick succession, as
-/// when setups and removals run one after another — leaves systemd-resolved stopped and failed,
-/// since the restart's stop ran before the start was refused. Reset the failed state and start it
-/// again, as systemd's own error says to, so the settings are read either way.
-fn restart_resolved() -> io::Result<()> {
-    if checked(SYSTEMCTL, &["restart", "systemd-resolved.service"]).is_ok() {
-        return Ok(());
     }
-    checked(SYSTEMCTL, &["reset-failed", "systemd-resolved.service"])?;
-    checked(SYSTEMCTL, &["start", "systemd-resolved.service"]).map(|_| ())
 }
 
-/// Wait up to [`SETTLE_LIMIT`] for systemd-resolved to route the names ending in `.noos` to the
-/// node, as `resolvectl domain` shows it.
-fn until_resolved_routes() -> io::Result<()> {
+/// Whether the link `noos-dns` is there.
+fn link_exists() -> io::Result<bool> {
+    match Command::new(ip())
+        .args(["link", "show", "dev", LINK])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) => Ok(status.success()),
+        Err(err) => Err(io::Error::other(format!("{}: {err}", ip()))),
+    }
+}
+
+/// Make the link `noos-dns`, when it isn't there, and have systemd-resolved send every lookup of a
+/// name ending in `.noos` through it to `server`, and no other: see the module's documentation.
+/// Run again, it points the lookups at `server` instead of the one before.
+///
+/// The lookups through it go to the node as they are: no DNSSEC, which the node doesn't sign
+/// with, and no DNS over TLS, which it doesn't serve, whatever the global settings say.
+fn set_up_link(server: &str) -> io::Result<()> {
+    if !link_exists()? {
+        checked(ip(), &["link", "add", LINK, "type", "dummy"])?;
+    }
+    // No IPv6 on it: once up, the kernel would give it a link-local IPv6 address, and a device
+    // without IPv6 elsewhere would then count as having it, so that, for one, `localhost`
+    // resolves to `::1` first where it resolved to `127.0.0.1`. A device without IPv6 at all has
+    // no such setting.
+    let ipv6 = format!("/proc/sys/net/ipv6/conf/{LINK}/disable_ipv6");
+    if Path::new(&ipv6).exists() {
+        std::fs::write(&ipv6, "1").map_err(|err| io::Error::other(format!("{ipv6}: {err}")))?;
+    }
+    checked(
+        ip(),
+        &[
+            "address",
+            "replace",
+            LINK_ADDRESS,
+            "dev",
+            LINK,
+            "scope",
+            "site",
+        ],
+    )?;
+    checked(ip(), &["link", "set", LINK, "up"])?;
+    for args in [
+        ["dns", LINK, server],
+        ["domain", LINK, "~noos"],
+        ["default-route", LINK, "false"],
+        ["llmnr", LINK, "no"],
+        ["mdns", LINK, "no"],
+        ["dnssec", LINK, "no"],
+        ["dnsovertls", LINK, "no"],
+    ] {
+        checked(RESOLVECTL, &args)?;
+    }
+    Ok(())
+}
+
+/// Wait up to [`SETTLE_LIMIT`] for systemd-resolved to send the lookups of `.noos` names to
+/// `server` through the link: a DNS scope on it, `server` its DNS server and `~noos` its domain,
+/// as `resolvectl status noos-dns` shows them.
+fn until_resolved_routes(server: &str) -> io::Result<()> {
     until_resolved(
-        |domains| domains.split_whitespace().any(|domain| domain == "~noos"),
-        format!("the system doesn't send lookups of .noos names to the node, which {DROPIN} says"),
+        &["status", LINK],
+        |shown| link_routes(shown, server),
+        format!("the system doesn't send lookups of .noos names to the node at {server}"),
     )
+}
+
+/// Whether `shown`, what `resolvectl status noos-dns` printed, has a DNS scope on the link,
+/// sending the lookups of `.noos` names to `server`.
+fn link_routes(shown: &str, server: &str) -> bool {
+    let field = |name: &str| {
+        shown.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix(':'))
+                .map(|value| value.split_whitespace().collect::<Vec<_>>())
+        })
+    };
+    field("Current Scopes").is_some_and(|scopes| scopes.contains(&"DNS"))
+        && field("DNS Servers").is_some_and(|servers| servers.contains(&server))
+        && field("DNS Domain").is_some_and(|domains| domains.contains(&"~noos"))
 }
 
 /// Wait up to [`SETTLE_LIMIT`] for systemd-resolved to route the names ending in `.noos` no
 /// longer, as `resolvectl domain` shows it.
 fn until_resolved_stops_routing() -> io::Result<()> {
     until_resolved(
+        &["domain"],
         |domains| !domains.split_whitespace().any(|domain| domain == "~noos"),
         "the system still sends lookups of .noos names to noos".to_owned(),
     )
 }
 
-/// Wait up to [`SETTLE_LIMIT`] for what `resolvectl domain` shows to be what `shown` takes, and
+/// Wait up to [`SETTLE_LIMIT`] for what `resolvectl <args>` shows to be what `shown` takes, and
 /// fail with `then` when it never is. A reading that fails, such as while systemd-resolved is
-/// restarting, is not yet: the wait goes on until the deadline.
-fn until_resolved(shown: impl Fn(&str) -> bool, then: String) -> io::Result<()> {
+/// starting, is not yet: the wait goes on until the deadline.
+fn until_resolved(args: &[&str], shown: impl Fn(&str) -> bool, then: String) -> io::Result<()> {
     let deadline = Instant::now() + SETTLE_LIMIT;
     loop {
-        let domains = domains_of_resolved().unwrap_or_default();
-        if shown(&domains) {
+        let text = checked(RESOLVECTL, args).unwrap_or_default();
+        if shown(&text) {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -595,11 +722,6 @@ fn until_resolved(shown: impl Fn(&str) -> bool, then: String) -> io::Result<()> 
         }
         thread::sleep(Duration::from_millis(100));
     }
-}
-
-/// The domains systemd-resolved routes, as `resolvectl domain` shows them.
-fn domains_of_resolved() -> io::Result<String> {
-    checked(RESOLVECTL, &["domain"])
 }
 
 // --- The firewall --------------------------------------------------------------------------------
@@ -687,12 +809,12 @@ fn write_unit(state: &mut State) -> io::Result<()> {
 }
 
 /// The unit's file: systemd runs [`HELPER`]'s `dns setup --boot` as root at every boot, as
-/// `WantedBy` has it.
+/// `WantedBy` has it, once systemd-resolved runs, which takes the link's settings.
 fn unit_text() -> String {
     format!(
         "[Unit]
 Description=Reach the noos network's services by name at any port
-After=network.target
+After=network.target systemd-resolved.service
 
 [Service]
 Type=oneshot
@@ -718,7 +840,7 @@ fn write_port_file(port: u16) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, parse_system};
+    use super::{State, link_routes, parse_system};
 
     /// A value of `NOOS_TEST_DNS_SETUP_SYSTEM` it takes, and what it takes it for.
     #[test]
@@ -758,16 +880,39 @@ mod tests {
     fn the_state_keeps_the_port_and_the_folders_it_made() {
         let state = State {
             port: Some(40_023),
-            made_dropin_dir: true,
+            server: Some("127.0.0.1:5353".to_owned()),
             made_state_dir: false,
             made_helper_dir: true,
             made_unit_dir: false,
         };
         let read = State::from_text(&state.to_text());
         assert_eq!(read.port, state.port);
-        assert_eq!(read.made_dropin_dir, state.made_dropin_dir);
+        assert_eq!(read.server, state.server);
         assert_eq!(read.made_state_dir, state.made_state_dir);
         assert_eq!(read.made_helper_dir, state.made_helper_dir);
         assert_eq!(read.made_unit_dir, state.made_unit_dir);
+    }
+
+    /// What `resolvectl status noos-dns` shows of a link that sends the lookups of `.noos` names
+    /// to the node, and of one that doesn't yet.
+    #[test]
+    fn the_link_routes_only_with_a_dns_scope_the_server_and_the_domain() {
+        let routing = "Link 7 (noos-dns)
+    Current Scopes: DNS
+         Protocols: -DefaultRoute -LLMNR -mDNS -DNSOverTLS DNSSEC=no/unsupported
+       DNS Servers: 127.0.0.1:5353
+        DNS Domain: ~noos
+";
+        assert!(link_routes(routing, "127.0.0.1:5353"));
+        assert!(!link_routes(routing, "127.0.0.1:5354"));
+        assert!(!link_routes(
+            &routing.replace("Current Scopes: DNS", "Current Scopes: none"),
+            "127.0.0.1:5353"
+        ));
+        assert!(!link_routes(
+            &routing.replace("~noos", "~other"),
+            "127.0.0.1:5353"
+        ));
+        assert!(!link_routes("", "127.0.0.1:5353"));
     }
 }

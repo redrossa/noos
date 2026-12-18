@@ -559,10 +559,11 @@ pub struct DnsRemoveArgs {
 /// itself runs as root, through `sudo`, as [`App::dns`] says.
 ///
 /// `--apply` is the work `sudo` runs now, with the nameserver and port the lookups of `.noos`
-/// names go to, `/etc/resolver/noos` on a Mac and `/etc/systemd/resolved.conf.d/noos.conf` on
+/// names go to, `/etc/resolver/noos` on a Mac and the network link `noos-dns`'s DNS server on
 /// Linux; `--boot` is the work the boot job runs at every boot: the launchd job
 /// `com.github.redrossa.noos.loopback` on a Mac, the loopback addresses and the firewall rule for
-/// their ports, and the systemd unit `noos-dns.service` on Linux, the firewall rule for the ports.
+/// their ports, and the systemd unit `noos-dns.service` on Linux, the firewall rule for the ports
+/// and the link `noos-dns`.
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct DnsSetupArgs {
     /// Do the machine work as root, which `noos dns setup` does through `sudo`.
@@ -570,11 +571,11 @@ pub struct DnsSetupArgs {
     pub apply: bool,
     /// Do the work the boot job runs at every boot: on a Mac, the launchd job's loopback
     /// addresses and the firewall rule for their ports; on Linux, the systemd unit's rule for
-    /// the ports.
+    /// the ports and the link `noos-dns`.
     #[arg(long, hide = true)]
     pub boot: bool,
     /// The nameserver the lookups of `.noos` names go to, with `--apply`: `/etc/resolver/noos`
-    /// on a Mac and `/etc/systemd/resolved.conf.d/noos.conf` on Linux.
+    /// on a Mac and the network link `noos-dns`'s DNS server on Linux.
     #[arg(hide = true, value_name = "NAMESERVER")]
     pub nameserver: Option<String>,
     /// The port of those nameserver settings, with `--apply`.
