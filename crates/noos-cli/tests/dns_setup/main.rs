@@ -56,7 +56,7 @@ use std::{
     process::{Command, Output, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -850,7 +850,11 @@ struct Http {
 
 impl Http {
     fn serve(label: &'static str) -> Self {
-        let port = free_port();
+        Self::serve_on(free_port(), label)
+    }
+
+    /// The same, at `port`, which nothing else may listen on.
+    fn serve_on(port: u16, label: &'static str) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .unwrap_or_else(|err| panic!("bind 127.0.0.1:{port}: {err}"));
         listener
@@ -2180,4 +2184,330 @@ fn remove_that_cannot_keep_its_note_changes_nothing_and_runs_again() {
     net.this.quiet(&["dns", "remove"]);
     assert_eq!(net.this.dns(), "off\n");
     assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
+}
+
+/// `noos dns remove` refused by `sudo` leaves a node's data directory as it was: one that isn't
+/// there, as for a Mac set up by another account or with another `NOOS_HOME`, isn't made, nor
+/// any folder above it; and a note a removal left there before is kept, as it was.
+#[test]
+fn remove_refused_leaves_the_data_directory_as_it_was() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    let net = Network::start();
+    let next = Http::serve("set up by another");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+    net.this.setup();
+    let expected = listing(&net.this.server(), &[("next", FIRST, next.port, true)]);
+    net.this.until_dns(&expected);
+    let set_up = Snapshot::take();
+
+    for refusal in [Refusal::WrongPassword, Refusal::Cancelled] {
+        let mut fresh = Node::new();
+        let top = fresh.home.path().join("not");
+        let home = top.join("there").join("noos");
+        fresh.env("NOOS_HOME", &home.to_string_lossy());
+        let sudo = SudoStub::new(refusal);
+        sudo.put_on(&mut fresh);
+
+        fresh.fails(&["dns", "remove"], &needs_rights("remove"));
+
+        assert!(sudo.ran(), "{refusal:?}: `noos dns remove` asked sudo");
+        assert!(
+            !top.exists(),
+            "{refusal:?}: {} and the folders under it weren't made",
+            top.display()
+        );
+        assert_eq!(
+            Snapshot::take(),
+            set_up,
+            "{refusal:?}: the Mac is still set up"
+        );
+    }
+
+    for refusal in [Refusal::WrongPassword, Refusal::Cancelled] {
+        let mut noted = Node::new();
+        std::fs::create_dir_all(noted.noos_home()).expect("a data directory");
+        let note = noted.noos_home().join("dns-remove-pending");
+        std::fs::write(&note, "left before\n").expect("write the note");
+        let sudo = SudoStub::new(refusal);
+        sudo.put_on(&mut noted);
+
+        noted.fails(&["dns", "remove"], &needs_rights("remove"));
+
+        assert!(sudo.ran(), "{refusal:?}: `noos dns remove` asked sudo");
+        assert_eq!(
+            std::fs::read_to_string(&note).ok().as_deref(),
+            Some("left before\n"),
+            "{refusal:?}: the note is as it was"
+        );
+        assert_eq!(
+            Snapshot::take(),
+            set_up,
+            "{refusal:?}: the Mac is still set up"
+        );
+    }
+    assert_eq!(net.this.dns(), expected, "`noos dns` is still on");
+}
+
+/// Makes the machine work take this for the boot it runs in, rather than what `sysctl
+/// kern.bootsessionuuid` shows, so a test can act as if the Mac had restarted.
+const TEST_BOOT: &str = "NOOS_TEST_DNS_SETUP_BOOT";
+
+/// The pf enable reference the setup keeps, from what it keeps to undo itself.
+fn setup_token() -> String {
+    let state = Path::new(STATE_DIR).join("dns-setup.state");
+    sudo(&["cat", &state.to_string_lossy()])
+        .1
+        .lines()
+        .find_map(|line| line.strip_prefix("token "))
+        .map(str::to_owned)
+        .expect("the setup keeps its pf enable reference")
+}
+
+/// The firewall's main ruleset, emptied as on a Mac where nothing loaded `/etc/pf.conf`, and put
+/// back as it was when dropped: empty again, or loaded from `/etc/pf.conf`.
+struct EmptyMainRules {
+    had_rules: bool,
+}
+
+impl EmptyMainRules {
+    fn take() -> Self {
+        let had_rules = !pf_rules("").is_empty();
+        assert!(
+            sudo(&["pfctl", "-f", "/dev/null"]).0,
+            "empty the main ruleset"
+        );
+        assert!(pf_rules("").is_empty(), "the main ruleset is empty");
+        Self { had_rules }
+    }
+}
+
+impl Drop for EmptyMainRules {
+    fn drop(&mut self) {
+        let from = if self.had_rules {
+            "/etc/pf.conf"
+        } else {
+            "/dev/null"
+        };
+        sudo(&["pfctl", "-f", from]);
+    }
+}
+
+/// The main ruleset the setup loaded from `/etc/pf.conf`, when it had none, is the setup's only
+/// in the boot it loaded it in. After a restart, macOS loads the same rules itself, and `noos dns
+/// remove` keeps them, whether it runs before the job at boot or after `noos dns setup` again.
+#[test]
+fn remove_after_a_restart_keeps_the_main_rules_macos_loaded() {
+    let Some(machine) = Machine::take() else {
+        return;
+    };
+    for setup_again in [false, true] {
+        let empty = EmptyMainRules::take();
+        let mut net = Network::start();
+        let next = Http::serve("across a restart");
+        net.this.quiet(&["expose", "next", &next.tcp()]);
+        net.this.env(TEST_BOOT, "before-the-restart");
+        net.this.setup();
+        until_curl("http://next.reno.noos/", "across a restart");
+        let loaded = pf_rules("");
+        assert!(!loaded.is_empty(), "the setup loaded {}", "/etc/pf.conf");
+        let before_restart = setup_token();
+
+        // The restart: the reference the setup held goes with the boot before, and macOS loads
+        // `/etc/pf.conf` itself, the same rules the setup loaded.
+        assert!(sudo(&["pfctl", "-X", &before_restart]).0);
+        assert!(sudo(&["pfctl", "-f", "/etc/pf.conf"]).0);
+        assert_eq!(pf_rules(""), loaded, "macOS loaded the same rules");
+        net.this.env(TEST_BOOT, "after-the-restart");
+        if setup_again {
+            net.this.setup();
+            until_curl("http://next.reno.noos/", "across a restart");
+        }
+
+        net.this.quiet(&["dns", "remove"]);
+
+        assert_eq!(
+            pf_rules(""),
+            loaded,
+            "setup_again {setup_again}: the main rules macOS loaded are kept"
+        );
+        assert_eq!(net.this.dns(), "off\n");
+        drop(empty);
+        assert_eq!(
+            Snapshot::take(),
+            machine.before,
+            "setup_again {setup_again}: the Mac is as it was"
+        );
+    }
+}
+
+/// With a service `next` exposed at `tcp:127.0.0.1:3000` on a member, after `noos dns setup`,
+/// `curl` reaches it at `http://next.reno.noos/`, at `http://next.reno.noos:3000/` and at any
+/// other port, and `dscacheutil` gives `next.reno.noos` the address `noos dns` lists for it.
+#[test]
+fn setup_reaches_next_exposed_at_3000_by_name_at_any_port() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    let net = Network::start();
+    let next = Http::serve_on(3000, "next at 3000");
+    net.member.quiet(&["expose", "next", "tcp:127.0.0.1:3000"]);
+
+    net.this.setup();
+
+    net.this
+        .until_dns(&listing(&net.this.server(), &[("next", FIRST, 3000, true)]));
+    until_looked_up("next.reno.noos", FIRST);
+    until_curl("http://next.reno.noos/", "next at 3000");
+    until_curl("http://next.reno.noos:3000/", "next at 3000");
+    for port in other_ports() {
+        until_curl(&format!("http://next.reno.noos:{port}/"), "next at 3000");
+    }
+    drop(next);
+}
+
+/// A DNS server on `127.0.0.1` at a port of its own, which the system sends the lookups of names
+/// ending in `.<domain>` to through `/etc/resolver/<domain>`, and which gives every name `address`,
+/// for no time, so nothing keeps its answer. It counts the lookups it answers. Dropping it stops it
+/// and takes its resolver away.
+struct DnsServer {
+    domain: &'static str,
+    asked: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl DnsServer {
+    fn serve(domain: &'static str, address: Ipv4Addr) -> Self {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, free_port())).expect("a DNS socket");
+        let port = socket.local_addr().expect("its address").port();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("a socket that can be stopped");
+        let (asked, stop) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (counting, stopping) = (Arc::clone(&asked), Arc::clone(&stop));
+        let thread = thread::spawn(move || {
+            let mut buf = [0; 512];
+            while !stopping.load(Ordering::SeqCst) {
+                let Ok((len, from)) = socket.recv_from(&mut buf) else {
+                    continue;
+                };
+                if let Some(reply) = dns_reply(&buf[..len], address) {
+                    counting.fetch_add(1, Ordering::SeqCst);
+                    let _ = socket.send_to(&reply, from);
+                }
+            }
+        });
+        let resolver = format!("/etc/resolver/{domain}");
+        assert!(sudo(&["mkdir", "-p", "/etc/resolver"]).0);
+        assert!(
+            sudo(&[
+                "sh",
+                "-c",
+                &format!("printf 'nameserver 127.0.0.1\\nport {port}\\n' > {resolver}")
+            ])
+            .0,
+            "write {resolver}"
+        );
+        Self {
+            domain,
+            asked,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// How many lookups it answered.
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for DnsServer {
+    fn drop(&mut self) {
+        sudo(&["rm", "-f", &format!("/etc/resolver/{}", self.domain)]);
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The answer to the DNS query `query`: `address` for a query of type A, and no address for any
+/// other, or `None` when it isn't a query of one question.
+fn dns_reply(query: &[u8], address: Ipv4Addr) -> Option<Vec<u8>> {
+    if query.len() < 12 || query[4..6] != [0, 1] {
+        return None;
+    }
+    let mut end = 12;
+    loop {
+        let len = usize::from(*query.get(end)?);
+        end += 1 + len;
+        if len == 0 {
+            break;
+        }
+    }
+    let question = query.get(12..end + 4)?;
+    let is_a = question[question.len() - 4..question.len() - 2] == [0, 1];
+    let mut reply = Vec::new();
+    reply.extend_from_slice(&query[..2]);
+    reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(is_a), 0, 0, 0, 0]);
+    reply.extend_from_slice(question);
+    if is_a {
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4]);
+        reply.extend_from_slice(&address.octets());
+    }
+    Some(reply)
+}
+
+/// Empty the system's DNS cache, so the next lookup is asked again.
+fn flush_dns_cache() {
+    sudo(&["dscacheutil", "-flushcache"]);
+    sudo(&["killall", "-HUP", "mDNSResponder"]);
+}
+
+/// Wait up to 10 seconds for a lookup of `name`, made afresh, to be answered by `server` with
+/// exactly `address`.
+#[track_caller]
+fn until_looked_up_afresh(name: &str, server: &DnsServer, address: Ipv4Addr) {
+    let expected = vec![address.to_string()];
+    let deadline = Instant::now() + WAIT;
+    loop {
+        flush_dns_cache();
+        let asked = server.asked();
+        let found = looked_up(name);
+        if found == expected && server.asked() > asked {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "`dscacheutil -q host -a name {name}` shows {found:?}, not {expected:?} from its \
+             own resolver"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A name that doesn't end in `.noos`, even one that ends in `noos`, is looked up as before
+/// `noos dns setup`: by the resolver the system has for it, asked afresh.
+#[test]
+fn names_not_ending_in_noos_resolve_as_before() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    let address = Ipv4Addr::new(127, 0, 0, 42);
+    let theirs = DnsServer::serve("xnoos", address);
+    until_looked_up_afresh("web.xnoos", &theirs, address);
+    let net = Network::start();
+    let next = Http::serve("next");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+
+    net.this.setup();
+
+    until_curl("http://next.reno.noos/", "next");
+    until_looked_up_afresh("web.xnoos", &theirs, address);
 }
