@@ -24,7 +24,7 @@ Set TypingSpeed 20ms
 # Build the tests once off camera, so the recording shows the runs.
 Hide
 Type `T='tree_tcp::a_port_in_use_fails_a_start_in_the_background tree_tcp::a_port_in_use_fails_a_start_in_the_foreground key_exchange::a_restarted_node_hears_at_once_that_a_member_on_0_1_12_does_not_expose network::a_join_is_not_held_up_by_a_member_that_is_not_running'` Enter
-Type `gate() { docker compose -p flaky-demo run --rm gate "$@"; }` Enter
+Type `gate() { docker compose run --rm gate "$@"; }` Enter
 Type `gate cargo test --workspace --locked --no-run >/dev/null 2>&1; PS1='$ ' && clear` Enter
 Wait+Line@30m /^\$ ?$/
 Show
