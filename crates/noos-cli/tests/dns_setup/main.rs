@@ -148,6 +148,18 @@ fn loopback() -> BTreeSet<Ipv4Addr> {
         .collect()
 }
 
+/// Whether `launchctl print` shows that the job has run at least once and isn't running now.
+fn job_settled(shown: &str) -> bool {
+    let field = |name: &str| {
+        shown
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(name)?.strip_prefix(" = "))
+            .map(str::trim)
+    };
+    field("state") == Some("not running")
+        && field("runs").and_then(|runs| runs.parse::<u32>().ok()) >= Some(1)
+}
+
 /// What `launchctl print` shows for the job, or `None` when launchd has no such job.
 fn job() -> Option<String> {
     let (ok, shown) = sudo(&["launchctl", "print", &format!("system/{LABEL}")]);
@@ -1104,6 +1116,25 @@ fn a_connection_no_node_accepts_is_closed_without_any_bytes_at_any_port() {
     }
 }
 
+/// `noos dns setup` returns once the launchd job has run the work it runs at load and ended, so
+/// nothing of the setup changes the Mac after it: a run left over would add back an address taken
+/// away after the setup, as a boot's would.
+#[test]
+fn setup_returns_once_its_job_ran() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    let net = Network::start();
+
+    net.this.setup();
+
+    let shown = job().expect("launchd has the job");
+    assert!(
+        job_settled(&shown),
+        "the job ran and ended before the setup returned: {shown}"
+    );
+}
+
 /// What `noos dns setup` sets up is the Mac's: the lookups of `.noos` names go to the node's DNS
 /// address, set in `/etc/resolver/noos`; `lo0` has `127.77.0.1` to `127.77.0.254` and no other
 /// `127.77.x.x` address; and launchd has the job `com.github.redrossa.noos.loopback`, from a plist
@@ -1198,9 +1229,10 @@ fn setup_is_kept_by_macos() {
         sudo(&["ifconfig", "lo0", "-alias", &address.to_string()]);
     }
     sudo(&["pfctl", "-a", ANCHOR, "-F", "nat"]);
+    let left: Vec<Ipv4Addr> = loopback().into_iter().filter(|a| is_noos(*a)).collect();
     assert!(
-        !loopback().into_iter().any(is_noos),
-        "the test took the addresses away"
+        left.is_empty(),
+        "the test took the addresses away: {left:?}"
     );
     assert!(
         pf_rules(ANCHOR).is_empty(),
