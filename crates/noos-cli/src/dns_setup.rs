@@ -161,7 +161,19 @@ pub fn setup(runtime: &Runtime, address: &DnsAddress) -> io::Result<()> {
         runtime,
         sudo(&["dns", "setup", "--apply", &nameserver, &port])?,
         "setup",
-    )
+    )?;
+    // The node reads the port the rules send the connections to as this user, whatever umask
+    // the machine work ran with: a port it can't read is one it never listens on.
+    match std::fs::read_to_string(DNS_SETUP_PORT_FILE) {
+        Ok(text) if text.trim().parse::<u16>().is_ok() => Ok(()),
+        Ok(text) => Err(io::Error::other(format!(
+            "{DNS_SETUP_PORT_FILE} has no port: {:?}; {SETUP_LEFT}",
+            text.trim()
+        ))),
+        Err(err) => Err(io::Error::other(format!(
+            "{DNS_SETUP_PORT_FILE}: {err}; {SETUP_LEFT}"
+        ))),
+    }
 }
 
 /// `noos dns remove`'s machine work, through one `sudo`.
@@ -381,6 +393,8 @@ fn undo_work() -> Result<(), Failure> {
     // The lock file goes while it is held, so whoever waits on it opens the path again.
     remove_file(&lock_path()).at(true)?;
     drop(lock);
+    // The folder goes too once it's empty, as it is unless something else was put in it.
+    let _ = std::fs::remove_dir(STATE_DIR);
     Ok(())
 }
 
@@ -424,7 +438,7 @@ impl State {
             .into_iter()
             .filter(in_setup_range)
             .collect();
-        std::fs::create_dir_all(STATE_DIR)?;
+        make_state_dir()?;
         match std::fs::copy(RESOLVER, backup_path()) {
             Ok(_) => (),
             Err(err) if err.kind() == io::ErrorKind::NotFound => (),
@@ -442,6 +456,30 @@ impl State {
         self.loaded_main.is_some() && !boot.is_empty() && self.main_boot == boot
     }
 
+    /// Keep that the setup loaded the main ruleset, which is `main` now, in `boot`.
+    fn loaded_main_in(&mut self, boot: &str, main: String) {
+        self.loaded_main = Some(main);
+        self.main_boot = boot.to_owned();
+    }
+
+    /// Forget a main ruleset the setup loaded in a boot other than `boot`: it went with that
+    /// boot, and what is there now is what macOS loaded, the same rules or not. Returns whether
+    /// it forgot one.
+    fn forget_main_of_another_boot(&mut self, boot: &str) -> bool {
+        if self.loaded_main.is_none() || self.owns_main(boot) {
+            return false;
+        }
+        self.loaded_main = None;
+        self.main_boot = String::new();
+        true
+    }
+
+    /// Whether the removal, in `boot`, empties the main ruleset, which is `main` now: only when
+    /// the setup loaded it in this same boot and it is still what the setup loaded.
+    fn empties_main(&self, boot: &str, main: &str) -> bool {
+        self.owns_main(boot) && self.loaded_main.as_deref() == Some(main)
+    }
+
     /// The state the setup kept, or `None` when there is none.
     fn read() -> io::Result<Option<State>> {
         let text = match std::fs::read_to_string(state_path()) {
@@ -449,6 +487,11 @@ impl State {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
+        Ok(Some(State::from_text(&text)))
+    }
+
+    /// The state kept as `text`, which [`State::to_text`] makes.
+    fn from_text(text: &str) -> State {
         let mut state = State::default();
         for line in text.lines() {
             let (key, value) = line.split_once(' ').unwrap_or((line, ""));
@@ -466,11 +509,21 @@ impl State {
                 _ => (),
             }
         }
-        Ok(Some(state))
+        state
     }
 
     /// Keep this state, in a file that replaces the one before it at once.
     fn write(&self) -> io::Result<()> {
+        let text = self.to_text();
+        make_state_dir()?;
+        let temp = state_path().with_extension("tmp");
+        std::fs::write(&temp, text)?;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&temp, state_path())
+    }
+
+    /// This state as the text it is kept as.
+    fn to_text(&self) -> String {
         let mut text = String::new();
         for address in &self.had_addresses {
             text.push_str(&format!("address {address}\n"));
@@ -486,10 +539,7 @@ impl State {
             text.push_str(&format!("loaded-main {}\n", main.replace('\n', "\\n")));
             text.push_str(&format!("main-boot {}\n", self.main_boot));
         }
-        std::fs::create_dir_all(STATE_DIR)?;
-        let temp = state_path().with_extension("tmp");
-        std::fs::write(&temp, text)?;
-        std::fs::rename(&temp, state_path())
+        text
     }
 }
 
@@ -507,7 +557,7 @@ impl State {
 fn lock() -> io::Result<std::fs::File> {
     use std::os::unix::fs::MetadataExt;
     loop {
-        std::fs::create_dir_all(STATE_DIR)?;
+        make_state_dir()?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -524,6 +574,14 @@ fn lock() -> io::Result<std::fs::File> {
             Err(err) => return Err(err),
         }
     }
+}
+
+/// Make [`STATE_DIR`], which every user may pass through and read, whatever umask the machine
+/// work runs with: the node reads [`DNS_SETUP_PORT_FILE`] in it as its own user. Only root writes
+/// in it, and what the setup keeps to undo itself in it is root's alone to read.
+fn make_state_dir() -> io::Result<()> {
+    std::fs::create_dir_all(STATE_DIR)?;
+    std::fs::set_permissions(STATE_DIR, std::fs::Permissions::from_mode(0o755))
 }
 
 /// Where the lock of the machine work is.
@@ -595,11 +653,7 @@ fn lo0_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
 /// macOS to load it instead. A main ruleset with rules but without [`ANCHOR_HOOKS`] is left as it
 /// is, and the setup fails.
 fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
-    // The main ruleset the setup loaded in an earlier boot went with it: what is there now is
-    // what macOS loaded, the same rules or not.
-    if state.loaded_main.is_some() && !state.owns_main(&boot_id()) {
-        state.loaded_main = None;
-        state.main_boot = String::new();
+    if state.forget_main_of_another_boot(&boot_id()) {
         state.write()?;
     }
     if !has_hooks()? {
@@ -619,8 +673,7 @@ fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
             let conf = std::fs::read_to_string(PF_CONF)
                 .map_err(|err| io::Error::other(format!("{PF_CONF}: {err}")))?;
             pf_load(None, &conf)?;
-            state.loaded_main = Some(main_rules()?.join("\n"));
-            state.main_boot = boot_id();
+            state.loaded_main_in(&boot_id(), main_rules()?.join("\n"));
             state.write()?;
             if !has_hooks()? {
                 return Err(io::Error::other(format!(
@@ -700,10 +753,8 @@ fn restore_firewall(state: Option<&State>) -> io::Result<()> {
     let Some(state) = state else {
         return Ok(());
     };
-    if let Some(loaded) = &state.loaded_main
-        && state.owns_main(&boot_id())
-        && *loaded == main_rules()?.join("\n")
-    {
+    let boot = boot_id();
+    if state.owns_main(&boot) && state.empties_main(&boot, &main_rules()?.join("\n")) {
         pf_load(None, "")?;
     }
     // A reference from an earlier boot went with it.
@@ -870,7 +921,7 @@ fn check_redirect(listener: TcpListener, port: u16) -> io::Result<()> {
 /// everyone can read.
 fn write_port_file(port: u16) -> io::Result<()> {
     let path = Path::new(DNS_SETUP_PORT_FILE);
-    std::fs::create_dir_all(path.parent().expect("a path with a parent"))?;
+    make_state_dir()?;
     let temp = path.with_extension("tmp");
     std::fs::write(&temp, format!("{port}\n"))?;
     std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644))?;
@@ -895,8 +946,13 @@ fn close_from_the_client(client: TcpStream, accepted: TcpStream) {
 /// Send every lookup of a name ending in `.noos` to `nameserver` at `port`, in
 /// `/etc/resolver/noos`.
 fn write_resolver(nameserver: IpAddr, port: u16) -> io::Result<()> {
-    std::fs::create_dir_all("/etc/resolver")?;
-    std::fs::write(RESOLVER, format!("nameserver {nameserver}\nport {port}\n"))
+    let dir = Path::new(RESOLVER).parent().expect("a path with a parent");
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::write(RESOLVER, format!("nameserver {nameserver}\nport {port}\n"))?;
+    std::fs::set_permissions(RESOLVER, std::fs::Permissions::from_mode(0o644))
 }
 
 /// Put back the `/etc/resolver/noos` that was there before the setup, or remove the setup's.
@@ -1086,5 +1142,57 @@ fn remove_file(path: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(io::Error::other(format!("{}: {err}", path.display()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::State;
+
+    /// The main ruleset `/etc/pf.conf` gives, as `pfctl -s` shows it.
+    const MAIN: &str = "nat-anchor \"com.apple/*\" all\nrdr-anchor \"com.apple/*\" all";
+
+    /// The state of a setup that loaded [`MAIN`] in the boot `before`, as kept and read again.
+    fn loaded_before() -> State {
+        let mut state = State::default();
+        state.loaded_main_in("before", MAIN.to_owned());
+        State::from_text(&state.to_text())
+    }
+
+    #[test]
+    fn the_removal_empties_the_main_rules_the_setup_loaded_in_the_same_boot() {
+        assert!(loaded_before().empties_main("before", MAIN));
+    }
+
+    #[test]
+    fn the_removal_keeps_main_rules_that_changed_since_the_setup_loaded_them() {
+        assert!(!loaded_before().empties_main("before", "anchor \"theirs\" all"));
+    }
+
+    #[test]
+    fn the_removal_after_a_restart_keeps_the_same_main_rules_macos_loaded() {
+        assert!(!loaded_before().empties_main("after", MAIN));
+    }
+
+    #[test]
+    fn a_setup_or_boot_job_after_a_restart_forgets_the_main_rules_of_the_boot_before() {
+        let mut state = loaded_before();
+        assert!(!state.forget_main_of_another_boot("before"), "same boot");
+        assert!(state.forget_main_of_another_boot("after"));
+        let state = State::from_text(&state.to_text());
+        assert!(!state.empties_main("after", MAIN));
+        assert!(!state.empties_main("before", MAIN));
+    }
+
+    #[test]
+    fn a_boot_that_cannot_be_told_owns_no_main_rules() {
+        let mut state = State::default();
+        state.loaded_main_in("", MAIN.to_owned());
+        assert!(!state.empties_main("", MAIN));
+    }
+
+    #[test]
+    fn a_setup_without_loaded_main_rules_empties_none() {
+        assert!(!State::default().empties_main("before", ""));
     }
 }
