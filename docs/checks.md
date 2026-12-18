@@ -85,12 +85,19 @@ can. Linux stays on GitHub's runners. The jobs go to runners with these labels:
   laptop whose runner is an administrator, as GitHub's are, since some tests
   create Windows users.
 
-Only the Gate workflow may use them, and only the owner starts it, for a commit
-the owner or noos-worker made. A self-hosted runner runs whatever code its job
-checks out, on the owner's machine, with that machine's network and secrets.
-So no workflow a pull request starts may use one: a stranger's pull request
-would run its code there. `sh scripts/test-gate-inputs.sh` fails if any other
-workflow names one. Start a self-hosted run only for a commit you trust.
+The Flaky workflow can run its macOS job on the same Mac runner, with
+`-f runners=self-hosted`; its Linux and Windows jobs stay on GitHub's runners,
+and so does its nightly run.
+
+Only the Gate and Flaky workflows may use them, and only the owner starts them,
+for a commit the owner or noos-worker made. A self-hosted runner runs whatever
+code its job checks out, on the owner's machine, with that machine's network
+and secrets. So no workflow a pull request starts may use one: a stranger's
+pull request would run its code there. The Flaky workflow is as safe there as
+the Gate workflow: it runs only on demand or on its nightly schedule, never for
+a pull request, and its nightly run tests `main`'s head on GitHub's runners.
+`sh scripts/test-gate-inputs.sh` fails if any other workflow names one. Start a
+self-hosted run only for a commit you trust.
 
 ## Flaky tests
 
