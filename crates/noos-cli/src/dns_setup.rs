@@ -65,7 +65,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io,
+    io::{self, Write as _},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -78,7 +78,7 @@ use tokio::runtime::Runtime;
 
 use noos_node::{
     DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS,
-    DNS_SETUP_LAST_PORT, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DnsAddress,
+    DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DnsAddress,
 };
 
 use crate::dns_setup_shared::{
