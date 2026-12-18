@@ -19,17 +19,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use noos_node::NodeId;
+use noos_node::{Client, NodeId};
 use tempfile::TempDir;
 
 use crate::common::{
-    Inviter, LocalNode, Noos, Running, joined_node, listed, network, node_id, node_running,
-    wait_until,
+    Inviter, LocalNode, Noos, Running, block_on, joined_node, listed, network, node_id,
+    node_running, wait_until,
 };
 use crate::tcp::{connect, echoes, first_connection, free_port, refused, stop_quietly, v4};
 
 /// How long a test waits for bytes to arrive.
 const WAIT: Duration = Duration::from_secs(10);
+
+/// How long [`until_member`] waits for this node to list a member: the 10 seconds the spec
+/// conventions give anything one node causes on another.
+const MEMBER_WAIT: Duration = Duration::from_secs(10);
+
+/// How long [`until_member`] waits between asking this node for its network.
+const MEMBER_POLL: Duration = Duration::from_millis(50);
 
 /// A TCP server that says its label, then a newline, to each connection, and then echoes it.
 ///
@@ -215,10 +222,33 @@ pub(crate) fn reach(noos: &mut Noos, member: NodeId) {
 /// A node doesn't count a member it hasn't heard joined as one, and takes nothing from it: a test
 /// that expects `noos services` to show a member's names waits for this first, so that the 10
 /// seconds it gives the names to arrive start once the member can give them.
+///
+/// The 10 seconds are one deadline: each time this asks the node for its network, it waits for
+/// the answer only as long as the deadline leaves, so a node that is slow to answer, or not
+/// running, can't stretch the wait past it.
 pub(crate) fn until_member(noos: &Noos, member: NodeId) {
-    wait_until(&format!("this node to list {member}"), || {
-        listed(&network(noos.config())).contains(&member)
-    });
+    let deadline = Instant::now() + MEMBER_WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !left.is_zero(),
+            "timed out waiting for this node to list {member}"
+        );
+        // The timer belongs to the runtime `block_on` makes, so it is made inside it.
+        let answer = block_on(async {
+            tokio::time::timeout(left, async {
+                let mut client = Client::connect(noos.config()).await?;
+                client.network().await
+            })
+            .await
+        });
+        if let Ok(Ok(network)) = answer
+            && listed(&network).contains(&member)
+        {
+            return;
+        }
+        thread::sleep(MEMBER_POLL.min(deadline.saturating_duration_since(Instant::now())));
+    }
 }
 
 /// Run `noos forward <name> tcp:127.0.0.1:<port>`, wait until it accepts connections there, and
