@@ -62,6 +62,15 @@ platform, named `test (<platform>)`, and the platforms default to
 gh workflow run gate.yml -f sha=<commit> -f platforms=linux,macos,windows
 ```
 
+Each job's last step is named for how the tests went: `Tests: success` or
+`Tests: failure`. To check that new tests fail before the change they test,
+add `-f expect=fail`. Then each job passes whether its tests failed or not, the
+run's name ends with `expect-fail`, and the step's name says which it was. A
+run that fails is one that went wrong some other way, such as a checkout or
+the Rust setup failing, so GitHub notifies you only about those. A job that
+failed before its tests ran has no such step. A build error in `cargo test`
+counts as the tests failing.
+
 ## Self-hosted runners
 
 By default the Gate workflow runs on GitHub's runners. With
