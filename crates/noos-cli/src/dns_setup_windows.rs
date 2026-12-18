@@ -33,7 +33,7 @@
 //! Windows' own way of running a program with the rights of a basic user: the same user, with the
 //! Administrators group used for deny only and the privileges of an administrator taken away.
 //! `runas` starts the program with that user's environment, not this one's, and takes only a
-//! command line, so the program it runs is `noos start-as-user <FILE>`, a hidden command, which
+//! command line, so the program it runs is `noos --start-as-user <FILE>`, which no help shows,
 //! starts the node as `noos start` does, with this command's environment, read from a file
 //! private to the user that it deletes.
 //!
@@ -156,13 +156,13 @@ pub fn remove() -> io::Result<()> {
     })
 }
 
-/// Run `exe start-as-user`, which starts the node, as a basic user, through `runas`, with `vars`
+/// Run `exe --start-as-user`, which starts the node, as a basic user, through `runas`, with `vars`
 /// as its whole environment, as the module says. `runas` returns once it has started it, so the
 /// caller waits for the node.
 ///
 /// `runas` gives the program it runs the user's own environment, and a command line too short
 /// for a whole environment, so `vars` go through a file in `data_dir`, private to this user,
-/// which `noos start-as-user` reads and deletes ([`read_environment`]). The [`Started`] this
+/// which `noos --start-as-user` reads and deletes ([`read_environment`]). The [`Started`] this
 /// returns deletes it too, in case it never got to it.
 pub fn start_as_user(
     exe: &Path,
@@ -183,7 +183,7 @@ pub fn start_as_user(
     };
 
     let line = format!(
-        "\"{}\" start-as-user \"{}\"",
+        "\"{}\" --start-as-user \"{}\"",
         exe.display(),
         env_file.display()
     );
@@ -368,7 +368,7 @@ mod tests {
         assert_eq!(quoted("$x `y"), "'$x `y'");
     }
 
-    /// The file of the environment `noos start-as-user` starts the node with gives back exactly
+    /// The file of the environment `noos --start-as-user` starts the node with gives back exactly
     /// the variables written to it, but those no program can set, and is deleted once read.
     #[test]
     fn the_environment_file_gives_back_its_variables_and_goes() {

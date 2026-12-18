@@ -8,6 +8,17 @@ use noos_cli::{
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
+    // How a command run from an elevated shell on Windows starts the node as the user.
+    #[cfg(windows)]
+    if let Some(file) = noos_cli::start_as_user_file(&args) {
+        return match App::new().start_as_user(&file) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("noos: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         // Help and the version, which are no errors, and usage errors, which `noos run` exits 255

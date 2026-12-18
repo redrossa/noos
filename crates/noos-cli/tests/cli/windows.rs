@@ -1245,7 +1245,7 @@ fn another_user_cannot_open_a_foreground_node_s_log() {
     assert!(running.wait().success(), "the node exits 0");
 }
 
-/// `noos start-as-user <FILE>`, the hidden command a command run from an elevated shell starts,
+/// `noos --start-as-user <FILE>`, the hidden form a command run from an elevated shell starts,
 /// through `runas`, to start the node as the user: it starts the node with the environment in
 /// `FILE`, NUL-separated names and values, and none of its own, and deletes the file. Its
 /// `NOOS_HOME` is the file's, so the node runs there and not where the command's own points.
@@ -1269,7 +1269,7 @@ fn start_as_user_starts_the_node_with_the_environment_of_its_file() {
     std::fs::write(&file, text).expect("write the file");
 
     other
-        .arg("start-as-user")
+        .arg("--start-as-user")
         .arg(&file)
         .assert()
         .success()
