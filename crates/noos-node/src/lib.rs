@@ -479,7 +479,10 @@ pub use config::{
     ENV_TEST_HOSTNAME, ENV_TEST_KEY_EXCHANGES, ENV_TEST_ROOT, ENV_TEST_RUN_KEEP, NETWORK_LOCAL,
     NetworkMode, Platform, TreeAddress,
 };
-pub use dns::{Dns, DnsService};
+pub use dns::{
+    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS,
+    DNS_SETUP_LAST_PORT, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, Dns, DnsService,
+};
 pub use error::{Error, Result};
 pub use forward::join_streams;
 pub use hardware::{Cpu, Disk, Gpu, GpuMemory, Hardware, MemberHardware, Resources, Usage};

@@ -106,6 +106,10 @@
 //! <NAME>` sends one, and one no node accepts is closed without any bytes. Like `noos services`,
 //! it starts the node.
 //!
+//! `noos dns setup`, on macOS, sets the Mac up to reach the names by name, at any port, in any
+//! program, with administrator rights from `sudo`, and turns `noos dns` on; `noos dns remove`
+//! undoes it and turns it off. Both print nothing. Linux and Windows don't support them yet.
+//!
 //! Wherever they take a `<PATH>`, `noos expose` and `noos forward` also take a TCP address,
 //! `tcp:<HOST>:<PORT>`; text starting with `tcp:` that isn't one is clap's usage error. `noos
 //! forward` listens on a TCP address only on loopback, `127.0.0.1`, `[::1]` or `localhost`, which
@@ -174,6 +178,14 @@ use tokio::runtime::{Builder, Runtime};
 
 pub mod node_log;
 pub mod placement;
+
+#[cfg(unix)]
+mod dns_setup;
+
+/// The file in a node's data directory that says `noos dns remove` undid the Mac's setup but
+/// hasn't turned DNS off yet: see `App::dns_remove`.
+#[cfg(unix)]
+const DNS_REMOVE_PENDING: &str = "dns-remove-pending";
 
 use node_log::StopReason;
 use placement::Place;
@@ -521,6 +533,42 @@ pub enum DnsAction {
     On,
     /// Stop serving the network's services on this device
     Off,
+    /// Undo noos dns setup
+    Remove(DnsRemoveArgs),
+    /// Set up this device to reach the network's services by name
+    Setup(DnsSetupArgs),
+}
+
+/// What `noos dns remove` does beyond undoing `noos dns setup`, hidden from its help: the machine
+/// work itself runs as root, through `sudo`, as [`App::dns`] says.
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct DnsRemoveArgs {
+    /// Do the machine work as root, which `noos dns remove` does through `sudo`.
+    #[arg(long, hide = true)]
+    pub apply: bool,
+}
+
+/// What `noos dns setup` does beyond setting the device up, hidden from its help: the machine work
+/// itself runs as root, through `sudo`, as [`App::dns`] says.
+///
+/// `--apply` is the work `sudo` runs now, with the nameserver and port of `/etc/resolver/noos`;
+/// `--boot` is the work the launchd job `com.github.redrossa.noos.loopback` runs at every boot,
+/// which is the loopback addresses and the firewall rule for their ports, and nothing else.
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct DnsSetupArgs {
+    /// Do the machine work as root, which `noos dns setup` does through `sudo`.
+    #[arg(long, hide = true, conflicts_with = "boot")]
+    pub apply: bool,
+    /// Do the work the launchd job runs at every boot: the loopback addresses and the firewall
+    /// rule for their ports.
+    #[arg(long, hide = true)]
+    pub boot: bool,
+    /// The nameserver of `/etc/resolver/noos`, with `--apply`.
+    #[arg(hide = true, value_name = "NAMESERVER")]
+    pub nameserver: Option<String>,
+    /// The port of `/etc/resolver/noos`, with `--apply`.
+    #[arg(hide = true, value_name = "PORT")]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -1648,7 +1696,42 @@ impl Handler for App {
     /// those plus two, then `listening` or `not listening` (see [`Client::dns`]). With `on` or
     /// `off`, turn it on or off and print nothing (see [`Client::set_dns`]). All three start a
     /// node when none is running, like `noos services`.
+    ///
+    /// With `setup`, on macOS: first ask for administrator rights by running `sudo`, found on
+    /// `PATH`, with the terminal, so it prompts as it does, saying nothing of what it says on
+    /// stderr; then send
+    /// every lookup of a name ending in `.noos` to the address and port `noos dns` shows the node
+    /// answering on, in `/etc/resolver/noos`; add the loopback addresses `127.77.0.1` to
+    /// `127.77.0.254` to `lo0`; and make a connection to any TCP port on one of them reach the
+    /// node, which serves it as a connection to the port of the name with that address, the
+    /// lookups going to the numeric address the node answers on. The
+    /// addresses and the rule for the ports are set up now and at every boot by the launchd job
+    /// `com.github.redrossa.noos.loopback`, from a plist in `/Library/LaunchDaemons` with
+    /// `RunAtLoad`, which runs a copy of this program owned by root. Firewall rules and settings
+    /// already on the Mac stay as they were. Then start the node when none is running, turn DNS
+    /// on, and print nothing. A step of the machine work that fails is the error, with what it
+    /// left and what to run. Run again, it succeeds and points lookups at the address the
+    /// node answers on now, even while it can't answer there (`on, not answering`), as `noos dns
+    /// on` succeeds then. A refused `sudo`, one that exits non-zero or is killed, fails with `noos
+    /// dns setup needs administrator rights`, changing nothing.
+    ///
+    /// With `remove`, on macOS: ask for administrator rights the same way, undo everything
+    /// `setup` did, the loopback addresses included, turn DNS off, and print nothing. On a Mac that
+    /// isn't set up, it does nothing at all and succeeds, asking for no rights and starting no
+    /// node. A refused `sudo` fails with `noos dns remove
+    /// needs administrator rights`, changing nothing.
+    ///
+    /// On Linux and Windows, both fail with `noos dns <setup|remove> is not supported on this
+    /// system yet` before anything else: they start no node and run no `sudo`.
     fn dns(&mut self, args: &DnsArgs, out: &mut dyn Write) -> io::Result<()> {
+        match args.action {
+            // Both refuse where they aren't supported yet before anything else: no node is
+            // started and no `sudo` is run.
+            Some(DnsAction::Setup(ref setup)) => return self.dns_setup(setup),
+            Some(DnsAction::Remove(ref remove)) => return self.dns_remove(remove),
+            _ => (),
+        }
+
         let config = self.ensure_node()?;
 
         match args.action {
@@ -1710,6 +1793,7 @@ impl Handler for App {
                     }
                 }
             }
+            _ => (),
         }
 
         Ok(())
@@ -2145,6 +2229,121 @@ impl Handler for App {
     /// with [`STOP_TIMEOUT`].
     fn stop(&mut self, _out: &mut dyn Write) -> io::Result<()> {
         self.stop_node(&Self::config()?, STOP_TIMEOUT)
+    }
+}
+
+impl App {
+    /// `noos dns setup`: on macOS, ask for administrator rights by running `sudo` once, before
+    /// anything else, which does the machine work, then start the node when none is running and
+    /// turn DNS on, as `App::dns` says. The lookups go to the address the running node answers
+    /// on, or, with none running, to the one a node started now answers on. A refused `sudo`
+    /// changes nothing: no node is started, and DNS stays as it was.
+    ///
+    /// Under `sudo`, `--apply` is the machine work itself, and `--boot` the work the launchd job
+    /// runs at every boot.
+    #[cfg(unix)]
+    fn dns_setup(&mut self, setup: &DnsSetupArgs) -> io::Result<()> {
+        if !cfg!(target_os = "macos") {
+            return Err(dns_not_supported("setup"));
+        }
+        if setup.boot {
+            dns_setup::boot();
+            return Ok(());
+        }
+        if setup.apply {
+            dns_setup::apply(setup.nameserver.as_deref(), setup.port);
+            return Ok(());
+        }
+        let config = Self::config()?;
+        // The address the node answers DNS queries on, as it read it when it started: where
+        // `/etc/resolver/noos` sends the lookups, even while the node can't answer there.
+        let address = if self.node_answers(&config) {
+            self.runtime.block_on(async {
+                let mut client = Client::connect(&config).await.map_err(node_error)?;
+                let dns = client.dns().await.map_err(node_error)?;
+                Ok::<_, io::Error>(dns.address)
+            })?
+        } else {
+            config.dns_address.clone()
+        };
+        dns_setup::setup(&self.runtime, &address)?;
+        // Running `noos dns setup` again is the retry: the machine work is the same again.
+        self.set_dns_on_node(true).map_err(|err| {
+            io::Error::other(format!(
+                "{err}; this Mac is set up, but noos dns isn't on; run `noos dns setup` again once \
+                 the node starts, or `noos dns remove` to undo the setup"
+            ))
+        })
+    }
+
+    /// Start the node when none is running, and turn DNS on or off on it.
+    #[cfg(unix)]
+    fn set_dns_on_node(&mut self, on: bool) -> io::Result<()> {
+        let config = self.ensure_node()?;
+        self.runtime.block_on(async {
+            let mut client = Client::connect(&config).await.map_err(node_error)?;
+            client.set_dns(on).await.map_err(node_error)
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn dns_setup(&mut self, _setup: &DnsSetupArgs) -> io::Result<()> {
+        Err(dns_not_supported("setup"))
+    }
+
+    /// `noos dns remove`: on macOS, when the Mac is set up, undo the machine work through `sudo`,
+    /// then turn DNS off, as `App::dns` says. The machine work goes first: a refused `sudo`
+    /// changes nothing, DNS on included. On a Mac that isn't set up, it does nothing at all, but
+    /// for turning DNS off after a removal whose node step failed. A node step that fails says
+    /// the setup is undone and to run it again.
+    ///
+    /// The note that DNS is left to turn off, [`DNS_REMOVE_PENDING`], is written before the
+    /// machine work, so a removal that can't write it fails having changed nothing, and one that
+    /// can always finds it when run again. A `sudo` that fails puts the data directory back as it
+    /// was: the note goes when this removal made it, and so do the folders it made for it, as for
+    /// a Mac set up by another account or with another `NOOS_HOME`, while a note that was there
+    /// already stays as it was. The Mac is still set up then, so the next removal runs the
+    /// machine work anyway.
+    #[cfg(unix)]
+    fn dns_remove(&mut self, remove: &DnsRemoveArgs) -> io::Result<()> {
+        if !cfg!(target_os = "macos") {
+            return Err(dns_not_supported("remove"));
+        }
+        if remove.apply {
+            dns_setup::undo();
+            return Ok(());
+        }
+        let config = Self::config()?;
+        // Kept from when the machine work is undone until DNS is off, so a removal whose node
+        // step fails can be run again, and turns DNS off then.
+        let pending = config.data_dir.join(DNS_REMOVE_PENDING);
+        let set_up = dns_setup::is_set_up();
+        if !set_up && !pending.exists() {
+            return Ok(());
+        }
+        let left = |err: io::Error| {
+            io::Error::other(format!(
+                "{err}; this Mac's setup is undone, but noos dns may still be on; run `noos dns \
+                 remove` again once the node starts"
+            ))
+        };
+        if set_up {
+            let made = Note::make(&config, &pending)?;
+            if let Err(err) = dns_setup::remove(&self.runtime) {
+                made.take_back();
+                return Err(err);
+            }
+        }
+        self.set_dns_on_node(false).map_err(left)?;
+        match std::fs::remove_file(&pending) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(left(err)),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn dns_remove(&mut self, _remove: &DnsRemoveArgs) -> io::Result<()> {
+        Err(dns_not_supported("remove"))
     }
 }
 
@@ -2705,6 +2904,76 @@ fn node_error(err: NodeError) -> io::Error {
         NodeError::NodeNotRunning { .. } => io::Error::other("the node is not running"),
         err => io::Error::other(err),
     }
+}
+
+/// The note [`DNS_REMOVE_PENDING`] that `noos dns remove` makes before its machine work, and what
+/// it made for it: the note itself, unless it was there already, and the folders of the data
+/// directory that weren't there, so a refused `sudo` can take back exactly those.
+#[cfg(unix)]
+struct Note {
+    /// The note, when this removal made it.
+    note: Option<PathBuf>,
+    /// The folders this removal made, the deepest first.
+    folders: Vec<PathBuf>,
+}
+
+#[cfg(unix)]
+impl Note {
+    /// Make the note at `pending`, in `config`'s data directory, keeping one that is there
+    /// already as it is. A note that can't be made is the error, having made nothing.
+    fn make(config: &Config, pending: &std::path::Path) -> io::Result<Note> {
+        let folders: Vec<PathBuf> = config
+            .data_dir
+            .ancestors()
+            .take_while(|folder| !folder.as_os_str().is_empty() && !folder.exists())
+            .map(std::path::Path::to_path_buf)
+            .collect();
+        let mut made = Note {
+            note: None,
+            folders,
+        };
+        let result = (|| {
+            config.create_data_dir().map_err(node_error)?;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(pending)
+            {
+                Ok(_) => made.note = Some(pending.to_path_buf()),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && pending.is_file() => {}
+                Err(err) => {
+                    return Err(io::Error::other(format!("{}: {err}", pending.display())));
+                }
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Ok(made),
+            Err(err) => {
+                made.take_back();
+                Err(err)
+            }
+        }
+    }
+
+    /// Take back what [`Note::make`] made: the note, then the folders, the deepest first, each
+    /// only while empty.
+    fn take_back(self) {
+        if let Some(note) = &self.note {
+            let _ = std::fs::remove_file(note);
+        }
+        for folder in &self.folders {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
+}
+
+/// What `noos dns setup` and `noos dns remove` say where they aren't supported yet, which they
+/// say before anything else: no node is started and no `sudo` is run.
+fn dns_not_supported(action: &str) -> io::Error {
+    io::Error::other(format!(
+        "noos dns {action} is not supported on this system yet"
+    ))
 }
 
 /// Whether a node holds `config`'s data directory: the lock on [`Config::lock_path`], which a
