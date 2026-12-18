@@ -1,14 +1,16 @@
 #!/bin/sh
 # Checks the Gate workflow's inputs and says which platforms run:
 #
-#   sh scripts/gate-inputs.sh <sha> <platforms> <runners>
+#   sh scripts/gate-inputs.sh <sha> <platforms> <runners> <expect>
 #
 # <runners> is github, GitHub's own runners, or self-hosted, the owner's: macos and windows
 # then run on runners labelled noos-gate, and linux stays on GitHub's (see docs/checks.md).
+# <expect> is pass, or fail for tests that should fail: the test jobs then pass either way
+# (see docs/checks.md).
 #
 # On success it prints `matrix=<JSON>` for $GITHUB_OUTPUT: the platforms to test, in the
 # order linux, macos, windows, each with its runner. Otherwise it prints why on stderr and
-# exits 1, at the first input that is wrong, in the order sha, platforms, runners. Tested by
+# exits 1, at the first input that is wrong, in the order sha, platforms, runners, expect. Tested by
 # scripts/test-gate-inputs.sh.
 
 set -u
@@ -16,6 +18,7 @@ set -u
 sha=$1
 platforms=$2
 runners=$3
+expect=$4
 
 case $sha in
     *[!0-9a-f]* | '') ok=false ;;
@@ -61,6 +64,14 @@ case $runners in
         ;;
     *)
         printf "runners is '%s'; it takes github or self-hosted\n" "$runners" >&2
+        exit 1
+        ;;
+esac
+
+case $expect in
+    pass | fail) ;;
+    *)
+        printf "expect is '%s'; it takes pass or fail\n" "$expect" >&2
         exit 1
         ;;
 esac
