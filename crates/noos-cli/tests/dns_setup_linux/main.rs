@@ -1671,6 +1671,157 @@ fn names_not_ending_in_noos_resolve_as_before() {
     }
 }
 
+/// The address [`GlobalDns`] gives `ordinary.example`.
+const ORDINARY: Ipv4Addr = Ipv4Addr::new(127, 78, 9, 9);
+
+/// A DNS server in systemd-resolved's global settings, as a device's own DNS server may be, on
+/// `127.0.0.1` at a port of its own, routing `.example` names: it gives `ordinary.example`
+/// [`ORDINARY`], and answers every other name with NXDOMAIN, as the internet's DNS servers answer
+/// a `.noos` name. Dropping it takes it away, and its settings with it.
+struct GlobalDns {
+    file: PathBuf,
+    made_dir: bool,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl GlobalDns {
+    fn start() -> Self {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, free_port())).expect("a DNS socket");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("a DNS socket that can be stopped");
+        let port = socket.local_addr().expect("its address").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            let mut query = [0; 1500];
+            while !stopping.load(Ordering::SeqCst) {
+                if let Ok((len, from)) = socket.recv_from(&mut query)
+                    && let Some(answer) = global_answer(&query[..len])
+                {
+                    let _ = socket.send_to(&answer, from);
+                }
+            }
+        });
+
+        let dir = Path::new("/etc/systemd/resolved.conf.d");
+        let made_dir = !dir.exists();
+        assert!(sudo(&["mkdir", "-p", "/etc/systemd/resolved.conf.d"]).0);
+        let file = dir.join("00-noos-test-global.conf");
+        let text = tempfile::NamedTempFile::new().expect("a file for the settings");
+        std::fs::write(
+            text.path(),
+            format!("[Resolve]\nDNS=127.0.0.1:{port}\nDomains=~example\n"),
+        )
+        .expect("write the settings");
+        let path = file.to_string_lossy().into_owned();
+        assert!(sudo(&["cp", &text.path().to_string_lossy(), &path]).0);
+        assert!(sudo(&["chmod", "644", &path]).0);
+        let global = Self {
+            file,
+            made_dir,
+            stop,
+            thread: Some(thread),
+        };
+        assert!(restart_resolved(), "restart systemd-resolved");
+        until_looked_up("ordinary.example", ORDINARY);
+        global
+    }
+}
+
+impl Drop for GlobalDns {
+    fn drop(&mut self) {
+        sudo(&["rm", "-f", &self.file.to_string_lossy()]);
+        if self.made_dir {
+            sudo(&["rmdir", "/etc/systemd/resolved.conf.d"]);
+        }
+        restart_resolved();
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// [`GlobalDns`]'s answer to `query`, a DNS query of one question: its own address for an `A`
+/// query of `ordinary.example`, no address for another type of it, and NXDOMAIN for any other
+/// name. `None` for what isn't such a query.
+fn global_answer(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 || query[2] & 0x80 != 0 || query[4..6] != [0, 1] {
+        return None;
+    }
+    let mut at = 12;
+    let mut labels = Vec::new();
+    loop {
+        let len = usize::from(*query.get(at)?);
+        at += 1;
+        if len == 0 {
+            break;
+        }
+        labels.push(String::from_utf8_lossy(query.get(at..at + len)?).to_ascii_lowercase());
+        at += len;
+    }
+    let question = query.get(12..at + 4)?;
+    let qtype = u16::from_be_bytes([query[at], query[at + 1]]);
+    let known = labels == ["ordinary", "example"];
+    let answers = u8::from(known && qtype == 1);
+    let rcode = if known { 0 } else { 3 };
+    let mut answer = vec![
+        query[0],
+        query[1],
+        0x80 | (query[2] & 0x79),
+        0x80 | rcode,
+        0,
+        1,
+        0,
+        answers,
+        0,
+        0,
+        0,
+        0,
+    ];
+    answer.extend_from_slice(question);
+    if answers == 1 {
+        answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 5, 0, 4]);
+        answer.extend_from_slice(&ORDINARY.octets());
+    }
+    Some(answer)
+}
+
+/// With a DNS server in systemd-resolved's global settings that answers the names it doesn't know
+/// with NXDOMAIN, as a device's own DNS servers answer a `.noos` name, `noos dns setup` sends every
+/// lookup of a `.noos` name to the node all the same, and the other names still go where they went,
+/// before and after systemd-resolved restarts.
+#[test]
+fn setup_sends_noos_names_to_the_node_past_a_global_dns_server() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    let global = GlobalDns::start();
+    let net = Network::start();
+    let next = Http::serve("next");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+    assert_eq!(
+        looked_up("next.reno.noos"),
+        Vec::<Ipv4Addr>::new(),
+        "the global DNS server knows no .noos name"
+    );
+
+    net.this.setup();
+
+    for restart in [false, true] {
+        if restart {
+            assert!(restart_resolved(), "restart systemd-resolved");
+        }
+        until_looked_up("next.reno.noos", FIRST);
+        until_resolvectl_shows("next.reno.noos", FIRST);
+        until_curl("http://next.reno.noos/", "next");
+        until_looked_up("ordinary.example", ORDINARY);
+    }
+    drop(global);
+}
+
 /// Running `noos dns setup` again succeeds, and points lookups at the address the node answers on
 /// now: here, after the node restarted on another DNS port, started by `noos dns setup` itself.
 #[test]
@@ -1794,15 +1945,24 @@ fn setup_with_a_restrictive_umask_reaches_a_service_at_any_port() {
 
 /// A listener that keeps every byte it is sent, on `addr`, until dropped.
 struct Sink {
+    port: u16,
     got: Arc<Mutex<Vec<u8>>>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Sink {
-    fn on(addr: SocketAddr) -> Self {
-        let listener =
-            TcpListener::bind(addr).unwrap_or_else(|err| panic!("listen on {addr}: {err}"));
+    /// A sink on `ip`, at the first port from `from` to 40999, the last the setup picks from, that
+    /// no other program listens on: a port the test holds, wherever the device's other programs,
+    /// and its connections' own ports, are.
+    fn first_free(ip: Ipv4Addr, from: u16) -> Self {
+        (from..=40_999)
+            .find_map(|port| Self::on(at(ip, port)).ok())
+            .unwrap_or_else(|| panic!("a port on {ip} from {from} to 40999 that is free"))
+    }
+
+    fn on(addr: SocketAddr) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(addr)?;
         listener
             .set_nonblocking(true)
             .expect("a listener that can be stopped");
@@ -1831,11 +1991,12 @@ impl Sink {
                 }
             }
         });
-        Self {
+        Ok(Self {
+            port: addr.port(),
             got,
             stop,
             thread: Some(thread),
-        }
+        })
     }
 
     /// Every byte it was sent.
@@ -1856,15 +2017,15 @@ impl Drop for Sink {
     }
 }
 
-/// While another program listens on every address at 40000, the first port the setup would send
-/// the connections to, the setup sends them to another port: they reach the service, at any port,
-/// and that program is sent nothing.
+/// While another program listens on every address at the first port the setup would send the
+/// connections to, from 40000, the setup sends them to another port: they reach the service, at
+/// any port, and that program is sent nothing.
 #[test]
 fn setup_sends_the_ports_where_no_other_program_listens() {
     let Some(_machine) = Machine::take() else {
         return;
     };
-    let theirs = Sink::on(at(Ipv4Addr::UNSPECIFIED, 40_000));
+    let theirs = Sink::first_free(Ipv4Addr::UNSPECIFIED, 40_000);
     let net = Network::start();
     let next = Http::serve("not theirs");
     net.this.quiet(&["expose", "next", &next.tcp()]);
@@ -1888,10 +2049,12 @@ fn listeners_of_other_programs_on_localhost_get_none_of_the_connections() {
     let Some(_machine) = Machine::take() else {
         return;
     };
-    let others: Vec<Sink> = [40_000, 40_001, 40_254]
-        .into_iter()
-        .map(|port| Sink::on(at(Ipv4Addr::LOCALHOST, port)))
-        .collect();
+    let mut others = vec![Sink::first_free(Ipv4Addr::LOCALHOST, 40_000)];
+    others.push(Sink::first_free(Ipv4Addr::LOCALHOST, others[0].port + 1));
+    others.push(Sink::first_free(
+        Ipv4Addr::LOCALHOST,
+        40_254.max(others[1].port + 1),
+    ));
     let net = Network::start();
     let next = Http::serve("not theirs");
     net.this.quiet(&["expose", "next", &next.tcp()]);
