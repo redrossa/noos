@@ -213,8 +213,8 @@ use tokio::signal::unix::{SignalKind, signal};
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a command run from an elevated shell on Windows waits for a node it started as the
-/// user to answer on its socket: `runas` starts Windows PowerShell, which runs `noos start`, which
-/// starts the node and waits for it, up to [`START_TIMEOUT`], itself.
+/// user to answer on its socket: `runas` starts `noos start-as-user`, which starts the node and
+/// waits for it, up to [`START_TIMEOUT`], itself.
 #[cfg(windows)]
 const START_AS_USER_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -368,6 +368,11 @@ pub enum Command {
     /// Nothing happens if it is already running. With `--foreground` it runs in this
     /// terminal instead, until Ctrl+C, SIGTERM, or `noos stop` stops it.
     Start(StartArgs),
+    /// Only for Windows: `noos start` in the background, with the environment in `FILE`, which it
+    /// deletes. Hidden, because it is how a command run from an elevated shell starts the node as
+    /// the user, through `runas`, which can pass it nothing else.
+    #[command(name = "start-as-user", hide = true)]
+    StartAsUser(StartAsUserArgs),
     /// Show whether this node is running.
     ///
     /// Prints `running` or `not running` and exits 0 either way. It never starts a node, so
@@ -810,6 +815,14 @@ pub struct StartArgs {
     pub detach: bool,
 }
 
+/// The hidden `noos start-as-user <FILE>`: see [`Command::StartAsUser`].
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct StartAsUserArgs {
+    /// The file of the environment to start the node with
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
+}
+
 /// Behavior behind each command. [`App`] is the real implementation.
 ///
 /// `out` is stdout: what a command prints that the user is meant to read or copy.
@@ -835,6 +848,11 @@ pub trait Handler {
     fn status(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn stop(&mut self, out: &mut dyn Write) -> io::Result<()>;
     fn unexpose(&mut self, args: &UnexposeArgs, out: &mut dyn Write) -> io::Result<()>;
+    /// The hidden `noos start-as-user`. Only the real [`App`] does anything with it, on Windows.
+    fn start_as_user(&mut self, args: &StartAsUserArgs, _out: &mut dyn Write) -> io::Result<()> {
+        let _ = args;
+        Err(io::Error::other("noos start-as-user is only for Windows"))
+    }
 }
 
 /// Sends a parsed command to its handler.
@@ -860,6 +878,7 @@ pub fn run(cli: Cli, handler: &mut impl Handler, out: &mut dyn Write) -> io::Res
         Command::Run(args) => handler.run(&args, out),
         Command::Services => handler.services(out),
         Command::Start(args) => handler.start(&args, out),
+        Command::StartAsUser(args) => handler.start_as_user(&args, out),
         Command::Status => handler.status(out),
         Command::Stop => handler.stop(out),
         Command::Unexpose(args) => handler.unexpose(&args, out),
@@ -936,10 +955,26 @@ impl App {
             return self.start_daemon_as_user(config);
         }
 
+        self.spawn_daemon(config, None)
+    }
+
+    /// The work of [`App::start_daemon`] once the node is to be started here: start `noos start
+    /// --foreground` and wait until it answers. With `env`, the node has that environment and no
+    /// other, as `noos start-as-user` gives it.
+    fn spawn_daemon(
+        &mut self,
+        config: &Config,
+        env: Option<&[(std::ffi::OsString, std::ffi::OsString)]>,
+    ) -> io::Result<()> {
         let log_path = config.log_path();
         let log = config.open_log().map_err(node_error)?;
 
         let mut command = ProcessCommand::new(std::env::current_exe()?);
+        if let Some(env) = env {
+            command
+                .env_clear()
+                .envs(env.iter().map(|(key, value)| (key, value)));
+        }
         command
             .args(["start", "--foreground"])
             // No terminal to keep it tied to: its output goes to the log that a failed
@@ -991,18 +1026,13 @@ impl App {
         }
     }
 
-    /// [`App::start_daemon`] from an elevated shell: `noos start` run as this user, through
-    /// `runas`, with this command's environment and data directory, as `dns_setup_windows` says.
-    /// It waits until the node answers, as `start_daemon` does.
+    /// [`App::start_daemon`] from an elevated shell: `noos start-as-user` run as this user,
+    /// through `runas`, with this command's environment and data directory, as
+    /// `dns_setup_windows` says. It waits until the node answers, as `start_daemon` does.
     #[cfg(windows)]
     fn start_daemon_as_user(&mut self, config: &Config) -> io::Result<()> {
         let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-            // Windows keeps each drive's folder in a variable such as `=C:`, which no program
-            // can set, so those stay out.
-            .filter(|(key, value)| {
-                let key = key.to_string_lossy();
-                !value.is_empty() && !key.contains('=') && !key.eq_ignore_ascii_case(ENV_HOME)
-            })
+            .filter(|(key, _)| !key.to_string_lossy().eq_ignore_ascii_case(ENV_HOME))
             .collect();
         vars.push((ENV_HOME.into(), config.data_dir.clone().into()));
         let started =
@@ -1011,7 +1041,7 @@ impl App {
         let deadline = Instant::now() + START_AS_USER_TIMEOUT;
         while !self.node_answers(config) {
             if Instant::now() >= deadline {
-                started.give_up();
+                drop(started);
                 return Err(node_error(NodeError::DaemonFailedToStart {
                     log: config.log_path(),
                 }));
@@ -1952,6 +1982,26 @@ impl Handler for App {
 
             client.unexpose(&args.name).await.map_err(sockets_error)
         })
+    }
+
+    /// `noos start-as-user <FILE>`: read the environment in `FILE`, delete it, and start the node
+    /// in the background with that environment, as `noos start` does, unless one is running. It
+    /// is what `runas` runs for a command run from an elevated shell, as this user, so the node it
+    /// starts runs as the user: see `dns_setup_windows`.
+    #[cfg(windows)]
+    fn start_as_user(&mut self, args: &StartAsUserArgs, _out: &mut dyn Write) -> io::Result<()> {
+        let env = dns_setup_windows::read_environment(&args.file)?;
+        let config = Config::from_vars(|name| {
+            env.iter()
+                .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.to_string_lossy().into_owned())
+        })
+        .map_err(node_error)?;
+        if self.node_answers(&config) {
+            return Ok(());
+        }
+        config.create_data_dir().map_err(node_error)?;
+        self.spawn_daemon(&config, Some(&env))
     }
 
     /// Print one invite code from this node.

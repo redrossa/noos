@@ -32,9 +32,10 @@
 //! So from an elevated shell every command starts it through `runas /trustlevel:0x20000`,
 //! Windows' own way of running a program with the rights of a basic user: the same user, with the
 //! Administrators group used for deny only and the privileges of an administrator taken away.
-//! `runas` starts the program with that user's environment, not this one's, so the program it runs
-//! is Windows PowerShell, which sets this command's environment, from a file private to the user,
-//! and then runs `noos start`, which starts the node as every command does.
+//! `runas` starts the program with that user's environment, not this one's, and takes only a
+//! command line, so the program it runs is `noos start-as-user <FILE>`, a hidden command, which
+//! starts the node as `noos start` does, with this command's environment, read from a file
+//! private to the user that it deletes.
 //!
 //! `noos start --foreground` runs the node in its own process, so from an elevated shell it stays
 //! elevated: taking a running process's rights away needs a Windows call that nothing in std,
@@ -155,14 +156,14 @@ pub fn remove() -> io::Result<()> {
     })
 }
 
-/// Run `exe start`, which starts the node, as a basic user, through `runas`, with `vars` as its
-/// whole environment, as the module says. `runas` returns once it has started Windows
-/// PowerShell, so the caller waits for the node.
+/// Run `exe start-as-user`, which starts the node, as a basic user, through `runas`, with `vars`
+/// as its whole environment, as the module says. `runas` returns once it has started it, so the
+/// caller waits for the node.
 ///
 /// `runas` gives the program it runs the user's own environment, and a command line too short
 /// for a whole environment, so `vars` go through a file in `data_dir`, private to this user,
-/// which the script reads and deletes before it runs `noos start`. The [`Started`] this returns
-/// deletes it too, in case the script never got to it.
+/// which `noos start-as-user` reads and deletes ([`read_environment`]). The [`Started`] this
+/// returns deletes it too, in case it never got to it.
 pub fn start_as_user(
     exe: &Path,
     data_dir: &Path,
@@ -172,29 +173,20 @@ pub fn start_as_user(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     let env_file = data_dir.join(format!("start-as-user-{}-{nanos}.env", std::process::id()));
-    let mut text = String::new();
-    for (key, value) in vars {
-        text.push_str(&key.to_string_lossy());
-        text.push('\0');
-        text.push_str(&value.to_string_lossy());
-        text.push('\0');
+    {
+        use std::io::Write;
+        let mut file = noos_sys::windows::create_new(&env_file)?;
+        file.write_all(environment_text(vars).as_bytes())?;
     }
     let started = Started {
         env_file: env_file.clone(),
     };
-    {
-        use std::io::Write;
-        let mut file = noos_sys::windows::create_new(&env_file)?;
-        file.write_all(text.as_bytes())?;
-    }
 
-    let script = with_environment(&env_file, exe, "start");
     let line = format!(
-        "\"{}\" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}",
-        powershell_exe().display(),
-        encoded(&script)
+        "\"{}\" start-as-user \"{}\"",
+        exe.display(),
+        env_file.display()
     );
-
     let output = Command::new(system32("runas.exe"))
         .arg(BASIC_USER)
         .arg(line)
@@ -210,34 +202,43 @@ pub fn start_as_user(
     }
 }
 
-/// A Windows PowerShell script that takes its environment from `env_file`, NUL-separated names
-/// and values, deleting the file, and then runs `exe` with `args`, exiting as it does.
-fn with_environment(env_file: &Path, exe: &Path, args: &str) -> String {
-    format!(
-        "$ErrorActionPreference = 'Stop'; \
-         $f = {file}; \
-         $t = [IO.File]::ReadAllText($f, [Text.Encoding]::UTF8); \
-         Remove-Item -LiteralPath $f; \
-         foreach ($k in @([Environment]::GetEnvironmentVariables().Keys)) {{ \
-             [Environment]::SetEnvironmentVariable($k, $null) }}; \
-         $p = $t.Split([char]0); \
-         for ($i = 0; $i + 1 -lt $p.Length; $i += 2) {{ \
-             [Environment]::SetEnvironmentVariable($p[$i], $p[$i + 1]) }}; \
-         & {exe} {args}; exit $LASTEXITCODE",
-        file = quoted(&env_file.to_string_lossy()),
-        exe = quoted(&exe.to_string_lossy()),
-    )
+/// `vars` as the file [`start_as_user`] writes: each name and value followed by a NUL, which
+/// neither can hold. A variable whose name has `=` in it, as Windows' `=C:` and the like that keep
+/// each drive's folder, is left out: no program can set one.
+fn environment_text(vars: &[(OsString, OsString)]) -> String {
+    let mut text = String::new();
+    for (key, value) in vars {
+        let key = key.to_string_lossy();
+        if key.is_empty() || key.contains('=') {
+            continue;
+        }
+        text.push_str(&key);
+        text.push('\0');
+        text.push_str(&value.to_string_lossy());
+        text.push('\0');
+    }
+    text
+}
+
+/// The environment in the file [`start_as_user`] wrote at `path`, which is deleted.
+pub fn read_environment(path: &Path) -> io::Result<Vec<(OsString, OsString)>> {
+    let text = std::fs::read_to_string(path);
+    let _ = std::fs::remove_file(path);
+    let text = text?;
+    let mut parts = text.split('\0');
+    let mut vars = Vec::new();
+    while let (Some(key), Some(value)) = (parts.next(), parts.next()) {
+        if !key.is_empty() {
+            vars.push((OsString::from(key), OsString::from(value)));
+        }
+    }
+    Ok(vars)
 }
 
 /// A `noos start` that [`start_as_user`] started: deletes the file of its environment when it
 /// goes, if the script hasn't.
 pub struct Started {
     env_file: PathBuf,
-}
-
-impl Started {
-    /// Stop waiting for it: the file goes.
-    pub fn give_up(self) {}
 }
 
 impl Drop for Started {
@@ -367,43 +368,33 @@ mod tests {
         assert_eq!(quoted("$x `y"), "'$x `y'");
     }
 
-    /// The script `start_as_user` runs gives the program exactly the environment in the file,
-    /// none of its own, and deletes the file.
+    /// The file of the environment `noos start-as-user` starts the node with gives back exactly
+    /// the variables written to it, but those no program can set, and is deleted once read.
     #[test]
-    fn the_script_runs_the_program_with_the_environment_of_the_file() {
+    fn the_environment_file_gives_back_its_variables_and_goes() {
         let dir = tempfile::tempdir().unwrap();
-        let env_file = dir.path().join("vars.env");
-        let system_root = std::env::var("SystemRoot").unwrap();
-        std::fs::write(
-            &env_file,
-            format!("NOOS_TEST_KEPT\0it's kept \u{e9}\0SystemRoot\0{system_root}\0"),
-        )
-        .unwrap();
-        let script = with_environment(&env_file, &system32("cmd.exe"), "/d /c set");
+        let path = dir.path().join("vars.env");
+        let vars: Vec<(OsString, OsString)> = [
+            ("NOOS_HOME", r"C:\Users\it's me\noos"),
+            ("=C:", r"C:\"),
+            ("Path", r"C:\Windows;C:\Program Files (x86)\x"),
+            ("NOOS_TEST_TEXT", "two\r\nlines = \u{e9}"),
+            ("EMPTY", ""),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+        std::fs::write(&path, environment_text(&vars)).unwrap();
 
-        let output = Command::new(powershell_exe())
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-EncodedCommand",
-            ])
-            .arg(encoded(&script))
-            .env("NOOS_TEST_LEFT_OUT", "1")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+        let read = read_environment(&path).unwrap();
 
-        let printed = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "{printed}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(printed.contains("NOOS_TEST_KEPT=it's kept"), "{printed}");
-        assert!(!printed.contains("NOOS_TEST_LEFT_OUT"), "{printed}");
-        assert!(!printed.contains("PSModulePath"), "{printed}");
-        assert!(!env_file.exists(), "the file is deleted");
+        let expected: Vec<_> = vars
+            .iter()
+            .filter(|(key, _)| key != "=C:")
+            .cloned()
+            .collect();
+        assert_eq!(read, expected);
+        assert!(!path.exists(), "the file is deleted");
     }
 
     #[test]
