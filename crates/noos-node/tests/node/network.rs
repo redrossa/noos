@@ -25,7 +25,7 @@
 use std::time::{Duration, Instant};
 
 use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
-use noos_node::{Error, Member, Network, NetworkId, NodeId, Route};
+use noos_node::{DEFAULT_ANNOUNCE_TIMEOUT, Error, Member, Network, NetworkId, NodeId, Route};
 
 use crate::common::{
     Status, TRIO_ANNOUNCE_LIMIT, TestNode, bounded, connected_trio, issue, joined_trio,
@@ -299,8 +299,23 @@ async fn any_member_can_invite() {
 ///
 /// Being unreachable is not being gone: B is still a member of A's network, and C was told
 /// about it, because membership is stored rather than observed.
+///
+/// What is timed is A's wait for B, not the whole join. The whole join also holds C dialling
+/// A, both handshakes and A writing its record, and on a busy Windows machine that work alone
+/// took close to 4 seconds, past the 2 seconds the whole join used to get. A writes C into its
+/// record, then tells its members, then answers C, so the wait starts no later than when A lists C
+/// and ends when C's join returns: A's [`ANNOUNCE_LIMIT`] for B, A's answer and C writing its own
+/// record. It must stay under [`NOT_HELD_UP`], half the default limit: an inviter that waited
+/// the default for B instead, or for iroh to give up on it, fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_join_is_not_held_up_by_a_member_that_is_not_running() {
+    /// How long A's wait for a member that is not running may hold C's join up: half the
+    /// default announcement limit, well above [`ANNOUNCE_LIMIT`] and well below the default.
+    const NOT_HELD_UP: Duration =
+        Duration::from_millis(DEFAULT_ANNOUNCE_TIMEOUT.as_millis() as u64 / 2);
+    /// How often A's network is read while C joins.
+    const POLL: Duration = Duration::from_millis(10);
+
     bounded(async {
         // A is the node doing the announcing, so it is A that gets the short limit.
         let a = spawn_changing_config(|config| config.announce_timeout = ANNOUNCE_LIMIT).await;
@@ -315,18 +330,36 @@ async fn a_join_is_not_held_up_by_a_member_that_is_not_running() {
         let _b_offline = b.stop().await;
 
         let c = TestNode::spawn().await;
+        let c_id = c.id();
         let invite_c = issue(&a).await;
         let mut client_c = c.client().await;
+        let mut watching_a = a.client().await;
 
-        let started = Instant::now();
-        client_c
-            .join(&invite_c)
-            .await
-            .expect("C joins while the other member is offline");
-        let took = started.elapsed();
+        // A lists C once it has written C into its record, which is just before it tells B. The
+        // wait is timed from the start of the last read that still found C missing, which is no
+        // later than when A listed it: a read that answers late, or a join that ends before a read
+        // sees C, can only make the time measured longer, never hide A's wait.
+        let mut not_yet_listed = Instant::now();
+        let joining = tokio::spawn(async move {
+            let joined = client_c.join(&invite_c).await;
+            (Instant::now(), joined, client_c)
+        });
+        loop {
+            let read_at = Instant::now();
+            let network = watching_a.network().await.expect("network on A");
+            if network.is_member(c_id) || joining.is_finished() {
+                break;
+            }
+            not_yet_listed = read_at;
+            tokio::time::sleep(POLL).await;
+        }
+
+        let (joined_at, joined, mut client_c) = joining.await.expect("C's join ran");
+        joined.expect("C joins while the other member is offline");
+        let took = joined_at.saturating_duration_since(not_yet_listed);
 
         assert!(
-            took < Duration::from_secs(2),
+            took < NOT_HELD_UP,
             "one member that never answered cost {took:?}, and the announcement limit here \
              is {ANNOUNCE_LIMIT:?} — waiting for iroh to give up on it instead would cost far \
              more",

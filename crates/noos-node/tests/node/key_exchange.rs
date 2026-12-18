@@ -114,11 +114,22 @@ async fn a_node_keeps_the_node_id_its_key_from_0_1_14_gives() {
 /// A node that restarts and forwards straight away to a member on 0.1.12, which offers X25519
 /// alone and has no forward protocol, hears at once that the member doesn't expose the name,
 /// whether or not it has dialled that member again yet.
+///
+/// A refusal it doesn't hear, the new node waits out its member wait,
+/// [`MEMBER_WAIT`], for. "At once" is within half of that, [`AT_ONCE`]: far more than the
+/// moment a refusal takes, so a slow machine doesn't fail it, and far less than the wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_node_hears_at_once_that_a_member_on_0_1_12_does_not_expose() {
+    /// How long the new node waits for a member, its ping limit: twice the default, so that
+    /// [`AT_ONCE`] is well within it.
+    const MEMBER_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+    /// How soon the new node hears the refusal.
+    const AT_ONCE: std::time::Duration = std::time::Duration::from_secs(10);
+
     bounded(async {
         let old = spawn_changing_config(|config: &mut Config| config.share_sockets = false).await;
-        let new = TestNode::spawn().await;
+        let new =
+            spawn_changing_config(|config: &mut Config| config.ping_limit = MEMBER_WAIT).await;
         join(&old, &new).await;
         let new = new.restart().await;
 
@@ -130,11 +141,7 @@ async fn a_restarted_node_hears_at_once_that_a_member_on_0_1_12_does_not_expose(
             Err(Error::DoesNotExpose { node, .. }) => assert_eq!(node, old.id()),
             other => panic!("expected DoesNotExpose, got {:?}", other.err()),
         }
-        assert!(
-            asked_at.elapsed() < std::time::Duration::from_secs(3),
-            "{:?}",
-            asked_at.elapsed()
-        );
+        assert!(asked_at.elapsed() < AT_ONCE, "{:?}", asked_at.elapsed());
     })
     .await
 }
