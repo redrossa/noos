@@ -34,7 +34,7 @@ pub const ENV_9P_ADDRESS: &str = "NOOS_9P_ADDRESS";
 ///
 /// `<HOST>:<PORT>`, as [`ENV_9P_ADDRESS`] takes it: `<HOST>` `127.0.0.1`, `[::1]` or `localhost`
 /// and `<PORT>` 1 to 65535. Read when the node starts: [`Config::dns_address`]. Unset (or empty)
-/// is `127.0.0.1:5380`, and anything else is [`Error::InvalidDnsAddress`]. See the `dns` module.
+/// is `127.0.0.1:53` on Windows and `127.0.0.1:5380` elsewhere, and anything else is [`Error::InvalidDnsAddress`]. See the `dns` module.
 pub const ENV_DNS_ADDRESS: &str = "NOOS_DNS_ADDRESS";
 
 /// Environment variable naming a directory a node reads its system files inside, for tests.
@@ -497,7 +497,8 @@ pub struct Config {
     /// [`ENV_TEST_DNS_ADDRESSES`] for tests. See the `dns` module.
     pub dns_addresses: Ipv4Addr,
     /// The loopback address and port this node answers DNS queries on, over UDP and TCP, while
-    /// `noos dns` is on: [`DnsAddress::default`], `127.0.0.1:5380`, or [`ENV_DNS_ADDRESS`]. See
+    /// `noos dns` is on: [`DnsAddress::default_on`] its platform, `127.0.0.1:53` on Windows and
+    /// `127.0.0.1:5380` elsewhere, or [`ENV_DNS_ADDRESS`]. See
     /// the `dns` module.
     pub dns_address: DnsAddress,
 }
@@ -559,8 +560,12 @@ impl DnsAddress {
     /// [`DnsAddress::default`] is this for [`Platform::CURRENT`], and a config takes its own
     /// platform's: [`Config::new`] this build's, and [`Config::from_vars_on`] the one it is given,
     /// when [`ENV_DNS_ADDRESS`] is unset or empty.
-    pub fn default_on(_platform: Platform) -> DnsAddress {
-        todo!("127.0.0.1:53 on Windows, 127.0.0.1:5380 elsewhere")
+    pub fn default_on(platform: Platform) -> DnsAddress {
+        let text = match platform {
+            Platform::Windows => "127.0.0.1:53",
+            Platform::Linux | Platform::MacOs => "127.0.0.1:5380",
+        };
+        text.parse().expect("a DNS address")
     }
 }
 
@@ -568,11 +573,7 @@ impl Default for DnsAddress {
     /// Where a node on this platform answers DNS queries without [`ENV_DNS_ADDRESS`]:
     /// [`DnsAddress::default_on`] for [`Platform::CURRENT`].
     fn default() -> Self {
-        let text = "127.0.0.1:5380";
-        DnsAddress {
-            text: text.to_owned(),
-            tcp: format!("tcp:{text}").parse().expect("a TCP address"),
-        }
+        DnsAddress::default_on(Platform::CURRENT)
     }
 }
 
@@ -684,7 +685,7 @@ impl Config {
             test_hostname: None,
             test_exposed_at: None,
             dns_addresses: DEFAULT_DNS_ADDRESSES,
-            dns_address: DnsAddress::default(),
+            dns_address: DnsAddress::default_on(platform),
         }
     }
 
@@ -708,7 +709,8 @@ impl Config {
     ///   [`DEFAULT_DNS_ADDRESSES`], and anything but an IPv4 loopback address, written as four
     ///   decimal numbers such as `127.0.0.1`, is [`Error::InvalidDnsAddresses`].
     /// - [`ENV_DNS_ADDRESS`]: [`Config::dns_address`]. Unset (or empty) is
-    ///   [`DnsAddress::default`], `127.0.0.1:5380`, and anything but a [`DnsAddress`] is
+    ///   [`DnsAddress::default_on`] `platform`, `127.0.0.1:53` on Windows and `127.0.0.1:5380`
+    ///   elsewhere, and anything but a [`DnsAddress`] is
     ///   [`Error::InvalidDnsAddress`].
     ///
     /// Nothing is created or checked here: it is paths and a mode only, and
@@ -771,7 +773,7 @@ impl Config {
             },
         };
         let dns_address = match value(&var, ENV_DNS_ADDRESS) {
-            None => DnsAddress::default(),
+            None => DnsAddress::default_on(platform),
             Some(value) => value.parse()?,
         };
 
