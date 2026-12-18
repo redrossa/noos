@@ -30,13 +30,13 @@ Show
 
 # Each command is given until the prompt is back, up to 30 seconds: setup and removal wait for the
 # system's resolver, and a first request for a name waits for its lookup.
-Type "desktop dns setup" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 1s
-Type "desktop dns" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 2s
-Type "curl http://next.reno.noos/" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 2s
-Type "curl http://next.reno.noos:3000/" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 2s
-Type "curl http://next.reno.noos:8080/" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 2s
-Type "desktop dns remove" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 1s
-Type "desktop dns" Sleep 300ms Enter Wait@30s /\$ $/ Sleep 3s
+Type "desktop dns setup" Sleep 300ms Enter Wait@30s /^\$\s*$/ Sleep 1s
+Type "desktop dns" Sleep 300ms Enter Wait@30s /^\$\s*$/ Sleep 2s
+Type "curl http://next.reno.noos/" Sleep 300ms Enter Wait@30s /^\$\s*$/ Sleep 2s
+Type "curl http://next.reno.noos:3000/" Sleep 300ms Enter Wait@30s /^\$\s*$/ Sleep 2s
+Type "curl http://next.reno.noos:8080/" Sleep 300ms Enter Wait@30s /^\$\s*$/ Sleep 2s
+Type "desktop dns remove" Sleep 300ms Enter Wait@30s /^\$\s*$/ Sleep 1s
+Type "desktop dns" Sleep 300ms Enter Wait@30s /^\$\s*$/ Sleep 3s
 
 Hide
 Type `kill %1; laptop stop; desktop stop; rm -rf "$D"` Enter

@@ -21,17 +21,19 @@ Type `export PATH="$PWD/target/debug:$PATH" NOOS_NETWORK=local NOOS_HOME="$D/noo
 Type `PS1='$ ' && clear` Enter
 Show
 
+# Each command is given until the prompt is back: `noos dns` starts a node first.
+
 # `noos dns --help` lists `setup` and `remove` with the other commands.
-Type "noos dns --help" Sleep 300ms Enter Sleep 2s
+Type "noos dns --help" Sleep 300ms Enter Wait@30s /^\$\s*$/ Sleep 2s
 
 # Both refuse here, before anything else: no node is started and no `sudo` is run.
-Type "noos dns setup; echo exit $?" Sleep 300ms Enter Sleep 1s
-Type "noos dns remove; echo exit $?" Sleep 300ms Enter Sleep 1s
+Type "noos dns setup; echo exit $?" Sleep 300ms Enter Wait@30s /^\$\s*$/ Sleep 1s
+Type "noos dns remove; echo exit $?" Sleep 300ms Enter Wait@30s /^\$\s*$/ Sleep 1s
 
 # Nothing changed: no node is running. `noos dns` starts a node of its own, as it does everywhere,
 # and DNS is still off.
-Type "noos status" Sleep 300ms Enter Sleep 1s
-Type "noos dns" Sleep 300ms Enter Sleep 1s
+Type "noos status" Sleep 300ms Enter Wait@30s /^\$\s*$/ Sleep 1s
+Type "noos dns" Sleep 300ms Enter Wait@30s /^\$\s*$/ Sleep 3s
 
 Hide
 Type `noos stop; rm -rf "$D"` Enter
