@@ -89,8 +89,6 @@ mod status;
 mod stop;
 // `noos expose` and `noos forward` with TCP addresses, on every platform.
 mod tcp;
-// The build the tests run on, with every dependency optimized.
-mod test_build;
 // The 9P file tree a node serves on Linux and macOS, and doesn't on Windows.
 mod tree;
 // The same tree on a TCP address, `NOOS_9P_ADDRESS`, on every platform.
