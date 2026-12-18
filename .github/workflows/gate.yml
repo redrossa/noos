@@ -1,14 +1,17 @@
 # The tests on Linux, macOS and Windows for any commit, on demand:
 #
-#   gh workflow run gate.yml -f sha=<full commit hash> -f platforms=linux,macos,windows
+#   gh workflow run gate.yml -f sha=<full commit hash> -f platforms=linux,macos,windows \
+#     -f runners=self-hosted
 #
 # Each listed platform gets a job named `test (<platform>)`, which runs
 # `cargo test --workspace --locked` at that commit with the pinned Rust. One failing job
 # doesn't stop the others. The inputs are checked first, by scripts/gate-inputs.sh, which
-# also builds the list of platforms the test jobs run on.
+# also builds the list of platforms the test jobs run on: GitHub's runners, or with
+# `runners=self-hosted`, the owner's own for macOS and Windows (see docs/checks.md). This is
+# the only workflow that may use those: it runs on demand, never for a pull request.
 
 name: Gate
-run-name: gate ${{ inputs.sha }} ${{ inputs.platforms }}
+run-name: gate ${{ inputs.sha }} ${{ inputs.platforms }} ${{ inputs.runners }}
 
 on:
   workflow_dispatch:
@@ -21,6 +24,11 @@ on:
         description: Comma-separated platforms to test on, from linux, macos and windows
         required: false
         default: linux,macos
+        type: string
+      runners:
+        description: Where macOS and Windows run, github or self-hosted (the owner's runners)
+        required: false
+        default: github
         type: string
 
 permissions:
@@ -43,7 +51,8 @@ jobs:
         env:
           SHA: ${{ inputs.sha }}
           PLATFORMS: ${{ inputs.platforms }}
-        run: sh scripts/gate-inputs.sh "$SHA" "$PLATFORMS" >> "$GITHUB_OUTPUT"
+          RUNNERS: ${{ inputs.runners }}
+        run: sh scripts/gate-inputs.sh "$SHA" "$PLATFORMS" "$RUNNERS" >> "$GITHUB_OUTPUT"
 
   test:
     name: test (${{ matrix.platform }})
