@@ -23,8 +23,9 @@ mod dispatch;
 mod dns;
 // DNS lookups of the network's services by name, answered while `noos dns` is on.
 mod dns_lookups;
-// `noos dns setup` and `noos dns remove` where they aren't supported yet. On macOS, they are the
-// `dns_setup` test binary's.
+// `noos dns setup` and `noos dns remove` where they change nothing of the device: on Windows, where
+// they aren't supported yet, and on Linux, where they fail before any change. On macOS and Linux,
+// the changes are the `dns_setup` and `dns_setup_linux` test binaries'.
 #[cfg(not(target_os = "macos"))]
 mod dns_setup;
 mod e2e;

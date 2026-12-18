@@ -481,7 +481,8 @@ pub use config::{
 };
 pub use dns::{
     DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS,
-    DNS_SETUP_LAST_PORT, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, Dns, DnsService,
+    DNS_SETUP_LAST_PORT, DNS_SETUP_LINUX_PORT_FILE, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE,
+    DNS_SETUP_UNIT, DNS_SETUP_UNIT_FILE, Dns, DnsService,
 };
 pub use error::{Error, Result};
 pub use forward::join_streams;

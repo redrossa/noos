@@ -71,8 +71,9 @@ use tokio::{
 };
 
 use crate::{
-    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, Dns,
-    DnsAddress, DnsService, Error, NodeId, Result, SocketName,
+    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_LINUX_PORT_FILE, DNS_SETUP_PLIST,
+    DNS_SETUP_PORT_FILE, DNS_SETUP_UNIT_FILE, Dns, DnsAddress, DnsService, Error, NodeId, Result,
+    SocketName,
     forward::{self, FORWARD_ALPN},
     fs,
     key_exchange::Dialled,
@@ -284,13 +285,12 @@ struct ProxyListener {
     id: u64,
 }
 
-/// The proxy listeners the node runs on a Mac set up with `noos dns setup` while DNS is on, by
-/// name: one for each name whose address is one the setup adds, `127.77.0.1` to `127.77.0.254`,
-/// on that address at the port the setup picked, in [`DNS_SETUP_PORT_FILE`]. The rule the setup
-/// sets sends every TCP port on such an address there, so a connection to any port of the address
-/// reaches the node, and is served as a connection to the name's own port. A name exposed at that
-/// port itself needs none: its own listener is there. Elsewhere, and on a Mac that isn't set up,
-/// the node runs none.
+/// The proxy listeners the node runs on a device set up with `noos dns setup` while DNS is on, by
+/// name: one for each name whose address is one the setup sets the ports of, on that address at
+/// the port the setup picked. The rule the setup sets sends every TCP port on such an address
+/// there, so a connection to any port of the address reaches the node, and is served as a
+/// connection to the name's own port. A name exposed at that port itself needs none: its own
+/// listener is there. Elsewhere, and on a device that isn't set up, the node runs none.
 #[derive(Debug, Default)]
 struct Proxies(BTreeMap<SocketName, ProxyListener>);
 
@@ -324,7 +324,7 @@ pub(crate) struct DnsServing {
     serving: Arc<Mutex<Serving>>,
     /// The listeners that answer DNS queries while DNS is on.
     queries: Arc<Mutex<Queries>>,
-    /// The proxy listeners the node runs on a Mac set up with `noos dns setup`, by name.
+    /// The proxy listeners the node runs on a device set up with `noos dns setup`, by name.
     proxies: Arc<Mutex<Proxies>>,
     /// Whether DNS is on, as [`set_on`](Self::set_on) sets it: a connection a query listener took
     /// ends when it sees the change, so DNS going off stops it answering, as its listener does.
@@ -516,27 +516,32 @@ impl DnsServing {
     /// [`Client::dns`]: crate::Client::dns
     pub(crate) fn report(&self) -> Dns {
         let on = self.store.on();
-        let setup_port = mac_setup_port();
+        let setup_port = setup_port();
         let services = if on {
             self.listed()
                 .into_iter()
                 .map(|(name, address, port)| {
-                    let serving = self.serving.lock().expect("dns serving lock");
-                    let listening = serving
-                        .0
-                        .get(&name)
-                        .is_some_and(|served| served.address == address && served.port == port)
-                        && (!needs_proxy(setup_port, address, port)
-                            || self
-                                .proxies
-                                .lock()
-                                .expect("dns proxies lock")
-                                .0
-                                .get(&name)
-                                .is_some_and(|proxy| {
-                                    proxy.address == address && Some(proxy.port) == setup_port
-                                }));
-                    drop(serving);
+                    // A name whose ports reach the node through the setup is listening once the
+                    // node takes the connections there, whether or not it could listen at the
+                    // name's own port, such as a port below 1024, which a node that isn't root
+                    // can't. A name the setup doesn't reach listens only at its own listener.
+                    let listening = if needs_proxy(setup_port, address, port) {
+                        self.proxies
+                            .lock()
+                            .expect("dns proxies lock")
+                            .0
+                            .get(&name)
+                            .is_some_and(|proxy| {
+                                proxy.address == address && Some(proxy.port) == setup_port
+                            })
+                    } else {
+                        self.serving
+                            .lock()
+                            .expect("dns serving lock")
+                            .0
+                            .get(&name)
+                            .is_some_and(|served| served.address == address && served.port == port)
+                    };
                     DnsService {
                         name,
                         address,
@@ -979,14 +984,14 @@ impl DnsServing {
             .retain(|_, listener| listener.id != id);
     }
 
-    /// Bring the proxy listeners into step with what is listed on a Mac set up with `noos dns
+    /// Bring the proxy listeners into step with what is listed on a device set up with `noos dns
     /// setup`, while DNS is on: listen for each name that needs one, as [`Proxies`] says, and stop
     /// the listeners of names that no longer do, or of DNS off. A listener it can't bind, such as
     /// one another program holds, is tried again the next round, until it can, and until then the
-    /// name shows `not listening`, since its ports don't reach the node. Elsewhere, and on a Mac
-    /// that isn't set up, the node runs none, and this does nothing.
+    /// name shows `not listening`, since its ports don't reach the node. Elsewhere, and on a
+    /// device that isn't set up, the node runs none, and this does nothing.
     async fn refresh_proxies(&self) {
-        let setup_port = mac_setup_port().filter(|_| self.store.on());
+        let setup_port = setup_port().filter(|_| self.store.on());
         let desired: BTreeMap<SocketName, (Ipv4Addr, u16)> = match setup_port {
             Some(proxy_port) => self
                 .listed()
@@ -1083,27 +1088,48 @@ impl DnsServing {
     }
 }
 
-/// The port the setup's rule sends every TCP port of its addresses to, on a Mac set up with `noos
-/// dns setup`: the plist of its launchd job is there, and [`DNS_SETUP_PORT_FILE`] has the port.
-/// `None` elsewhere, and on a Mac that isn't set up.
-fn mac_setup_port() -> Option<u16> {
-    if !cfg!(target_os = "macos") || !Path::new(DNS_SETUP_PLIST).exists() {
+/// The port the setup's rule sends every TCP port of its addresses to, on a device set up with
+/// `noos dns setup`: on a Mac, the plist of its launchd job is there and [`DNS_SETUP_PORT_FILE`]
+/// has the port; on Linux, the file of its systemd unit is there and [`DNS_SETUP_LINUX_PORT_FILE`]
+/// has the port. `None` elsewhere, and on a device that isn't set up.
+fn setup_port() -> Option<u16> {
+    let (marked, port_file) = if cfg!(target_os = "macos") {
+        (Path::new(DNS_SETUP_PLIST).exists(), DNS_SETUP_PORT_FILE)
+    } else if cfg!(target_os = "linux") {
+        (
+            Path::new(DNS_SETUP_UNIT_FILE).exists(),
+            DNS_SETUP_LINUX_PORT_FILE,
+        )
+    } else {
+        return None;
+    };
+    if !marked {
         return None;
     }
-    std::fs::read_to_string(DNS_SETUP_PORT_FILE)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    std::fs::read_to_string(port_file).ok()?.trim().parse().ok()
 }
 
-/// Whether a name at `address` and `port` needs a proxy listener, on a Mac set up with the setup
-/// port `setup_port`: its address is one the setup adds, and its own listener isn't at that port
-/// already.
+/// Whether a name at `address` and `port` needs a proxy listener, on a device set up with the
+/// setup port `setup_port`: its address is one the setup sets the ports of, and its own listener
+/// isn't at that port already.
 fn needs_proxy(setup_port: Option<u16>, address: Ipv4Addr, port: u16) -> bool {
-    setup_port.is_some_and(|setup_port| {
-        (DNS_SETUP_FIRST_ADDRESS..=DNS_SETUP_LAST_ADDRESS).contains(&address) && port != setup_port
-    })
+    setup_port.is_some_and(|setup_port| in_setup_range(address) && port != setup_port)
+}
+
+/// Whether `address` is one `noos dns setup` sets the ports of: `127.77.0.1` up to the last
+/// address a name may take, `127.77.255.254`. On a Mac the last is `127.77.0.254`, the last
+/// address the setup adds to `lo0`: see [`DNS_SETUP_LAST_ADDRESS`].
+fn in_setup_range(address: Ipv4Addr) -> bool {
+    (DNS_SETUP_FIRST_ADDRESS..=setup_last_address()).contains(&address)
+}
+
+/// The last address `noos dns setup` sets the ports of, on this platform.
+fn setup_last_address() -> Ipv4Addr {
+    if cfg!(target_os = "macos") {
+        DNS_SETUP_LAST_ADDRESS
+    } else {
+        Ipv4Addr::from(LAST_ADDRESS)
+    }
 }
 
 /// Whether `address` is above the last address `noos dns setup` adds, on a Mac, where a node

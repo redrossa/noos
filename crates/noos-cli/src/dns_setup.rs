@@ -57,6 +57,11 @@
 //! "com.apple/*"`, so every other rule stays as it was. pf is held on with `pfctl -E`, whose
 //! reference is kept and released with `pfctl -X`: pf goes off again only when no one else holds
 //! it on.
+//!
+//! The machinery the two platforms' machine work shares — reporting how it ended, `sudo` and its
+//! refusal, the failing step of `ENV_TEST_DNS_SETUP_FAIL`, running the system's tools, and the
+//! port the rules pick — is in the `dns_setup_shared` module, which this and the Linux's module,
+//! `dns_setup_linux`, both take it from.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -69,28 +74,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::{
-    runtime::Runtime,
-    signal::unix::{SignalKind, signal},
-};
+use tokio::runtime::Runtime;
 
 use noos_node::{
     DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS,
-    DNS_SETUP_LAST_PORT, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DnsAddress,
+    DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DnsAddress,
 };
 
-/// Makes the machine work fail at the step it names, `resolver`, `addresses`, `firewall`, `job`
-/// or `check` for `noos dns setup`, and `resolver` or `addresses` for `noos dns remove`, as if that
-/// step's system tool had failed; `pf-show` makes every reading of the firewall's rules fail, for
-/// either; `redirect` makes the setup's rules send the ports where nothing listens, for its check
-/// to catch. Only for tests, which can't make a system tool fail otherwise.
-/// `sudo` passes it on as `sudo NOOS_TEST_DNS_SETUP_FAIL=<step> ...`.
-pub const ENV_TEST_DNS_SETUP_FAIL: &str = "NOOS_TEST_DNS_SETUP_FAIL";
-
-/// Makes the machine work take its value for the boot it runs in, rather than what `sysctl
-/// kern.bootsessionuuid` shows, so a test can act as if the Mac had restarted. Only for tests.
-/// `sudo` passes it on as [`ENV_TEST_DNS_SETUP_FAIL`] is.
-pub const ENV_TEST_DNS_SETUP_BOOT: &str = "NOOS_TEST_DNS_SETUP_BOOT";
+use crate::dns_setup_shared::{
+    ENV_TEST_DNS_SETUP_BOOT, Failure, SETTLE_LIMIT, Step, checked, fail_point, failed, fails,
+    pick_port, remove_file, report, run, sudo,
+};
 
 /// Where `noos dns setup` sends the lookups of names ending in `.noos`.
 const RESOLVER: &str = "/etc/resolver/noos";
@@ -122,16 +116,9 @@ const KILLALL: &str = "/usr/bin/killall";
 const SCUTIL: &str = "/usr/sbin/scutil";
 const SYSCTL: &str = "/usr/sbin/sysctl";
 
-/// How long the machine work waits for the system's resolver to show what it left of it, and for
-/// a connection through the rules to arrive.
-const SETTLE_LIMIT: Duration = Duration::from_secs(10);
-
 /// How long the work at boot waits for the main ruleset to have [`ANCHOR_HOOKS`], which macOS
 /// loads from `/etc/pf.conf` as it boots.
 const BOOT_LIMIT: Duration = Duration::from_secs(60);
-
-/// What starts the line the machine work reports how it ended with, on its stdout.
-const REPORT: &str = "noos-dns-machine-work: ";
 
 /// What a failed setup leaves, and what to run.
 const SETUP_LEFT: &str = "this Mac is left partly set up; run `noos dns remove` to undo it";
@@ -182,103 +169,7 @@ pub fn remove(runtime: &Runtime) -> io::Result<()> {
     run(runtime, sudo(&["dns", "remove", "--apply"])?, "remove")
 }
 
-/// `sudo`, the one first on `PATH`, running this same program with `args`.
-fn sudo(args: &[&str]) -> io::Result<Command> {
-    let exe = std::env::current_exe()?;
-    let mut command = Command::new("sudo");
-    for key in [ENV_TEST_DNS_SETUP_FAIL, ENV_TEST_DNS_SETUP_BOOT] {
-        if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
-            command.arg(format!("{key}={}", value.to_string_lossy()));
-        }
-    }
-    command.arg(exe).args(args);
-    Ok(command)
-}
-
-/// Run `command`, a `sudo`, with the terminal for its prompt, and read how the machine work under
-/// it ended: done, the error it reported, or, when it reported nothing, a refusal of
-/// administrator rights. What `sudo` says on stderr is left out.
-///
-/// Ctrl+C at `sudo`'s prompt interrupts every process in the terminal's foreground group, this
-/// one too: `sudo` takes it as a cancel and exits, while this one, which would end at once by
-/// default, keeps waiting for it, so it can report the refusal. From here on, an interrupt
-/// reaches this process only as a notice it doesn't act on.
-fn run(runtime: &Runtime, mut command: Command, action: &str) -> io::Result<()> {
-    let _interrupts = {
-        let _entered = runtime.enter();
-        signal(SignalKind::interrupt())?
-    };
-    let output = command
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let reported = stdout
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix(REPORT));
-    match reported {
-        Some("done") if output.status.success() => Ok(()),
-        Some(report) if report.starts_with("error: ") => Err(io::Error::other(
-            report.trim_start_matches("error: ").to_owned(),
-        )),
-        _ => Err(io::Error::other(format!(
-            "noos dns {action} needs administrator rights"
-        ))),
-    }
-}
-
 // --- The machine work, as root --------------------------------------------------------------------
-
-/// Report how the machine work ended, on stdout, for the user's command, and end with exit 1 when
-/// it failed. `left` says what a failure after a change leaves, and what to run.
-fn report(result: Result<(), Failure>, left: &str) {
-    let line = match &result {
-        Ok(()) => format!("{REPORT}done"),
-        Err(Failure { error, changed }) if *changed => format!("{REPORT}error: {error}; {left}"),
-        Err(Failure { error, .. }) => format!("{REPORT}error: {error}"),
-    };
-    let mut stdout = io::stdout();
-    let _ = writeln!(stdout, "{}", line.replace('\n', " "));
-    let _ = stdout.flush();
-    if result.is_err() {
-        std::process::exit(1);
-    }
-}
-
-/// A step of the machine work that failed, and whether anything was changed before it.
-struct Failure {
-    error: io::Error,
-    changed: bool,
-}
-
-/// Mark `result` as a failure after a change, or before any.
-trait Step<T> {
-    fn at(self, changed: bool) -> Result<T, Failure>;
-}
-
-impl<T> Step<T> for io::Result<T> {
-    fn at(self, changed: bool) -> Result<T, Failure> {
-        self.map_err(|error| Failure { error, changed })
-    }
-}
-
-/// Fail as `step`'s system tool would, when [`ENV_TEST_DNS_SETUP_FAIL`] names it.
-fn fail_point(step: &str) -> io::Result<()> {
-    if fails(step) {
-        Err(io::Error::other(format!(
-            "the {step} step failed, as {ENV_TEST_DNS_SETUP_FAIL} asks"
-        )))
-    } else {
-        Ok(())
-    }
-}
-
-/// Whether [`ENV_TEST_DNS_SETUP_FAIL`] names `step`, for tests only.
-fn fails(step: &str) -> bool {
-    std::env::var(ENV_TEST_DNS_SETUP_FAIL).is_ok_and(|named| named == step)
-}
 
 /// `noos dns setup --apply <NAMESERVER> <PORT>`: set the Mac up, as the module says.
 pub fn apply(nameserver: Option<&str>, port: Option<u16>) {
@@ -915,33 +806,6 @@ fn boot_id() -> String {
         .unwrap_or_default()
 }
 
-/// Pick the port the rules send every TCP port of the setup addresses to: the first from
-/// [`DNS_SETUP_FIRST_PORT`] to [`DNS_SETUP_LAST_PORT`] this can bind on every address without
-/// `SO_REUSEADDR`, which no program listens on then, on any address. It returns the bound socket
-/// too, which holds the port until the check is done with it. That socket doesn't listen, so no
-/// program can connect to it.
-///
-/// The port the node listens on for an earlier setup isn't free, so a setup run again picks
-/// another, and the node moves to it once [`DNS_SETUP_PORT_FILE`] says so.
-fn pick_port() -> io::Result<(u16, tokio::net::TcpSocket)> {
-    for port in DNS_SETUP_FIRST_PORT..=DNS_SETUP_LAST_PORT {
-        // A socket of its own, rather than `TcpListener::bind`, which sets `SO_REUSEADDR`: with
-        // it, macOS lets a socket on every address share the port with one on an address.
-        let socket = tokio::net::TcpSocket::new_v4()?;
-        socket.set_reuseaddr(false)?;
-        if socket
-            .bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
-            .is_ok()
-        {
-            return Ok((port, socket));
-        }
-    }
-    Err(io::Error::other(format!(
-        "every port from {DNS_SETUP_FIRST_PORT} to {DNS_SETUP_LAST_PORT} has a program listening \
-         on it, and the connections to the setup addresses need one that doesn't"
-    )))
-}
-
 /// How many bytes the check's own connection sends first, which no other program can guess.
 const NONCE_LEN: usize = 16;
 
@@ -1239,21 +1103,8 @@ fn plist_text() -> String {
 
 // --- Running the system's tools --------------------------------------------------------------------
 
-/// Run `program` with `args` and return its stdout, or fail, saying what it said on stderr, when
-/// it doesn't exit 0. Nothing it says is printed.
-fn checked(program: &str, args: &[&str]) -> io::Result<String> {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(failed(program, args, &output.stderr))
-    }
-}
-
-/// [`checked`], returning what `program` said on stderr, where `pfctl -E` says its reference.
+/// [`checked`](crate::dns_setup_shared::checked), returning what `program` said on stderr, where
+/// `pfctl -E` says its reference.
 fn checked_stderr(program: &str, args: &[&str]) -> io::Result<String> {
     let output = Command::new(program)
         .args(args)
@@ -1263,35 +1114,6 @@ fn checked_stderr(program: &str, args: &[&str]) -> io::Result<String> {
         Ok(String::from_utf8_lossy(&output.stderr).into_owned())
     } else {
         Err(failed(program, args, &output.stderr))
-    }
-}
-
-/// The error of `program` with `args` failing, with what it said on stderr, on one line.
-fn failed(program: &str, args: &[&str], stderr: &[u8]) -> io::Error {
-    let stderr = String::from_utf8_lossy(stderr);
-    let said = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("; ");
-    let command = std::iter::once(program)
-        .chain(args.iter().copied())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if said.is_empty() {
-        io::Error::other(format!("`{command}` failed"))
-    } else {
-        io::Error::other(format!("`{command}` failed: {said}"))
-    }
-}
-
-/// Remove `path`; one that isn't there is removed already.
-fn remove_file(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(io::Error::other(format!("{}: {err}", path.display()))),
     }
 }
 
