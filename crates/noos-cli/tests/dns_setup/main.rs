@@ -2652,3 +2652,254 @@ fn names_not_ending_in_noos_resolve_as_before() {
     until_curl("http://next.reno.noos/", "next");
     until_looked_up_afresh(&name, &theirs, address);
 }
+
+// --- Rules of other programs in the setup's anchor ----------------------------------------------
+
+/// A rule another program loaded into [`ANCHOR`], which the setup's rules go in.
+const THEIR_RULE: &str =
+    "rdr pass on lo0 inet proto tcp from any to 127.78.0.1 port 9 -> 127.0.0.1 port 9\n";
+
+/// Rules another program loaded into [`ANCHOR`], taken away again when dropped.
+struct TheirRules {
+    /// The anchor's rules once they were loaded, as [`pf_rules`] shows them.
+    shown: Vec<String>,
+}
+
+impl TheirRules {
+    fn load() -> Self {
+        let mut pfctl = Command::new("sudo")
+            .args(["-n", "pfctl", "-a", ANCHOR, "-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("run pfctl");
+        pfctl
+            .stdin
+            .take()
+            .expect("a piped stdin")
+            .write_all(THEIR_RULE.as_bytes())
+            .expect("send pfctl the rule");
+        assert!(
+            pfctl.wait().expect("wait for pfctl").success(),
+            "load their rule"
+        );
+        let shown = pf_rules(ANCHOR);
+        assert!(!shown.is_empty(), "{ANCHOR} has their rule");
+        Self { shown }
+    }
+}
+
+impl Drop for TheirRules {
+    fn drop(&mut self) {
+        sudo(&["pfctl", "-a", ANCHOR, "-F", "all"]);
+    }
+}
+
+/// When the anchor the setup's rules go in has rules another program loaded, `noos dns setup`
+/// fails, saying so, and changes nothing: their rules stay, and the Mac isn't set up. `noos dns
+/// remove` then changes nothing either.
+#[test]
+fn setup_refuses_an_anchor_with_rules_it_did_not_load() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    let net = Network::start();
+    let theirs = TheirRules::load();
+    let before = Snapshot::take();
+
+    net.this.fails(
+        &["dns", "setup"],
+        &format!(
+            "noos: the pf anchor {ANCHOR} has rules noos dns setup didn't load, which it won't \
+             replace\n"
+        ),
+    );
+
+    assert_eq!(net.this.dns(), "off\n");
+    assert!(!is_set_up(), "nothing of the setup is there");
+    assert_eq!(
+        pf_rules(ANCHOR),
+        theirs.shown,
+        "their rules are as they were"
+    );
+    assert_eq!(Snapshot::take(), before, "the Mac is as it was");
+    net.this.quiet(&["dns", "remove"]);
+    assert_eq!(
+        pf_rules(ANCHOR),
+        theirs.shown,
+        "their rules are as they were"
+    );
+    assert_eq!(Snapshot::take(), before, "the Mac is as it was");
+}
+
+/// A setup that failed before it loaded any rules owns none: when another program then loads
+/// rules into the anchor, `noos dns remove` undoes the setup and leaves them as they are.
+#[test]
+fn remove_after_an_early_failure_keeps_rules_another_program_loaded() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    let mut net = Network::start();
+    net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "resolver");
+    net.this.fails(
+        &["dns", "setup"],
+        "noos: the resolver step failed, as NOOS_TEST_DNS_SETUP_FAIL asks; this Mac is left \
+         partly set up; run `noos dns remove` to undo it\n",
+    );
+    net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "");
+    let theirs = TheirRules::load();
+
+    net.this.quiet(&["dns", "remove"]);
+
+    assert_eq!(
+        pf_rules(ANCHOR),
+        theirs.shown,
+        "their rules are as they were"
+    );
+    assert!(!is_set_up(), "the setup is undone");
+}
+
+// --- Other connections while the setup checks its port -----------------------------------------
+
+/// Clients of another program that connect, again and again, to the ports the setup may pick, on
+/// `127.0.0.1` and on the last setup address, and to a port of that address the rules send on,
+/// and send bytes without end on every connection they get, until dropped.
+struct Flood {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Flood {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            let senders = Arc::new(AtomicUsize::new(0));
+            let mut targets = vec![SocketAddr::from((LAST, 9))];
+            for port in 40_000..40_010 {
+                targets.push(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+                targets.push(SocketAddr::from((LAST, port)));
+            }
+            while !stopping.load(Ordering::SeqCst) {
+                for target in &targets {
+                    if senders.load(Ordering::SeqCst) >= 32 {
+                        break;
+                    }
+                    let Ok(mut stream) =
+                        TcpStream::connect_timeout(target, Duration::from_millis(50))
+                    else {
+                        continue;
+                    };
+                    senders.fetch_add(1, Ordering::SeqCst);
+                    let (sending, stop) = (Arc::clone(&senders), Arc::clone(&stopping));
+                    thread::spawn(move || {
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                        let bytes = [b'x'; 4096];
+                        while !stop.load(Ordering::SeqCst) {
+                            match stream.write(&bytes) {
+                                Ok(_) => {}
+                                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {}
+                                Err(_) => break,
+                            }
+                        }
+                        sending.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Flood {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Run `noos dns setup` for `node` while [`Flood`] sends to the ports the setup may pick, and
+/// return its output, or fail the test when it doesn't end within 90 seconds.
+fn setup_while_flooded(node: &Node) -> Output {
+    let flood = Flood::start();
+    let mut child = node
+        .command(&["dns", "setup"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run noos dns setup");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while child.try_wait().expect("wait for noos dns setup").is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            drop(flood);
+            panic!("`noos dns setup` didn't end while another program sent to its port");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    drop(flood);
+    child.wait_with_output().expect("noos dns setup's output")
+}
+
+/// While another program connects, again and again, to the ports the setup may pick and sends
+/// without end, `noos dns setup` still ends in time and sets the Mac up: a service is reached by
+/// name at any port.
+#[test]
+fn setup_ends_while_another_program_sends_to_its_port() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    let net = Network::start();
+    let next = Http::serve("checked");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+
+    let output = setup_while_flooded(&net.this);
+
+    assert!(
+        output.status.success(),
+        "`noos dns setup` failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for port in [next.port].into_iter().chain(other_ports()) {
+        until_curl(&format!("http://next.reno.noos:{port}/"), "checked");
+    }
+}
+
+/// The setup's check of its rules takes only its own connection: when the rules don't send the
+/// ports where they should, as `NOOS_TEST_DNS_SETUP_FAIL=redirect` makes them, the setup fails
+/// with the check's error, in time, however many connections another program makes to the ports
+/// the setup may pick.
+#[test]
+fn setup_with_a_broken_redirect_fails_whatever_other_programs_send() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    let mut net = Network::start();
+    net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "redirect");
+
+    let output = setup_while_flooded(&net.this);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "`noos dns setup` failed: {stderr}"
+    );
+    assert!(
+        stderr.starts_with(&format!(
+            "noos: a connection to {LAST}:9 doesn't reach {LAST}:"
+        )) && stderr
+            .ends_with("; this Mac is left partly set up; run `noos dns remove` to undo it\n"),
+        "`noos dns setup` said: {stderr}"
+    );
+    net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "");
+    net.this.quiet(&["dns", "remove"]);
+}
