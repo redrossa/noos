@@ -21,7 +21,9 @@ use tempfile::TempDir;
 use crate::common::{
     Inviter, LocalNode, Noos, STRANGER_HEX, joined_node, node_id, node_running, seed_network_in,
 };
-use crate::services::{Labelled, Member, listing, services, tcp, until_services};
+use crate::services::{
+    Labelled, Member, listing, reach, services, tcp, until_member, until_services,
+};
 use crate::tcp::{Server, free_port, read_to_close, v4};
 
 /// How long a test waits for bytes to arrive.
@@ -718,8 +720,13 @@ fn by_name_tries_each_previous_release_member_in_turn() {
     let old = |inviter: &Inviter| {
         Member::join_with(inviter, |config| config.share_exposure_times = false)
     };
+    // The inviter tells this node of each join on a connection the two hold.
+    reach(&mut nodes.run, nodes.inviter.id());
     let mut members = [old(&nodes.inviter), old(&nodes.inviter)];
     members.sort_by_key(Member::id);
+    for member in &members {
+        until_member(&nodes.run, member.id());
+    }
     let port = free_port();
     let _server = Labelled::serve(port, "second");
     // Nothing listens at the first's.
