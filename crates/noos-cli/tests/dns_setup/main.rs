@@ -2475,14 +2475,34 @@ fn setup_reaches_next_exposed_at_3000_by_name_at_any_port() {
 /// for no time, so nothing keeps its answer. It counts the lookups it answers. Dropping it stops it
 /// and takes its resolver away.
 struct DnsServer {
-    domain: &'static str,
+    domain: String,
+    /// Its resolver, `/etc/resolver/<domain>`, which this made, and the file it made there.
+    resolver: PathBuf,
+    made: Option<u64>,
     asked: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl DnsServer {
-    fn serve(domain: &'static str, address: Ipv4Addr) -> Self {
+    /// Serve a domain of its own, which ends in `noos` but not in `.noos`, and which no resolver
+    /// of the Mac has: its resolver is made only where nothing is, not even a link, so the test
+    /// never changes, nor takes away, a resolver that was there.
+    fn serve(address: Ipv4Addr) -> Self {
+        static SERVED: AtomicUsize = AtomicUsize::new(0);
+        let domain = format!(
+            "test{}-{}xnoos",
+            std::process::id(),
+            SERVED.fetch_add(1, Ordering::SeqCst)
+        );
+        let resolver = PathBuf::from(format!("/etc/resolver/{domain}"));
+        match std::fs::symlink_metadata(&resolver) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => panic!(
+                "{} is there already: the test won't touch it",
+                resolver.display()
+            ),
+        }
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, free_port())).expect("a DNS socket");
         let port = socket.local_addr().expect("its address").port();
         socket
@@ -2505,23 +2525,33 @@ impl DnsServer {
                 }
             }
         });
-        let resolver = format!("/etc/resolver/{domain}");
-        assert!(sudo(&["mkdir", "-p", "/etc/resolver"]).0);
-        assert!(
-            sudo(&[
-                "sh",
-                "-c",
-                &format!("printf 'nameserver 127.0.0.1\\nport {port}\\n' > {resolver}")
-            ])
-            .0,
-            "write {resolver}"
-        );
-        Self {
+        let mut server = Self {
             domain,
+            resolver,
+            made: None,
             asked,
             stop,
             thread: Some(thread),
-        }
+        };
+        assert!(sudo(&["mkdir", "-p", "/etc/resolver"]).0);
+        // `set -C` makes the shell create the file only where nothing is, links included.
+        let path = server.resolver.to_string_lossy().into_owned();
+        assert!(
+            sudo(&[
+                "/bin/sh",
+                "-c",
+                "set -C && printf 'nameserver 127.0.0.1\\nport %s\\n' \"$2\" > \"$1\"",
+                "sh",
+                &path,
+                &port.to_string(),
+            ])
+            .0,
+            "make {path}"
+        );
+        let made = std::fs::symlink_metadata(&server.resolver).expect("the resolver it made");
+        assert!(made.is_file(), "{path} is a file");
+        server.made = Some(std::os::unix::fs::MetadataExt::ino(&made));
+        server
     }
 
     /// How many lookups it answered.
@@ -2532,7 +2562,14 @@ impl DnsServer {
 
 impl Drop for DnsServer {
     fn drop(&mut self) {
-        sudo(&["rm", "-f", &format!("/etc/resolver/{}", self.domain)]);
+        // Only the file it made goes, and only while it is still that file.
+        if let Some(made) = self.made
+            && std::fs::symlink_metadata(&self.resolver).is_ok_and(|there| {
+                there.is_file() && std::os::unix::fs::MetadataExt::ino(&there) == made
+            })
+        {
+            sudo(&["rm", "-f", &self.resolver.to_string_lossy()]);
+        }
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -2603,8 +2640,9 @@ fn names_not_ending_in_noos_resolve_as_before() {
         return;
     };
     let address = Ipv4Addr::new(127, 0, 0, 42);
-    let theirs = DnsServer::serve("xnoos", address);
-    until_looked_up_afresh("web.xnoos", &theirs, address);
+    let theirs = DnsServer::serve(address);
+    let name = format!("web.{}", theirs.domain);
+    until_looked_up_afresh(&name, &theirs, address);
     let net = Network::start();
     let next = Http::serve("next");
     net.this.quiet(&["expose", "next", &next.tcp()]);
@@ -2612,5 +2650,5 @@ fn names_not_ending_in_noos_resolve_as_before() {
     net.this.setup();
 
     until_curl("http://next.reno.noos/", "next");
-    until_looked_up_afresh("web.xnoos", &theirs, address);
+    until_looked_up_afresh(&name, &theirs, address);
 }
