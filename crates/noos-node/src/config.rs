@@ -34,7 +34,8 @@ pub const ENV_9P_ADDRESS: &str = "NOOS_9P_ADDRESS";
 ///
 /// `<HOST>:<PORT>`, as [`ENV_9P_ADDRESS`] takes it: `<HOST>` `127.0.0.1`, `[::1]` or `localhost`
 /// and `<PORT>` 1 to 65535. Read when the node starts: [`Config::dns_address`]. Unset (or empty)
-/// is `127.0.0.1:53` on Windows and `127.0.0.1:5380` elsewhere, and anything else is [`Error::InvalidDnsAddress`]. See the `dns` module.
+/// is `127.0.0.1:53` on Windows and `127.0.0.1:5380` elsewhere, and anything else is
+/// [`Error::InvalidDnsAddress`]. See the `dns` module.
 pub const ENV_DNS_ADDRESS: &str = "NOOS_DNS_ADDRESS";
 
 /// Environment variable naming a directory a node reads its system files inside, for tests.

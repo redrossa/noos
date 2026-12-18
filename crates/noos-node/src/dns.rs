@@ -28,8 +28,9 @@
 //! more loopback addresses are added.
 //!
 //! While DNS is on, the node answers DNS lookups of the names by name too, over UDP and TCP on
-//! [`Config::dns_address`]'s address and port, unless `NOOS_DNS_ADDRESS` says otherwise
-//! `127.0.0.1:53` on Windows, which sends lookups to port 53 only, and `127.0.0.1:5380` elsewhere, and stops answering within 10 seconds of DNS going off. A query of type A for
+//! [`Config::dns_address`]'s address and port: unless `NOOS_DNS_ADDRESS` says otherwise,
+//! `127.0.0.1:53` on Windows, which sends lookups to port 53 only, and `127.0.0.1:5380` elsewhere.
+//! It stops answering within 10 seconds of DNS going off. A query of type A for
 //! `<SERVICE>.<NETWORK>.noos`, in any letter case and with or without a final `.`, where
 //! `<NETWORK>` is the network's name and `<SERVICE>` a name it lists with a port, is answered
 //! with one A record: the address `noos dns` shows for the name, with a TTL of 10 seconds;

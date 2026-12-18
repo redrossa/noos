@@ -151,7 +151,8 @@ pub fn remove() -> io::Result<()> {
 }
 
 /// Run `exe start`, which starts the node, as a basic user, through `runas`, with `vars` as its
-/// only `NOOS_` variables, as the module says. `runas` returns once it has started it, so the caller waits for the node.
+/// only `NOOS_` variables, as the module says. `runas` returns once it has started it, so the
+/// caller waits for the node.
 pub fn start_as_user(exe: &Path, vars: &[(OsString, OsString)]) -> io::Result<()> {
     // The user's own `NOOS_` variables, which `runas` sets from the user's settings, go first:
     // the node takes this command's, and only those.
