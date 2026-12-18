@@ -9,26 +9,34 @@
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
+    panic::{self, AssertUnwindSafe},
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use noos_node::NodeId;
+use noos_node::{Client, NodeId};
 use tempfile::TempDir;
 
 use crate::common::{
-    Inviter, LocalNode, Noos, Running, joined_node, listed, network, node_id, node_running,
-    wait_until,
+    Inviter, LocalNode, Noos, Running, block_on, joined_node, listed, network, node_id,
+    node_running, wait_until,
 };
 use crate::tcp::{connect, echoes, first_connection, free_port, refused, stop_quietly, v4};
 
 /// How long a test waits for bytes to arrive.
 const WAIT: Duration = Duration::from_secs(10);
+
+/// How long [`until_member`] waits for this node to list a member: the 10 seconds the spec
+/// conventions give anything one node causes on another.
+const MEMBER_WAIT: Duration = Duration::from_secs(10);
+
+/// How long [`until_member`] waits between asking this node for its network.
+const MEMBER_POLL: Duration = Duration::from_millis(50);
 
 /// A TCP server that says its label, then a newline, to each connection, and then echoes it.
 ///
@@ -191,6 +199,55 @@ pub(crate) fn until_services(noos: &mut Noos, expected: &str) {
             "`noos services` printed:\n{shown}\nexpected:\n{expected}"
         );
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Run `noos ping <member>` on `noos`'s node, and expect it to exit 0 and say nothing on stderr,
+/// so that from then on this node and `member` hold a connection to each other, for the 30 seconds
+/// either keeps one nobody uses.
+///
+/// What either then tells the other, such as a join the inviter admitted or the member's own
+/// leave, is one message on that connection. Without it, the node telling has to dial first, with
+/// a handshake, a hello and a sync with a record write on each side, all within the 5 seconds it
+/// gives one member to take an announcement or a leave, which a busy machine doesn't always
+/// finish: the other node is then never told, and nothing else tells it within the 10 seconds a
+/// test waits. The ping is bounded by the node's own 10 second ping limit instead.
+pub(crate) fn reach(noos: &mut Noos, member: NodeId) {
+    stdout_of(noos, &["ping", &member.to_string()]);
+}
+
+/// Wait up to 10 seconds for `noos`'s node to list `member` in its network, as `noos net` does,
+/// and fail with `timed out waiting for this node to list <member>` if it never does.
+///
+/// A node doesn't count a member it hasn't heard joined as one, and takes nothing from it: a test
+/// that expects `noos services` to show a member's names waits for this first, so that the 10
+/// seconds it gives the names to arrive start once the member can give them.
+///
+/// The 10 seconds are one deadline: each time this asks the node for its network, it waits for
+/// the answer only as long as the deadline leaves, so a node that is slow to answer, or not
+/// running, can't stretch the wait past it.
+pub(crate) fn until_member(noos: &Noos, member: NodeId) {
+    let deadline = Instant::now() + MEMBER_WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !left.is_zero(),
+            "timed out waiting for this node to list {member}"
+        );
+        // The timer belongs to the runtime `block_on` makes, so it is made inside it.
+        let answer = block_on(async {
+            tokio::time::timeout(left, async {
+                let mut client = Client::connect(noos.config()).await?;
+                client.network().await
+            })
+            .await
+        });
+        if let Ok(Ok(network)) = answer
+            && listed(&network).contains(&member)
+        {
+            return;
+        }
+        thread::sleep(MEMBER_POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -450,13 +507,18 @@ fn a_member_that_cannot_be_reached_is_listed_with_the_names_it_last_gave() {
 #[test]
 fn a_member_that_leaves_is_no_longer_listed() {
     let mut nodes = TwoNodes::start();
+    // The inviter tells this node of the join on a connection the two hold.
+    reach(&mut nodes.run, nodes.inviter.id());
     let second = Member::join(&nodes.inviter);
+    until_member(&nodes.run, second.id());
     let port = free_port();
     second.node.expose_tcp("web", &tcp(port));
     until_services(
         &mut nodes.run,
         &listing(&[("web", Some(port), &[second.id()])]),
     );
+    // The member tells this node it leaves on a connection the two hold.
+    reach(&mut nodes.run, second.id());
 
     second.node.leave();
 
@@ -660,8 +722,13 @@ fn forward_by_name_tries_each_previous_release_member_in_turn() {
     let old = |inviter: &Inviter| {
         Member::join_with(inviter, |config| config.share_exposure_times = false)
     };
+    // The inviter tells this node of each join on a connection the two hold.
+    reach(&mut nodes.run, nodes.inviter.id());
     let mut members = [old(&nodes.inviter), old(&nodes.inviter)];
     members.sort_by_key(Member::id);
+    for member in &members {
+        until_member(&nodes.run, member.id());
+    }
     let port = free_port();
     let _server = Labelled::serve(port, "second");
     // Nothing listens at the first's.
@@ -888,4 +955,108 @@ fn a_previous_release_members_names_are_shown_with_a_dash() {
 
     nodes.inviter.node().unexpose("web");
     until_services(&mut nodes.run, &listing(&[("web", None, &[old.id()])]));
+}
+
+/// Once [`reach`] returns, this node and the member hold a connection to each other.
+#[test]
+fn reach_leaves_this_node_and_the_member_holding_a_connection() {
+    let mut nodes = TwoNodes::start();
+    let (this, member) = (nodes.this(), nodes.inviter.id());
+
+    reach(&mut nodes.run, member);
+
+    let ours = network(nodes.run.config());
+    assert!(
+        ours.member(member)
+            .is_some_and(|member| member.connection.is_some()),
+        "this node holds a connection to the member: {ours:?}"
+    );
+    let theirs = network(nodes.inviter.config());
+    assert!(
+        theirs
+            .member(this)
+            .is_some_and(|member| member.connection.is_some()),
+        "the member holds a connection to this node: {theirs:?}"
+    );
+}
+
+/// Once this node has [reached](reach) the inviter, it lists a member that joins as soon as the
+/// join returns: the inviter told it on the connection the two hold.
+#[test]
+fn a_join_after_this_node_reached_the_inviter_is_listed_when_it_returns() {
+    let mut nodes = TwoNodes::start();
+    reach(&mut nodes.run, nodes.inviter.id());
+
+    let second = Member::join(&nodes.inviter);
+
+    let ours = network(nodes.run.config());
+    assert!(ours.is_member(second.id()), "{ours:?}");
+}
+
+/// [`until_member`] returns once this node lists the member, and not before.
+#[test]
+fn until_member_returns_once_this_node_lists_the_member() {
+    let mut nodes = TwoNodes::start();
+    // The inviter tells this node of the join on a connection the two hold.
+    reach(&mut nodes.run, nodes.inviter.id());
+    let second = Member::join(&nodes.inviter);
+
+    until_member(&nodes.run, second.id());
+
+    assert!(listed(&network(nodes.run.config())).contains(&second.id()));
+}
+
+/// [`until_member`] fails, naming the node, when this node doesn't list it within 10 seconds.
+#[test]
+#[should_panic(expected = "timed out waiting for this node to list ")]
+fn until_member_fails_for_a_node_this_node_never_lists() {
+    let nodes = TwoNodes::start();
+    let stranger = LocalNode::spawn();
+
+    until_member(&nodes.run, stranger.id());
+}
+
+/// [`until_member`] gives up within its own 10 seconds, naming the node, when this node never
+/// answers at all: what it asks the node counts against those same 10 seconds, rather than
+/// starting a wait of its own.
+#[test]
+fn until_member_gives_up_within_10_seconds_when_this_node_never_answers() {
+    // No node runs in this one's `NOOS_HOME`.
+    let noos = Noos::new();
+    let stranger = LocalNode::spawn();
+    let started = Instant::now();
+
+    let failed = panic::catch_unwind(AssertUnwindSafe(|| {
+        until_member(&noos, stranger.id());
+    }));
+
+    let took = started.elapsed();
+    let failure = failed.expect_err("until_member fails when this node never answers");
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(
+        message.starts_with("timed out waiting for this node to list "),
+        "{message}"
+    );
+    assert!(took < Duration::from_secs(11), "took {took:?}");
+}
+
+/// A member that this node has [reached](reach) has told this node it leaves when its leave
+/// returns: this node lists it nowhere.
+#[test]
+fn a_member_this_node_reached_has_told_it_of_its_leave_when_leave_returns() {
+    let mut nodes = TwoNodes::start();
+    reach(&mut nodes.run, nodes.inviter.id());
+    let second = Member::join(&nodes.inviter);
+    until_member(&nodes.run, second.id());
+    reach(&mut nodes.run, second.id());
+
+    second.node.leave();
+
+    let ours = network(nodes.run.config());
+    assert!(!ours.is_member(second.id()), "{ours:?}");
+    assert!(ours.is_member(nodes.inviter.id()), "{ours:?}");
 }
