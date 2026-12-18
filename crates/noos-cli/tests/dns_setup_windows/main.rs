@@ -1078,11 +1078,20 @@ fn setup_reaches_basalt_on_a_member_by_name() {
 /// `http://next.reno.noos:3000/` reaches it, and `http://next.reno.noos/` doesn't: nothing is
 /// redirected on Windows, so a connection at port 80 of `next`'s address is refused, and `curl.exe`
 /// exits 7, as it does when it can't connect.
+///
+/// A program outside noos may listen on port 80 of every address, as the HTTP server Windows has
+/// built in (`http.sys`) does for IIS or a URL reservation of `http://+:80/`: then port 80 of
+/// `next`'s address takes connections before `noos dns setup` already. On such a device the test
+/// checks only that what answers there isn't `next`, which is what it answered before.
 #[test]
 fn next_is_reached_only_at_the_port_it_was_exposed_at() {
     let Some(_machine) = Machine::take() else {
         return;
     };
+    let port_80_taken = TcpStream::connect_timeout(&at(FIRST, 80), WAIT).is_ok();
+    if port_80_taken {
+        eprintln!("note: something outside noos listens on {}", at(FIRST, 80));
+    }
     let net = Network::start();
     let next = Http::serve_on(3000, "next at 3000");
     net.member.quiet(&["expose", "next", "tcp:127.0.0.1:3000"]);
@@ -1093,12 +1102,18 @@ fn next_is_reached_only_at_the_port_it_was_exposed_at() {
     until_curl("http://next.reno.noos:3000/", "next at 3000");
     clear_dns_cache();
     let (code, printed) = curl("http://next.reno.noos/");
-    assert_eq!(
-        (code, printed.as_str()),
-        (Some(7), ""),
-        "`curl.exe http://next.reno.noos/` can't connect"
+    assert!(
+        !printed.contains("next at 3000"),
+        "`curl.exe http://next.reno.noos/` reached next: exited {code:?} printing {printed:?}"
     );
-    refused(at(FIRST, 80));
+    if !port_80_taken {
+        assert_eq!(
+            (code, printed.as_str()),
+            (Some(7), ""),
+            "`curl.exe http://next.reno.noos/` can't connect"
+        );
+        refused(at(FIRST, 80));
+    }
     drop(next);
 }
 
