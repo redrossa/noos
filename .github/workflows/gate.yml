@@ -10,8 +10,8 @@
 # the change they test, a job passes whether its tests failed or not, so only a run that
 # went wrong some other way fails. The inputs are checked first, by scripts/gate-inputs.sh, which
 # also builds the list of platforms the test jobs run on: GitHub's runners, or with
-# `runners=self-hosted`, the owner's own for macOS and Windows (see docs/checks.md). This is
-# the only workflow that may use those: it runs on demand, never for a pull request.
+# `runners=self-hosted`, the owner's own for macOS and Windows (see docs/checks.md). Only it and
+# the Flaky workflow may use those: they run on demand, never for a pull request.
 
 name: Gate
 run-name: gate ${{ inputs.sha }} ${{ inputs.platforms }} ${{ inputs.runners }}${{ inputs.expect == 'fail' && ' expect-fail' || '' }}
