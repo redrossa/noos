@@ -2135,6 +2135,45 @@ fn remove_undoes_everything_setup_did() {
     }
 }
 
+/// A folder `/var/lib/noos` that was there before the setup, of root's but another program's,
+/// keeps its permissions through the setup, and stays after the removal, with the setup's files
+/// gone from it.
+#[test]
+fn a_state_folder_that_was_there_stays_as_it_was() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    let folder = Path::new("/var/lib/noos");
+    assert!(sudo(&["mkdir", "-m", "711", "/var/lib/noos"]).0);
+    let net = Network::start();
+    let next = Http::serve("next");
+    net.this.quiet(&["expose", "next", &next.tcp()]);
+
+    net.this.setup();
+
+    until_curl("http://next.reno.noos:1/", "next");
+    let mode = |path: &Path| {
+        std::fs::metadata(path)
+            .map(|meta| meta.mode() & 0o7777)
+            .ok()
+    };
+    assert_eq!(
+        mode(folder),
+        Some(0o711),
+        "its permissions are as they were"
+    );
+
+    net.this.quiet(&["dns", "remove"]);
+
+    assert_eq!(mode(folder), Some(0o711), "it is there, as it was");
+    assert_eq!(
+        sudo(&["ls", "-A", "/var/lib/noos"]),
+        (true, String::new()),
+        "the setup's files are gone from it"
+    );
+    sudo(&["rmdir", "/var/lib/noos"]);
+}
+
 /// On a device that isn't set up, `noos dns remove` does nothing at all: it asks for no rights,
 /// starts no node, and leaves `noos dns` on when `noos dns on` turned it on.
 #[test]
