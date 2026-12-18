@@ -289,7 +289,7 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
         .parse()
         .map_err(|_| io::Error::other(format!("{nameserver} is not a numeric address")))
         .at(false)?;
-    let _lock = lock().at(false)?;
+    let lock = lock().at(false)?;
 
     // What undoes the setup is kept before anything changes, so `noos dns remove` can undo a
     // setup that fails halfway. A setup over a setup keeps what the first one kept.
@@ -331,7 +331,12 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
              {RESOLVER} says"
         ))
     })
-    .at(true)
+    .at(true)?;
+    // Loading the job ran it, and its run waits on the lock: the setup returns once that run has
+    // ended, so nothing of it changes the Mac afterwards, such as adding back an address taken away
+    // after the setup.
+    drop(lock);
+    until_job_ran().at(true)
 }
 
 /// `noos dns setup --boot`: the work the launchd job runs at every boot: the loopback addresses
@@ -1055,6 +1060,36 @@ fn bootout_job() -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Wait until launchd's job has run at least once and isn't running, as `launchctl print` shows.
+fn until_job_ran() -> io::Result<()> {
+    // The run waits for the main ruleset as a boot's does, which the setup loaded already.
+    let deadline = Instant::now() + BOOT_LIMIT + SETTLE_LIMIT;
+    loop {
+        let shown = checked(LAUNCHCTL, &["print", &format!("system/{DNS_SETUP_JOB}")])?;
+        if job_ran(&shown) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "the job {DNS_SETUP_JOB} didn't end its run"
+            )));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether `launchctl print`'s output shows a job that has run and isn't running now.
+fn job_ran(shown: &str) -> bool {
+    let field = |name: &str| {
+        shown
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(name)?.strip_prefix(" = "))
+            .map(str::trim)
+    };
+    field("state") == Some("not running")
+        && field("runs").and_then(|runs| runs.parse::<u32>().ok()) >= Some(1)
 }
 
 /// Whether launchd has the job loaded, from `launchctl print` showing it.
