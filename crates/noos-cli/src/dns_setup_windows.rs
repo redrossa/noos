@@ -150,10 +150,15 @@ pub fn remove() -> io::Result<()> {
     })
 }
 
-/// Run `exe start`, which starts the node, as a basic user, through `runas`, with `vars`, as the
-/// module says. `runas` returns once it has started it, so the caller waits for the node.
+/// Run `exe start`, which starts the node, as a basic user, through `runas`, with `vars` as its
+/// only `NOOS_` variables, as the module says. `runas` returns once it has started it, so the caller waits for the node.
 pub fn start_as_user(exe: &Path, vars: &[(OsString, OsString)]) -> io::Result<()> {
-    let mut script = String::from("$ErrorActionPreference = 'Stop'; ");
+    // The user's own `NOOS_` variables, which `runas` sets from the user's settings, go first:
+    // the node takes this command's, and only those.
+    let mut script = String::from(
+        "$ErrorActionPreference = 'Stop'; \
+         Remove-Item -Path Env:NOOS_* -ErrorAction SilentlyContinue; ",
+    );
     for (key, value) in vars {
         script.push_str(&format!(
             "Set-Item -LiteralPath {} -Value {}; ",
