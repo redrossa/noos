@@ -5,13 +5,16 @@
 #
 # Each listed platform gets a job named `test (<platform>)`, which runs
 # `cargo test --workspace --locked` at that commit with the pinned Rust. One failing job
-# doesn't stop the others. The inputs are checked first, by scripts/gate-inputs.sh, which
+# doesn't stop the others. Its last step's name says how the tests went: `Tests: success` or
+# `Tests: failure`. With `expect=fail`, for tests that should fail, such as new tests before
+# the change they test, a job passes whether its tests failed or not, so only a run that
+# went wrong some other way fails. The inputs are checked first, by scripts/gate-inputs.sh, which
 # also builds the list of platforms the test jobs run on: GitHub's runners, or with
-# `runners=self-hosted`, the owner's own for macOS and Windows (see docs/checks.md). This is
-# the only workflow that may use those: it runs on demand, never for a pull request.
+# `runners=self-hosted`, the owner's own for macOS and Windows (see docs/checks.md). Only it and
+# the Flaky workflow may use those: they run on demand, never for a pull request.
 
 name: Gate
-run-name: gate ${{ inputs.sha }} ${{ inputs.platforms }} ${{ inputs.runners }}
+run-name: gate ${{ inputs.sha }} ${{ inputs.platforms }} ${{ inputs.runners }}${{ inputs.expect == 'fail' && ' expect-fail' || '' }}
 
 on:
   workflow_dispatch:
@@ -29,6 +32,11 @@ on:
         description: Where macOS and Windows run, github or self-hosted (the owner's runners)
         required: false
         default: github
+        type: string
+      expect:
+        description: pass, or fail for tests that should fail, whose jobs then pass either way
+        required: false
+        default: pass
         type: string
 
 permissions:
@@ -52,7 +60,8 @@ jobs:
           SHA: ${{ inputs.sha }}
           PLATFORMS: ${{ inputs.platforms }}
           RUNNERS: ${{ inputs.runners }}
-        run: sh scripts/gate-inputs.sh "$SHA" "$PLATFORMS" "$RUNNERS" >> "$GITHUB_OUTPUT"
+          EXPECT: ${{ inputs.expect }}
+        run: sh scripts/gate-inputs.sh "$SHA" "$PLATFORMS" "$RUNNERS" "$EXPECT" >> "$GITHUB_OUTPUT"
 
   test:
     name: test (${{ matrix.platform }})
@@ -71,5 +80,14 @@ jobs:
         with:
           install_args: rust
       - uses: Swatinem/rust-cache@v2
-      - name: Test
+      - id: test
+        name: Test
+        # Tests that should fail don't fail the job: the next step says how they went.
+        continue-on-error: ${{ inputs.expect == 'fail' }}
         run: cargo test --workspace --locked
+      # Only once the tests ran: a job that failed before them has no result to give.
+      - name: "Tests: ${{ steps.test.outcome }}"
+        if: ${{ !cancelled() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure') }}
+        env:
+          OUTCOME: ${{ steps.test.outcome }}
+        run: echo "The tests' outcome is $OUTCOME"

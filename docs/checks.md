@@ -62,6 +62,15 @@ platform, named `test (<platform>)`, and the platforms default to
 gh workflow run gate.yml -f sha=<commit> -f platforms=linux,macos,windows
 ```
 
+Each job's last step is named for how the tests went: `Tests: success` or
+`Tests: failure`. To check that new tests fail before the change they test,
+add `-f expect=fail`. Then each job passes whether its tests failed or not, the
+run's name ends with `expect-fail`, and the step's name says which it was. A
+run that fails is one that went wrong some other way, such as a checkout or
+the Rust setup failing, so GitHub notifies you only about those. A job that
+failed before its tests ran has no such step. A build error in `cargo test`
+counts as the tests failing.
+
 ## Self-hosted runners
 
 By default the Gate workflow runs on GitHub's runners. With
@@ -76,12 +85,19 @@ can. Linux stays on GitHub's runners. The jobs go to runners with these labels:
   laptop whose runner is an administrator, as GitHub's are, since some tests
   create Windows users.
 
-Only the Gate workflow may use them, and only the owner starts it, for a commit
-the owner or noos-worker made. A self-hosted runner runs whatever code its job
-checks out, on the owner's machine, with that machine's network and secrets.
-So no workflow a pull request starts may use one: a stranger's pull request
-would run its code there. `sh scripts/test-gate-inputs.sh` fails if any other
-workflow names one. Start a self-hosted run only for a commit you trust.
+The Flaky workflow can run its macOS job on the same Mac runner, with
+`-f runners=self-hosted`; its Linux and Windows jobs stay on GitHub's runners,
+and so does its nightly run.
+
+Only the Gate and Flaky workflows may use them, and only the owner starts them,
+for a commit the owner or noos-worker made. A self-hosted runner runs whatever
+code its job checks out, on the owner's machine, with that machine's network
+and secrets. So no workflow a pull request starts may use one: a stranger's
+pull request would run its code there. The Flaky workflow is as safe there as
+the Gate workflow: it runs only on demand or on its nightly schedule, never for
+a pull request, and its nightly run tests `main`'s head on GitHub's runners.
+`sh scripts/test-gate-inputs.sh` fails if any other workflow names one. Start a
+self-hosted run only for a commit you trust.
 
 ## Flaky tests
 
