@@ -28,19 +28,34 @@ git -C "$repo" -c user.name=t -c user.email=t@t commit --quiet --allow-empty -m 
 sha=$(git -C "$repo" rev-parse HEAD)
 missing=0123456789abcdef0123456789abcdef01234567
 
-# inputs NAME EXPECTED_STATUS EXPECTED_STDOUT EXPECTED_STDERR SHA RUNS
+# inputs NAME EXPECTED_STATUS EXPECTED_STDOUT EXPECTED_STDERR SHA RUNS [RUNNERS]
+#
+# RUNNERS is github when left out.
 inputs() {
-    out=$(cd "$repo" && sh "$root/scripts/flaky-inputs.sh" "$5" "$6" 2>"$work/err")
+    out=$(cd "$repo" && sh "$root/scripts/flaky-inputs.sh" "$5" "$6" "${7-github}" 2>"$work/err")
     status=$?
     expect "$1" "$2" "$3" "$4" "$status" "$out" "$(cat "$work/err")"
 }
 
 inputs "a commit and a number of runs" 0 "sha=$sha
-runs=20" "" "$sha" 20
+runs=20
+mac=\"macos-latest\"" "" "$sha" 20
 inputs "the fewest runs" 0 "sha=$sha
-runs=1" "" "$sha" 1
+runs=1
+mac=\"macos-latest\"" "" "$sha" 1
 inputs "the most runs" 0 "sha=$sha
-runs=50" "" "$sha" 50
+runs=50
+mac=\"macos-latest\"" "" "$sha" 50
+inputs "github, as on main" 0 "sha=$sha
+runs=20
+mac=\"macos-latest\"" "" "$sha" 20 github
+inputs "self-hosted: macos on the owner's runner" 0 "sha=$sha
+runs=20
+mac=[\"self-hosted\",\"noos-gate\",\"macOS\",\"ARM64\"]" "" "$sha" 20 self-hosted
+runners_err="it takes github or self-hosted"
+inputs "an unknown runners value" 1 "" "runners is 'mine'; $runners_err" "$sha" 20 mine
+inputs "no runners value" 1 "" "runners is ''; $runners_err" "$sha" 20 ""
+inputs "the runs are checked before the runners" 1 "" "runs is '0'; it takes a whole number from 1 to 50" "$sha" 0 mine
 sha_err="it takes a full 40-character lowercase commit hash"
 inputs "a short sha" 1 "" "sha is 'abc'; $sha_err" abc 10
 inputs "an uppercase sha" 1 "" "sha is 'ABCDEF0123456789ABCDEF0123456789ABCDEF01'; $sha_err" \

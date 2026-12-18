@@ -63,13 +63,13 @@ check "no expect value" 1 "" "expect is ''; it takes pass or fail" "$sha" "linux
 check "the runners are checked before expect" 1 "" "runners is 'mine'; it takes github or self-hosted" \
     "$sha" "linux" "mine" "maybe"
 
-# Only the Gate workflow may run on the owner's self-hosted runners: anything a pull request
-# starts would run a stranger's code on them.
+# Only the Gate and Flaky workflows may run on the owner's self-hosted runners: anything a
+# pull request starts would run a stranger's code on them.
 total=$((total + 1))
-others=$(grep -l -i 'self-hosted\|noos-gate' "$root"/.github/workflows/*.yml | grep -v '/gate\.yml$')
+others=$(grep -l -i 'self-hosted\|noos-gate' "$root"/.github/workflows/*.yml | grep -v '/gate\.yml$\|/flaky\.yml$')
 if [ -n "$others" ]; then
     failures=$((failures + 1))
-    printf 'FAIL: only gate.yml may use self-hosted runners, not:\n%s\n' "$others"
+    printf 'FAIL: only gate.yml and flaky.yml may use self-hosted runners, not:\n%s\n' "$others"
 fi
 
 printf '%s checks, %s failed\n' "$total" "$failures"
