@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["vendor/netwatch"]
 
 [workspace.package]
-version = "0.1.46"
+version = "0.1.47"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -95,6 +95,14 @@ features = [
 # start. Drop this once a netwatch release stops asking WMI.
 [patch.crates-io]
 netwatch = { path = "vendor/netwatch" }
+
+# Every dependency optimized in the builds `cargo test` makes, the noos binary the CLI tests run
+# included. A node that joins sets off about twenty post-quantum handshakes at once, and built
+# unoptimized they took a busy CI runner past the 4 seconds a node gives one exchange of the
+# network's name; a run's connections, past the limits a node gives them. noos-node's `load`
+# tests check the name under load.
+[profile.test.package."*"]
+opt-level = 2
 
 # The profile that 'dist' will build with
 [profile.dist]
