@@ -18,7 +18,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use noos_node::NodeId;
@@ -44,11 +44,11 @@ const NOT_LOOPBACK: &str = "noos: noos forward listens only on 127.0.0.1, [::1] 
 /// Each port is probed by listening on it and letting it go again, which [`free_port_probing`]
 /// makes safe from the copies of those probes other processes may hold.
 pub(crate) fn free_port() -> u16 {
-    free_port_probing(TcpListener::bind)
+    free_port_probing(TcpListener::bind, WAIT)
 }
 
-/// [`free_port`], listening on each address it probes with `bind`, which is [`TcpListener::bind`]
-/// but in the test of it.
+/// [`free_port`], listening on each address it probes with `bind`, and searching for at most
+/// `wait`: [`TcpListener::bind`] and [`WAIT`], but in the tests of it.
 ///
 /// Must count up through the ports as [`free_port`] describes, from 20000 for 12000 ports, starting
 /// at this process's ID modulo 12000 and taking the next port on each call in this process. A port
@@ -56,7 +56,9 @@ pub(crate) fn free_port() -> u16 {
 ///
 /// On Linux and macOS, it must also return only a port nothing accepts connections on any more
 /// once its probes are let go of, on 127.0.0.1 or, where [`has_ipv6`], `::1`; a port something
-/// still accepts connections on is passed over, never waited for, and the next one probed. A
+/// still accepts connections on, or that doesn't refuse a connection at once, is passed over and
+/// the next one probed. The whole search takes at most `wait`, each connection only what is
+/// left of it, and past that it fails, saying how many ports it tried and why the last didn't do. A
 /// process that another test is starting holds a copy of every socket this process has open,
 /// until it runs its program, so a probe let go of here can still be listening there. A program
 /// that then listens at the port, such as `noos forward`, can't, and a connection to the port
@@ -69,40 +71,62 @@ pub(crate) fn free_port() -> u16 {
 /// On Windows, a process doesn't inherit sockets, so there is no copy to look for, and it doesn't
 /// connect: a refused connection there takes about a second, which every test that takes a port
 /// would pay.
-pub(crate) fn free_port_probing(bind: impl Fn(SocketAddr) -> std::io::Result<TcpListener>) -> u16 {
+pub(crate) fn free_port_probing(
+    bind: impl Fn(SocketAddr) -> std::io::Result<TcpListener>,
+    wait: Duration,
+) -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     const FIRST: u16 = 20_000;
     const COUNT: u16 = 12_000;
 
     let ipv6 = has_ipv6();
     let start = std::process::id() as u16 % COUNT;
+    let deadline = Instant::now() + wait;
+    let mut tried = 0;
     loop {
         let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst)) % COUNT;
+        tried += 1;
         let mut addrs = vec![v4(port)];
         if ipv6 {
             addrs.push(v6(port));
         }
-        let free = addrs.iter().all(|addr| bind(*addr).is_ok());
-        if free && !copy_still_listens(&addrs) {
-            return port;
-        }
+        let last = if let Some(taken) = addrs.iter().find(|addr| bind(**addr).is_err()) {
+            format!("{taken} could not be listened on")
+        } else {
+            match copy_still_listens(&addrs, deadline) {
+                None => return port,
+                Some(why) => why,
+            }
+        };
+        assert!(
+            Instant::now() < deadline,
+            "no free port within {wait:?}: tried {tried} ports, and the last, {port}: {last}"
+        );
     }
 }
 
-/// Whether something still accepts connections at any of `addrs`, whose probes this process has
-/// let go of: a copy of a probe that a process another test is starting holds.
+/// Why a port is passed over, when something may still accept connections at any of `addrs`,
+/// whose probes this process has let go of: a copy of a probe that a process another test is
+/// starting holds. Each connection takes at most what is left until `deadline`.
 #[cfg(unix)]
-fn copy_still_listens(addrs: &[SocketAddr]) -> bool {
-    addrs.iter().any(|addr| match TcpStream::connect(addr) {
-        Err(err) => err.kind() != std::io::ErrorKind::ConnectionRefused,
-        Ok(_) => true,
+fn copy_still_listens(addrs: &[SocketAddr], deadline: Instant) -> Option<String> {
+    addrs.iter().find_map(|addr| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Some(format!("no time was left to connect to {addr}"));
+        }
+        match TcpStream::connect_timeout(addr, left) {
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => None,
+            Err(err) => Some(format!("connecting to {addr} was not refused: {err}")),
+            Ok(_) => Some(format!("something still accepts connections at {addr}")),
+        }
     })
 }
 
 /// On Windows, a process doesn't inherit sockets, so no copy can listen: see [`free_port_probing`].
 #[cfg(windows)]
-fn copy_still_listens(_addrs: &[SocketAddr]) -> bool {
-    false
+fn copy_still_listens(_addrs: &[SocketAddr], _deadline: Instant) -> Option<String> {
+    None
 }
 
 /// Whether this machine can listen on `::1`. Some containers have no IPv6 at all, and there
@@ -896,6 +920,24 @@ fn a_tcp_address_is_forwarded_to_a_unix_socket() {
     );
 }
 
+/// The search for a free port takes at most its wait, [`WAIT`] in [`free_port`]: when no port
+/// will do, it fails then, saying how many ports it tried and why the last didn't do, rather than
+/// searching on. The wait here is short, so the search takes few of the ports other tests use.
+#[test]
+#[should_panic(expected = "no free port within 50ms: tried")]
+fn the_search_for_a_free_port_ends_within_its_wait() {
+    free_port_probing(
+        |addr| {
+            thread::sleep(Duration::from_millis(5));
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("{addr} is taken"),
+            ))
+        },
+        Duration::from_millis(50),
+    );
+}
+
 /// A port whose probe is still listening elsewhere once it is let go of is not given out: a
 /// process another test is starting holds a copy of every socket this process has open, until
 /// it runs its program. The copy here is held for the whole test, so the port can only be passed
@@ -916,7 +958,7 @@ fn a_port_whose_probe_is_still_listening_elsewhere_is_not_given_out() {
         Ok(probe)
     };
 
-    let port = free_port_probing(bind);
+    let port = free_port_probing(bind, WAIT);
 
     let copies = copies.lock().expect("the copies");
     let held = copies
@@ -926,7 +968,7 @@ fn a_port_whose_probe_is_still_listening_elsewhere_is_not_given_out() {
         .expect("the copy's address");
     assert_ne!(port, held.port(), "the port still listening elsewhere");
     assert!(
-        TcpStream::connect(held).is_ok(),
+        TcpStream::connect_timeout(&held, WAIT).is_ok(),
         "the copy is still listening at {held}"
     );
 
@@ -935,7 +977,7 @@ fn a_port_whose_probe_is_still_listening_elsewhere_is_not_given_out() {
         addrs.push(v6(port));
     }
     for addr in addrs {
-        let refused = TcpStream::connect(addr);
+        let refused = TcpStream::connect_timeout(&addr, WAIT);
         assert!(
             refused.is_err(),
             "nothing accepts connections at {addr}, which was given out"
