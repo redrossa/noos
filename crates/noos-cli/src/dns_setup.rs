@@ -86,6 +86,11 @@ use noos_node::{
 /// `sudo` passes it on as `sudo NOOS_TEST_DNS_SETUP_FAIL=<step> ...`.
 pub const ENV_TEST_DNS_SETUP_FAIL: &str = "NOOS_TEST_DNS_SETUP_FAIL";
 
+/// Makes the machine work take its value for the boot it runs in, rather than what `sysctl
+/// kern.bootsessionuuid` shows, so a test can act as if the Mac had restarted. Only for tests.
+/// `sudo` passes it on as [`ENV_TEST_DNS_SETUP_FAIL`] is.
+pub const ENV_TEST_DNS_SETUP_BOOT: &str = "NOOS_TEST_DNS_SETUP_BOOT";
+
 /// Where `noos dns setup` sends the lookups of names ending in `.noos`.
 const RESOLVER: &str = "/etc/resolver/noos";
 
@@ -168,11 +173,10 @@ pub fn remove(runtime: &Runtime) -> io::Result<()> {
 fn sudo(args: &[&str]) -> io::Result<Command> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new("sudo");
-    if let Some(step) = std::env::var_os(ENV_TEST_DNS_SETUP_FAIL).filter(|step| !step.is_empty()) {
-        command.arg(format!(
-            "{ENV_TEST_DNS_SETUP_FAIL}={}",
-            step.to_string_lossy()
-        ));
+    for key in [ENV_TEST_DNS_SETUP_FAIL, ENV_TEST_DNS_SETUP_BOOT] {
+        if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+            command.arg(format!("{key}={}", value.to_string_lossy()));
+        }
     }
     command.arg(exe).args(args);
     Ok(command)
@@ -403,8 +407,11 @@ struct State {
     /// The pf enable reference the setup holds, from `pfctl -E`.
     token: Option<String>,
     /// What the main ruleset was after the setup loaded `/etc/pf.conf` into it, when it had no
-    /// rules before: it is emptied again when it still is that.
+    /// rules before: it is emptied again when it still is that, in the same boot.
     loaded_main: Option<String>,
+    /// The boot the setup loaded the main ruleset in. After a restart, the main ruleset is what
+    /// macOS loaded, even when its rules are the same, so it is no longer the setup's to empty.
+    main_boot: String,
     /// The port the rules send every TCP port of the setup addresses to, which the setup picked.
     port: Option<u16>,
 }
@@ -429,6 +436,12 @@ impl State {
         })
     }
 
+    /// Whether the main ruleset is still the one the setup loaded: it loaded one in `boot`, the
+    /// boot this is.
+    fn owns_main(&self, boot: &str) -> bool {
+        self.loaded_main.is_some() && !boot.is_empty() && self.main_boot == boot
+    }
+
     /// The state the setup kept, or `None` when there is none.
     fn read() -> io::Result<Option<State>> {
         let text = match std::fs::read_to_string(state_path()) {
@@ -449,6 +462,7 @@ impl State {
                 "token" => state.token = Some(value.to_owned()),
                 "port" => state.port = value.parse().ok(),
                 "loaded-main" => state.loaded_main = Some(value.replace("\\n", "\n")),
+                "main-boot" => state.main_boot = value.to_owned(),
                 _ => (),
             }
         }
@@ -470,6 +484,7 @@ impl State {
         }
         if let Some(main) = &self.loaded_main {
             text.push_str(&format!("loaded-main {}\n", main.replace('\n', "\\n")));
+            text.push_str(&format!("main-boot {}\n", self.main_boot));
         }
         std::fs::create_dir_all(STATE_DIR)?;
         let temp = state_path().with_extension("tmp");
@@ -580,6 +595,13 @@ fn lo0_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
 /// macOS to load it instead. A main ruleset with rules but without [`ANCHOR_HOOKS`] is left as it
 /// is, and the setup fails.
 fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
+    // The main ruleset the setup loaded in an earlier boot went with it: what is there now is
+    // what macOS loaded, the same rules or not.
+    if state.loaded_main.is_some() && !state.owns_main(&boot_id()) {
+        state.loaded_main = None;
+        state.main_boot = String::new();
+        state.write()?;
+    }
     if !has_hooks()? {
         let deadline = Instant::now() + if at_boot { BOOT_LIMIT } else { Duration::ZERO };
         while at_boot && !has_hooks()? && Instant::now() < deadline {
@@ -598,6 +620,7 @@ fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
                 .map_err(|err| io::Error::other(format!("{PF_CONF}: {err}")))?;
             pf_load(None, &conf)?;
             state.loaded_main = Some(main_rules()?.join("\n"));
+            state.main_boot = boot_id();
             state.write()?;
             if !has_hooks()? {
                 return Err(io::Error::other(format!(
@@ -664,7 +687,8 @@ fn release(token: &str) -> io::Result<()> {
 }
 
 /// Put the firewall back as the setup found it: [`ANCHOR`] without rules, the main ruleset without
-/// rules when the setup loaded it and it is still what the setup loaded, and the setup's enable
+/// rules when the setup loaded it in this boot and it is still what the setup loaded, and the
+/// setup's enable
 /// reference released, so pf goes off when no one else holds it on.
 ///
 /// A reading of the rules that fails is the error, rather than taken for no rules: the removal
@@ -677,6 +701,7 @@ fn restore_firewall(state: Option<&State>) -> io::Result<()> {
         return Ok(());
     };
     if let Some(loaded) = &state.loaded_main
+        && state.owns_main(&boot_id())
         && *loaded == main_rules()?.join("\n")
     {
         pf_load(None, "")?;
@@ -766,6 +791,12 @@ fn pf_show(args: &[&str]) -> io::Result<String> {
 /// This boot, as `sysctl -n kern.bootsessionuuid` shows it, which no change of the clock or the
 /// time zone changes, or empty when it can't.
 fn boot_id() -> String {
+    if let Some(boot) = std::env::var(ENV_TEST_DNS_SETUP_BOOT)
+        .ok()
+        .filter(|boot| !boot.is_empty())
+    {
+        return boot;
+    }
     checked(SYSCTL, &["-n", "kern.bootsessionuuid"])
         .map(|shown| shown.trim().to_owned())
         .unwrap_or_default()

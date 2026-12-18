@@ -2299,8 +2299,11 @@ impl App {
     ///
     /// The note that DNS is left to turn off, [`DNS_REMOVE_PENDING`], is written before the
     /// machine work, so a removal that can't write it fails having changed nothing, and one that
-    /// can always finds it when run again. A `sudo` that fails takes it away again: the Mac is
-    /// still set up then, so the next removal runs the machine work anyway.
+    /// can always finds it when run again. A `sudo` that fails puts the data directory back as it
+    /// was: the note goes when this removal made it, and so do the folders it made for it, as for
+    /// a Mac set up by another account or with another `NOOS_HOME`, while a note that was there
+    /// already stays as it was. The Mac is still set up then, so the next removal runs the
+    /// machine work anyway.
     #[cfg(unix)]
     fn dns_remove(&mut self, remove: &DnsRemoveArgs) -> io::Result<()> {
         if !cfg!(target_os = "macos") {
@@ -2325,11 +2328,9 @@ impl App {
             ))
         };
         if set_up {
-            config.create_data_dir().map_err(node_error)?;
-            std::fs::write(&pending, "")
-                .map_err(|err| io::Error::other(format!("{}: {err}", pending.display())))?;
+            let made = Note::make(&config, &pending)?;
             if let Err(err) = dns_setup::remove(&self.runtime) {
-                let _ = std::fs::remove_file(&pending);
+                made.take_back();
                 return Err(err);
             }
         }
@@ -2902,6 +2903,68 @@ fn node_error(err: NodeError) -> io::Error {
         // ordinary failure, and it is worth fewer words than the socket path the node names.
         NodeError::NodeNotRunning { .. } => io::Error::other("the node is not running"),
         err => io::Error::other(err),
+    }
+}
+
+/// The note [`DNS_REMOVE_PENDING`] that `noos dns remove` makes before its machine work, and what
+/// it made for it: the note itself, unless it was there already, and the folders of the data
+/// directory that weren't there, so a refused `sudo` can take back exactly those.
+#[cfg(unix)]
+struct Note {
+    /// The note, when this removal made it.
+    note: Option<PathBuf>,
+    /// The folders this removal made, the deepest first.
+    folders: Vec<PathBuf>,
+}
+
+#[cfg(unix)]
+impl Note {
+    /// Make the note at `pending`, in `config`'s data directory, keeping one that is there
+    /// already as it is. A note that can't be made is the error, having made nothing.
+    fn make(config: &Config, pending: &std::path::Path) -> io::Result<Note> {
+        let folders: Vec<PathBuf> = config
+            .data_dir
+            .ancestors()
+            .take_while(|folder| !folder.as_os_str().is_empty() && !folder.exists())
+            .map(std::path::Path::to_path_buf)
+            .collect();
+        let mut made = Note {
+            note: None,
+            folders,
+        };
+        let result = (|| {
+            config.create_data_dir().map_err(node_error)?;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(pending)
+            {
+                Ok(_) => made.note = Some(pending.to_path_buf()),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && pending.is_file() => {}
+                Err(err) => {
+                    return Err(io::Error::other(format!("{}: {err}", pending.display())));
+                }
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Ok(made),
+            Err(err) => {
+                made.take_back();
+                Err(err)
+            }
+        }
+    }
+
+    /// Take back what [`Note::make`] made: the note, then the folders, the deepest first, each
+    /// only while empty.
+    fn take_back(self) {
+        if let Some(note) = &self.note {
+            let _ = std::fs::remove_file(note);
+        }
+        for folder in &self.folders {
+            let _ = std::fs::remove_dir(folder);
+        }
     }
 }
 
