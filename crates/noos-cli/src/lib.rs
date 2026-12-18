@@ -212,11 +212,11 @@ use tokio::signal::unix::{SignalKind, signal};
 /// there is.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long `noos dns setup` and `noos dns remove` on Windows wait for a node they started as the
+/// How long a command run from an elevated shell on Windows waits for a node it started as the
 /// user to answer on its socket: `runas` starts Windows PowerShell, which runs `noos start`, which
 /// starts the node and waits for it, up to [`START_TIMEOUT`], itself.
 #[cfg(windows)]
-const START_AS_USER_TIMEOUT: Duration = Duration::from_secs(30);
+const START_AS_USER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often [`App::start_daemon`] asks whether the node it started is answering yet.
 const START_POLL: Duration = Duration::from_millis(50);
@@ -929,6 +929,13 @@ impl App {
         // same call the daemon itself makes, with the same mode.
         config.create_data_dir().map_err(node_error)?;
 
+        // A node started from an elevated shell would be elevated too: it runs as the user
+        // instead, as `dns_setup_windows` says.
+        #[cfg(windows)]
+        if dns_setup_windows::elevated() {
+            return self.start_daemon_as_user(config);
+        }
+
         let log_path = config.log_path();
         let log = config.open_log().map_err(node_error)?;
 
@@ -982,6 +989,36 @@ impl App {
             // instead of calling this a failure.
             std::thread::sleep(START_POLL);
         }
+    }
+
+    /// [`App::start_daemon`] from an elevated shell: `noos start` run as this user, through
+    /// `runas`, with this command's environment and data directory, as `dns_setup_windows` says.
+    /// It waits until the node answers, as `start_daemon` does.
+    #[cfg(windows)]
+    fn start_daemon_as_user(&mut self, config: &Config) -> io::Result<()> {
+        let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            // Windows keeps each drive's folder in a variable such as `=C:`, which no program
+            // can set, so those stay out.
+            .filter(|(key, value)| {
+                let key = key.to_string_lossy();
+                !value.is_empty() && !key.contains('=') && !key.eq_ignore_ascii_case(ENV_HOME)
+            })
+            .collect();
+        vars.push((ENV_HOME.into(), config.data_dir.clone().into()));
+        let started =
+            dns_setup_windows::start_as_user(&std::env::current_exe()?, &config.data_dir, &vars)?;
+
+        let deadline = Instant::now() + START_AS_USER_TIMEOUT;
+        while !self.node_answers(config) {
+            if Instant::now() >= deadline {
+                started.give_up();
+                return Err(node_error(NodeError::DaemonFailedToStart {
+                    log: config.log_path(),
+                }));
+            }
+            std::thread::sleep(START_POLL);
+        }
+        Ok(())
     }
 }
 
@@ -2375,56 +2412,11 @@ impl App {
 
     /// Start the node when none is running, and turn DNS on or off on it.
     fn set_dns_on_node(&mut self, on: bool) -> io::Result<()> {
-        #[cfg(unix)]
         let config = self.ensure_node()?;
-        // The commands that turn it on or off here run elevated on Windows: the node they start
-        // runs as the user instead.
-        #[cfg(windows)]
-        let config = self.ensure_node_as_user()?;
         self.runtime.block_on(async {
             let mut client = Client::connect(&config).await.map_err(node_error)?;
             client.set_dns(on).await.map_err(node_error)
         })
-    }
-
-    /// [`App::ensure_node`], but a node it starts runs as the user, not as an administrator, even
-    /// when this command runs elevated: through `runas`, as `dns_setup_windows` says.
-    #[cfg(windows)]
-    fn ensure_node_as_user(&mut self) -> io::Result<Config> {
-        let config = Self::config()?;
-        if self.node_answers(&config) {
-            return Ok(config);
-        }
-        if !dns_setup_windows::elevated() {
-            self.start_daemon(&config)?;
-            return Ok(config);
-        }
-
-        // `runas` gives the program it runs the user's own environment, not this command's: the
-        // node's settings go with it, and the data directory this command found.
-        let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-            .filter(|(key, value)| {
-                !value.is_empty()
-                    && key
-                        .to_string_lossy()
-                        .to_ascii_uppercase()
-                        .starts_with("NOOS_")
-                    && !key.to_string_lossy().eq_ignore_ascii_case(ENV_HOME)
-            })
-            .collect();
-        vars.push((ENV_HOME.into(), config.data_dir.clone().into()));
-        dns_setup_windows::start_as_user(&std::env::current_exe()?, &vars)?;
-
-        let deadline = Instant::now() + START_AS_USER_TIMEOUT;
-        while !self.node_answers(&config) {
-            if Instant::now() >= deadline {
-                return Err(node_error(NodeError::DaemonFailedToStart {
-                    log: config.log_path(),
-                }));
-            }
-            std::thread::sleep(START_POLL);
-        }
-        Ok(config)
     }
 
     /// `noos dns remove`: on macOS and Linux, when the device is set up, undo the machine work
