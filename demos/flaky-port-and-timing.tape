@@ -37,7 +37,7 @@ Sleep 3s
 # The whole suite 20 times, off camera, each run's output kept in a temporary directory.
 Hide
 Type `L=$(mktemp -d); for i in $(seq 1 20); do gate cargo test --workspace --locked >$L/$i.log 2>&1; done; clear` Enter
-Wait+Line@4h /^\$ ?$/
+Wait+Line@240m /^\$ ?$/
 Show
 
 Type `for i in $(seq 1 20); do echo "suite run $i: $(grep -cE "^test ($(echo $T | tr ' ' '|')) \.\.\. ok$" $L/$i.log) of 4 passed, $(grep -c ' \.\.\. FAILED$' $L/$i.log) tests failed in all"; done` Sleep 300ms Enter
@@ -52,5 +52,5 @@ Show
 # The Flaky run of the same code: only demos/ changed since the commit it tested.
 Type `C=$(git log -1 --format=%H -- . ':!demos'); echo $C; git diff --stat $C HEAD` Sleep 300ms Enter Sleep 2s
 Type `python3 demos/flaky-run.py $C 20` Sleep 300ms Enter
-Wait+Screen@6h /flaky \(windows\)|no Flaky run/
+Wait+Screen@360m /flaky \(windows\)|no Flaky run/
 Sleep 5s
