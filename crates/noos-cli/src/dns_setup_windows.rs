@@ -1,0 +1,328 @@
+//! What `noos dns setup` and `noos dns remove` change on Windows, and how.
+//!
+//! # The problem
+//!
+//! `noos dns` serves the network's services on `127.77.0.x` addresses, which Windows has on its
+//! loopback already, at the ports they were exposed at, and the node answers DNS queries for their
+//! names. But Windows asks its own DNS servers about every name, and sends a lookup to port 53
+//! only, so `basalt.reno.noos` resolves nowhere until Windows is told to ask the node.
+//!
+//! # What the commands do
+//!
+//! `noos dns setup`, run from an elevated shell, adds one rule to the Name Resolution Policy
+//! Table (NRPT), the table of rules Windows' DNS client follows before anything else: every
+//! lookup of a name ending in `.noos` goes to `127.0.0.1`, at port 53. Windows keeps the rule, in
+//! its registry, across restarts, whether the node runs or not, and `Get-DnsClientNrptRule` shows
+//! it. Then it turns `noos dns` on. `noos dns remove` takes the rule away again and turns `noos
+//! dns` off. Nothing is redirected: a service is reached at the port it was exposed at, on its
+//! own address, as `noos dns` lists it.
+//!
+//! The rule is the one with the display name [`RULE_NAME`] and the namespace `.noos`; every other
+//! rule stays as it is. The work runs in Windows PowerShell, whose cmdlets are the documented way
+//! to change the NRPT, with what they print left out.
+//!
+//! Both commands check first that the shell is elevated, from the groups `whoami /groups` shows:
+//! the Administrators group, and a high, or system, integrity level. Without them they fail with
+//! `noos dns <action> needs administrator rights`, before anything else.
+//!
+//! # The node runs as the user
+//!
+//! A process started from an elevated shell is elevated too, and so would be a node the commands
+//! start. So when they have to start one, they start it through `runas /trustlevel:0x20000`,
+//! Windows' own way of running a program with the rights of a basic user: the same user, with the
+//! Administrators group used for deny only and the privileges of an administrator taken away.
+//! `runas` starts the program with that user's environment, not this one's, so the program it runs
+//! is Windows PowerShell, which sets the `NOOS_` variables of this command and then runs `noos
+//! start`, which starts the node as every command does.
+
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use noos_node::DnsAddress;
+
+/// The display name of the NRPT rule `noos dns setup` adds, which is how it finds the rule again.
+pub const RULE_NAME: &str = "noos";
+
+/// The namespace of the rule: every name ending in `.noos`.
+const NAMESPACE: &str = ".noos";
+
+/// What the rule says about itself, as `Get-DnsClientNrptRule` shows it.
+const RULE_COMMENT: &str = "Sends the lookups of .noos names to the noos node; noos dns remove \
+                            takes it away";
+
+/// The only port Windows sends lookups to.
+const DNS_PORT: u16 = 53;
+
+/// The integrity levels of an elevated process, as `whoami /groups` shows their SIDs: high, and
+/// system.
+const ELEVATED_LEVELS: [&str; 2] = ["\"S-1-16-12288\"", "\"S-1-16-16384\""];
+
+/// The Administrators group's SID, as `whoami /groups` shows it.
+const ADMINISTRATORS: &str = "\"S-1-5-32-544\"";
+
+/// The SAFER level `runas` gives the node: a basic user, with no administrator's rights.
+const BASIC_USER: &str = "/trustlevel:0x20000";
+
+/// The error of `noos dns <action>` run from a shell that isn't elevated.
+pub fn needs_rights(action: &str) -> io::Error {
+    io::Error::other(format!("noos dns {action} needs administrator rights"))
+}
+
+/// Whether this process runs as an administrator, elevated: `whoami /groups` shows the
+/// Administrators group and a high, or system, integrity level. A `whoami` that can't say is
+/// taken as no.
+pub fn elevated() -> bool {
+    let Ok(output) = Command::new(system32("whoami.exe"))
+        .args(["/groups", "/fo", "csv", "/nh"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let groups = String::from_utf8_lossy(&output.stdout);
+    output.status.success()
+        && groups.contains(ADMINISTRATORS)
+        && ELEVATED_LEVELS.iter().any(|level| groups.contains(level))
+}
+
+/// The name server the rule sends the lookups to, for a node that answers DNS queries on
+/// `address`: its first numeric address, `127.0.0.1` for `127.0.0.1` and `localhost` and `::1`
+/// for `[::1]`. A port other than 53 fails, since Windows sends lookups to port 53 only.
+pub fn name_server(address: &DnsAddress) -> io::Result<String> {
+    let at = address
+        .socket_addrs()
+        .into_iter()
+        .next()
+        .expect("a DnsAddress stands for an address");
+    if at.port() != DNS_PORT {
+        return Err(io::Error::other(
+            "Windows sends lookups only to port 53; unset NOOS_DNS_ADDRESS or give it port 53",
+        ));
+    }
+    Ok(at.ip().to_string())
+}
+
+/// Whether this device is set up: the NRPT has the rule [`setup`] adds.
+pub fn is_set_up() -> io::Result<bool> {
+    let count = powershell(&format!("@({OURS}).Count"))?;
+    Ok(count.trim() != "0")
+}
+
+/// The rules of the NRPT that `noos dns setup` added, in PowerShell.
+const OURS: &str = "Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq 'noos' -and \
+                    @($_.Namespace) -contains '.noos' }";
+
+/// Add the rule sending every lookup of a name ending in `.noos` to `name_server`, unless it is
+/// there already. A rule of ours that sends them elsewhere, from a setup for a node that answered
+/// elsewhere, is replaced.
+pub fn setup(name_server: &str) -> io::Result<()> {
+    let name_server = quoted(name_server);
+    powershell(&format!(
+        "$ours = @({OURS}); \
+         if ($ours.Count -eq 1 -and (@($ours[0].Namespace) -join ',') -eq '{NAMESPACE}' -and \
+             (@($ours[0].NameServers) -join ',') -eq {name_server}) {{ exit 0 }}; \
+         $ours | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}; \
+         Add-DnsClientNrptRule -Namespace '{NAMESPACE}' -NameServers {name_server} \
+             -DisplayName '{RULE_NAME}' -Comment {comment} | Out-Null; \
+         Clear-DnsClientCache",
+        comment = quoted(RULE_COMMENT),
+    ))
+    .map(drop)
+    .map_err(|err| io::Error::other(format!("couldn't add the NRPT rule for .noos names: {err}")))
+}
+
+/// Take away the rule [`setup`] added, and clear the DNS client's cache of the names it answered.
+pub fn remove() -> io::Result<()> {
+    powershell(&format!(
+        "@({OURS}) | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}; \
+         Clear-DnsClientCache"
+    ))
+    .map(drop)
+    .map_err(|err| {
+        io::Error::other(format!(
+            "couldn't remove the NRPT rule for .noos names: {err}"
+        ))
+    })
+}
+
+/// Run `exe start`, which starts the node, as a basic user, through `runas`, with `vars`, as the
+/// module says. `runas` returns once it has started it, so the caller waits for the node.
+pub fn start_as_user(exe: &Path, vars: &[(OsString, OsString)]) -> io::Result<()> {
+    let mut script = String::from("$ErrorActionPreference = 'Stop'; ");
+    for (key, value) in vars {
+        script.push_str(&format!(
+            "Set-Item -LiteralPath {} -Value {}; ",
+            quoted(&format!("Env:{}", key.to_string_lossy())),
+            quoted(&value.to_string_lossy()),
+        ));
+    }
+    script.push_str(&format!(
+        "& {} start; exit $LASTEXITCODE",
+        quoted(&exe.to_string_lossy())
+    ));
+    let line = format!(
+        "\"{}\" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}",
+        powershell_exe().display(),
+        encoded(&script)
+    );
+
+    let output = Command::new(system32("runas.exe"))
+        .arg(BASIC_USER)
+        .arg(line)
+        .stdin(Stdio::null())
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "`runas {BASIC_USER}` couldn't start the node as this user{}",
+            said(&output.stdout, &output.stderr)
+        )))
+    }
+}
+
+/// Run `script` in Windows PowerShell, stopping at its first error, and return what it printed,
+/// or fail with what it said.
+fn powershell(script: &str) -> io::Result<String> {
+    // An error is written as its message alone: what PowerShell writes on its own, with its
+    // output redirected, is XML.
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; \
+         try {{ {script} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
+    );
+    let output = Command::new(powershell_exe())
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encoded(&script),
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(io::Error::other(format!(
+            "Windows PowerShell failed{}",
+            said(&output.stderr, &output.stdout)
+        )))
+    }
+}
+
+/// What a tool said, on one line, after `: `, from the first of `first` and `then` that has
+/// anything; or nothing.
+fn said(first: &[u8], then: &[u8]) -> String {
+    for text in [first, then] {
+        let text = String::from_utf8_lossy(text);
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if !lines.is_empty() {
+            return format!(": {}", lines.join("; "));
+        }
+    }
+    String::new()
+}
+
+/// `text` as a single-quoted PowerShell string, which expands nothing: each quote in it doubled,
+/// the typographic ones too, which PowerShell takes as quotes as well.
+fn quoted(text: &str) -> String {
+    let mut quoted = String::from("'");
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// `script` as `-EncodedCommand` takes it: Base64 of its UTF-16LE, which no command line's quoting
+/// can change.
+fn encoded(script: &str) -> String {
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64(&bytes)
+}
+
+/// `bytes` in standard Base64, padded.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                text.push(char::from(ALPHABET[(n >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                text.push('=');
+            }
+        }
+    }
+    text
+}
+
+/// Windows PowerShell, which every Windows has, at its own path.
+fn powershell_exe() -> PathBuf {
+    system32(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// A program in Windows' own `System32`, at its path, so nothing on `PATH` stands in for it.
+fn system32(name: impl AsRef<OsStr>) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|root| !root.is_empty())
+        .unwrap_or_else(|| OsString::from(r"C:\Windows"));
+    Path::new(&root).join("System32").join(name.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_is_standard_and_padded() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encoded("ab"), "YQBiAA==");
+    }
+
+    #[test]
+    fn a_quoted_string_doubles_its_quotes() {
+        assert_eq!(quoted(r"C:\it's"), r"'C:\it''s'");
+        assert_eq!(quoted("a\u{2019}b"), "'a\u{2019}\u{2019}b'");
+        assert_eq!(quoted("$x `y"), "'$x `y'");
+    }
+
+    #[test]
+    fn only_port_53_has_a_name_server() {
+        for (address, server) in [
+            ("127.0.0.1:53", "127.0.0.1"),
+            ("localhost:53", "127.0.0.1"),
+            ("[::1]:53", "::1"),
+        ] {
+            let address: DnsAddress = address.parse().unwrap();
+            assert_eq!(name_server(&address).unwrap(), server);
+        }
+        for address in ["127.0.0.1:5380", "localhost:54", "[::1]:5353"] {
+            let address: DnsAddress = address.parse().unwrap();
+            assert_eq!(
+                name_server(&address).unwrap_err().to_string(),
+                "Windows sends lookups only to port 53; unset NOOS_DNS_ADDRESS or give it port 53"
+            );
+        }
+    }
+}

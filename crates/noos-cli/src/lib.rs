@@ -97,18 +97,19 @@
 //! a program reaches each at one fixed address and port, wherever in the network it runs. It is
 //! off until `noos dns on` turns it on, and `noos dns off` turns it off; both print nothing, and
 //! the choice is kept across restarts. While it is on, the node also answers DNS lookups of the
-//! names by name, over UDP and TCP on `127.0.0.1:5380`, or the loopback address and port in
-//! `NOOS_DNS_ADDRESS`: a query of type A for `<SERVICE>.<NETWORK>.noos`, where `<NETWORK>` is the
-//! network's name and `<SERVICE>` a name with a port, is answered with the address `noos dns`
-//! shows for it. `noos dns` prints `off`, or `on`, answering on the address it answers queries on
-//! or not, and one line per name with a port: the name, its `<ADDRESS>:<PORT>`, and whether the
-//! node listens there. Each connection goes to the node that exposes the name, as `noos forward
-//! <NAME>` sends one, and one no node accepts is closed without any bytes. Like `noos services`,
-//! it starts the node.
+//! names by name, over UDP and TCP on `127.0.0.1:53` on Windows and `127.0.0.1:5380` elsewhere, or
+//! the loopback address and port in `NOOS_DNS_ADDRESS`: a query of type A for
+//! `<SERVICE>.<NETWORK>.noos`, where `<NETWORK>` is the network's name and `<SERVICE>` a name with
+//! a port, is answered with the address `noos dns` shows for it. `noos dns` prints `off`, or `on`,
+//! answering on the address it answers queries on or not, and one line per name with a port: the
+//! name, its `<ADDRESS>:<PORT>`, and whether the node listens there. Each connection goes to the
+//! node that exposes the name, as `noos forward <NAME>` sends one, and one no node accepts is
+//! closed without any bytes. Like `noos services`, it starts the node.
 //!
-//! `noos dns setup`, on macOS and Linux, sets the device up to reach the names by name, at any
-//! port, in any program, with administrator rights from `sudo`, and turns `noos dns` on; `noos
-//! dns remove` undoes it and turns it off. Both print nothing. Windows doesn't support them yet.
+//! `noos dns setup` sets the device up to reach the names by name, in any program, and turns `noos
+//! dns` on; `noos dns remove` undoes it and turns it off. Both print nothing. On macOS and Linux
+//! they reach a name at any port, with administrator rights from `sudo`; on Windows they run from
+//! an elevated shell, and a name is reached at the port it was exposed at.
 //!
 //! Wherever they take a `<PATH>`, `noos expose` and `noos forward` also take a TCP address,
 //! `tcp:<HOST>:<PORT>`; text starting with `tcp:` that isn't one is clap's usage error. `noos
@@ -189,9 +190,11 @@ mod dns_setup_shared;
 #[cfg(target_os = "linux")]
 mod dns_setup_linux;
 
+#[cfg(windows)]
+mod dns_setup_windows;
+
 /// The file in a node's data directory that says `noos dns remove` undid the device's setup but
 /// hasn't turned DNS off yet: see `App::dns_remove`.
-#[cfg(unix)]
 const DNS_REMOVE_PENDING: &str = "dns-remove-pending";
 
 use node_log::StopReason;
@@ -208,6 +211,12 @@ use tokio::signal::unix::{SignalKind, signal};
 /// The node binds its socket last, so an answering socket is the only readiness signal
 /// there is.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long `noos dns setup` and `noos dns remove` on Windows wait for a node they started as the
+/// user to answer on its socket: `runas` starts Windows PowerShell, which runs `noos start`, which
+/// starts the node and waits for it, up to [`START_TIMEOUT`], itself.
+#[cfg(windows)]
+const START_AS_USER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often [`App::start_daemon`] asks whether the node it started is answering yet.
 const START_POLL: Duration = Duration::from_millis(50);
@@ -1733,12 +1742,17 @@ impl Handler for App {
     /// does nothing at all and succeeds, asking for no rights and starting no node. A refused
     /// `sudo` fails with `noos dns remove needs administrator rights`, changing nothing.
     ///
-    /// On Windows, both fail with `noos dns <setup|remove> is not supported on this system yet`
-    /// before anything else: they start no node and run no `sudo`.
+    /// On Windows, both need an elevated shell, and fail with `noos dns <setup|remove> needs
+    /// administrator rights` before anything else without one. `setup` then fails with `Windows
+    /// sends lookups only to port 53; unset NOOS_DNS_ADDRESS or give it port 53`, changing
+    /// nothing, when the node answers on another port; otherwise it adds an NRPT rule sending
+    /// every lookup of a name ending in `.noos` to the node's address, which Windows keeps, starts
+    /// the node when none is running, turns DNS on, and prints nothing. `remove` takes the rule
+    /// away and turns DNS off, and on a device that isn't set up does nothing at all. A node
+    /// either starts runs as the user, not as an administrator. See `dns_setup_windows`.
     fn dns(&mut self, args: &DnsArgs, out: &mut dyn Write) -> io::Result<()> {
         match args.action {
-            // Both do their work here; where they aren't supported, they refuse before anything
-            // else: no node is started and no `sudo` is run.
+            // Both do their work here, asking for administrator rights before anything else.
             Some(DnsAction::Setup(ref setup)) => return self.dns_setup(setup),
             Some(DnsAction::Remove(ref remove)) => return self.dns_remove(remove),
             _ => (),
@@ -2324,26 +2338,93 @@ impl App {
                 ))
             })
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = setup;
-            Err(dns_not_supported("setup"))
+    }
+
+    /// `noos dns setup` on Windows: check that the shell is elevated, before anything else, then
+    /// that the node answers DNS queries on port 53, the running node's port or, with none
+    /// running, the one a node started now answers on; then add the NRPT rule that sends the
+    /// lookups of `.noos` names to the node, unless it is there already, start the node as the
+    /// user when none is running, and turn DNS on, as `dns_setup_windows` says.
+    #[cfg(windows)]
+    fn dns_setup(&mut self, _setup: &DnsSetupArgs) -> io::Result<()> {
+        if !dns_setup_windows::elevated() {
+            return Err(dns_setup_windows::needs_rights("setup"));
         }
+        let config = Self::config()?;
+        // The address the node answers DNS queries on, as it read it when it started: where the
+        // rule sends the lookups, even while the node can't answer there.
+        let address = if self.node_answers(&config) {
+            self.runtime.block_on(async {
+                let mut client = Client::connect(&config).await.map_err(node_error)?;
+                let dns = client.dns().await.map_err(node_error)?;
+                Ok::<_, io::Error>(dns.address)
+            })?
+        } else {
+            config.dns_address.clone()
+        };
+        let name_server = dns_setup_windows::name_server(&address)?;
+        dns_setup_windows::setup(&name_server)?;
+        // Running `noos dns setup` again is the retry: the rule is there already then.
+        self.set_dns_on_node(true).map_err(|err| {
+            io::Error::other(format!(
+                "{err}; this device is set up, but noos dns isn't on; run `noos dns setup` again \
+                 once the node starts, or `noos dns remove` to undo the setup"
+            ))
+        })
     }
 
     /// Start the node when none is running, and turn DNS on or off on it.
-    #[cfg(unix)]
     fn set_dns_on_node(&mut self, on: bool) -> io::Result<()> {
+        #[cfg(unix)]
         let config = self.ensure_node()?;
+        // The commands that turn it on or off here run elevated on Windows: the node they start
+        // runs as the user instead.
+        #[cfg(windows)]
+        let config = self.ensure_node_as_user()?;
         self.runtime.block_on(async {
             let mut client = Client::connect(&config).await.map_err(node_error)?;
             client.set_dns(on).await.map_err(node_error)
         })
     }
 
-    #[cfg(not(unix))]
-    fn dns_setup(&mut self, _setup: &DnsSetupArgs) -> io::Result<()> {
-        Err(dns_not_supported("setup"))
+    /// [`App::ensure_node`], but a node it starts runs as the user, not as an administrator, even
+    /// when this command runs elevated: through `runas`, as `dns_setup_windows` says.
+    #[cfg(windows)]
+    fn ensure_node_as_user(&mut self) -> io::Result<Config> {
+        let config = Self::config()?;
+        if self.node_answers(&config) {
+            return Ok(config);
+        }
+        if !dns_setup_windows::elevated() {
+            self.start_daemon(&config)?;
+            return Ok(config);
+        }
+
+        // `runas` gives the program it runs the user's own environment, not this command's: the
+        // node's settings go with it, and the data directory this command found.
+        let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(key, value)| {
+                !value.is_empty()
+                    && key
+                        .to_string_lossy()
+                        .to_ascii_uppercase()
+                        .starts_with("NOOS_")
+                    && !key.to_string_lossy().eq_ignore_ascii_case(ENV_HOME)
+            })
+            .collect();
+        vars.push((ENV_HOME.into(), config.data_dir.clone().into()));
+        dns_setup_windows::start_as_user(&std::env::current_exe()?, &vars)?;
+
+        let deadline = Instant::now() + START_AS_USER_TIMEOUT;
+        while !self.node_answers(&config) {
+            if Instant::now() >= deadline {
+                return Err(node_error(NodeError::DaemonFailedToStart {
+                    log: config.log_path(),
+                }));
+            }
+            std::thread::sleep(START_POLL);
+        }
+        Ok(config)
     }
 
     /// `noos dns remove`: on macOS and Linux, when the device is set up, undo the machine work
@@ -2427,16 +2508,42 @@ impl App {
                 _ => Ok(()),
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = remove;
-            Err(dns_not_supported("remove"))
-        }
     }
 
-    #[cfg(not(unix))]
+    /// `noos dns remove` on Windows: check that the shell is elevated, before anything else; then,
+    /// when the device is set up, take the NRPT rule away and turn DNS off, starting the node as
+    /// the user when none is running, as on macOS and Linux, with the same note,
+    /// [`DNS_REMOVE_PENDING`], for a removal whose node step failed. On a device that isn't set
+    /// up, it does nothing at all.
+    #[cfg(windows)]
     fn dns_remove(&mut self, _remove: &DnsRemoveArgs) -> io::Result<()> {
-        Err(dns_not_supported("remove"))
+        if !dns_setup_windows::elevated() {
+            return Err(dns_setup_windows::needs_rights("remove"));
+        }
+        let config = Self::config()?;
+        let pending = config.data_dir.join(DNS_REMOVE_PENDING);
+        let set_up = dns_setup_windows::is_set_up()?;
+        if !set_up && !pending.exists() {
+            return Ok(());
+        }
+        let left = |err: io::Error| {
+            io::Error::other(format!(
+                "{err}; this device's setup is undone, but noos dns may still be on; run `noos \
+                 dns remove` again once the node starts"
+            ))
+        };
+        if set_up {
+            let made = Note::make(&config, &pending)?;
+            if let Err(err) = dns_setup_windows::remove() {
+                made.take_back();
+                return Err(err);
+            }
+        }
+        self.set_dns_on_node(false).map_err(left)?;
+        match std::fs::remove_file(&pending) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(left(err)),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -3002,7 +3109,6 @@ fn node_error(err: NodeError) -> io::Error {
 /// The note [`DNS_REMOVE_PENDING`] that `noos dns remove` makes before its machine work, and what
 /// it made for it: the note itself, unless it was there already, and the folders of the data
 /// directory that weren't there, so a refused `sudo` can take back exactly those.
-#[cfg(unix)]
 struct Note {
     /// The note, when this removal made it.
     note: Option<PathBuf>,
@@ -3010,7 +3116,6 @@ struct Note {
     folders: Vec<PathBuf>,
 }
 
-#[cfg(unix)]
 impl Note {
     /// Make the note at `pending`, in `config`'s data directory, keeping one that is there
     /// already as it is. A note that can't be made is the error, having made nothing.
@@ -3059,15 +3164,6 @@ impl Note {
             let _ = std::fs::remove_dir(folder);
         }
     }
-}
-
-/// What `noos dns setup` and `noos dns remove` say where they aren't supported yet, which they
-/// say before anything else: no node is started and no `sudo` is run.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn dns_not_supported(action: &str) -> io::Error {
-    io::Error::other(format!(
-        "noos dns {action} is not supported on this system yet"
-    ))
 }
 
 /// Whether a node holds `config`'s data directory: the lock on [`Config::lock_path`], which a
