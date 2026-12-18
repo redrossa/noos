@@ -78,6 +78,18 @@ pub const DNS_SETUP_LAST_PORT: u16 = 40_999;
 /// could keep the node from listening there at all.
 pub const DNS_SETUP_PORT_FILE: &str = "/Library/Application Support/noos/dns-setup-port";
 
+/// The systemd unit `noos dns setup` installs on Linux: it sets the ports of the setup's
+/// addresses up at every boot, by running a root-owned copy of the program that ran the setup.
+pub const DNS_SETUP_UNIT: &str = "noos-dns.service";
+
+/// The file of [`DNS_SETUP_UNIT`]: while it is there, with [`DNS_SETUP_LINUX_PORT_FILE`], the
+/// device is set up, and a node listens at that file's port on the addresses of its names.
+pub const DNS_SETUP_UNIT_FILE: &str = "/etc/systemd/system/noos-dns.service";
+
+/// The file `noos dns setup` writes the port it picked in on Linux, as a number, readable by
+/// everyone. It is the Linux's [`DNS_SETUP_PORT_FILE`], the Mac's.
+pub const DNS_SETUP_LINUX_PORT_FILE: &str = "/var/lib/noos/dns-setup-port";
+
 /// The launchd job `noos dns setup` installs on a Mac.
 pub const DNS_SETUP_JOB: &str = "com.github.redrossa.noos.loopback";
 
