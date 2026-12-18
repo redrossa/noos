@@ -23,10 +23,10 @@ mod dispatch;
 mod dns;
 // DNS lookups of the network's services by name, answered while `noos dns` is on.
 mod dns_lookups;
-// `noos dns setup` and `noos dns remove` where they change nothing of the device: on Windows, where
-// they aren't supported yet, and on Linux, where they fail before any change. On macOS and Linux,
-// the changes are the `dns_setup` and `dns_setup_linux` test binaries'.
-#[cfg(not(target_os = "macos"))]
+// `noos dns setup` and `noos dns remove` where they change nothing of the device: on Linux, where
+// they fail before any change. On macOS, Linux and Windows, the changes are the `dns_setup`,
+// `dns_setup_linux` and `dns_setup_windows` test binaries'.
+#[cfg(target_os = "linux")]
 mod dns_setup;
 mod e2e;
 mod errors;

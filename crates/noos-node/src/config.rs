@@ -550,10 +550,23 @@ impl DnsAddress {
     pub fn is_localhost(&self) -> bool {
         self.tcp.is_localhost()
     }
+
+    /// Where a node on `platform` answers DNS queries without [`ENV_DNS_ADDRESS`]: `127.0.0.1:53`
+    /// on Windows, which sends lookups to port 53 only, so `noos dns setup` can send the lookups
+    /// of `.noos` names there, and `127.0.0.1:5380` on Linux and macOS, as `<HOST>:<PORT>` takes
+    /// them.
+    ///
+    /// [`DnsAddress::default`] is this for [`Platform::CURRENT`], and a config takes its own
+    /// platform's: [`Config::new`] this build's, and [`Config::from_vars_on`] the one it is given,
+    /// when [`ENV_DNS_ADDRESS`] is unset or empty.
+    pub fn default_on(_platform: Platform) -> DnsAddress {
+        todo!("127.0.0.1:53 on Windows, 127.0.0.1:5380 elsewhere")
+    }
 }
 
 impl Default for DnsAddress {
-    /// `127.0.0.1:5380`, where a node answers DNS queries without [`ENV_DNS_ADDRESS`].
+    /// Where a node on this platform answers DNS queries without [`ENV_DNS_ADDRESS`]:
+    /// [`DnsAddress::default_on`] for [`Platform::CURRENT`].
     fn default() -> Self {
         let text = "127.0.0.1:5380";
         DnsAddress {
