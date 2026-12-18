@@ -62,6 +62,27 @@ platform, named `test (<platform>)`, and the platforms default to
 gh workflow run gate.yml -f sha=<commit> -f platforms=linux,macos,windows
 ```
 
+## Self-hosted runners
+
+By default the Gate workflow runs on GitHub's runners. With
+`-f runners=self-hosted`, it runs macOS and Windows on the owner's own
+machines instead, which don't queue for hours as GitHub's Apple Silicon runners
+can. Linux stays on GitHub's runners. The jobs go to runners with these labels:
+
+- macOS: `self-hosted`, `noos-gate`, `macOS` and `ARM64`, a macOS virtual
+  machine on the owner's Apple Silicon laptop, which runs only while that laptop
+  is on.
+- Windows: `self-hosted`, `noos-gate`, `Windows` and `X64`, a spare Windows
+  laptop whose runner is an administrator, as GitHub's are, since some tests
+  create Windows users.
+
+Only the Gate workflow may use them, and only the owner starts it, for a commit
+the owner or noos-worker made. A self-hosted runner runs whatever code its job
+checks out, on the owner's machine, with that machine's network and secrets.
+So no workflow a pull request starts may use one: a stranger's pull request
+would run its code there. `sh scripts/test-gate-inputs.sh` fails if any other
+workflow names one. Start a self-hosted run only for a commit you trust.
+
 ## Flaky tests
 
 A test that fails and then passes with no change is a bug, not bad luck.
