@@ -21,7 +21,7 @@
 //!    `127.77.0.x` addresses `lo0` had already, a copy of a `/etc/resolver/noos` that was there
 //!    already, the firewall's enable reference the setup holds, and the port it picks, the first
 //!    from [`DNS_SETUP_FIRST_PORT`] that no program listens on, on any address, which it keeps
-//!    listening on itself until step 5;
+//!    bound itself, without listening, until step 5;
 //! 2. it writes `/etc/resolver/noos`, with the numeric address the node answers DNS queries on,
 //!    `127.0.0.1` for `localhost` and `::1` for `[::1]`;
 //! 3. it adds `127.77.0.1` to `127.77.0.254` to `lo0`, and loads the firewall rules for their
@@ -82,7 +82,8 @@ use noos_node::{
 /// Makes the machine work fail at the step it names, `resolver`, `addresses`, `firewall`, `job`
 /// or `check` for `noos dns setup`, and `resolver` or `addresses` for `noos dns remove`, as if that
 /// step's system tool had failed; `pf-show` makes every reading of the firewall's rules fail, for
-/// either. Only for tests, which can't make a system tool fail otherwise.
+/// either; `redirect` makes the setup's rules send the ports where nothing listens, for its check
+/// to catch. Only for tests, which can't make a system tool fail otherwise.
 /// `sudo` passes it on as `sudo NOOS_TEST_DNS_SETUP_FAIL=<step> ...`.
 pub const ENV_TEST_DNS_SETUP_FAIL: &str = "NOOS_TEST_DNS_SETUP_FAIL";
 
@@ -265,12 +266,18 @@ impl<T> Step<T> for io::Result<T> {
 
 /// Fail as `step`'s system tool would, when [`ENV_TEST_DNS_SETUP_FAIL`] names it.
 fn fail_point(step: &str) -> io::Result<()> {
-    match std::env::var(ENV_TEST_DNS_SETUP_FAIL) {
-        Ok(named) if named == step => Err(io::Error::other(format!(
+    if fails(step) {
+        Err(io::Error::other(format!(
             "the {step} step failed, as {ENV_TEST_DNS_SETUP_FAIL} asks"
-        ))),
-        _ => Ok(()),
+        )))
+    } else {
+        Ok(())
     }
+}
+
+/// Whether [`ENV_TEST_DNS_SETUP_FAIL`] names `step`, for tests only.
+fn fails(step: &str) -> bool {
+    std::env::var(ENV_TEST_DNS_SETUP_FAIL).is_ok_and(|named| named == step)
 }
 
 /// `noos dns setup --apply <NAMESERVER> <PORT>`: set the Mac up, as the module says.
@@ -290,10 +297,21 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
         .map_err(|_| io::Error::other(format!("{nameserver} is not a numeric address")))
         .at(false)?;
     let lock = lock().at(false)?;
+    let kept = State::read().at(false)?;
+    // Rules another program loaded into the anchor stay as they are: the setup doesn't start, and
+    // on a Mac that wasn't set up, it leaves nothing, not even its lock file.
+    if !kept.as_ref().is_some_and(|state| state.owns_anchor)
+        && let Err(err) = refuse_their_anchor()
+    {
+        if kept.is_none() {
+            remove_lock(lock);
+        }
+        return Err(err).at(false);
+    }
 
     // What undoes the setup is kept before anything changes, so `noos dns remove` can undo a
     // setup that fails halfway. A setup over a setup keeps what the first one kept.
-    let mut state = match State::read().at(false)? {
+    let mut state = match kept {
         Some(state) => state,
         None => {
             let state = State::now().at(false)?;
@@ -403,6 +421,14 @@ fn undo_work() -> Result<(), Failure> {
     Ok(())
 }
 
+/// Take the lock file away while `lock` holds it, so whoever waits on it opens the path again,
+/// and its folder once it's empty, on a Mac that isn't set up.
+fn remove_lock(lock: std::fs::File) {
+    let _ = remove_file(&lock_path());
+    drop(lock);
+    let _ = std::fs::remove_dir(STATE_DIR);
+}
+
 /// The work the launchd job runs at every boot, which is also what the setup does now: the
 /// loopback addresses and the firewall rules for their ports. At boot, it waits for macOS to load
 /// `/etc/pf.conf`.
@@ -433,6 +459,9 @@ struct State {
     main_boot: String,
     /// The port the rules send every TCP port of the setup addresses to, which the setup picked.
     port: Option<u16>,
+    /// Whether the rules in [`ANCHOR`] are the setup's: it found the anchor without rules, and
+    /// loads its own there. Only then does the removal take them away.
+    owns_anchor: bool,
 }
 
 impl State {
@@ -511,6 +540,7 @@ impl State {
                 "port" => state.port = value.parse().ok(),
                 "loaded-main" => state.loaded_main = Some(value.replace("\\n", "\n")),
                 "main-boot" => state.main_boot = value.to_owned(),
+                "anchor" => state.owns_anchor = value == "owned",
                 _ => (),
             }
         }
@@ -539,6 +569,9 @@ impl State {
         }
         if let Some(port) = self.port {
             text.push_str(&format!("port {port}\n"));
+        }
+        if self.owns_anchor {
+            text.push_str("anchor owned\n");
         }
         if let Some(main) = &self.loaded_main {
             text.push_str(&format!("loaded-main {}\n", main.replace('\n', "\\n")));
@@ -695,13 +728,21 @@ fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
     // `127.0.0.1` instead keeps the answer clear of the redirect: the state of this translation
     // takes it back to the program before any rule sees it.
     let setup_port = state.port.unwrap_or(DNS_SETUP_FIRST_PORT);
+    // For tests, `redirect` makes rules that send the ports where nothing listens, which the
+    // setup's check of its rules must catch.
+    let to_port = if fails("redirect") { 9 } else { setup_port };
     let mut rules =
         format!("nat pass on lo0 inet proto tcp from {SETUP_NET} to {SETUP_NET} -> 127.0.0.1\n");
     for address in setup_addresses() {
         rules.push_str(&format!(
             "rdr pass on lo0 inet proto tcp from any to {address} -> {address} port \
-             {setup_port}\n"
+             {to_port}\n"
         ));
+    }
+    if !state.owns_anchor {
+        refuse_their_anchor()?;
+        state.owns_anchor = true;
+        state.write()?;
     }
     pf_load(Some(ANCHOR), &rules)?;
     hold_pf_on(state)
@@ -744,7 +785,8 @@ fn release(token: &str) -> io::Result<()> {
     }
 }
 
-/// Put the firewall back as the setup found it: [`ANCHOR`] without rules, the main ruleset without
+/// Put the firewall back as the setup found it: [`ANCHOR`] without rules when the rules there are
+/// the setup's, the main ruleset without
 /// rules when the setup loaded it in this boot and it is still what the setup loaded, and the
 /// setup's enable
 /// reference released, so pf goes off when no one else holds it on.
@@ -752,12 +794,13 @@ fn release(token: &str) -> io::Result<()> {
 /// A reading of the rules that fails is the error, rather than taken for no rules: the removal
 /// then keeps its state, and can be run again.
 fn restore_firewall(state: Option<&State>) -> io::Result<()> {
-    if !anchor_rules()?.is_empty() {
-        checked(PFCTL, &["-a", ANCHOR, "-F", "nat"])?;
-    }
     let Some(state) = state else {
         return Ok(());
     };
+    // Rules in the anchor that the setup didn't load are another program's, and stay.
+    if state.owns_anchor && !anchor_rules()?.is_empty() {
+        checked(PFCTL, &["-a", ANCHOR, "-F", "nat"])?;
+    }
     let boot = boot_id();
     if state.owns_main(&boot) && state.empties_main(&boot, &main_rules()?.join("\n")) {
         pf_load(None, "")?;
@@ -786,14 +829,28 @@ fn main_rules() -> io::Result<Vec<String>> {
     Ok(rules)
 }
 
-/// The translation rules of [`ANCHOR`]: none when pf has no such anchor, as `pfctl -s Anchors`
-/// shows, such as before the setup loaded its rules.
+/// The rules of [`ANCHOR`], translation then filter: none when pf has no such anchor, as `pfctl
+/// -s Anchors` shows, such as before the setup loaded its rules.
 fn anchor_rules() -> io::Result<Vec<String>> {
     let anchors = pf_show(&["-s", "Anchors", "-v"])?;
     if !anchors.lines().any(|line| line.trim() == ANCHOR) {
         return Ok(Vec::new());
     }
-    pf_rules(Some(ANCHOR), "nat")
+    let mut rules = pf_rules(Some(ANCHOR), "nat")?;
+    rules.extend(pf_rules(Some(ANCHOR), "rules")?);
+    Ok(rules)
+}
+
+/// Fail when [`ANCHOR`] has rules, which, where the setup didn't load them, are another
+/// program's: the setup would replace them.
+fn refuse_their_anchor() -> io::Result<()> {
+    if anchor_rules()?.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "the pf anchor {ANCHOR} has rules noos dns setup didn't load, which it won't replace"
+        )))
+    }
 }
 
 /// Load `rules` as the ruleset of `anchor`, or of the main ruleset for `None`, from stdin.
@@ -859,30 +916,24 @@ fn boot_id() -> String {
 }
 
 /// Pick the port the rules send every TCP port of the setup addresses to: the first from
-/// [`DNS_SETUP_FIRST_PORT`] to [`DNS_SETUP_LAST_PORT`] this can listen on on every address
-/// without `SO_REUSEADDR`, which no program listens on then, on any address. It returns the
-/// listener too, which holds the port until the check is done with it.
+/// [`DNS_SETUP_FIRST_PORT`] to [`DNS_SETUP_LAST_PORT`] this can bind on every address without
+/// `SO_REUSEADDR`, which no program listens on then, on any address. It returns the bound socket
+/// too, which holds the port until the check is done with it. That socket doesn't listen, so no
+/// program can connect to it.
 ///
 /// The port the node listens on for an earlier setup isn't free, so a setup run again picks
 /// another, and the node moves to it once [`DNS_SETUP_PORT_FILE`] says so.
-fn pick_port() -> io::Result<(u16, TcpListener)> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()?;
-    let _entered = runtime.enter();
+fn pick_port() -> io::Result<(u16, tokio::net::TcpSocket)> {
     for port in DNS_SETUP_FIRST_PORT..=DNS_SETUP_LAST_PORT {
         // A socket of its own, rather than `TcpListener::bind`, which sets `SO_REUSEADDR`: with
-        // it, macOS lets a listener on every address share the port with one on an address.
+        // it, macOS lets a socket on every address share the port with one on an address.
         let socket = tokio::net::TcpSocket::new_v4()?;
         socket.set_reuseaddr(false)?;
         if socket
             .bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
-            .is_err()
+            .is_ok()
         {
-            continue;
-        }
-        if let Ok(listener) = socket.listen(16) {
-            return Ok((port, listener.into_std()?));
+            return Ok((port, socket));
         }
     }
     Err(io::Error::other(format!(
@@ -891,24 +942,45 @@ fn pick_port() -> io::Result<(u16, TcpListener)> {
     )))
 }
 
+/// How many bytes the check's own connection sends first, which no other program can guess.
+const NONCE_LEN: usize = 16;
+
 /// Check that a connection to a port of a setup address reaches that address at `port`, which
-/// `listener`, on every address, holds: no other program can take it there.
-fn check_redirect(listener: TcpListener, port: u16) -> io::Result<()> {
-    listener.set_nonblocking(true)?;
+/// `reserved`, bound on every address, holds: no other program can take it there.
+///
+/// The check listens on the setup address alone, and its connection sends a nonce first: a
+/// connection another program makes to that address, before or during the check, is closed once
+/// its first bytes aren't the nonce, so it can't pass the check for a redirect that doesn't work.
+/// Each connection gets at most [`NONCE_LEN`] bytes read from it, within a second, and the whole
+/// check ends within [`SETTLE_LIMIT`].
+fn check_redirect(reserved: tokio::net::TcpSocket, port: u16) -> io::Result<()> {
     let address = DNS_SETUP_LAST_ADDRESS;
+    // `std`'s listener sets `SO_REUSEADDR`, so it can bind the address beside `reserved`.
+    let listener = TcpListener::bind(SocketAddr::from((address, port)))?;
+    listener.set_nonblocking(true)?;
+    let nonce = nonce();
     let target = SocketAddr::from((address, 9));
     let deadline = Instant::now() + SETTLE_LIMIT;
     let mut last = None;
     while Instant::now() < deadline {
         match TcpStream::connect_timeout(&target, Duration::from_secs(1)) {
-            Ok(stream) => {
-                let taken = Instant::now() + Duration::from_secs(1);
+            Ok(mut stream) => {
+                if let Err(err) = io::Write::write_all(&mut stream, &nonce) {
+                    last = Some(err.to_string());
+                    continue;
+                }
+                let taken = deadline.min(Instant::now() + Duration::from_secs(1));
                 while Instant::now() < taken {
-                    if let Ok((accepted, _)) = listener.accept() {
-                        close_from_the_client(stream, accepted);
-                        return Ok(());
+                    match listener.accept() {
+                        Ok((accepted, _)) => {
+                            if sent_first(&accepted, &nonce, deadline) {
+                                close_from_the_client(stream, accepted);
+                                drop(reserved);
+                                return Ok(());
+                            }
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(20)),
                     }
-                    thread::sleep(Duration::from_millis(20));
                 }
                 last = Some("something else took it".to_owned());
             }
@@ -920,6 +992,40 @@ fn check_redirect(listener: TcpListener, port: u16) -> io::Result<()> {
         "a connection to {target} doesn't reach {address}:{port} ({})",
         last.unwrap_or_default()
     )))
+}
+
+/// [`NONCE_LEN`] bytes no other program can guess, from the standard library's random hash keys.
+fn nonce() -> [u8; NONCE_LEN] {
+    use std::hash::{BuildHasher as _, RandomState};
+    let mut nonce = [0; NONCE_LEN];
+    for chunk in nonce.chunks_mut(8) {
+        let random = RandomState::new().hash_one(Instant::now()).to_le_bytes();
+        chunk.copy_from_slice(&random[..chunk.len()]);
+    }
+    nonce
+}
+
+/// Whether `accepted` sends `nonce` first: it reads no more than that, for no more than a second,
+/// and not past `deadline`.
+fn sent_first(accepted: &TcpStream, nonce: &[u8; NONCE_LEN], deadline: Instant) -> bool {
+    let until = deadline.min(Instant::now() + Duration::from_secs(1));
+    if accepted.set_nonblocking(false).is_err() {
+        return false;
+    }
+    let mut got = [0; NONCE_LEN];
+    let mut len = 0;
+    let mut reader = accepted;
+    while len < NONCE_LEN {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || reader.set_read_timeout(Some(left)).is_err() {
+            return false;
+        }
+        match io::Read::read(&mut reader, &mut got[len..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(read) => len += read,
+        }
+    }
+    &got == nonce
 }
 
 /// Tell the node the port the rules send the connections to, in [`DNS_SETUP_PORT_FILE`], which
@@ -934,16 +1040,25 @@ fn write_port_file(port: u16) -> io::Result<()> {
 }
 
 /// Close the check's connection from its client's end first, and the end this took last, once the
-/// client's close arrives. The end that closes first waits out TIME_WAIT on its address and port,
-/// and on macOS that keeps anything else from listening there: the end this took is at a setup
-/// address's port the setup picked, where the node listens next for the name with that address.
+/// client's close arrives, waiting no more than a second for it. The end that closes first waits
+/// out TIME_WAIT on its address and port, and on macOS that keeps anything else from listening
+/// there: the end this took is at a setup address's port the setup picked, where the node listens
+/// next for the name with that address.
 fn close_from_the_client(client: TcpStream, accepted: TcpStream) {
     drop(client);
-    let mut accepted = accepted;
-    let _ = accepted.set_nonblocking(false);
-    let _ = accepted.set_read_timeout(Some(Duration::from_secs(1)));
-    let mut rest = Vec::new();
-    let _ = io::Read::read_to_end(&mut accepted, &mut rest);
+    let until = Instant::now() + Duration::from_secs(1);
+    let mut reader = &accepted;
+    let mut rest = [0; 64];
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || reader.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
+        match io::Read::read(&mut reader, &mut rest) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
 }
 
 // --- The resolver and the DNS cache ---------------------------------------------------------------
