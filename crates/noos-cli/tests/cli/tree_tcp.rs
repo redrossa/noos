@@ -2,7 +2,8 @@
 //! platform: which addresses it takes, what a start that can't listen does, the token in
 //! `9p-token` an attach must name, and that the tree is the one on `noos.9p`.
 //!
-//! A port is one [`free_port`] picked, as in `tcp.rs`. A client attaches with the token as its
+//! A port is one [`free_port`] picked, as in `tcp.rs`, except a port in use, which is
+//! [`taken_port`]'s. A client attaches with the token as its
 //! attach name (`aname`), read from the node's data folder the way a program on this machine
 //! would.
 
@@ -245,11 +246,94 @@ fn an_empty_address_counts_as_unset() {
     assert!(!noos.config().tree_token_path().exists());
 }
 
-/// A port something else listens on.
+/// A port something else listens on: one the system picks, held from the moment it is picked.
+///
+/// Not a [`free_port`], which lets its port go again before a test listens there: in that
+/// moment another process can take it, and the test then fails on its own listen rather than
+/// on what it checks.
 fn taken_port() -> (TcpListener, u16) {
-    let port = free_port();
-    let listener = TcpListener::bind(v4(port)).expect("listen on a free port");
-    (listener, port)
+    hold_port(&[0])
+}
+
+/// Listen on 127.0.0.1 at the first of `candidates` this process can listen on, trying them in
+/// order, and return that listener and its port. A candidate of 0 lets the system pick the port,
+/// and the port returned is the one it picked.
+///
+/// Each candidate is tried by listening on it, and the listener that works is the one returned:
+/// a port is never let go between being found free and being held, so nothing else can take it
+/// in between. A candidate that can't be listened on, for any reason, is skipped.
+///
+/// Panics with `no port to listen on among <candidates>`, the candidates as `{:?}` shows them
+/// (such as `[20000, 20001]`), when none can be listened on.
+fn hold_port(candidates: &[u16]) -> (TcpListener, u16) {
+    for &port in candidates {
+        let Ok(listener) = TcpListener::bind(v4(port)) else {
+            continue;
+        };
+        let held = listener.local_addr().expect("the held address").port();
+        return (listener, held);
+    }
+    panic!("no port to listen on among {candidates:?}")
+}
+
+/// The message of the panic `run` ends in.
+fn panic_message(run: impl FnOnce() + std::panic::UnwindSafe) -> String {
+    let payload = std::panic::catch_unwind(run).expect_err("a panic");
+    match payload.downcast::<String>() {
+        Ok(message) => *message,
+        Err(payload) => payload
+            .downcast::<&str>()
+            .map(|message| (*message).to_owned())
+            .unwrap_or_default(),
+    }
+}
+
+/// A port another listener holds is skipped: the port held is the next candidate's, here one the
+/// system picks, and it stays held while the listener lives. The other listener keeps its port.
+#[test]
+fn hold_port_skips_a_port_another_listener_holds() {
+    let other = TcpListener::bind(v4(0)).expect("listen on a port the system picks");
+    let taken = other.local_addr().expect("its address").port();
+
+    let (held, port) = hold_port(&[taken, 0]);
+
+    assert_ne!(port, taken);
+    assert_ne!(port, 0);
+    assert_eq!(held.local_addr().expect("the held address"), v4(port));
+    let again = TcpListener::bind(v4(port)).expect_err("the port is still held");
+    assert_eq!(again.kind(), std::io::ErrorKind::AddrInUse, "{again}");
+    assert_eq!(other.local_addr().expect("its address"), v4(taken));
+}
+
+/// A port the system picks is held as soon as `hold_port` returns, as [`taken_port`] uses it.
+#[test]
+fn hold_port_holds_a_port_the_system_picks() {
+    let (held, port) = hold_port(&[0]);
+
+    assert_ne!(port, 0);
+    assert_eq!(held.local_addr().expect("the held address"), v4(port));
+    let again = TcpListener::bind(v4(port)).expect_err("the port is held");
+    assert_eq!(again.kind(), std::io::ErrorKind::AddrInUse, "{again}");
+}
+
+/// With no candidate it can listen on, `hold_port` panics and names them all.
+#[test]
+fn hold_port_with_no_port_to_listen_on_panics() {
+    let first = TcpListener::bind(v4(0)).expect("listen on a port the system picks");
+    let second = TcpListener::bind(v4(0)).expect("listen on another");
+    let ports = [
+        first.local_addr().expect("its address").port(),
+        second.local_addr().expect("its address").port(),
+    ];
+
+    let message = panic_message(move || {
+        hold_port(&ports);
+    });
+
+    assert_eq!(
+        message,
+        format!("no port to listen on among [{}, {}]", ports[0], ports[1])
+    );
 }
 
 /// `noos start --foreground` on a port in use says it can't listen there, exits 1, and leaves
