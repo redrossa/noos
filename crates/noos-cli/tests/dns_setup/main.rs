@@ -2254,15 +2254,41 @@ fn remove_refused_leaves_the_data_directory_as_it_was() {
 /// kern.bootsessionuuid` shows, so a test can act as if the Mac had restarted.
 const TEST_BOOT: &str = "NOOS_TEST_DNS_SETUP_BOOT";
 
-/// The pf enable reference the setup keeps, from what it keeps to undo itself.
-fn setup_token() -> String {
-    let state = Path::new(STATE_DIR).join("dns-setup.state");
-    sudo(&["cat", &state.to_string_lossy()])
+/// The numbers `pfctl -s References` shows: the pf enable references held, and maybe other
+/// numbers beside them, which releasing takes no harm from.
+fn pf_references() -> BTreeSet<String> {
+    sudo(&["pfctl", "-s", "References"])
         .1
-        .lines()
-        .find_map(|line| line.strip_prefix("token "))
+        .split_whitespace()
+        .filter(|word| word.len() >= 10 && word.bytes().all(|byte| byte.is_ascii_digit()))
         .map(str::to_owned)
-        .expect("the setup keeps its pf enable reference")
+        .collect()
+}
+
+/// Release every pf enable reference held now that wasn't in `before`, as a restart drops them.
+fn release_references_since(before: &BTreeSet<String>) {
+    for token in pf_references().difference(before) {
+        sudo(&["pfctl", "-X", token]);
+    }
+}
+
+/// Wait up to 10 seconds for the launchd job to have run to its end, with exit code 0, since it
+/// was last loaded, as loading it runs it.
+#[track_caller]
+fn until_job_ran() {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let shown = job().unwrap_or_default();
+        let lines: Vec<&str> = shown.lines().map(str::trim).collect();
+        if lines.contains(&"state = not running") && lines.contains(&"last exit code = 0") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the job {LABEL} ran to its end:\n{shown}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// The firewall's main ruleset, emptied as on a Mac where nothing loaded `/etc/pf.conf`, and put
@@ -2303,25 +2329,30 @@ fn remove_after_a_restart_keeps_the_main_rules_macos_loaded() {
         return;
     };
     for setup_again in [false, true] {
+        let references = pf_references();
         let empty = EmptyMainRules::take();
         let mut net = Network::start();
         let next = Http::serve("across a restart");
         net.this.quiet(&["expose", "next", &next.tcp()]);
-        net.this.env(TEST_BOOT, "before-the-restart");
+        // The setup, in this boot, and the job that loading it runs, which acts in this boot too:
+        // only what comes after the restart below is told of another.
         net.this.setup();
+        until_job_ran();
         until_curl("http://next.reno.noos/", "across a restart");
         let loaded = pf_rules("");
         assert!(!loaded.is_empty(), "the setup loaded {}", "/etc/pf.conf");
-        let before_restart = setup_token();
 
-        // The restart: the reference the setup held goes with the boot before, and macOS loads
+        // The restart: the references held go with the boot before, and macOS loads
         // `/etc/pf.conf` itself, the same rules the setup loaded.
-        assert!(sudo(&["pfctl", "-X", &before_restart]).0);
+        release_references_since(&references);
         assert!(sudo(&["pfctl", "-f", "/etc/pf.conf"]).0);
         assert_eq!(pf_rules(""), loaded, "macOS loaded the same rules");
         net.this.env(TEST_BOOT, "after-the-restart");
         if setup_again {
             net.this.setup();
+            // The job that loading it runs again knows only the Mac's own boot, not the one this
+            // test tells the commands of; what it holds goes with the rest below.
+            until_job_ran();
             until_curl("http://next.reno.noos/", "across a restart");
         }
 
@@ -2333,6 +2364,7 @@ fn remove_after_a_restart_keeps_the_main_rules_macos_loaded() {
             "setup_again {setup_again}: the main rules macOS loaded are kept"
         );
         assert_eq!(net.this.dns(), "off\n");
+        release_references_since(&references);
         drop(empty);
         assert_eq!(
             Snapshot::take(),
