@@ -130,6 +130,16 @@ fn sudo(args: &[&str]) -> (bool, String) {
     run("sudo", &all)
 }
 
+/// Restart systemd-resolved, as root, and return whether it's running again.
+///
+/// The tests restart it many times in quick succession, through each setup and removal, which
+/// systemd's start rate limit (by default 5 starts in 10 seconds) would refuse. Resetting the unit's
+/// failed state first sets that limit's count back to zero, so the restart is the test's to make.
+fn restart_resolved() -> bool {
+    sudo(&["systemctl", "reset-failed", "systemd-resolved.service"]);
+    sudo(&["systemctl", "restart", "systemd-resolved.service"]).0
+}
+
 /// Whether `sudo` is there, and runs a command as root without asking for a password.
 fn sudo_works() -> bool {
     Command::new("sudo")
@@ -379,6 +389,11 @@ fn closed_without_any_bytes(addr: SocketAddr) {
         got, b"",
         "the connection to {addr} is closed without any bytes"
     );
+}
+
+/// Whether a connection to `addr` is made within [`ATTEMPT`].
+fn reaches(addr: SocketAddr) -> bool {
+    TcpStream::connect_timeout(&addr, ATTEMPT).is_ok()
 }
 
 /// Expect no connection to `addr` to be made: refused, or never answered.
@@ -734,7 +749,7 @@ fn clean(before: &Snapshot) {
         }
     }
     if Snapshot::take().resolved != before.resolved || now.files != before.files {
-        sudo(&["systemctl", "restart", "systemd-resolved.service"]);
+        restart_resolved();
     }
 }
 
@@ -1272,10 +1287,7 @@ fn setup_reaches_next_exposed_at_3000_by_name_and_resolvectl_shows_it() {
         until_curl(&format!("http://next.reno.noos:{port}/"), "next at 3000");
     }
 
-    assert!(
-        sudo(&["systemctl", "restart", "systemd-resolved.service"]).0,
-        "restart systemd-resolved"
-    );
+    assert!(restart_resolved(), "restart systemd-resolved");
     until_resolvectl_shows("next.reno.noos", FIRST);
     until_looked_up("next.reno.noos", FIRST);
     until_curl("http://next.reno.noos/", "next at 3000");
@@ -1507,10 +1519,7 @@ fn setup_is_kept_by_the_system() {
 
     // As at boot: systemd-resolved starts afresh, and the ports' rules aren't there until the
     // unit runs.
-    assert!(
-        sudo(&["systemctl", "restart", "systemd-resolved.service"]).0,
-        "restart systemd-resolved"
-    );
+    assert!(restart_resolved(), "restart systemd-resolved");
     until_looked_up("kept.reno.noos", FIRST);
     let gone = free_port();
     sudo(&["systemctl", "stop", UNIT]);
@@ -1908,7 +1917,9 @@ fn listeners_of_other_programs_on_localhost_get_none_of_the_connections() {
 
 /// `noos dns remove` prints nothing, undoes everything `noos dns setup` did, and turns `noos dns`
 /// off: the device is as it was, the unit and the program it ran are gone, systemd-resolved no
-/// longer has the names, and no port of the service's address reaches anything.
+/// longer has the names, and each port of the service's address reaches what it reached before the
+/// setup: nothing, unless another program listens on every address at that port, as an sshd at
+/// port 22 does.
 #[test]
 fn remove_undoes_everything_setup_did() {
     let Some(machine) = Machine::take() else {
@@ -1917,6 +1928,12 @@ fn remove_undoes_everything_setup_did() {
     let net = Network::start();
     let gone = Http::serve("before the remove");
     net.this.quiet(&["expose", "gone", &gone.tcp()]);
+    let ports: Vec<u16> = [gone.port].into_iter().chain(other_ports()).collect();
+    let reached: Vec<bool> = ports.iter().map(|port| reaches(at(FIRST, *port))).collect();
+    assert!(
+        !reached[0],
+        "nothing reaches the service's own port before the setup"
+    );
     net.this.setup();
     until_curl("http://gone.reno.noos/", "before the remove");
     let program = unit_program().expect("the unit runs a program");
@@ -1943,8 +1960,15 @@ fn remove_undoes_everything_setup_did() {
         "nothing resolves the name"
     );
     assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
-    for port in [gone.port].into_iter().chain(other_ports()) {
-        unreachable(at(FIRST, port));
+    for (port, reached) in ports.into_iter().zip(reached) {
+        if reached {
+            assert!(
+                reaches(at(FIRST, port)),
+                "a connection to {FIRST}:{port} is made, as before the setup"
+            );
+        } else {
+            unreachable(at(FIRST, port));
+        }
     }
 }
 
