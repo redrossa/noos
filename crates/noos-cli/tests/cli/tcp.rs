@@ -84,7 +84,8 @@ pub(crate) fn free_port_probing(
     let deadline = Instant::now() + wait;
     let mut tried = 0;
     loop {
-        let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst)) % COUNT;
+        // Each term below COUNT, so their sum fits in a u16 however far NEXT has counted.
+        let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst) % COUNT) % COUNT;
         tried += 1;
         let mut addrs = vec![v4(port)];
         if ipv6 {
