@@ -42,6 +42,7 @@ Type "desktop dns" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 2s
 Type "Get-DnsClientNrptRule | Where-Object Namespace -eq '.noos' | Format-Table Namespace, NameServers" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 2s
 Type "(Resolve-DnsName next.reno.noos).IPAddress" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 2s
 Type "curl.exe http://next.reno.noos:3000/" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 2s
+Type "# Windows reaches a service only on its own port, so port 80 is refused:" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 1s
 Type "curl.exe http://next.reno.noos/" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 2s
 Type "desktop dns remove" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 1s
 Type "desktop dns" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 3s
