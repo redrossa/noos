@@ -710,6 +710,47 @@ impl Node {
         member.quiet(&["join", code.trim()]);
     }
 
+    /// Start its node as from a shell that isn't elevated, as `runas /trustlevel:0x20000` runs a
+    /// program, through `noos --start-as-user <FILE>` with this node's environment, and wait until
+    /// it answers. From this elevated test, any command would start it as an administrator, as on
+    /// `main`, which `noos dns setup` refuses to reuse.
+    fn start_as_user(&self) {
+        let mut text = String::new();
+        let mut vars: Vec<(String, String)> = std::env::vars()
+            .filter(|(key, _)| !key.starts_with("NOOS_") && !key.contains('='))
+            .collect();
+        vars.push((
+            "NOOS_HOME".to_owned(),
+            self.noos_home().display().to_string(),
+        ));
+        vars.push(("NOOS_NETWORK".to_owned(), "local".to_owned()));
+        vars.extend(self.envs.iter().cloned());
+        for (key, value) in vars {
+            text.push_str(&format!("{key}\0{value}\0"));
+        }
+        let file = self.home.path().join("start-as-user.env");
+        std::fs::write(&file, text).expect("write the environment");
+        run_ok(
+            r"C:\Windows\System32\runas.exe",
+            &[
+                "/trustlevel:0x20000",
+                &format!(
+                    "\"{}\" --start-as-user \"{}\"",
+                    env!("CARGO_BIN_EXE_noos"),
+                    file.display()
+                ),
+            ],
+        );
+        let deadline = Instant::now() + 3 * WAIT;
+        while !self.running() {
+            assert!(
+                Instant::now() < deadline,
+                "the node started as the user answers"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// `noos dns setup`, which works and prints nothing.
     #[track_caller]
     fn setup(&self) {
@@ -763,10 +804,11 @@ struct Network {
 }
 
 impl Network {
-    /// The network, with this node running and `noos dns` off on it.
+    /// The network, with this node running as the user and `noos dns` off on it.
     fn start() -> Self {
         let this = Node::new();
         let member = Node::member();
+        this.start_as_user();
         this.invite(&member);
         this.quiet(&["net", "name", "reno"]);
         Self { this, member }
@@ -1250,12 +1292,12 @@ fn setup_fails_when_the_node_answers_on_another_port() {
         net.this.stop();
         net.this.answer_on(port);
         let server = format!("127.0.0.1:{port}");
+        net.this.start_as_user();
         let shown = if on {
             net.this.quiet(&["dns", "on"]);
             net.this
                 .until_dns_first_line(&format!("on, answering on {server}"))
         } else {
-            // `noos dns` starts the node, as `noos dns on` does.
             net.this.until_dns_first_line("off")
         };
         for unset in [false, true] {
@@ -1678,4 +1720,32 @@ fn an_elevated_start_is_refused_while_the_device_is_set_up() {
     assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
     assert_eq!(this.dns(), "off\n", "`noos dns` is still off");
     stop_in_the_foreground(&this, &mut foreground);
+}
+
+/// On a device that isn't set up, a command run from an elevated shell, here `noos invite`, starts
+/// the node as on `main`, as an administrator. `noos dns setup` from that shell then refuses to
+/// reuse it, with `the running node has administrator rights; stop it with `noos stop` and start
+/// it from a shell that isn't elevated`, exit 1, changing nothing; and `noos dns remove`, with
+/// nothing to undo, succeeds, prints nothing, and changes nothing either.
+#[test]
+fn after_an_elevated_invite_setup_refuses_and_remove_does_nothing() {
+    let Some(machine) = Machine::take() else {
+        return;
+    };
+    assert!(elevated(), "this test runs as an administrator");
+    let this = Node::new();
+    let member = Node::member();
+    this.invite(&member);
+    assert!(this.running(), "`noos invite` started the node");
+
+    this.fails(&["dns", "setup"], ADMINISTRATOR_NODE);
+
+    assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
+    assert_eq!(this.dns(), "off\n", "`noos dns` is still off");
+
+    this.remove();
+
+    assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
+    assert!(this.running(), "the node still runs");
+    assert_eq!(this.dns(), "off\n", "`noos dns` is still off");
 }
