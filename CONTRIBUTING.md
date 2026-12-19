@@ -47,14 +47,32 @@ Before pushing, run the [checks](docs/checks.md).
 4. Mark the PR ready for review once every criterion maps to a passing test.
 5. Squash merge the PR. This closes the issue.
 
+## Code
+
+The checks hold every change to these rules (see
+[Checks](docs/checks.md#code-rules)):
+
+- **No comments.** Names, types and small functions say what code does, and
+  the commit or PR says why it changed. The only comment allowed is
+  `// SAFETY:` on `unsafe` code in `noos-sys`. That includes doc comments: the
+  CLI's help text goes in `clap` attributes, such as `#[command(about = "...")]`
+  and `#[arg(help = "...")]`, not in `///`.
+- **No duplicated code,** in sources or in tests, as `jscpd` finds it. Code two
+  places need goes in one function or module they share.
+- **Clippy's pedantic lints,** with no `#[allow]` or `#[expect]` of a clippy
+  lint. So no function is longer than `too_many_lines` allows: split it.
+- **Tests that catch mutations.** Each mutant `cargo mutants --in-diff` makes of
+  a change, such as a flipped comparison or a function returning a default,
+  must fail a test.
+
 ## Guides
 
 - [Writing issues](docs/writing-issues.md): the feature request and bug
   report templates, and recording a bug's video.
 - [Spec conventions](docs/spec-conventions.md): the behavior every feature
   follows unless its issue says otherwise.
-- [Checks](docs/checks.md): the checks every PR passes, flaky tests, and
-  unsafe code.
+- [Checks](docs/checks.md): the checks every PR passes, the code rules,
+  flaky tests, and unsafe code.
 - [Demos](docs/demos.md): recording the terminal demo every PR shows.
 - [Releasing](docs/releasing.md): how a merged release PR becomes a release.
 

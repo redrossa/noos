@@ -3,6 +3,9 @@ cargo-deny = "0.22.3"
 cargo-dist = "0.34.0"
 "conda:ffmpeg" = "9.1.0"
 "github:bnjbvr/cargo-machete" = "0.10.1"
+# Mutation testing in noos-worker's gate, on Linux only: it has no ARM builds.
+"github:sourcefrog/cargo-mutants" = { version = "27.1.0", os = ["linux"] }
+jscpd = "5.4.4"
 lefthook = "2.2.3"
 # PowerShell 7, for the tests of install.ps1 off Windows, where it must refuse to run.
 powershell = "7.7.0"
