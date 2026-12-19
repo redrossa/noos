@@ -242,7 +242,7 @@ impl Probe {
 
     async fn linux_arch(&self) -> Option<String> {
         // Only the two architectures noos builds for are shown; anything else is unknown.
-        match trimmed(self.run("uname", &["-m"]).await?)?.as_str() {
+        match trimmed(&self.run("uname", &["-m"]).await?)?.as_str() {
             "x86_64" => Some("x86_64".to_owned()),
             "aarch64" | "arm64" => Some("aarch64".to_owned()),
             _ => None,
@@ -277,8 +277,8 @@ impl Probe {
         let mut cores = BTreeSet::new();
         for &cpu in affinity {
             let topology = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
-            let package = trimmed(self.file(&format!("{topology}/physical_package_id"))?)?;
-            let core = trimmed(self.file(&format!("{topology}/core_id"))?)?;
+            let package = trimmed(&self.file(&format!("{topology}/physical_package_id"))?)?;
+            let core = trimmed(&self.file(&format!("{topology}/core_id"))?)?;
             cores.insert((package, core));
         }
 
@@ -290,8 +290,7 @@ impl Probe {
     fn cgroups(&self) -> Cgroups {
         self.file("/proc/self/cgroup")
             .as_deref()
-            .map(Cgroups::parse)
-            .unwrap_or_default()
+            .map_or_default(Cgroups::parse)
     }
 
     /// The smallest memory limit, in bytes, of `cgroups` and the cgroups above them, or
@@ -300,13 +299,13 @@ impl Probe {
         let v2 = up_to_root(V2_ROOT, cgroups.unified.as_deref())
             .into_iter()
             .filter_map(|dir| {
-                let text = trimmed(self.file(&format!("{dir}/memory.max"))?)?;
+                let text = trimmed(&self.file(&format!("{dir}/memory.max"))?)?;
                 text.parse::<u64>().ok()
             });
         let v1 = up_to_root(V1_MEMORY_ROOT, cgroups.memory.as_deref())
             .into_iter()
             .filter_map(|dir| {
-                let text = trimmed(self.file(&format!("{dir}/memory.limit_in_bytes"))?)?;
+                let text = trimmed(&self.file(&format!("{dir}/memory.limit_in_bytes"))?)?;
                 text.parse::<u64>().ok()
             });
 
@@ -318,7 +317,7 @@ impl Probe {
     fn cpu_quota(&self, cgroups: &Cgroups) -> Option<u64> {
         self.quotas(cgroups)
             .iter()
-            .map(|quota| quota.quota.div_ceil(quota.period))
+            .map(|quota| quota.time.div_ceil(quota.period))
             .min()
     }
 
@@ -368,8 +367,8 @@ impl Probe {
         let cgroups = self.cgroups();
         let smallest = self.quotas(&cgroups).into_iter().reduce(|smallest, quota| {
             let (a, b) = (&smallest, &quota);
-            let below = u128::from(b.quota) * u128::from(a.period)
-                < u128::from(a.quota) * u128::from(b.period);
+            let below = u128::from(b.time) * u128::from(a.period)
+                < u128::from(a.time) * u128::from(b.period);
             if below { quota } else { smallest }
         });
 
@@ -387,7 +386,7 @@ impl Probe {
             };
             return Some(CpuTimes::Cgroup {
                 used_ns,
-                quota: quota.quota,
+                quota: quota.time,
                 period: quota.period,
             });
         }
@@ -419,8 +418,8 @@ impl Probe {
         let available = meminfo_bytes(&self.file("/proc/meminfo")?, "MemAvailable")?;
         let cgroups = self.cgroups();
         let left = |dir: &str, limit: &str, usage: &str| {
-            let limit = trimmed(self.file(&format!("{dir}/{limit}"))?)?;
-            let usage = trimmed(self.file(&format!("{dir}/{usage}"))?)?;
+            let limit = trimmed(&self.file(&format!("{dir}/{limit}"))?)?;
+            let usage = trimmed(&self.file(&format!("{dir}/{usage}"))?)?;
             Some(
                 limit
                     .parse::<u64>()
@@ -455,7 +454,7 @@ impl Probe {
             )
             .await;
 
-        printed.as_deref().map(nvidia_free).unwrap_or_default()
+        printed.as_deref().map_or_default(nvidia_free)
     }
 
     async fn linux_gpus(&self) -> Vec<Gpu> {
@@ -469,7 +468,7 @@ impl Probe {
             )
             .await;
 
-        printed.as_deref().map(nvidia_gpus).unwrap_or_default()
+        printed.as_deref().map_or_default(nvidia_gpus)
     }
 
     async fn linux_disks(&self) -> Vec<Disk> {
@@ -487,7 +486,7 @@ impl Probe {
     async fn macos_gpus(&self) -> Vec<Gpu> {
         let printed = self.run("system_profiler", &["SPDisplaysDataType"]).await;
 
-        printed.as_deref().map(display_adapters).unwrap_or_default()
+        printed.as_deref().map_or_default(display_adapters)
     }
 
     async fn macos_disks(&self) -> Vec<Disk> {
@@ -534,7 +533,7 @@ impl Probe {
 
     /// What `sysctl -n <key>` prints, trimmed, or `None`.
     async fn sysctl(&self, key: &str) -> Option<String> {
-        trimmed(self.run("sysctl", &["-n", key]).await?)
+        trimmed(&self.run("sysctl", &["-n", key]).await?)
     }
 
     /// The system file `path`, read inside the test root when there is one.
@@ -587,12 +586,11 @@ impl Probe {
 
         let mut printed = Vec::with_capacity(children.len());
         for child in children {
-            let output = match child {
-                Some(child) => timeout_at(deadline, child.wait_with_output()).await,
-                None => {
-                    printed.push(None);
-                    continue;
-                }
+            let output = if let Some(child) = child {
+                timeout_at(deadline, child.wait_with_output()).await
+            } else {
+                printed.push(None);
+                continue;
             };
             printed.push(match output {
                 Ok(Ok(output)) if output.status.success() => {
@@ -807,14 +805,14 @@ fn macos_cpu_times() -> Option<CpuTimes> {
     None
 }
 
-/// One CPU quota of a cgroup: `quota` of CPU time per `period`.
+/// One CPU quota of a cgroup: `time` of CPU time per `period`.
 #[derive(Debug)]
 struct Quota {
     /// The cgroup's directory.
     dir: String,
     /// Whether it is a cgroup v1 one.
     v1: bool,
-    quota: u64,
+    time: u64,
     period: u64,
 }
 
@@ -829,7 +827,7 @@ impl Quota {
         Some(Quota {
             dir,
             v1,
-            quota,
+            time: quota,
             period,
         })
     }
@@ -867,8 +865,7 @@ fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::metadata(path)
-        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// On Windows, where no tool is run yet, any file.
@@ -878,7 +875,7 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// `text` with its whitespace trimmed, or `None` when nothing is left.
-fn trimmed(text: String) -> Option<String> {
+fn trimmed(text: &str) -> Option<String> {
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
 }
@@ -892,7 +889,7 @@ fn first_value(text: &str, key: &str) -> Option<String> {
     text.lines()
         .filter_map(|line| line.split_once(':'))
         .find(|(name, _)| name.trim() == key)
-        .and_then(|(_, value)| trimmed(value.to_owned()))
+        .and_then(|(_, value)| trimmed(value))
 }
 
 /// The first `model name` in a `/proc/cpuinfo`.
@@ -1056,7 +1053,7 @@ fn nvidia_free(text: &str) -> Vec<Option<u64>> {
         .filter_map(|line| {
             let (rest, free) = line.rsplit_once(',')?;
             let (name, _total) = rest.rsplit_once(',')?;
-            trimmed(name.to_owned())?;
+            trimmed(name)?;
             Some(
                 free.trim()
                     .parse::<u64>()
@@ -1095,16 +1092,14 @@ fn decode(field: &str) -> String {
         let octal = bytes.get(i + 1..i + 4).filter(|digits| {
             bytes[i] == b'\\' && digits.iter().all(|digit| (b'0'..=b'7').contains(digit))
         });
-        match octal.and_then(|digits| u8::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok())
+        if let Some(byte) =
+            octal.and_then(|digits| u8::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok())
         {
-            Some(byte) => {
-                decoded.push(byte);
-                i += 4;
-            }
-            None => {
-                decoded.push(bytes[i]);
-                i += 1;
-            }
+            decoded.push(byte);
+            i += 4;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
         }
     }
 
@@ -1159,7 +1154,7 @@ fn nvidia_gpus(text: &str) -> Vec<Gpu> {
     text.lines()
         .filter_map(|line| {
             let (name, memory) = line.rsplit_once(',')?;
-            let name = trimmed(name.to_owned())?;
+            let name = trimmed(name)?;
             let memory = match memory.trim().parse::<u64>() {
                 Ok(mib) => mib
                     .checked_mul(1 << 20)
@@ -1419,9 +1414,10 @@ mod tests {
 
     /// A tool that prints `lines` and exits 0.
     fn prints(lines: &[&str]) -> String {
+        use std::fmt::Write as _;
         let mut script = String::from("printf '%s\\n'");
         for line in lines {
-            script.push_str(&format!(" '{}'", line.replace('\'', "'\\''")));
+            let _ = write!(script, " '{}'", line.replace('\'', "'\\''"));
         }
         script
     }
@@ -1707,7 +1703,7 @@ mod tests {
 
         let hardware = machine.hardware(Os::Linux).await;
 
-        assert_eq!(hardware.memory, Some(32734504 * 1024));
+        assert_eq!(hardware.memory, Some(32_734_504 * 1024));
     }
 
     #[tokio::test]
@@ -1732,16 +1728,18 @@ mod tests {
 
     /// A `df -B1` that logs its arguments and knows the sizes in `sizes`.
     fn linux_df(machine: &Machine, sizes: &[(&str, u64)]) {
+        use std::fmt::Write as _;
         let log = machine.log("df.log");
         let mut script = format!(
             "printf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" = -B1 ] || exit 9\ncase \"$2\" in\n",
             log.display()
         );
         for (path, size) in sizes {
-            script.push_str(&format!(
+            let _ = writeln!(
+                script,
                 "'{path}') printf '%s\\n' 'Filesystem     1B-blocks  Used Available Use% Mounted on' \
-                 '/dev/x {size} 1 2 1% {path}';;\n"
-            ));
+                 '/dev/x {size} 1 2 1% {path}';;"
+            );
         }
         script.push_str("*) exit 1;;\nesac");
         machine.tool("df", &script);
@@ -1822,7 +1820,7 @@ mod tests {
 
         let log = fs::read_to_string(machine.log("df.log")).expect("df ran");
         let mut asked: Vec<&str> = log.lines().collect();
-        asked.sort();
+        asked.sort_unstable();
         assert!(
             asked.contains(&"-B1 /mnt/my disk"),
             "df was asked: {asked:?}"
@@ -1861,12 +1859,14 @@ mod tests {
 
     /// A `df -k` that knows the sizes in `sizes`, in KiB.
     fn macos_df(machine: &Machine, sizes: &[(&str, u64)]) {
+        use std::fmt::Write as _;
         let mut script = String::from("[ \"$1\" = -k ] || exit 9\ncase \"$2\" in\n");
         for (path, size) in sizes {
-            script.push_str(&format!(
+            let _ = writeln!(
+                script,
                 "'{path}') printf '%s\\n' 'Filesystem   1024-blocks      Used Available Capacity iused ifree %iused  Mounted on' \
-                 '/dev/disk9 {size} 10 20 1% 1 2 0% {path}';;\n"
-            ));
+                 '/dev/disk9 {size} 10 20 1% 1 2 0% {path}';;"
+            );
         }
         script.push_str("*) exit 1;;\nesac");
         machine.tool("df", &script);
@@ -2292,7 +2292,7 @@ mod tests {
     }
 
     /// A `/proc/stat` with the aggregate line and one line per CPU, each with its ten fields:
-    /// user, nice, system, idle, iowait, irq, softirq, steal, guest and guest_nice.
+    /// user, nice, system, idle, iowait, irq, softirq, steal, guest and `guest_nice`.
     fn proc_stat(cpus: &[[u64; 10]]) -> String {
         let mut total = [0u64; 10];
         for cpu in cpus {
@@ -2582,7 +2582,7 @@ mod tests {
     async fn usage_linux_free_is_memavailable_when_it_is_below_every_limit() {
         let machine = available("0::/a\n");
         machine.file("/sys/fs/cgroup/a/memory.max", &format!("{}\n", 64 * GIB));
-        machine.file("/sys/fs/cgroup/a/memory.current", &format!("{}\n", GIB));
+        machine.file("/sys/fs/cgroup/a/memory.current", &format!("{GIB}\n"));
 
         let usage = usage_after(&machine, Os::Linux, vec![0], |_| {}).await;
 
@@ -2617,7 +2617,7 @@ mod tests {
     #[tokio::test]
     async fn usage_linux_free_is_never_less_than_0() {
         let machine = available("0::/a\n");
-        machine.file("/sys/fs/cgroup/a/memory.max", &format!("{}\n", GIB));
+        machine.file("/sys/fs/cgroup/a/memory.max", &format!("{GIB}\n"));
         machine.file("/sys/fs/cgroup/a/memory.current", &format!("{}\n", 2 * GIB));
 
         let usage = usage_after(&machine, Os::Linux, vec![0], |_| {}).await;
@@ -2629,10 +2629,10 @@ mod tests {
     #[tokio::test]
     async fn usage_linux_free_skips_a_limit_whose_usage_cannot_be_read() {
         let machine = available("0::/a/b\n");
-        machine.file("/sys/fs/cgroup/a/b/memory.max", &format!("{}\n", GIB));
+        machine.file("/sys/fs/cgroup/a/b/memory.max", &format!("{GIB}\n"));
         machine.file("/sys/fs/cgroup/a/b/memory.current", "lots\n");
         machine.file("/sys/fs/cgroup/a/memory.max", &format!("{}\n", 4 * GIB));
-        machine.file("/sys/fs/cgroup/a/memory.current", &format!("{}\n", GIB));
+        machine.file("/sys/fs/cgroup/a/memory.current", &format!("{GIB}\n"));
 
         let usage = usage_after(&machine, Os::Linux, vec![0], |_| {}).await;
 

@@ -70,6 +70,7 @@ impl SocketName {
     pub const MAX_LEN: usize = 32;
 
     /// The name, as it was given.
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -134,21 +135,18 @@ impl FromStr for TcpAddress {
         };
         let rest = input.strip_prefix("tcp:").ok_or_else(invalid)?;
 
-        let (host, port) = match rest.strip_prefix('[') {
-            Some(bracketed) => {
-                let (inside, after) = bracketed.split_once(']').ok_or_else(invalid)?;
-                let port = after.strip_prefix(':').ok_or_else(invalid)?;
-                (TcpHost::V6(inside.parse().map_err(|_| invalid())?), port)
-            }
-            None => {
-                let (host, port) = rest.split_once(':').ok_or_else(invalid)?;
-                let host = if host == "localhost" {
-                    TcpHost::Localhost
-                } else {
-                    TcpHost::V4(host.parse().map_err(|_| invalid())?)
-                };
-                (host, port)
-            }
+        let (host, port) = if let Some(bracketed) = rest.strip_prefix('[') {
+            let (inside, after) = bracketed.split_once(']').ok_or_else(invalid)?;
+            let port = after.strip_prefix(':').ok_or_else(invalid)?;
+            (TcpHost::V6(inside.parse().map_err(|_| invalid())?), port)
+        } else {
+            let (host, port) = rest.split_once(':').ok_or_else(invalid)?;
+            let host = if host == "localhost" {
+                TcpHost::Localhost
+            } else {
+                TcpHost::V4(host.parse().map_err(|_| invalid())?)
+            };
+            (host, port)
         };
 
         // Digits only, so no sign, and no leading zero, so no 0 either.
@@ -156,9 +154,10 @@ impl FromStr for TcpAddress {
             && port.len() <= 5
             && port.bytes().all(|b| b.is_ascii_digit())
             && !port.starts_with('0');
-        let port: u16 = match digits {
-            true => port.parse().map_err(|_| invalid())?,
-            false => return Err(invalid()),
+        let port: u16 = if digits {
+            port.parse().map_err(|_| invalid())?
+        } else {
+            return Err(invalid());
         };
 
         Ok(TcpAddress {
@@ -171,12 +170,14 @@ impl FromStr for TcpAddress {
 
 impl TcpAddress {
     /// The `<PORT>` of the address.
+    #[must_use]
     pub fn port(&self) -> u16 {
         self.port
     }
 
     /// Whether its host is a loopback address a program on this machine connects to: `127.0.0.1`,
     /// `::1` however it is written, or `localhost`.
+    #[must_use]
     pub fn is_loopback(&self) -> bool {
         match self.host {
             TcpHost::V4(ip) => ip == Ipv4Addr::LOCALHOST,
@@ -187,6 +188,7 @@ impl TcpAddress {
 
     /// The socket addresses it stands for, in the order to try them: `localhost` is 127.0.0.1,
     /// then `::1`, without asking the system's resolver.
+    #[must_use]
     pub fn socket_addrs(&self) -> Vec<SocketAddr> {
         match self.host {
             TcpHost::V4(ip) => vec![SocketAddr::from((ip, self.port))],
@@ -199,6 +201,7 @@ impl TcpAddress {
     }
 
     /// Whether its host is `localhost`, which stands for more than one address.
+    #[must_use]
     pub fn is_localhost(&self) -> bool {
         self.host == TcpHost::Localhost
     }
@@ -523,7 +526,12 @@ impl ExposedStore {
             .ok_or(Refusal::NotExposed)?;
 
         match address {
+            #[cfg(unix)]
             Address::Unix(path) => self.connect_unix(&path).await,
+            // Windows has no Unix sockets, so a path, which only a file copied from elsewhere
+            // could hold there, is never connected to.
+            #[cfg(not(unix))]
+            Address::Unix(_) => Err(Refusal::CouldNotConnect),
             Address::Tcp(tcp) => connect_tcp(&tcp)
                 .await
                 .map(|stream| Box::new(stream) as Box<dyn Duplex>)
@@ -546,13 +554,6 @@ impl ExposedStore {
             Ok(stream) => Ok(Box::new(stream)),
             Err(_) => Err(Refusal::CouldNotConnect),
         }
-    }
-
-    /// Windows has no Unix sockets, so a path, which only a file copied from elsewhere could hold
-    /// there, is never connected to.
-    #[cfg(not(unix))]
-    async fn connect_unix(&self, _path: &Path) -> Result<Box<dyn Duplex>, Refusal> {
-        Err(Refusal::CouldNotConnect)
     }
 
     fn lock(&self) -> MutexGuard<'_, Names> {

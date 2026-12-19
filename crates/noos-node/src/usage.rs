@@ -144,8 +144,7 @@ impl UsageStore {
                     .received
                     .get(&node)
                     .filter(|(_, at)| now.saturating_duration_since(*at) <= KEPT_FOR)
-                    .map(|(usage, _)| usage.clone())
-                    .unwrap_or_default();
+                    .map_or_default(|(usage, _)| usage.clone());
                 (node, usage)
             })
             .collect();

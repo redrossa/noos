@@ -109,7 +109,7 @@ async fn node_on(machine: &Machine) -> TestNode {
 async fn old_node_on(machine: &Machine) -> TestNode {
     spawn_changing_config(|config| {
         machine.host(config);
-        config.share_hardware = false;
+        config.withhold(noos_node::Shared::Hardware);
     })
     .await
 }
@@ -190,7 +190,7 @@ async fn a_node_in_no_network_reports_only_its_own_hardware() {
         assert_eq!(model(Some(&shown.hardware)).as_deref(), Some("Lonely CPU"));
         assert_eq!(shown.members, [], "no network, no members");
     })
-    .await
+    .await;
 }
 
 /// A tool that takes long doesn't hold up a node starting: it answers at once, and reports
@@ -222,7 +222,7 @@ async fn a_slow_tool_does_not_hold_up_a_node_starting() {
         let shown = resources(&mut client).await;
         assert_eq!(model(Some(&shown.hardware)).as_deref(), Some("Slow CPU"));
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -238,7 +238,7 @@ async fn a_joiner_and_its_inviter_see_each_other_within_10_seconds() {
         let shown = until_shows(&mut b.client().await, a.id(), "CPU A").await;
         assert_eq!(model(Some(&shown.hardware)).as_deref(), Some("CPU B"));
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -259,7 +259,7 @@ async fn members_see_a_new_member_they_never_dialled_within_10_seconds() {
         until_shows(&mut b.client().await, c.id(), "CPU C").await;
         until_shows(&mut c.client().await, b.id(), "CPU B").await;
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -289,7 +289,7 @@ async fn members_are_reported_in_node_id_order() {
             "node ID order is the order of the IDs as printed",
         );
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -311,7 +311,7 @@ async fn a_member_restarted_with_new_hardware_is_seen_within_10_seconds() {
         let shown = until_shows(&mut b.client().await, a.id(), "CPU A").await;
         assert_eq!(model(Some(&shown.hardware)).as_deref(), Some("New CPU"));
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -334,7 +334,7 @@ async fn a_restarted_node_is_given_its_members_hardware_again_within_10_seconds(
         until_shows(&mut client_b, a_id, "New A").await;
         until_shows(&mut a.client().await, b.id(), "CPU B").await;
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -363,7 +363,7 @@ async fn an_unreachable_member_shows_what_it_last_gave_across_restarts() {
             "and A restarted",
         );
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -398,7 +398,7 @@ async fn a_members_hardware_is_never_passed_on_by_another_member() {
             "D never heard from C: {shown:?}"
         );
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -421,7 +421,7 @@ async fn a_member_that_has_given_nothing_shows_unknown() {
         assert_eq!(shown.members[0].node, member_id);
         assert_eq!(shown.members[0].hardware, None);
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -450,7 +450,7 @@ async fn a_member_on_noos_0_1_0_shows_unknown() {
             "{shown_later:?}"
         );
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -488,7 +488,7 @@ async fn members_on_noos_0_1_0_still_join_net_and_ping_this_version() {
             }
         }
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -509,7 +509,7 @@ async fn a_node_reports_the_hardware_it_had_when_it_started() {
             "a restart reads the machine again",
         );
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -539,7 +539,7 @@ async fn a_member_that_leaves_is_forgotten_until_its_hardware_comes_again() {
         // C comes back as a node that gives no hardware, so anything A shows for it now is
         // something A kept from before C left.
         let mut stopped = c.stop().await;
-        stopped.config.share_hardware = false;
+        stopped.config.withhold(noos_node::Shared::Hardware);
         let c = stopped.start().await;
         join(&a, &c).await;
         until_shows(&mut client_a, b.id(), "CPU B").await;
@@ -548,7 +548,7 @@ async fn a_member_that_leaves_is_forgotten_until_its_hardware_comes_again() {
         let shown = resources(&mut client_a).await;
         assert_eq!(member_model(&shown, c_id), None, "{shown:?}");
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -582,7 +582,7 @@ async fn leaving_forgets_every_members_hardware() {
         let shown = until_shows(&mut client_a, b.id(), "CPU B").await;
         assert_eq!(member_model(&shown, c_id), None, "{shown:?}");
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -621,7 +621,7 @@ async fn a_stranger_is_given_no_hardware_and_is_never_listed() {
         stranger.close().await;
         member.close().await;
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -660,7 +660,7 @@ async fn a_node_that_left_is_given_no_hardware() {
         left.close().await;
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member that asks is answered with the node's hardware first, then gives its own, and
@@ -711,5 +711,5 @@ async fn a_member_that_asks_is_given_hardware_and_gives_its_own() {
 
         member.close().await;
     })
-    .await
+    .await;
 }

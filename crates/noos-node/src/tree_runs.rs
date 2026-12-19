@@ -316,8 +316,7 @@ impl TreeRuns {
         self.inner.prune();
         let dirs = self.inner.dirs.lock().expect("runs lock");
         dirs.get(&scope)
-            .map(|dir| dir.runs.keys().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|dir| dir.runs.keys().copied().collect())
     }
 
     /// Run `number` of `scope`'s `run/`, if it is there.
@@ -333,7 +332,7 @@ impl TreeRuns {
     }
 
     /// Open `scope`'s `run/new`.
-    pub(crate) fn open_new(&self, scope: Scope) -> Handle {
+    pub(crate) fn open_new(scope: Scope) -> Handle {
         Handle::New(NewHandle {
             scope,
             started: tokio::sync::Mutex::new(None),
@@ -373,7 +372,7 @@ impl TreeRuns {
     }
 
     /// The size of the open file `handle` now.
-    pub(crate) fn size(&self, handle: &Handle) -> u64 {
+    pub(crate) fn size(handle: &Handle) -> u64 {
         match handle {
             Handle::New(_) => 0,
             Handle::File(handle) => handle.run.len(handle.file),
@@ -412,7 +411,7 @@ impl TreeRuns {
                     .start(new.scope, request, resources)
                     .await?;
                 *started = Some(number);
-                Ok(data.len() as u32)
+                Ok(u32::try_from(data.len()).expect("a write is under 4 GiB"))
             }
             Handle::File(handle) if handle.writer => handle.run.write_stdin(data).await,
             Handle::File(_) => Err(EACCES),
@@ -473,7 +472,7 @@ impl Inner {
         for (at, node) in members.iter().copied().enumerate() {
             match self.on_member(node, command.clone()).await {
                 Ok(started) => return Ok((node, started)),
-                Err(err) if tries_next(&err) && at + 1 < members.len() => continue,
+                Err(err) if tries_next(&err) && at + 1 < members.len() => {}
                 Err(err) => return Err(start_errno(&err)),
             }
         }
@@ -515,9 +514,9 @@ impl Inner {
         for dir in dirs.values_mut() {
             dir.runs.retain(|_, run| {
                 let state = run.state.lock().expect("run lock");
-                !state
+                state
                     .idle_since
-                    .is_some_and(|since| since.elapsed() >= self.keep)
+                    .is_none_or(|since| since.elapsed() < self.keep)
             });
         }
     }
@@ -560,8 +559,7 @@ impl Run {
             RunFile::Node => format!("{node}\n").into_bytes(),
             RunFile::Status => state
                 .code
-                .map(|code| format!("{code}\n").into_bytes())
-                .unwrap_or_default(),
+                .map_or_default(|code| format!("{code}\n").into_bytes()),
             RunFile::Stdout | RunFile::Stderr | RunFile::Stdin => Vec::new(),
         }
     }
@@ -612,7 +610,7 @@ impl Run {
         if self.state.lock().expect("run lock").stdin_closed {
             return Err(EPIPE);
         }
-        let count = data.len() as u32;
+        let count = u32::try_from(data.len()).expect("a write is under 4 GiB");
         if data.is_empty() {
             return Ok(0);
         }
@@ -739,7 +737,7 @@ async fn drive_here(
         std::future::pending::<()>().await;
     };
     let ended = async {
-        let (_, _, status) = tokio::join!(
+        let ((), (), status) = tokio::join!(
             collect(run, stdout, RunFile::Stdout),
             collect(run, stderr, RunFile::Stderr),
             running.child.wait(),

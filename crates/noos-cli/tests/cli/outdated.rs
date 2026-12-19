@@ -58,7 +58,7 @@ impl OldNode {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            answer(stream, protocol, resources.as_deref(), &requests)
+                            answer(stream, protocol, resources.as_deref(), &requests);
                         }
                         Err(_) => std::thread::sleep(Duration::from_millis(10)),
                     }
@@ -123,7 +123,10 @@ fn answer(
             // A node on this protocol cannot read anything newer: it hangs up.
             _ => return,
         };
-        let mut frame = (reply.len() as u32).to_be_bytes().to_vec();
+        let mut frame = u32::try_from(reply.len())
+            .expect("a length that fits")
+            .to_be_bytes()
+            .to_vec();
         frame.extend(reply);
         if stream.write_all(&frame).is_err() {
             return;

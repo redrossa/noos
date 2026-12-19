@@ -281,7 +281,7 @@ impl Connections {
                     // hang up only when nothing is. Hanging up on unused connections is what keeps
                     // a member from accumulating links nobody uses, and a normal close is what
                     // makes that member drop its own entry for this node.
-                    _ = tokio::time::sleep(left) => {
+                    () = tokio::time::sleep(left) => {
                         if me
                             .left(node, generation)
                             .is_some_and(|left| !left.is_zero())
@@ -319,7 +319,7 @@ pub(crate) fn route_of(connection: &Connection) -> Option<Route> {
 
     let path = paths
         .iter()
-        .find(|path| path.is_selected())
+        .find(iroh::endpoint::Path::is_selected)
         .or_else(|| paths.iter().next())?;
 
     Some(if path.is_relay() {

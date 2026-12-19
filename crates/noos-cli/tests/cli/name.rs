@@ -388,7 +388,7 @@ fn a_name_with_clear_is_a_usage_error() {
         assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
         assert!(stderr.starts_with("error: "), "clap's format: {stderr}");
         assert!(stderr.contains("cannot be used with"), "{stderr}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
         assert!(!node_running(node.config()), "{args:?} started a node");
     }
 }
@@ -740,7 +740,7 @@ fn a_member_on_the_previous_release_is_shown_without_a_name() {
     let home = tempfile::tempdir().expect("the old member's NOOS_HOME");
     let old = LocalNode::in_dir_with(&home, |config| {
         config.test_hostname = Some("old-box".to_owned());
-        config.share_names = false;
+        config.withhold(noos_node::Shared::Names);
     });
     let code = stdout_of(&mut nodes.run, &["invite"]);
     old.block_on(async {

@@ -163,8 +163,7 @@ pub(crate) fn command_json(command: &[Vec<u8>]) -> String {
 pub(crate) fn rfc3339(time: SystemTime) -> String {
     let seconds = time
         .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_secs() as i64)
-        .unwrap_or(0);
+        .map_or(0, |since| since.as_secs().cast_signed());
     let (days, of_day) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
     let (year, month, day) = civil_from_days(days);
 

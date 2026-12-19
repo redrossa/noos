@@ -29,7 +29,7 @@ fn free_port() -> u16 {
     const FIRST: u16 = 20_000;
     const COUNT: u16 = 12_000;
 
-    let start = std::process::id() as u16 % COUNT;
+    let start = u16::try_from(std::process::id() & u32::from(u16::MAX)).expect("16 bits") % COUNT;
     loop {
         let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst)) % COUNT;
         let free = TcpListener::bind(("127.0.0.1", port)).is_ok()
@@ -91,7 +91,8 @@ fn tcp_answers(server: SocketAddr, timeout: Duration) -> bool {
         .set_read_timeout(Some(timeout))
         .expect("a read timeout");
     let bytes = query();
-    let mut framed = (bytes.len() as u16).to_be_bytes().to_vec();
+    let length = u16::try_from(bytes.len()).expect("a query under 64 KiB");
+    let mut framed = length.to_be_bytes().to_vec();
     framed.extend_from_slice(&bytes);
     if stream.write_all(&framed).is_err() {
         return false;
@@ -164,5 +165,5 @@ async fn dns_listeners_end_with_the_node_and_the_port_is_free_for_the_next() {
             "something answers over TCP while DNS is off"
         );
     })
-    .await
+    .await;
 }

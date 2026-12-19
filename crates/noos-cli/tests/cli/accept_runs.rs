@@ -37,7 +37,11 @@ fn assert_fails(output: &Output, error: &str) {
 
 /// The allowed node IDs, as `noos accept-runs` prints them: one per line.
 fn listing(nodes: &[NodeId]) -> String {
-    nodes.iter().map(|node| format!("{node}\n")).collect()
+    use std::fmt::Write as _;
+    nodes.iter().fold(String::new(), |mut text, node| {
+        let _ = writeln!(text, "{node}");
+        text
+    })
 }
 
 /// A node lets no member run commands until one is added; `add` prints nothing, and from then on
@@ -95,7 +99,7 @@ fn allowed_members_are_listed_in_order() {
     }
 
     let mut expected = vec![other_id, inviter.id()];
-    expected.sort_by_key(|node| node.to_string());
+    expected.sort_by_key(std::string::ToString::to_string);
     assert_printed(&accept_runs(&mut one, &[]), &listing(&expected));
 }
 
@@ -161,7 +165,7 @@ fn other_arguments_are_a_usage_error() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
         assert!(stderr.starts_with("error: "), "{stderr}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
     }
 }
 

@@ -56,6 +56,7 @@ fn fails_with(noos: &mut Noos, args: &[&str], error: &str) {
 /// name's length plus two, then its path.
 #[cfg(unix)]
 fn listing(entries: &[(&str, &std::path::Path)]) -> String {
+    use std::fmt::Write as _;
     let width = entries
         .iter()
         .map(|(name, _)| name.len())
@@ -64,8 +65,10 @@ fn listing(entries: &[(&str, &std::path::Path)]) -> String {
         + 2;
     entries
         .iter()
-        .map(|(name, path)| format!("{name:width$}{}\n", path.display()))
-        .collect()
+        .fold(String::new(), |mut text, (name, path)| {
+            let _ = writeln!(text, "{name:width$}{}", path.display());
+            text
+        })
 }
 
 /// `noos exposed` prints nothing, and exits 0, when nothing is exposed.
@@ -107,7 +110,7 @@ fn a_name_that_is_not_valid_is_a_usage_error() {
                 stderr.starts_with("error: invalid value"),
                 "clap's usage error for `noos {args:?}`: {stderr}",
             );
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, b"");
         }
     }
 }

@@ -159,6 +159,7 @@ pub(crate) fn services(noos: &mut Noos) -> String {
 /// the longest name's length plus two, then its port, or `-` for none, padded to the longest of
 /// those plus two, then the node ID that exposes it, or the IDs of several, ordered by node ID.
 pub(crate) fn listing(entries: &[(&str, Option<u16>, &[NodeId])]) -> String {
+    use std::fmt::Write as _;
     let port_text =
         |port: &Option<u16>| port.map_or_else(|| "-".to_owned(), |port| port.to_string());
     let width = entries
@@ -175,14 +176,14 @@ pub(crate) fn listing(entries: &[(&str, Option<u16>, &[NodeId])]) -> String {
         + 2;
     entries
         .iter()
-        .map(|(name, port, nodes)| {
+        .fold(String::new(), |mut text, (name, port, nodes)| {
             let mut nodes = nodes.to_vec();
             nodes.sort();
             let nodes: Vec<String> = nodes.iter().map(NodeId::to_string).collect();
             let port = port_text(port);
-            format!("{name:width$}{port:port_width$}{}\n", nodes.join(" "))
+            let _ = writeln!(text, "{name:width$}{port:port_width$}{}", nodes.join(" "));
+            text
         })
-        .collect()
 }
 
 /// Wait up to 10 seconds for `noos services` to print `expected`, and fail with what it printed
@@ -720,7 +721,9 @@ fn a_connection_no_node_serves_is_closed_and_reported() {
 fn forward_by_name_tries_each_previous_release_member_in_turn() {
     let mut nodes = TwoNodes::start();
     let old = |inviter: &Inviter| {
-        Member::join_with(inviter, |config| config.share_exposure_times = false)
+        Member::join_with(inviter, |config| {
+            config.withhold(noos_node::Shared::ExposureTimes);
+        })
     };
     // The inviter tells this node of each join on a connection the two hold.
     reach(&mut nodes.run, nodes.inviter.id());
@@ -798,7 +801,9 @@ fn forward_by_name_starts_before_any_node_exposes_the_name() {
 fn a_member_on_an_older_release_gives_no_names() {
     let mut nodes = TwoNodes::start();
     // A node that doesn't give its names, as noos 0.1.15 and earlier don't.
-    let old = Member::join_with(&nodes.inviter, |config| config.share_services = false);
+    let old = Member::join_with(&nodes.inviter, |config| {
+        config.withhold(noos_node::Shared::Services);
+    });
     let port = free_port();
     let _server = Labelled::serve(port, "old");
     old.node.expose_tcp("web", &tcp(port));
@@ -835,7 +840,9 @@ fn forward_by_a_name_that_is_not_valid_is_a_usage_error() {
 
 /// A member that stands in for one on the previous release, which gives its names without ports.
 fn previous_release_member(inviter: &Inviter) -> Member {
-    Member::join_with(inviter, |config| config.share_exposure_times = false)
+    Member::join_with(inviter, |config| {
+        config.withhold(noos_node::Shared::ExposureTimes);
+    })
 }
 
 /// The port and nodes `node` lists for `name`, or `None` when it doesn't list it.

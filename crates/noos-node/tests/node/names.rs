@@ -219,7 +219,7 @@ async fn a_node_is_named_after_its_hostname() {
         let nameless = named_by_host("...", |_| ()).await;
         assert_eq!(name_of(&nameless).await, None);
     })
-    .await
+    .await;
 }
 
 /// The owner sets a name, sets another, and clears it.
@@ -237,7 +237,7 @@ async fn the_owner_sets_and_clears_the_name() {
         set_name(&node, None).await;
         assert_eq!(name_of(&node).await, None);
     })
-    .await
+    .await;
 }
 
 /// A name the owner set stays across restarts, whatever the hostname is then.
@@ -253,7 +253,7 @@ async fn a_name_that_was_set_is_kept_across_restarts() {
 
         assert_eq!(name_of(&node).await, Some(name("studio")));
     })
-    .await
+    .await;
 }
 
 /// A name the owner cleared stays cleared across restarts: the hostname doesn't come back.
@@ -272,7 +272,7 @@ async fn a_name_that_was_cleared_stays_cleared_across_restarts() {
         let node = stopped.start().await;
         assert_eq!(name_of(&node).await, None, "another hostname");
     })
-    .await
+    .await;
 }
 
 /// A node whose owner never set or cleared its name takes it from its hostname as it is each time
@@ -289,7 +289,7 @@ async fn an_unset_name_follows_the_hostname_at_each_start() {
 
         assert_eq!(name_of(&node).await, Some(name("beta")));
     })
-    .await
+    .await;
 }
 
 /// A node in no network knows its own name alone, or none.
@@ -303,7 +303,7 @@ async fn a_node_in_no_network_knows_its_own_name() {
         set_name(&node, None).await;
         assert_eq!(names(&mut client).await, []);
     })
-    .await
+    .await;
 }
 
 /// Two nodes that join learn each other's names within 10 seconds, and a change to a name, or its
@@ -339,7 +339,7 @@ async fn members_learn_a_name_and_its_changes_within_10_seconds() {
         )
         .await;
     })
-    .await
+    .await;
 }
 
 /// Every member learns a name, not only the node that invited it: the third node of a network
@@ -362,7 +362,7 @@ async fn every_member_learns_every_name() {
         let renamed = by_id(&[(a.id(), "alpha"), (b.id(), "beta"), (c.id(), "delta")]);
         until_names(&mut b.client().await, "B learns C's new name", &renamed).await;
     })
-    .await
+    .await;
 }
 
 /// A member that was offline while a node's name changed learns it when it next reaches that node:
@@ -391,7 +391,7 @@ async fn a_member_that_was_offline_learns_a_name_when_it_next_reaches_the_node()
         )
         .await;
     })
-    .await
+    .await;
 }
 
 /// A member that leaves the network is no longer named, so its name names no node.
@@ -418,7 +418,7 @@ async fn a_member_that_leaves_is_no_longer_named() {
         )
         .await;
     })
-    .await
+    .await;
 }
 
 /// A member on noos 0.1.33, which has no names, still joins, and is never named, whatever its
@@ -427,7 +427,10 @@ async fn a_member_that_leaves_is_no_longer_named() {
 async fn a_member_on_the_previous_release_has_no_name() {
     bounded(async {
         let a = named_by_host("alpha", |_| ()).await;
-        let old = named_by_host("old-box", |config| config.share_names = false).await;
+        let old = named_by_host("old-box", |config| {
+            config.withhold(noos_node::Shared::Names);
+        })
+        .await;
         let b = named_by_host("beta", |_| ()).await;
         join(&old, &a).await;
         join(&b, &a).await;
@@ -447,5 +450,5 @@ async fn a_member_on_the_previous_release_has_no_name() {
             .await
             .expect("the old member pings A");
     })
-    .await
+    .await;
 }

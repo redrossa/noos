@@ -669,16 +669,15 @@ impl JoinHandler {
         }
 
         while let Some(done) = waiting.join_next().await {
-            match done {
-                Ok(Ok(())) => {}
-                // Which members took an announcement is not reported to anyone yet: nothing
-                // acts on it, because a member told nothing is caught by the member lists
-                // being exchanged, which has to work regardless. A *panic* is not an
-                // announcement that failed, and swallowing one here would turn a node that
-                // broke into a join that reported success.
-                Ok(Err(_)) => {}
-                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-                Err(_) => {}
+            // Which members took an announcement is not reported to anyone yet: nothing acts on
+            // it, because a member told nothing is caught by the member lists being exchanged,
+            // which has to work regardless. A *panic* is not an announcement that failed, and
+            // swallowing one here would turn a node that broke into a join that reported
+            // success.
+            if let Err(err) = done
+                && err.is_panic()
+            {
+                std::panic::resume_unwind(err.into_panic());
             }
         }
     }
@@ -696,17 +695,14 @@ impl ProtocolHandler for JoinHandler {
         // carries an offer.
         let budget = JoinBudget::start(self.join_limit);
 
-        let streams = match timeout_at(budget.deadline(), connection.accept_bi()).await {
-            Ok(Ok(streams)) => streams,
-            // The peer hung up or broke the stream, or this node ran out of the time it
-            // allows a join before a stream appeared: all three are a connection with no
-            // join in it.
-            Ok(Err(_)) | Err(_) => {
-                connection.close(CLOSE_NO_OFFER, NO_OFFER_REASON);
-                return Ok(());
-            }
+        // The peer hung up or broke the stream, or this node ran out of the time it allows a
+        // join before a stream appeared: all three are a connection with no join in it.
+        let Ok(Ok((mut send, mut recv))) =
+            timeout_at(budget.deadline(), connection.accept_bi()).await
+        else {
+            connection.close(CLOSE_NO_OFFER, NO_OFFER_REASON);
+            return Ok(());
         };
-        let (mut send, mut recv) = streams;
 
         let offer = match timeout_at(budget.deadline(), frame::recv(&mut recv)).await {
             Err(_expired) => None,
@@ -863,11 +859,14 @@ async fn offer_on(
     };
     frame::send(&mut send, &offer)
         .await
-        .map_err(io_failure_from)?;
+        .map_err(|err| io_failure_from(&err))?;
     send.finish()
         .map_err(|err| io_failure_str(&format!("finishing the join stream: {err}")))?;
 
-    match frame::recv(&mut recv).await.map_err(io_failure_from)? {
+    match frame::recv(&mut recv)
+        .await
+        .map_err(|err| io_failure_from(&err))?
+    {
         Some(JoinMessage::Accepted {
             network,
             counter,
@@ -882,7 +881,7 @@ async fn offer_on(
                 Err(Error::AlreadyInNetwork { network }) => Err(Failure::AlreadyInNetwork {
                     network: *network.as_bytes(),
                 }),
-                Err(err) => Err(io_failure_from(err)),
+                Err(err) => Err(io_failure_from(&err)),
             }
         }
         Some(JoinMessage::Rejected { reason }) if reason == REMOVED_REASON => {
@@ -914,6 +913,16 @@ pub(crate) enum AnnounceError {
     /// The member answered something other than an acknowledgement, so it did not store the
     /// announcement.
     NotStored,
+}
+
+/// What this node dials a member with: its endpoint, the members it has dialled (see
+/// [`key_exchange::connect`]), and the member protocol, which says whether the member still
+/// counts this node as one of its own.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Dialler<'a> {
+    pub(crate) endpoint: &'a Endpoint,
+    pub(crate) dialled: &'a key_exchange::Dialled,
+    pub(crate) members: &'a MemberHandler,
 }
 
 /// `noos/member/2`: members of this node's network only.
@@ -1266,7 +1275,9 @@ impl MemberHandler {
             return Err(no_network());
         }
         let own = self.endpoint.addr();
-        self.store.advertise(&own).map_err(io_failure_from)?;
+        self.store
+            .advertise(&own)
+            .map_err(|err| io_failure_from(&err))?;
         let Some((network, counter, entries)) = self.store.sync_state() else {
             return Err(no_network());
         };
@@ -1292,7 +1303,7 @@ impl MemberHandler {
                 // itself saying it left, which only it can.
                 self.store
                     .record_left(node, counter)
-                    .map_err(io_failure_from)?;
+                    .map_err(|err| io_failure_from(&err))?;
                 return Err(Failure::Rejected {
                     node: node_id,
                     reason: NOT_IN_NETWORK_REASON.to_string(),
@@ -1329,7 +1340,7 @@ impl MemberHandler {
         match self
             .store
             .sync(network, node, counter, &entries, &addr)
-            .map_err(io_failure_from)?
+            .map_err(|err| io_failure_from(&err))?
         {
             Some(_) => Ok(()),
             None => Err(io_failure_str("this node left the network during the sync")),
@@ -1562,11 +1573,10 @@ async fn ping_on(
 ) -> Result<Duration, Failure> {
     let nonce = random_nonce();
 
-    let (mut send, mut recv) = match connection.open_bi().await {
-        Ok(streams) => streams,
-        // A member refuses this node by closing the connection, which is something opening a
-        // stream can fail on before anything was sent.
-        Err(_) => return Err(no_answer(connection, node, limit)),
+    // A member refuses this node by closing the connection, which is something opening a
+    // stream can fail on before anything was sent.
+    let Ok((mut send, mut recv)) = connection.open_bi().await else {
+        return Err(no_answer(connection, node, limit));
     };
 
     if frame::send(&mut send, &MemberMessage::Ping { nonce })
@@ -1580,9 +1590,8 @@ async fn ping_on(
     }
 
     let started = Instant::now();
-    let answer = match frame::recv(&mut recv).await {
-        Ok(answer) => answer,
-        Err(_) => return Err(no_answer(connection, node, limit)),
+    let Ok(answer) = frame::recv(&mut recv).await else {
+        return Err(no_answer(connection, node, limit));
     };
     let rtt = started.elapsed();
 
@@ -1658,7 +1667,7 @@ fn random_nonce() -> [u8; PING_NONCE_LEN] {
 }
 
 /// A failure with no variant of its own, in the shape the local socket carries.
-fn io_failure_from(err: Error) -> Failure {
+fn io_failure_from(err: &Error) -> Failure {
     io_failure_str(&err.to_string())
 }
 

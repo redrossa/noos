@@ -56,6 +56,7 @@ impl fmt::Display for StopReason {
 
 /// `at` in UTC, in whole seconds, as `YYYY-MM-DDTHH:MM:SSZ`: `2026-12-08T15:29:32Z`. A fraction
 /// of a second is dropped, not rounded.
+#[must_use]
 pub fn utc_time(at: SystemTime) -> String {
     // A clock before 1970 has no line here to write: the epoch is the closest time.
     let secs = at
@@ -73,6 +74,7 @@ pub fn utc_time(at: SystemTime) -> String {
 
 /// The line a node appends to its log when it has started, without its newline:
 /// `noos: started at <TIME>, noos <VERSION>`, with `<TIME>` as [`utc_time`] writes `at`.
+#[must_use]
 pub fn started_line(at: SystemTime, version: &str) -> String {
     format!("noos: started at {}, noos {version}", utc_time(at))
 }
@@ -80,6 +82,7 @@ pub fn started_line(at: SystemTime, version: &str) -> String {
 /// The line a node appends to its log when it has shut down, without its newline:
 /// `noos: stopped at <TIME> by <REASON>`, with `<TIME>` as [`utc_time`] writes `at`, and
 /// `<REASON>` as [`StopReason`] displays `reason`.
+#[must_use]
 pub fn stopped_line(at: SystemTime, reason: StopReason) -> String {
     format!("noos: stopped at {} by {reason}", utc_time(at))
 }
@@ -108,9 +111,8 @@ pub(crate) fn append_stopped(config: &Config, reason: StopReason) {
 /// running or keeps having stopped, and a node in the foreground prints nothing on stderr, so the
 /// log says what a node can and stderr stays as it was.
 fn append(config: &Config, line: &str) {
-    let mut log = match config.open_private_log() {
-        Ok(log) => log,
-        Err(_) => return,
+    let Ok(mut log) = config.open_private_log() else {
+        return;
     };
     let _ = writeln!(log, "{line}");
 }
@@ -129,12 +131,13 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     // Months run from March, the era's first, so the tenth of them, December, is the last.
     let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = (day_of_year - (153 * shifted_month + 2) / 5 + 1) as u32;
-    let month = if shifted_month < 10 {
+    let day = u32::try_from(day_of_year - (153 * shifted_month + 2) / 5 + 1).expect("a day from 1");
+    let month = u32::try_from(if shifted_month < 10 {
         shifted_month + 3
     } else {
         shifted_month - 9
-    } as u32;
+    })
+    .expect("a month from 1");
     // January and February belong to the year after the era's year they fall in.
     (if month <= 2 { year + 1 } else { year }, month, day)
 }

@@ -34,11 +34,13 @@ impl NetworkId {
     pub const LEN: usize = 16;
 
     /// A network ID from its exact bytes.
+    #[must_use]
     pub const fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
         Self(bytes)
     }
 
     /// The ID's bytes.
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8; Self::LEN] {
         &self.0
     }
@@ -52,6 +54,7 @@ impl NetworkId {
     /// It must never be reused. The ID is the only thing that says two member records
     /// belong to the same network, so a network that reused an older ID would inherit
     /// that network's members and everything they trust.
+    #[must_use]
     pub fn generate() -> Self {
         let mut bytes = [0u8; Self::LEN];
         rand::rng().fill_bytes(&mut bytes);
@@ -63,6 +66,7 @@ impl NetworkId {
     ///
     /// Not a stable identifier: two networks can share it. Use [`Display`] for
     /// anything that must round-trip or be compared.
+    #[must_use]
     pub fn fmt_short(&self) -> String {
         self.to_string()[..8].to_owned()
     }

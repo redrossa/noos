@@ -56,7 +56,7 @@ enum Shell {
     Core,
 }
 
-/// The two PowerShells a node owner may paste the command into.
+/// The two versions of PowerShell a node owner may paste the command into.
 const SHELLS: [Shell; 2] = [Shell::Desktop, Shell::Core];
 
 impl Shell {
@@ -89,11 +89,11 @@ impl Turn {
         let (count, freed) = &RUNNING;
         let mut running = count
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while *running >= TURNS {
             running = freed
                 .wait(running)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         *running += 1;
         Turn
@@ -105,7 +105,7 @@ impl Drop for Turn {
         let (count, freed) = &RUNNING;
         *count
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) -= 1;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
         freed.notify_one();
     }
 }
@@ -211,7 +211,7 @@ fn fixture(key: &str, make: impl FnOnce(&Path)) -> PathBuf {
     static MAKING: Mutex<()> = Mutex::new(());
     let _making = MAKING
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let done = fixtures().join(key);
     if done.is_dir() {
         return done;
@@ -229,10 +229,13 @@ fn fixture(key: &str, make: impl FnOnce(&Path)) -> PathBuf {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
     Sha256::digest(bytes)
         .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+        .fold(String::new(), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
 }
 
 /// A short hash of some bytes, to name a fixture after what it holds.
@@ -314,7 +317,11 @@ struct Run {
 impl Run {
     /// Asserts it exited `code`, printed exactly `lines` on stderr, and nothing on stdout.
     fn assert(&self, code: i32, lines: &[String]) {
-        let expected: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        use std::fmt::Write as _;
+        let expected: String = lines.iter().fold(String::new(), |mut text, line| {
+            let _ = writeln!(text, "{line}");
+            text
+        });
         assert_eq!(self.stderr, expected, "stderr");
         assert_eq!(self.stdout, "", "stdout");
         assert_eq!(self.code, Some(code), "exit code");
@@ -504,19 +511,18 @@ impl World {
 
     /// The session's PowerShell around the installer, in `Iex` mode.
     fn session(&self) -> String {
+        use std::fmt::Write as _;
         // The setup's own progress, such as PowerShell's "Preparing modules for first use", is
         // hidden; the installer runs with the default.
         let mut script = String::from("$ProgressPreference = 'SilentlyContinue'\n");
         let quote = |path: &Path| ps_quote(&path.display().to_string());
-        script.push_str(&format!(
-            "$NoosTestRegistry = {}\n",
-            ps_quote(&self.registry)
-        ));
-        script.push_str(&format!("$NoosTestWebLog = {}\n", quote(&self.web_log())));
-        script.push_str(&format!(
-            "$NoosTestPathFails = ${}\n",
+        let _ = writeln!(script, "$NoosTestRegistry = {}", ps_quote(&self.registry));
+        let _ = writeln!(script, "$NoosTestWebLog = {}", quote(&self.web_log()));
+        let _ = writeln!(
+            script,
+            "$NoosTestPathFails = ${}",
             if self.path_fails { "true" } else { "false" }
-        ));
+        );
         // The fake keys are made before PowerShell starts, by `create_keys`.
         script.push_str("$NoosTestWeb = @{}\n");
         for (index, (url, reply)) in self.web.iter().enumerate() {
@@ -529,19 +535,21 @@ impl World {
                 Reply::File(file) => format!("@{{ Kind = 'file'; Path = {} }}", quote(file)),
                 Reply::Status(code) => format!("@{{ Kind = 'status'; Code = {code} }}"),
             };
-            script.push_str(&format!("$NoosTestWeb[{}] = {entry}\n", ps_quote(url)));
+            let _ = writeln!(script, "$NoosTestWeb[{}] = {entry}", ps_quote(url));
         }
         script.push_str(SHADOWS);
         script.push_str(&self.before);
-        script.push_str(&format!(
+        let _ = writeln!(
+            script,
             "\n$ProgressPreference = 'Continue'\n\
              Get-Content -Raw -LiteralPath {} | Invoke-Expression\n\
-             $NoosTestExit = $LASTEXITCODE\n$ProgressPreference = 'SilentlyContinue'\n",
+             $NoosTestExit = $LASTEXITCODE\n$ProgressPreference = 'SilentlyContinue'",
             quote(&install_ps1())
-        ));
+        );
         script.push_str(&self.after);
         // The user's PATH as the run left it, then the fake keys go.
-        script.push_str(&format!(
+        let _ = write!(
+            script,
             r#"
 $key = Microsoft.PowerShell.Management\Get-Item -LiteralPath "$NoosTestRegistry\User"
 $value = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
@@ -552,7 +560,7 @@ $key.Close()
 Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recurse -Force
 "#,
             quote(&self.root().join("registry.txt"))
-        ));
+        );
         script
     }
 
@@ -805,7 +813,7 @@ fn assert_nothing_installed(world: &World) {
     );
 }
 
-/// Runs a failing install in both PowerShells, into a missing install folder, and checks it
+/// Runs a failing install in both versions of PowerShell, into a missing install folder, and checks it
 /// printed `lines` and changed nothing. With `with_node`, it also runs it over an old stub noos
 /// whose node runs, in Windows PowerShell, and checks that noos.exe and the node are as they
 /// were and that it was not stopped.
@@ -1358,12 +1366,12 @@ fn install_folder_is_checked_before_the_node_is_stopped() {
     world.place_old(&stub_exe(OLD));
     world.set_state("running");
     world.archive(&zip_of(&stub_exe(NEW)));
-    let _denied = DenyWrites::to(&world.install_dir());
+    let denied = DenyWrites::to(&world.install_dir());
     world.run(Shell::Desktop).assert_fails(&[
         say(&format!("downloading noos {LOCAL} for {TARGET}")),
         error(&format!("could not install {}", world.exe().display())),
     ]);
-    drop(_denied);
+    drop(denied);
     assert_old_node_untouched(&world);
 }
 
@@ -1582,7 +1590,7 @@ fn checksum_matches_ignoring_case_and_what_follows_it() {
         .assert(0, &installed(LOCAL, NEW, &world.exe()));
 }
 
-/// A zip of its own, made from files in a staging folder, as a case's NOOS_TEST_ARCHIVE.
+/// A zip of its own, made from files in a staging folder, as a case's `NOOS_TEST_ARCHIVE`.
 fn custom_archive(world: &mut World, files: &[(&str, &[u8])]) {
     let staging = world.root().join("staging");
     for (path, bytes) in files {

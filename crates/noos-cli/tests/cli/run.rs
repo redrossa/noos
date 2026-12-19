@@ -159,13 +159,18 @@ fn assert_ran(output: &Output) {
 
 /// The hex of `bytes`, as `noos-test-run args` prints an argument.
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut text, b| {
+        let _ = write!(text, "{b:02x}");
+        text
+    })
 }
 
 /// The command is started with exactly the arguments it was given: nothing a shell would read,
 /// such as spaces, quotes, globs and variables, is read, and empty arguments and flags are kept.
 #[test]
 fn the_command_gets_exactly_its_arguments() {
+    use std::fmt::Write as _;
     let mut pair = Pair::start();
     let given = [
         "two words",
@@ -188,10 +193,10 @@ fn the_command_gets_exactly_its_arguments() {
     let output = pair.run(&steps);
 
     assert_ran(&output);
-    let expected: String = given
-        .iter()
-        .map(|arg| format!("{}\n", hex(arg.as_bytes())))
-        .collect();
+    let expected: String = given.iter().fold(String::new(), |mut text, arg| {
+        let _ = writeln!(text, "{}", hex(arg.as_bytes()));
+        text
+    });
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
 }
 
@@ -261,7 +266,7 @@ fn stdout_and_stderr_are_passed_on_unchanged() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&output.stderr), "oops\n");
     let mut expected = b"first\n".to_vec();
-    expected.extend((0..size).map(|i| (i % 251) as u8));
+    expected.extend((0..size).map(|i| u8::try_from(i % 251).expect("a byte")));
     assert!(
         output.stdout == expected,
         "stdout is the command's, byte for byte"
@@ -286,7 +291,9 @@ fn output_arrives_as_the_command_writes_it() {
 #[test]
 fn stdin_is_passed_on_and_its_end_closes_the_commands() {
     let mut pair = Pair::start();
-    let input: Vec<u8> = (0..300_000u32).map(|i| (i % 256) as u8).collect();
+    let input: Vec<u8> = (0..300_000u32)
+        .map(|i| u8::try_from(i % 256).expect("a byte"))
+        .collect();
 
     let mut child = pair
         .run_command(&["cat", "out", "stdin ended"])
@@ -414,7 +421,7 @@ fn a_member_that_does_not_allow_this_node_refuses() {
 fn a_member_on_an_older_release_does_not_accept_runs() {
     for post_quantum in [false, true] {
         let inviter = Inviter::spawn_with(|config| {
-            config.share_runs = false;
+            config.withhold(noos_node::Shared::Runs);
             config.post_quantum = post_quantum;
         });
         let home = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -509,7 +516,7 @@ fn usage_errors_exit_255() {
             args.join(" ")
         );
         assert!(stderr.starts_with("error: "), "clap's format: {stderr}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
     }
 
     // `--help` is no error.
@@ -663,7 +670,7 @@ fn a_member_that_cannot_write_its_runs_log_does_not_start_the_command() {
 #[test]
 fn a_lost_connection_is_reported_and_stops_the_command() {
     let mut pair = Pair::start();
-    let (mut running, _pid) = start_waiting(&mut pair);
+    let (mut running, pid) = start_waiting(&mut pair);
 
     pair.there.reset_args().arg("stop").assert().success();
 
@@ -676,7 +683,10 @@ fn a_lost_connection_is_reported_and_stops_the_command() {
         )
     );
     #[cfg(unix)]
-    wait_until("the command to stop", || !alive(&_pid));
+    wait_until("the command to stop", || !alive(&pid));
+    // Windows has no `kill -0` to ask with.
+    #[cfg(not(unix))]
+    drop(pid);
 }
 
 /// When the member's node stops during a run, it stops the command and logs the run's end: the
@@ -685,7 +695,7 @@ fn a_lost_connection_is_reported_and_stops_the_command() {
 #[test]
 fn a_member_whose_node_stops_logs_the_end_of_its_run() {
     let mut pair = Pair::start();
-    let (mut running, _pid) = start_waiting(&mut pair);
+    let (mut running, pid) = start_waiting(&mut pair);
 
     pair.there.reset_args().arg("stop").assert().success();
     assert_eq!(running.wait().code(), Some(RUN_FAILURE));
@@ -707,20 +717,26 @@ fn a_member_whose_node_stops_logs_the_end_of_its_run() {
         lines[1]
     );
     #[cfg(unix)]
-    assert!(!alive(&_pid), "the command stopped");
+    assert!(!alive(&pid), "the command stopped");
+    // Windows has no `kill -0` to ask with.
+    #[cfg(not(unix))]
+    drop(pid);
 }
 
 /// When the member loses the connection to the node that ran the command, it stops the command.
 #[test]
 fn the_member_stops_the_command_when_the_connection_is_lost() {
     let mut pair = Pair::start();
-    let (_running, _pid) = start_waiting(&mut pair);
+    let (_running, pid) = start_waiting(&mut pair);
 
     pair.here.reset_args().arg("stop").assert().success();
 
     ended(&pair);
     #[cfg(unix)]
-    assert!(!alive(&_pid), "the command stopped");
+    assert!(!alive(&pid), "the command stopped");
+    // Windows has no `kill -0` to ask with.
+    #[cfg(not(unix))]
+    drop(pid);
 }
 
 /// Seconds since 1970 of a time written `YYYY-MM-DDTHH:MM:SSZ`, which is RFC 3339 in UTC with
@@ -760,7 +776,8 @@ fn assert_recent(time: &str) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("after 1970")
-        .as_secs() as i64;
+        .as_secs()
+        .cast_signed();
     assert!((now - seconds).abs() < 300, "{time} is not now");
 }
 
@@ -772,7 +789,7 @@ fn command_of(json: &str) -> Vec<String> {
 /// The program `noos-test-run` and `steps`, as `runs.log` should name them.
 fn logged(steps: &[&str]) -> Vec<String> {
     let mut command = vec![test_run_program().display().to_string()];
-    command.extend(steps.iter().map(|step| step.to_string()));
+    command.extend(steps.iter().map(std::string::ToString::to_string));
     command
 }
 

@@ -79,7 +79,7 @@ use std::{
 };
 
 use iroh::{
-    Endpoint, EndpointAddr,
+    EndpointAddr,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt},
     protocol::{AcceptError, ProtocolHandler},
 };
@@ -95,8 +95,7 @@ use crate::{
     Error, NetworkId, NodeId, Result,
     accept_runs::AcceptRuns,
     folder::{self, Copy, Ignore, Item, Manifest},
-    frame,
-    key_exchange::{self, Dialled},
+    frame, key_exchange,
     local::{ClientStream, ServerStream},
     network_store::NetworkStore,
     protocol::{self, Failure},
@@ -297,11 +296,12 @@ impl ProtocolHandler for RunHandler {
         // From here its end is written down however this run ends, a node that stops included.
         child.record(Arc::clone(&self.log), remote, run);
 
-        let started = match in_copy {
-            true => RunMessage::StartedHere {
+        let started = if in_copy {
+            RunMessage::StartedHere {
                 run: run.to_bytes(),
-            },
-            false => RunMessage::Started,
+            }
+        } else {
+            RunMessage::Started
         };
         serve(&connection, &mut child, send, recv, started).await;
         Ok(())
@@ -333,9 +333,8 @@ enum Received {
 async fn receive_copy(recv: &mut RecvStream, root: PathBuf, ignore: &[u8]) -> Received {
     let mut copy = Copy::create(root, ignore).ok();
     loop {
-        let item = match frame::recv(recv).await {
-            Ok(Some(RunMessage::Item(item))) => item,
-            _ => return Received::Lost,
+        let Ok(Some(RunMessage::Item(item))) = frame::recv(recv).await else {
+            return Received::Lost;
         };
         let done = matches!(item, Item::Done);
         if let Some(writing) = &mut copy
@@ -456,7 +455,7 @@ impl Running {
         if let Some(pid) = self
             .child
             .id()
-            .and_then(|pid| rustix::process::Pid::from_raw(pid as i32))
+            .and_then(|pid| rustix::process::Pid::from_raw(pid.cast_signed()))
         {
             // The process group this command leads, which it was started in.
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
@@ -469,12 +468,11 @@ impl Drop for Running {
     /// Dropped before it ended, as a node that stops drops the runs it serves: stop it, and write
     /// its end down with the code that stopping it gives, since it can't be waited for here.
     fn drop(&mut self) {
-        let code = match self.child.try_wait() {
-            Ok(Some(status)) => exit_code(status),
-            Ok(None) | Err(_) => {
-                self.kill();
-                KILLED
-            }
+        let code = if let Ok(Some(status)) = self.child.try_wait() {
+            exit_code(status)
+        } else {
+            self.kill();
+            KILLED
         };
         self.ended(code);
         // A folder a process is still in, or has a file open in, can't be deleted on Windows: the
@@ -604,9 +602,12 @@ async fn stop_asked(connection: &Connection) {
 async fn send_changes(send: &mut SendStream, copy: &Copy) -> Result<()> {
     let mut changes = copy.changes();
     loop {
-        let item = changes
-            .next_item()
-            .map_err(|path| Error::Io(io::Error::other(format!("could not read {path:?}"))))?;
+        let item = changes.next_item().map_err(|path| {
+            Error::Io(io::Error::other(format!(
+                "could not read {}",
+                path.display()
+            )))
+        })?;
         let Some(item) = item else {
             return Ok(());
         };
@@ -656,11 +657,8 @@ where
 /// bounded by `limit`. With `here`, a folder's `.noosignore`, it runs in a copy of the folder,
 /// and the answer is the member's [`RunMessage::Ready`] for the copy rather than the command
 /// started: see [`relay_copy`].
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn open(
-    endpoint: &Endpoint,
-    dialled: &Dialled,
-    members: &remote::MemberHandler,
+    dialler: remote::Dialler<'_>,
     member: &EndpointAddr,
     network: NetworkId,
     command: Vec<Vec<u8>>,
@@ -677,8 +675,9 @@ pub(crate) async fn open(
 
     // Whether the member is there and counts this node as a member, which the member protocol
     // says.
-    members
-        .connection(endpoint, member, limit)
+    dialler
+        .members
+        .connection(dialler.endpoint, member, limit)
         .await
         .map_err(|failure| match failure {
             Failure::Timeout { .. } => unreachable("the member did not answer"),
@@ -690,14 +689,13 @@ pub(crate) async fn open(
     let dial_limit = deadline
         .saturating_duration_since(Instant::now())
         .min(RUN_DIAL_LIMIT);
-    let connection = match timeout(
+    let Ok(Ok(connection)) = timeout(
         dial_limit,
-        key_exchange::connect(endpoint, dialled, member.clone(), RUN_ALPN),
+        key_exchange::connect(dialler.endpoint, dialler.dialled, member.clone(), RUN_ALPN),
     )
     .await
-    {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(_)) | Err(_) => return Err(not_accepted()),
+    else {
+        return Err(not_accepted());
     };
 
     let in_copy = here.is_some();
@@ -727,10 +725,13 @@ pub(crate) async fn open(
         }
         Ok(Some((_, _, RunMessage::NotAllowed))) => not_accepted(),
         Ok(Some((_, _, RunMessage::CouldNotStart))) => Failure::CouldNotStart { node },
-        Ok(Some(_)) | Ok(None) | Err(_) => match refused(&connection).await {
-            true => not_accepted(),
-            false => unreachable("the member did not answer"),
-        },
+        Ok(Some(_) | None) | Err(_) => {
+            if refused(&connection).await {
+                not_accepted()
+            } else {
+                unreachable("the member did not answer")
+            }
+        }
     };
     connection.close(CLOSE_DONE, b"done");
 
@@ -764,12 +765,9 @@ pub(crate) async fn relay_copy(
         })
     };
     loop {
-        let item = match frame::recv(local).await {
-            Ok(Some(protocol::RunInput::Item(item))) => item,
-            _ => {
-                connection.close(CLOSE_STOPPED, b"stopped");
-                return Err(None);
-            }
+        let Ok(Some(protocol::RunInput::Item(item))) = frame::recv(local).await else {
+            connection.close(CLOSE_STOPPED, b"stopped");
+            return Err(None);
         };
         let done = matches!(item, Item::Done);
         if frame::send(send, &RunMessage::Item(item)).await.is_err() {
@@ -876,13 +874,15 @@ pub(crate) async fn carry(
                 if send.write_all(&bytes).await.is_err() {
                     break;
                 }
-                let credit = protocol::RunOutput::StdinCredit(bytes.len() as u32);
+                let credit = protocol::RunOutput::StdinCredit(
+                    u32::try_from(bytes.len()).expect("a chunk of stdin is small"),
+                );
                 if send_output(&local_write, credit).await.is_err() {
                     break;
                 }
             }
         }
-        std::future::pending::<()>().await
+        std::future::pending::<()>().await;
     };
 
     let ended = tokio::select! {
@@ -1066,12 +1066,11 @@ impl Here {
 
     /// Keep `item` of the changes aside.
     fn receive(&mut self, item: Item) -> Result<()> {
-        let changes = match &mut self.changes {
-            Some(changes) => changes,
-            None => {
-                let dir = self.runs.join(format!("{}-back", self.run));
-                self.changes.insert(folder::Changes::new(dir)?)
-            }
+        let changes = if let Some(changes) = &mut self.changes {
+            changes
+        } else {
+            let dir = self.runs.join(format!("{}-back", self.run));
+            self.changes.insert(folder::Changes::new(dir)?)
         };
         changes.receive(item).map_err(Error::Io)
     }
@@ -1110,7 +1109,7 @@ impl RunInput {
         for chunk in bytes.chunks(CHUNK) {
             let credit = self
                 .credit
-                .acquire_many(chunk.len() as u32)
+                .acquire_many(u32::try_from(chunk.len()).expect("a chunk is small"))
                 .await
                 .map_err(|_| Error::Io(io::Error::other("the run is over")))?;
             credit.forget();
@@ -1127,6 +1126,7 @@ impl RunInput {
     }
 
     /// What stops the command, for a run in a copy of a folder: see [`RunStop`].
+    #[must_use]
     pub fn stopper(&self) -> RunStop {
         RunStop {
             writer: Arc::clone(&self.writer),

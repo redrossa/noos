@@ -129,17 +129,14 @@ pub(crate) fn clear_socket_path(path: &Path) -> Result<()> {
 /// Syncing a file makes its contents survive a crash; the rename that moves a temp file
 /// into place is a change to the *directory*, and without this the rename can be lost
 /// even though the file's contents were synced.
-#[cfg(unix)]
 pub(crate) fn sync_dir(path: &Path) -> Result<()> {
+    // Opening a directory to sync it is not a thing on Windows; renaming over a file is what
+    // carries the change there.
+    if cfg!(not(unix)) {
+        return Ok(());
+    }
     File::open(path)
         .map_err(Error::Io)?
         .sync_all()
         .map_err(Error::Io)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn sync_dir(_path: &Path) -> Result<()> {
-    // Opening a directory to sync it is not a thing here; renaming over a file is what
-    // carries the change.
-    Ok(())
 }

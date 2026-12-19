@@ -50,7 +50,7 @@ async fn spawn_creates_the_secret_key_on_first_start() {
             "the node should have created its data directory",
         );
     })
-    .await
+    .await;
 }
 
 #[cfg(unix)]
@@ -63,7 +63,7 @@ async fn spawn_creates_the_data_dir_private_to_its_owner() {
         // read it.
         assert_eq!(mode(&node.config.data_dir), 0o700, "{:?}", node.config);
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -85,7 +85,7 @@ async fn a_second_node_in_the_same_data_dir_is_refused() {
         assert!(node.config.secret_key_path().is_file(), "{:?}", node.config);
         assert!(node.config.lock_path().is_file(), "{:?}", node.config);
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -98,7 +98,7 @@ async fn node_id_is_the_same_after_a_restart() {
 
         assert_eq!(again.id(), id, "a restart must reuse the stored key");
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -109,7 +109,7 @@ async fn separate_data_dirs_are_separate_nodes() {
 
         assert_ne!(a.id(), b.id(), "each node creates its own key");
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -132,5 +132,5 @@ async fn a_shutdown_releases_the_data_dir_for_the_next_node() {
         assert_eq!(third.id(), id, "the same key every time");
         third.shutdown().await.expect("shut node down");
     })
-    .await
+    .await;
 }

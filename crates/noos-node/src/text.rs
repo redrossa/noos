@@ -12,12 +12,14 @@ const RESOURCE_LABEL: usize = 8;
 ///
 /// One decimal place keeps a link faster than a millisecond (a reused connection on one
 /// machine) from reading as `0 ms`, without implying more accuracy than the measurement has.
+#[must_use]
 pub fn format_rtt(rtt: Duration) -> String {
     format!("{:.1} ms", rtt.as_secs_f64() * 1000.0)
 }
 
 /// A size in bytes as `noos resources` prints it: the largest of B, KiB, MiB, GiB and TiB in
 /// which it is at least 1, with one decimal, halves rounded up, and bytes with none.
+#[must_use]
 pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
 
@@ -39,6 +41,7 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 /// The words for a route, in the lower case of a column rather than the name of a variant.
+#[must_use]
 pub fn route_word(route: Route) -> &'static str {
     match route {
         Route::Direct => "direct",
@@ -53,12 +56,13 @@ pub fn route_word(route: Route) -> &'static str {
 /// A GPU `nvidia-smi` lists, which on Linux is every one, ends with its free memory. A Mac's
 /// GPUs come from `system_profiler`, which says nothing of what is free, so their lines don't.
 pub fn hardware_lines(hardware: Option<&Hardware>, usage: &Usage) -> String {
+    use std::fmt::Write as _;
     let Some(hardware) = hardware else {
         return "unknown\n".to_owned();
     };
     let mut lines = String::new();
     let mut line = |label: &str, value: &str| {
-        lines.push_str(&format!("{label:RESOURCE_LABEL$}{value}\n"));
+        let _ = writeln!(lines, "{label:RESOURCE_LABEL$}{value}");
     };
 
     let arch = hardware.arch.as_deref().unwrap_or("unknown");
@@ -100,7 +104,7 @@ pub fn hardware_lines(hardware: Option<&Hardware>, usage: &Usage) -> String {
         if from_nvidia_smi {
             let free = usage.gpus.get(at).copied().flatten();
             let free = free.map_or("unknown".to_owned(), format_size);
-            shown.push_str(&format!(", {free} free"));
+            let _ = write!(shown, ", {free} free");
         }
         line("gpu", &shown);
     }
@@ -111,7 +115,9 @@ pub fn hardware_lines(hardware: Option<&Hardware>, usage: &Usage) -> String {
 /// What `noos resources` prints: one block per node, this node first, as its full ID and
 /// ` (self)`, then every member by node ID, with an empty line between blocks. Each block's lines
 /// after its first are [`hardware_lines`], indented by two spaces.
+#[must_use]
 pub fn resources_text(this: NodeId, resources: &Resources) -> String {
+    use std::fmt::Write as _;
     let mut text = format!("{this} (self)\n");
     text.push_str(&indented(&hardware_lines(
         Some(&resources.hardware),
@@ -121,7 +127,7 @@ pub fn resources_text(this: NodeId, resources: &Resources) -> String {
     let mut members: Vec<_> = resources.members.iter().collect();
     members.sort_by_key(|member| member.node);
     for member in members {
-        text.push_str(&format!("\n{}\n", member.node));
+        let _ = writeln!(text, "\n{}", member.node);
         text.push_str(&indented(&hardware_lines(
             member.hardware.as_ref(),
             &member.usage,
@@ -133,12 +139,17 @@ pub fn resources_text(this: NodeId, resources: &Resources) -> String {
 
 /// Each line of `lines` indented by two spaces.
 fn indented(lines: &str) -> String {
-    lines.lines().map(|line| format!("  {line}\n")).collect()
+    use std::fmt::Write as _;
+    lines.lines().fold(String::new(), |mut text, line| {
+        let _ = writeln!(text, "  {line}");
+        text
+    })
 }
 
 /// The line `noos ping` prints for `pong`, an answer from `node`, and a newline: the node's short
 /// ID, the round trip, the route, and `, post-quantum` when the connection's keys were agreed with
 /// X25519MLKEM768.
+#[must_use]
 pub fn ping_line(node: NodeId, pong: &Pong) -> String {
     // Only a connection agreed with X25519MLKEM768 says so: a member on 0.1.14 or earlier gets
     // the line it always had.
@@ -157,15 +168,17 @@ pub fn ping_line(node: NodeId, pong: &Pong) -> String {
 
 /// What `noos exposed` prints for `sockets`, in the order given: one line each, the name padded
 /// to the longest name's length plus two, then its path or address. Nothing at all for none.
+#[must_use]
 pub fn exposed_text(sockets: &[Exposed]) -> String {
+    use std::fmt::Write as _;
     let width = sockets
         .iter()
         .map(|socket| socket.name.as_str().len())
         .max()
         .unwrap_or(0)
         + 2;
-    sockets
-        .iter()
-        .map(|socket| format!("{:width$}{}\n", socket.name.as_str(), socket.address))
-        .collect()
+    sockets.iter().fold(String::new(), |mut text, socket| {
+        let _ = writeln!(text, "{:width$}{}", socket.name.as_str(), socket.address);
+        text
+    })
 }

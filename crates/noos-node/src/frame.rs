@@ -63,8 +63,7 @@ where
     })?;
     if len > MAX_FRAME_LEN {
         return Err(frame_error_str(format!(
-            "message of {len} bytes is over the {} byte frame limit",
-            MAX_FRAME_LEN,
+            "message of {len} bytes is over the {MAX_FRAME_LEN} byte frame limit",
         )));
     }
 
@@ -135,8 +134,7 @@ where
     let len = u32::from_be_bytes(len);
     if len > MAX_FRAME_LEN {
         return Err(frame_error_str(format!(
-            "frame of {len} bytes is over the {} byte frame limit",
-            MAX_FRAME_LEN,
+            "frame of {len} bytes is over the {MAX_FRAME_LEN} byte frame limit",
         )));
     }
 

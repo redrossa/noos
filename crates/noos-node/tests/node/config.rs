@@ -414,7 +414,7 @@ fn dns_addresses_start_at_127_77_0_1_unless_the_test_variable_says() {
     }
 
     for (value, address) in [
-        ("127.0.0.1", Ipv4Addr::new(127, 0, 0, 1)),
+        ("127.0.0.1", Ipv4Addr::LOCALHOST),
         ("127.77.0.254", Ipv4Addr::new(127, 77, 0, 254)),
         ("127.200.3.4", Ipv4Addr::new(127, 200, 3, 4)),
     ] {

@@ -282,7 +282,7 @@ fn nft_installed() -> bool {
 
 /// `noos dns setup --apply <NAMESERVER> <PORT>`: set the device up, as the module says.
 pub fn apply(nameserver: Option<&str>, port: Option<u16>) {
-    report(apply_work(nameserver, port), SETUP_LEFT);
+    report(&apply_work(nameserver, port), SETUP_LEFT);
 }
 
 fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure> {
@@ -325,16 +325,15 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
 
     // What undoes the setup is kept before anything changes, so `noos dns remove` can undo a
     // setup that fails halfway. A setup over a setup keeps what the first one kept.
-    let mut state = match kept {
-        Some(state) => state,
-        None => {
-            let state = State {
-                made_state_dir: !had_state_dir,
-                ..State::default()
-            };
-            state.write().at(true)?;
-            state
-        }
+    let mut state = if let Some(state) = kept {
+        state
+    } else {
+        let state = State {
+            made_state_dir: !had_state_dir,
+            ..State::default()
+        };
+        state.write().at(true)?;
+        state
     };
 
     fail_point("resolver").at(true)?;
@@ -402,7 +401,7 @@ pub fn boot() {
 /// before it. The state the setup kept goes last, once everything else is undone, so a removal
 /// that fails can be run again.
 pub fn undo() {
-    report(undo_work(), REMOVE_LEFT);
+    report(&undo_work(), REMOVE_LEFT);
 }
 
 fn undo_work() -> Result<(), Failure> {
@@ -509,12 +508,13 @@ impl State {
 
     /// This state as the text it is kept as.
     fn to_text(&self) -> String {
+        use std::fmt::Write as _;
         let mut text = String::new();
         if let Some(port) = self.port {
-            text.push_str(&format!("port {port}\n"));
+            let _ = writeln!(text, "port {port}");
         }
         if let Some(server) = &self.server {
-            text.push_str(&format!("server {server}\n"));
+            let _ = writeln!(text, "server {server}");
         }
         for (made, name) in [
             (self.made_state_dir, "state-dir"),
@@ -522,7 +522,7 @@ impl State {
             (self.made_unit_dir, "unit-dir"),
         ] {
             if made {
-                text.push_str(&format!("made {name}\n"));
+                let _ = writeln!(text, "made {name}");
             }
         }
         text

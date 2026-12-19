@@ -151,10 +151,12 @@ struct StoredFile {
 impl NamesStore {
     /// The store for a node whose hostname is `hostname`: its own name from the file at `path`
     /// when its owner set or cleared one, and from the hostname when they didn't.
-    pub(crate) fn open(path: PathBuf, hostname: Option<String>) -> NamesStore {
+    pub(crate) fn open(path: PathBuf, hostname: Option<&str>) -> NamesStore {
         let _ = fs::remove_if_present(&temp_path(&path));
-        let own = read_file(&path)
-            .unwrap_or_else(|| hostname.as_deref().and_then(NodeName::from_hostname));
+        let own = read_file(&path).map_or_else(
+            || hostname.and_then(NodeName::from_hostname),
+            |stored| stored.name.as_deref().and_then(|name| name.parse().ok()),
+        );
 
         NamesStore {
             path,
@@ -218,8 +220,8 @@ impl NamesStore {
     }
 
     /// Keep `name`, which `node` gave while a member by `join`.
-    fn receive(&self, node: NodeId, join: Change, name: Option<String>) {
-        let name = name.as_deref().and_then(|name| name.parse().ok());
+    fn receive(&self, node: NodeId, join: Change, name: Option<&str>) {
+        let name = name.and_then(|name| name.parse().ok());
         let received = Received { join, name };
 
         let mut kept = self.lock();
@@ -381,7 +383,7 @@ impl NamesHandler {
         if self.network.membership(node) != Some(join) {
             return None;
         }
-        self.names.receive(node, join, name);
+        self.names.receive(node, join, name.as_deref());
         self.names.mark_given(node, join, generation);
 
         Some(())
@@ -408,7 +410,7 @@ impl NamesHandler {
             connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
             return Ok(());
         };
-        self.names.receive(remote, join, name);
+        self.names.receive(remote, join, name.as_deref());
 
         let (generation, name) = self.names.current();
         frame::send(
@@ -459,14 +461,10 @@ pub(crate) fn machine_hostname() -> Option<String> {
 }
 
 /// What the file at `path` holds, or `None` when there is no file or it can't be read.
-fn read_file(path: &Path) -> Option<Option<NodeName>> {
+fn read_file(path: &Path) -> Option<StoredFile> {
     let text = std::fs::read_to_string(path).ok()?;
     let stored: StoredFile = serde_json::from_str(&text).ok()?;
-    if stored.version != FILE_VERSION {
-        return None;
-    }
-
-    Some(stored.name.as_deref().and_then(|name| name.parse().ok()))
+    (stored.version == FILE_VERSION).then_some(stored)
 }
 
 /// Save this node's name to `path` the way the other files are saved: a private temp file,
@@ -475,7 +473,7 @@ fn read_file(path: &Path) -> Option<Option<NodeName>> {
 fn write_file(path: &Path, name: Option<&NodeName>) -> Result<()> {
     let stored = StoredFile {
         version: FILE_VERSION,
-        name: name.map(|name| name.to_string()),
+        name: name.map(std::string::ToString::to_string),
     };
     let bytes = serde_json::to_vec_pretty(&stored).map_err(|err| {
         Error::Io(std::io::Error::new(

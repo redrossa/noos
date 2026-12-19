@@ -194,7 +194,7 @@ impl NetworkTree {
         let member = resources.members.iter().find(|member| member.node == node);
         match member {
             Some(member) => hardware_lines(member.hardware.as_ref(), &member.usage),
-            None => hardware_lines(None, &Default::default()),
+            None => hardware_lines(None, &Usage::default()),
         }
     }
 
@@ -222,8 +222,7 @@ impl NetworkTree {
             Place::Network => self
                 .store
                 .network_id()
-                .map(|network| format!("{network}\n"))
-                .unwrap_or_default(),
+                .map_or_default(|network| format!("{network}\n")),
             Place::Resources => resources_text(self.this, &self.resources().await),
             Place::NodeResources(node) => self.node_resources(node).await,
             Place::Exposed => exposed_text(&self.exposed.list()),
@@ -327,7 +326,9 @@ impl Tree for NetworkTree {
     async fn open(&self, path: &[String], access: Access) -> Option<Contents<Handle>> {
         match self.place(path)? {
             Place::Ping(node) => self.ping(node).await.map(Contents::Fixed),
-            Place::RunNew(scope) => Some(Contents::Live(self.runs.open_new(scope))),
+            Place::RunNew(scope) => {
+                Some(Contents::Live(crate::tree_runs::TreeRuns::open_new(scope)))
+            }
             Place::RunFile(scope, number, file) => self
                 .runs
                 .open_file(scope, number, file, access)
@@ -366,7 +367,7 @@ impl Tree for NetworkTree {
     }
 
     fn size(&self, handle: &Handle) -> u64 {
-        self.runs.size(handle)
+        crate::tree_runs::TreeRuns::size(handle)
     }
 }
 

@@ -63,7 +63,7 @@
 use std::{sync::Arc, time::Duration};
 
 use iroh::{
-    Endpoint, EndpointAddr,
+    EndpointAddr,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt},
     protocol::{AcceptError, ProtocolHandler},
 };
@@ -74,8 +74,7 @@ use tokio::{
 };
 
 use crate::{
-    NetworkId, NodeId, frame,
-    key_exchange::{self, Dialled},
+    NetworkId, NodeId, frame, key_exchange,
     local::ServerStream,
     network_store::NetworkStore,
     protocol::{self, Failure},
@@ -228,11 +227,8 @@ async fn refuse(connection: &Connection, mut send: SendStream, refusal: Refusal)
 ///
 /// `member` is the address this node's record holds for it. Everything up to the answer is
 /// bounded by `limit`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn open(
-    endpoint: &Endpoint,
-    dialled: &Dialled,
-    members: &remote::MemberHandler,
+    dialler: remote::Dialler<'_>,
     member: &EndpointAddr,
     network: NetworkId,
     name: &str,
@@ -252,8 +248,9 @@ pub(crate) async fn open(
 
     // Whether the member is there and counts this node as a member, which the member protocol
     // says, and keeps, for a while, for the next forward.
-    members
-        .connection(endpoint, member, limit)
+    dialler
+        .members
+        .connection(dialler.endpoint, member, limit)
         .await
         .map_err(|failure| match failure {
             Failure::Timeout { .. } => unreachable("the member did not answer"),
@@ -263,7 +260,7 @@ pub(crate) async fn open(
     // It is there, so a dial it refuses is a protocol it doesn't speak.
     let connection = match timeout_at(
         deadline,
-        key_exchange::connect(endpoint, dialled, member.clone(), alpn),
+        key_exchange::connect(dialler.endpoint, dialler.dialled, member.clone(), alpn),
     )
     .await
     {
@@ -291,7 +288,7 @@ pub(crate) async fn open(
             node,
             name: name.to_owned(),
         },
-        Ok(Some((_, _, ForwardMessage::Open { .. }))) | Ok(None) | Err(_) => {
+        Ok(Some((_, _, ForwardMessage::Open { .. })) | None) | Err(_) => {
             match refusal(&connection).await {
                 Some(reason) => Failure::Rejected { node, reason },
                 None => unreachable("the member did not answer"),
@@ -383,15 +380,14 @@ pub(crate) async fn carry_half(
         let mut chunk = vec![0; CHUNK];
         loop {
             match socket_read.read(&mut chunk).await {
-                Ok(0) => break,
+                // The socket's side ended the connection, or reset it rather than ending it, as
+                // Windows may close one: it closed all the same, after every byte read so far.
+                Ok(0) | Err(_) => break,
                 Ok(read) => {
                     if send.write_all(&chunk[..read]).await.is_err() {
                         return;
                     }
                 }
-                // The socket's side reset the connection rather than ending it, as Windows may
-                // close one: it closed all the same, after every byte read so far.
-                Err(_) => break,
             }
         }
         let _ = send.finish();
@@ -400,7 +396,7 @@ pub(crate) async fn carry_half(
     };
 
     tokio::select! {
-        _ = inward => {
+        () = inward => {
             // The dialler went away, before or after it finished its stream: there is
             // nothing left to carry, and the socket is closed.
         }

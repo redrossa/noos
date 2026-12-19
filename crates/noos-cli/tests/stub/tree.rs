@@ -24,7 +24,8 @@ pub fn tree_lines(root: &Path) -> Vec<String> {
 
 /// Add each entry under `dir`, as its path and its line, to `lines`.
 fn walk(dir: &Path, prefix: &str, lines: &mut Vec<(String, String)>) {
-    let entries = std::fs::read_dir(dir).unwrap_or_else(|err| panic!("read {dir:?}: {err}"));
+    let entries =
+        std::fs::read_dir(dir).unwrap_or_else(|err| panic!("read {}: {err}", dir.display()));
     for entry in entries {
         let entry = entry.expect("a folder entry");
         let name = entry.file_name().to_string_lossy().into_owned();

@@ -61,16 +61,19 @@ impl Invite {
     /// public so tests and embedders can build an invite without a running node.
     ///
     /// [`Endpoint::addr`]: iroh::Endpoint::addr
+    #[must_use]
     pub fn new(endpoint: EndpointAddr, secret: [u8; Invite::SECRET_LEN]) -> Self {
         Self { endpoint, secret }
     }
 
     /// The node to dial and join.
+    #[must_use]
     pub fn node_id(&self) -> NodeId {
         NodeId::from(self.endpoint.id)
     }
 
     /// The inviter's address: node ID plus known relay and direct addresses.
+    #[must_use]
     pub fn endpoint_addr(&self) -> &EndpointAddr {
         &self.endpoint
     }
@@ -85,6 +88,7 @@ impl Invite {
     /// Not a secret from whoever holds the invite: the ticket string already
     /// contains it. It is secret from everyone else, which is why an invite is
     /// handed over out of band instead of published.
+    #[must_use]
     pub fn secret(&self) -> &[u8; Invite::SECRET_LEN] {
         &self.secret
     }
@@ -303,7 +307,7 @@ impl InviteSlot {
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Code>> {
         self.code
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -331,13 +335,13 @@ mod tests {
 
     /// The code lifetime these tests give their slot: what a real node uses, so the
     /// assertions read as "10 minutes".
-    const TTL: Duration = Duration::from_secs(10 * 60);
+    const TTL: Duration = Duration::from_mins(10);
 
     /// A moment past the TTL.
     const LATE: Duration = Duration::from_secs(10 * 60 + 1);
 
     /// A laptop asleep for two hours.
-    const SUSPEND: Duration = Duration::from_secs(2 * 60 * 60);
+    const SUSPEND: Duration = Duration::from_hours(2);
 
     /// A slot that expires codes the way a real node does.
     fn slot() -> InviteSlot {
@@ -403,7 +407,7 @@ mod tests {
 
         assert_ne!(first, second, "each invite gets its own secret");
         assert!(!slot.holds(&first), "only one code is valid at a time");
-        assert!(!slot.redeem(&first), "so the replaced code enrolls nobody",);
+        assert!(!slot.redeem(&first), "so the replaced code enrolls nobody");
         assert!(slot.holds(&second), "the new code is the valid one");
         assert!(slot.redeem(&second));
     }
@@ -415,7 +419,7 @@ mod tests {
         let secret = slot.issue_at(issued);
 
         assert!(
-            slot.holds_at(&secret, issued.after(Duration::from_secs(9 * 60))),
+            slot.holds_at(&secret, issued.after(Duration::from_mins(9))),
             "nine minutes in, the code is still valid",
         );
         assert!(

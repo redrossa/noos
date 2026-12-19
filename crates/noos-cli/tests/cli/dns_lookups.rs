@@ -190,10 +190,10 @@ fn encode(message: &Message) -> Vec<u8> {
     for value in [
         message.id,
         message.flags,
-        message.questions.len() as u16,
-        message.answers.len() as u16,
-        message.authorities.len() as u16,
-        message.additionals.len() as u16,
+        u16::try_from(message.questions.len()).expect("a length that fits"),
+        u16::try_from(message.answers.len()).expect("a length that fits"),
+        u16::try_from(message.authorities.len()).expect("a length that fits"),
+        u16::try_from(message.additionals.len()).expect("a length that fits"),
     ] {
         bytes.extend_from_slice(&value.to_be_bytes());
     }
@@ -386,7 +386,10 @@ fn exchange(
             stream
                 .set_read_timeout(Some(timeout))
                 .expect("a read timeout");
-            let mut framed = (bytes.len() as u16).to_be_bytes().to_vec();
+            let mut framed = u16::try_from(bytes.len())
+                .expect("a length that fits")
+                .to_be_bytes()
+                .to_vec();
             framed.extend_from_slice(&bytes);
             stream
                 .write_all(&framed)
@@ -944,7 +947,7 @@ fn lookups_follow_the_services_and_their_ports() {
     until_lookup(nodes.server, "db.reno.noos", A, Outcome::NxDomain);
 
     let old = Member::join_with(&nodes.inviter, |config| {
-        config.share_exposure_times = false;
+        config.withhold(noos_node::Shared::ExposureTimes);
     });
     old.node.expose_tcp("old", &somewhere());
     until_listed_without_a_port(&mut nodes.run, "old");
@@ -1079,8 +1082,8 @@ fn while_off_nothing_answers() {
     assert!(answers_nothing(server), "something answers after a restart");
 }
 
-/// While something else holds the port, over UDP and TCP, `noos dns` prints `on, not answering on
-/// <ADDRESS>:<PORT>` first, and the node runs all the same, `noos start` included; within 10
+/// While something else holds the port, over UDP and TCP, `noos dns` prints
+/// `on, not answering on <ADDRESS>:<PORT>` first, and the node runs all the same, `noos start` included; within 10
 /// seconds of the port being free, it answers there. For `localhost`, 127.0.0.1 held is enough,
 /// and the node answers on `::1` meanwhile.
 #[test]
