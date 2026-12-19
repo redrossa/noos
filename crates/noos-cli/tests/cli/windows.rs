@@ -1244,3 +1244,64 @@ fn another_user_cannot_open_a_foreground_node_s_log() {
     run.stop_node();
     assert!(running.wait().success(), "the node exits 0");
 }
+
+/// `noos --start-as-user <FILE>`, the hidden form a command run from an elevated shell starts,
+/// through `runas`, to start the node as the user: it starts the node with the environment in
+/// `FILE`, NUL-separated names and values, and none of its own, and deletes the file. Its
+/// `NOOS_HOME` is the file's, so the node runs there and not where the command's own points.
+/// Run as an administrator, the test runs it through `runas` as a basic user, as noos does.
+#[test]
+fn start_as_user_starts_the_node_with_the_environment_of_its_file() {
+    let run = noos();
+    let mut other = noos();
+    let dir = tempfile::tempdir().expect("a temp dir for the file");
+    let file = dir.path().join("vars.env");
+    let mut text = String::new();
+    for (key, value) in std::env::vars() {
+        if key.starts_with("NOOS_") || key.contains('=') {
+            continue;
+        }
+        text.push_str(&format!("{key}\0{value}\0"));
+    }
+    text.push_str(&format!(
+        "{ENV_HOME}\0{}\0NOOS_NETWORK\0local\0",
+        run.config().data_dir.display()
+    ));
+    std::fs::write(&file, text).expect("write the file");
+
+    if elevated() {
+        // As an administrator, as on CI, it runs as `runas` runs it, as a basic user, which is
+        // the only way noos runs it: run as an administrator itself, it would start a node as one.
+        let exe = other.std_command().get_program().to_owned();
+        run_ok(
+            r"C:\Windows\System32\runas.exe",
+            &[
+                "/trustlevel:0x20000",
+                &format!(
+                    "\"{}\" --start-as-user \"{}\"",
+                    Path::new(&exe).display(),
+                    file.display()
+                ),
+            ],
+        );
+        wait_for_client(run.config());
+    } else {
+        other
+            .arg("--start-as-user")
+            .arg(&file)
+            .assert()
+            .success()
+            .stdout("")
+            .stderr("");
+    }
+
+    assert!(
+        node_running(run.config()),
+        "the node runs in the file's NOOS_HOME"
+    );
+    assert!(
+        !node_running(other.config()),
+        "and not in the command's own"
+    );
+    assert!(!file.exists(), "the file is deleted");
+}

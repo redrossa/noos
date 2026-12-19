@@ -198,19 +198,62 @@ fn an_invalid_tree_address_is_reported() {
     }
 }
 
-/// A node answers DNS queries on `127.0.0.1:5380` unless `NOOS_DNS_ADDRESS` says otherwise, and
-/// empty is unset. The variable takes `<HOST>:<PORT>` with a loopback host, as `NOOS_9P_ADDRESS`
-/// does, shown as it was given: `localhost` stays `localhost`, and stands for 127.0.0.1, then
-/// `::1`.
+/// The address a node on `platform` answers DNS queries on without `NOOS_DNS_ADDRESS`:
+/// `127.0.0.1:53` on Windows, which sends lookups to port 53 only, and `127.0.0.1:5380` elsewhere.
+fn default_text(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Windows => "127.0.0.1:53",
+        Platform::Linux | Platform::MacOs => "127.0.0.1:5380",
+    }
+}
+
+/// A node answers DNS queries on `127.0.0.1:53` on Windows and on `127.0.0.1:5380` elsewhere,
+/// unless `NOOS_DNS_ADDRESS` says otherwise, and empty is unset. [`DnsAddress::default`] is the
+/// address of the platform this build runs on, [`DnsAddress::default_on`] any platform's, and a
+/// config takes its platform's: [`Config::new`] this build's, [`Config::from_vars_on`] the one it
+/// is given. The variable takes `<HOST>:<PORT>` with a loopback host, as `NOOS_9P_ADDRESS` does,
+/// on every platform alike, shown as it was given: `localhost` stays `localhost`, and stands for
+/// 127.0.0.1, then `::1`.
 #[test]
-fn the_dns_address_is_127_0_0_1_5380_unless_the_variable_says() {
+fn the_dns_address_is_port_53_on_windows_and_5380_elsewhere_unless_the_variable_says() {
     assert_eq!(ENV_DNS_ADDRESS, "NOOS_DNS_ADDRESS");
+    for platform in [Platform::Linux, Platform::MacOs, Platform::Windows] {
+        let text = default_text(platform);
+        let default = DnsAddress::default_on(platform);
+        assert_eq!(default.to_string(), text, "{platform:?}");
+        assert_eq!(
+            default.socket_addrs(),
+            [text.parse::<std::net::SocketAddr>().unwrap()],
+            "{platform:?}"
+        );
+        assert_eq!(text.parse::<DnsAddress>().ok(), Some(default.clone()));
+
+        let home = match platform {
+            Platform::Windows => r"C:\noos-home",
+            Platform::Linux | Platform::MacOs => "/srv/noos-home",
+        };
+        for pairs in [
+            &[(ENV_HOME, home)][..],
+            &[(ENV_HOME, home), (ENV_DNS_ADDRESS, "")],
+        ] {
+            let config = Config::from_vars_on(platform, vars(pairs)).expect("no address given");
+            assert_eq!(config.dns_address, default, "{platform:?}, {pairs:?}");
+        }
+        let config = Config::from_vars_on(
+            platform,
+            vars(&[(ENV_HOME, home), (ENV_DNS_ADDRESS, "127.0.0.1:5380")]),
+        )
+        .expect("a loopback address");
+        assert_eq!(
+            config.dns_address.to_string(),
+            "127.0.0.1:5380",
+            "{platform:?}: the variable wins"
+        );
+    }
+
     let default = DnsAddress::default();
-    assert_eq!(default.to_string(), "127.0.0.1:5380");
-    assert_eq!(
-        default.socket_addrs(),
-        ["127.0.0.1:5380".parse::<std::net::SocketAddr>().unwrap()]
-    );
+    assert_eq!(default, DnsAddress::default_on(Platform::CURRENT));
+    assert_eq!(default.to_string(), default_text(Platform::CURRENT));
     assert_eq!(Config::new("/srv/noos-home").dns_address, default);
     for pairs in [
         &[(ENV_HOME, "/srv/noos-home")][..],

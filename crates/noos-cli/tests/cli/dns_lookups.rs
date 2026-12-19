@@ -1,7 +1,7 @@
 //! DNS lookups of the network's services by name: while `noos dns` is on, the node answers DNS
-//! queries over UDP and TCP on `127.0.0.1:5380`, or on the loopback address and port in
-//! `NOOS_DNS_ADDRESS`, and a query of type A for `<SERVICE>.<NETWORK>.noos` is answered with the
-//! address `noos dns` shows for `<SERVICE>`.
+//! queries over UDP and TCP on `127.0.0.1:53` on Windows and `127.0.0.1:5380` elsewhere, or on the
+//! loopback address and port in `NOOS_DNS_ADDRESS`, and a query of type A for
+//! `<SERVICE>.<NETWORK>.noos` is answered with the address `noos dns` shows for `<SERVICE>`.
 //!
 //! This node is the `noos` binary's; the members are nodes inside the test ([`Inviter`],
 //! [`Member`]). The queries are DNS messages of the test's own ([`Message`]), sent over UDP, and
@@ -10,7 +10,8 @@
 //! address on loopback, so the tests run on Linux, macOS and Windows alike.
 //!
 //! Each node answers on `127.0.0.1` at a port of its own ([`dns_port`]), so that no two tests'
-//! nodes take the same one; only [`the_default_address_is_127_0_0_1_5380`] uses the default.
+//! nodes take the same one; only [`the_default_address_is_port_53_on_windows_and_5380_elsewhere`]
+//! uses the default.
 //!
 //! A name in a DNS message is a list of labels; the final `.` a person writes, as in
 //! `web.reno.noos.`, is how the empty root label at its end is written, so `web.reno.noos` and
@@ -987,14 +988,20 @@ fn the_node_answers_on_each_loopback_host() {
     }
 }
 
-/// Without `NOOS_DNS_ADDRESS`, or with it empty, the node answers on `127.0.0.1:5380`.
+/// The port a node answers DNS queries on without `NOOS_DNS_ADDRESS`, on `127.0.0.1`: 53 on
+/// Windows, which sends lookups to port 53 only, and 5380 elsewhere.
+const DEFAULT_PORT: u16 = if cfg!(windows) { 53 } else { 5380 };
+
+/// Without `NOOS_DNS_ADDRESS`, or with it empty, the node answers on `127.0.0.1:53` on Windows,
+/// and on `127.0.0.1:5380` elsewhere.
 ///
 /// The one test that uses that port. Something else on this machine may hold it, such as the
 /// owner's own node: then the test node can't listen there, and the test checks that `noos dns`
 /// says so, at the default address, rather than that it answers.
 #[test]
-fn the_default_address_is_127_0_0_1_5380() {
-    let server = v4(5380);
+fn the_default_address_is_port_53_on_windows_and_5380_elsewhere() {
+    let server = v4(DEFAULT_PORT);
+    let shown = format!("127.0.0.1:{DEFAULT_PORT}");
     for empty in [false, true] {
         let free = default_port_is_free();
         let mut run = Noos::new();
@@ -1003,11 +1010,11 @@ fn the_default_address_is_127_0_0_1_5380() {
         }
         quiet(&mut run, &["dns", "on"]);
         if !free {
-            until_first_line(&mut run, "on, not answering on 127.0.0.1:5380");
+            until_first_line(&mut run, &format!("on, not answering on {shown}"));
             quiet(&mut run, &["stop"]);
             continue;
         }
-        until_first_line(&mut run, "on, answering on 127.0.0.1:5380");
+        until_first_line(&mut run, &format!("on, answering on {shown}"));
         assert_lookup(server, "example.com", A, Outcome::Refused);
 
         quiet(&mut run, &["stop"]);
@@ -1015,9 +1022,10 @@ fn the_default_address_is_127_0_0_1_5380() {
     }
 }
 
-/// Whether a test can listen on `127.0.0.1:5380` over both UDP and TCP right now.
+/// Whether a test can listen on the default address, [`DEFAULT_PORT`] on `127.0.0.1`, over both
+/// UDP and TCP right now.
 fn default_port_is_free() -> bool {
-    let server = v4(5380);
+    let server = v4(DEFAULT_PORT);
     UdpSocket::bind(server).is_ok() && TcpListener::bind(server).is_ok()
 }
 
