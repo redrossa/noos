@@ -218,11 +218,6 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const START_AS_USER_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What `noos start --foreground` says from an elevated shell on Windows, where it refuses.
-#[cfg(windows)]
-const FOREGROUND_ELEVATED: &str = "noos start --foreground can't run as an administrator; run it \
-                                   from a shell that isn't elevated, or use noos start";
-
 /// How often [`App::start_daemon`] asks whether the node it started is answering yet.
 const START_POLL: Duration = Duration::from_millis(50);
 
@@ -970,11 +965,8 @@ impl App {
             .stderr(Stdio::from(log))
             // The same data directory, so it is the node this command wanted.
             .env(ENV_HOME, &config.data_dir);
-        // The same network mode, so it reaches other nodes the way this command does. A given
-        // environment has this command's already.
-        if env.is_none()
-            && let Ok(value) = std::env::var(ENV_NETWORK)
-        {
+        // The same network mode, so it reaches other nodes the way this command does.
+        if let Ok(value) = std::env::var(ENV_NETWORK) {
             command.env(ENV_NETWORK, value);
         }
         // `--detach` makes the child start a session of its own, and with it a process group
@@ -1133,19 +1125,11 @@ impl App {
     /// Its log, `node.log` in the data folder, says when it started and why it stopped: see
     /// [`node_log`]. A start that fails writes neither line, and a node killed with no chance
     /// to shut down leaves its `started` line alone.
-    ///
-    /// From an elevated shell it refuses, before it starts anything: the node would run in this
-    /// process, as an administrator, and run what members ask as one. Nothing can take a running
-    /// process's rights away safely; `noos start`, which starts the node as the user, is the way
-    /// there. See `dns_setup_windows`.
     #[cfg(windows)]
     fn run_in_foreground(&mut self, _detach: bool) -> io::Result<()> {
         use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
 
         let config = Self::config()?;
-        if dns_setup_windows::elevated() {
-            return Err(io::Error::other(FOREGROUND_ELEVATED));
-        }
 
         self.runtime.block_on(async move {
             // The started line is written once the node has started, before it answers anyone,
