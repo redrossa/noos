@@ -80,22 +80,45 @@ pub fn needs_rights(action: &str) -> io::Error {
     io::Error::other(format!("noos dns {action} needs administrator rights"))
 }
 
+/// Privileges that only an administrator's token holds, as `whoami /priv` names them, which no
+/// language changes. A basic user's token, as `runas /trustlevel:0x20000` makes it, has none of
+/// them, even where it keeps a high integrity level and lists the Administrators group, used for
+/// deny only: on a Windows with User Account Control off, as GitHub's runners are.
+const ADMINISTRATOR_PRIVILEGES: [&str; 4] = [
+    "\"SeTakeOwnershipPrivilege\"",
+    "\"SeBackupPrivilege\"",
+    "\"SeRestorePrivilege\"",
+    "\"SeLoadDriverPrivilege\"",
+];
+
 /// Whether this process runs as an administrator, elevated: `whoami /groups` shows the
-/// Administrators group and a high, or system, integrity level. A `whoami` that can't say is
-/// taken as no.
+/// Administrators group and a high, or system, integrity level, and `whoami /priv` an
+/// administrator's privilege ([`ADMINISTRATOR_PRIVILEGES`]). A `whoami` that can't say is taken
+/// as no.
 pub fn elevated() -> bool {
-    let Ok(output) = Command::new(system32("whoami.exe"))
-        .args(["/groups", "/fo", "csv", "/nh"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    let whoami = |what: &str| {
+        Command::new(system32("whoami.exe"))
+            .args([what, "/fo", "csv", "/nh"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let Some(groups) = whoami("/groups") else {
         return false;
     };
-    let groups = String::from_utf8_lossy(&output.stdout);
-    output.status.success()
-        && groups.contains(ADMINISTRATORS)
-        && ELEVATED_LEVELS.iter().any(|level| groups.contains(level))
+    if !groups.contains(ADMINISTRATORS)
+        || !ELEVATED_LEVELS.iter().any(|level| groups.contains(level))
+    {
+        return false;
+    }
+    whoami("/priv").is_some_and(|privileges| {
+        ADMINISTRATOR_PRIVILEGES
+            .iter()
+            .any(|privilege| privileges.contains(privilege))
+    })
 }
 
 /// The name server the rule sends the lookups to, for a node that answers DNS queries on
