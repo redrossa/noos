@@ -1516,46 +1516,41 @@ fn setup_and_remove_start_a_node_that_runs_as_the_user_not_as_an_administrator()
     not_an_administrator(&groups_of_the_node(&this, &member), "after remove");
 }
 
-/// From an elevated shell, `noos start` starts a node that runs as the user, not as an
-/// administrator, as every command that starts one does; and `noos dns setup` after it, in the
-/// same shell, keeps that node: what it runs for a member is still this user's, and doesn't act
-/// as the Administrators group.
+/// While the device is set up, any other command that starts the node from an elevated shell,
+/// here `noos dns`, starts it as the user, not as an administrator, as `noos dns setup` does: what
+/// it runs for a member is this user's, and doesn't act as the Administrators group.
 #[test]
-fn an_elevated_start_then_setup_runs_the_node_as_the_user_not_as_an_administrator() {
+fn while_set_up_an_elevated_command_starts_the_node_as_the_user_not_as_an_administrator() {
     let Some(_machine) = Machine::take() else {
         return;
     };
     assert!(elevated(), "this test runs as an administrator");
     let user = run_ok("whoami", &[]).trim().to_owned();
     let this = Node::new();
-
-    this.quiet(&["start"]);
-
-    assert!(this.running(), "`noos start` started the node");
+    this.setup();
     let member = Node::member();
     this.invite(&member);
     this.quiet(&["accept-runs", "add", &member.id()]);
-    assert_eq!(
-        run_on(&this, &member, &["whoami"]).trim(),
-        user,
-        "the node runs as this user"
-    );
-    not_an_administrator(&groups_of_the_node(&this, &member), "after start");
-
-    this.setup();
+    this.stop();
+    let deadline = Instant::now() + WAIT;
+    while this.running() {
+        assert!(Instant::now() < deadline, "the node stopped");
+        thread::sleep(Duration::from_millis(50));
+    }
 
     this.until_dns_first_line(&format!("on, answering on {SERVER}"));
+
+    assert!(this.running(), "`noos dns` started the node");
     assert_eq!(
         run_on(&this, &member, &["whoami"]).trim(),
         user,
         "the node runs as this user"
     );
-    not_an_administrator(&groups_of_the_node(&this, &member), "after setup");
+    not_an_administrator(&groups_of_the_node(&this, &member), "after `noos dns`");
 
     this.remove();
 
     assert_eq!(this.dns(), "off\n");
-    not_an_administrator(&groups_of_the_node(&this, &member), "after remove");
 }
 
 /// The message of `noos dns setup` and `noos dns remove` when the running node runs as an
