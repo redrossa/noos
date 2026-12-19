@@ -1,18 +1,5 @@
-//! Windows: keeping a node's files and its pipe to the user who runs it, and the console
-//! calls a node needs.
-//!
-//! On Unix a mode does this: `0600` for a file, `0700` for the data directory. Windows has no
-//! modes; who may open something is its access list, and a new file takes the list of the
-//! folder it is created in. A data directory may well be a folder other users can read, so a
-//! file that took its folder's list would be theirs to read too.
-//!
-//! So everything private is created with a list of its own, protected from inheriting any
-//! other: one entry, giving the user this process runs as full access, and that user as its
-//! owner. It is set in the same call that creates the file, so there is no moment in which the
-//! file exists with its folder's list, and no handle another user could have opened in it.
-
 use std::{
-    ffi::c_void,
+    ffi::{OsStr, c_void},
     fs::File,
     io,
     os::windows::{
@@ -51,10 +38,23 @@ use windows_sys::Win32::{
     },
 };
 
-/// The user this process runs as, from its access token.
+const SHARED_LIKE_STD: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+const APPEND_ONLY: u32 = FILE_GENERIC_WRITE & !FILE_WRITE_DATA;
+
+pub(crate) fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+pub(crate) fn size_u32<T>() -> u32 {
+    u32::try_from(size_of::<T>()).expect("a Win32 struct's size fits in a u32")
+}
+
+pub(crate) fn last_error() -> io::Error {
+    io::Error::last_os_error()
+}
+
 struct User {
-    /// The `TOKEN_USER` the token reported, in memory aligned for it.
-    token_user: Vec<u64>,
+    token_user_buffer: Vec<u64>,
 }
 
 impl User {
@@ -62,44 +62,48 @@ impl User {
         // SAFETY: a token handle opened and closed here, and a buffer sized by the first call.
         unsafe {
             let mut token: HANDLE = ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return Err(io::Error::last_os_error());
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 {
+                return Err(last_error());
             }
-
             let mut len = 0;
-            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut len);
-            let mut token_user = vec![0u64; (len as usize).div_ceil(8)];
+            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut len);
+            let mut token_user_buffer = vec![0u64; (len as usize).div_ceil(8)];
             let read = GetTokenInformation(
                 token,
                 TokenUser,
-                token_user.as_mut_ptr().cast(),
+                token_user_buffer.as_mut_ptr().cast(),
                 len,
-                &mut len,
+                &raw mut len,
             );
-            let err = io::Error::last_os_error();
+            let err = last_error();
             CloseHandle(token);
-
             if read == 0 {
                 return Err(err);
             }
-            Ok(User { token_user })
+            Ok(User { token_user_buffer })
         }
     }
 
     fn sid(&self) -> PSID {
         // SAFETY: the buffer holds the TOKEN_USER the token wrote, and lives as long as `self`.
-        unsafe { (*self.token_user.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        unsafe {
+            (*self.token_user_buffer.as_ptr().cast::<TOKEN_USER>())
+                .User
+                .Sid
+        }
     }
 
-    /// The SID as text, `S-1-5-21-...`, the way an access list in SDDL names it.
-    fn sid_text(&self) -> io::Result<String> {
+    fn sid_as_sddl(&self) -> io::Result<String> {
         // SAFETY: the string Windows allocates is read up to its NUL and then freed.
         unsafe {
             let mut text = ptr::null_mut();
-            if ConvertSidToStringSidW(self.sid(), &mut text) == 0 {
-                return Err(io::Error::last_os_error());
+            if ConvertSidToStringSidW(self.sid(), &raw mut text) == 0 {
+                return Err(last_error());
             }
-            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let mut len = 0;
+            while *text.add(len) != 0 {
+                len += 1;
+            }
             let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
             LocalFree(text.cast());
             Ok(sid)
@@ -107,7 +111,6 @@ impl User {
     }
 }
 
-/// A security descriptor that lets in the user this process runs as, and nobody else.
 pub struct Private {
     descriptor: PSECURITY_DESCRIPTOR,
 }
@@ -118,43 +121,36 @@ unsafe impl Send for Private {}
 unsafe impl Sync for Private {}
 
 impl Private {
-    /// For one file or pipe.
     pub fn object() -> io::Result<Private> {
-        Self::with(|sid| format!("O:{sid}D:P(A;;FA;;;{sid})"))
+        Self::for_this_user(|sid| format!("O:{sid}D:P(A;;FA;;;{sid})"))
     }
 
-    /// For a folder, and for what is then created in it.
     fn folder() -> io::Result<Private> {
-        Self::with(|sid| format!("O:{sid}D:P(A;OICI;FA;;;{sid})"))
+        Self::for_this_user(|sid| format!("O:{sid}D:P(A;OICI;FA;;;{sid})"))
     }
 
-    /// The descriptor `sddl` describes for this user's SID. `P` protects the list from
-    /// inheriting the parent's entries; `FA` is full access.
-    fn with(sddl: impl FnOnce(&str) -> String) -> io::Result<Private> {
-        let sddl = sddl(&User::current()?.sid_text()?);
-        let sddl = wide(std::ffi::OsStr::new(&sddl));
+    fn for_this_user(sddl_for_sid: impl FnOnce(&str) -> String) -> io::Result<Private> {
+        let sddl = sddl_for_sid(&User::current()?.sid_as_sddl()?);
+        let sddl = wide(OsStr::new(&sddl));
         let mut descriptor = ptr::null_mut();
         // SAFETY: a NUL-terminated string, and an out-parameter Windows allocates into.
         let made = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
                 SDDL_REVISION_1,
-                &mut descriptor,
+                &raw mut descriptor,
                 ptr::null_mut(),
             )
         };
         if made == 0 {
-            return Err(io::Error::last_os_error());
+            return Err(last_error());
         }
         Ok(Private { descriptor })
     }
 
-    /// One instance of the pipe `name`, open to this descriptor's user only and to nobody on
-    /// another PC. `first` asks that it be the pipe's first instance, failing if the name is
-    /// already taken.
     pub fn pipe_instance(&self, name: &Path, first: bool) -> io::Result<NamedPipeServer> {
         let mut attributes = self.attributes();
-        let raw: *mut c_void = (&mut attributes as *mut SECURITY_ATTRIBUTES).cast();
+        let raw: *mut c_void = (&raw mut attributes).cast();
         // SAFETY: the attributes point at this descriptor, which outlives the call.
         unsafe {
             ServerOptions::new()
@@ -164,11 +160,9 @@ impl Private {
         }
     }
 
-    /// The attributes a create call takes, pointing at this descriptor: keep `self` alive
-    /// for as long as they are used.
     fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            nLength: size_u32::<SECURITY_ATTRIBUTES>(),
             lpSecurityDescriptor: self.descriptor,
             bInheritHandle: 0,
         }
@@ -182,57 +176,40 @@ impl Drop for Private {
     }
 }
 
-/// A path as the `W` calls take it.
-fn wide(path: &std::ffi::OsStr) -> Vec<u16> {
-    path.encode_wide().chain([0]).collect()
-}
-
-/// Create or open the file at `path` with `access`, private to this user if it is created.
-fn open(path: &Path, access: u32, disposition: u32) -> io::Result<File> {
+fn open_private(path: &Path, access: u32, disposition: u32) -> io::Result<File> {
     let private = Private::object()?;
     let attributes = private.attributes();
     let path = wide(path.as_os_str());
-
-    // SAFETY: a NUL-terminated path and attributes that outlive the call. The handle is new
-    // and owned by the `File` from here.
+    // SAFETY: a NUL-terminated path and attributes that outlive the call; the new handle is the `File`'s.
     unsafe {
         let handle = CreateFileW(
             path.as_ptr(),
             access,
-            // What std opens files with, so these behave like every other file noos opens.
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            &attributes,
+            SHARED_LIKE_STD,
+            &raw const attributes,
             disposition,
             FILE_ATTRIBUTE_NORMAL,
             ptr::null_mut(),
         );
         if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
+            return Err(last_error());
         }
         Ok(File::from_raw_handle(handle as RawHandle))
     }
 }
 
-/// A new file to write, failing if it already exists: what `create_new` and mode `0600` are on
-/// Unix.
 pub fn create_new(path: &Path) -> io::Result<File> {
-    open(path, GENERIC_WRITE, CREATE_NEW)
+    open_private(path, GENERIC_WRITE, CREATE_NEW)
 }
 
-/// The file at `path` to read and write, created private if it is not there.
 pub fn open_or_create(path: &Path) -> io::Result<File> {
-    open(path, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS)
+    open_private(path, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS)
 }
 
-/// The file at `path` to append to, created private if it is not there: what std's `append`
-/// asks for, every write going to the end.
 pub fn append(path: &Path) -> io::Result<File> {
-    open(path, FILE_GENERIC_WRITE & !FILE_WRITE_DATA, OPEN_ALWAYS)
+    open_private(path, APPEND_ONLY, OPEN_ALWAYS)
 }
 
-/// Create the folder at `path`, and its parents, with the folder private to this user and
-/// what is created in it private too. A folder that is already there is left as it is, as
-/// Unix leaves the mode of one.
 pub fn create_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path
         .parent()
@@ -240,33 +217,24 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
     {
         std::fs::create_dir_all(parent)?;
     }
-
     let private = Private::folder()?;
     let attributes = private.attributes();
     let wide_path = wide(path.as_os_str());
     // SAFETY: a NUL-terminated path and attributes that outlive the call.
-    if unsafe { CreateDirectoryW(wide_path.as_ptr(), &attributes) } != 0 {
+    if unsafe { CreateDirectoryW(wide_path.as_ptr(), &raw const attributes) } != 0 {
         return Ok(());
     }
-
-    let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) && path.is_dir() {
+    let err = last_error();
+    if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS.cast_signed()) && path.is_dir() {
         return Ok(());
     }
     Err(err)
 }
 
-/// Whether the pipe `pipe` is connected to is owned by the user this process runs as.
-///
-/// A pipe's name is anyone's to take, so another user could create a node's pipe before the
-/// node does and answer in its place. A node creates its pipe owned by its own user, so a
-/// command checks that before it sends anything, an invite code included.
 pub fn owned_by_this_user(pipe: &impl AsHandle) -> io::Result<bool> {
     let handle = pipe.as_handle().as_raw_handle();
     let user = User::current()?;
-
-    // SAFETY: the owner points into the descriptor Windows allocates, which is freed after
-    // the comparison.
+    // SAFETY: the owner points into the descriptor Windows allocates, freed after the comparison.
     unsafe {
         let mut owner: PSID = ptr::null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -274,31 +242,24 @@ pub fn owned_by_this_user(pipe: &impl AsHandle) -> io::Result<bool> {
             handle as HANDLE,
             SE_KERNEL_OBJECT,
             OWNER_SECURITY_INFORMATION,
-            &mut owner,
+            &raw mut owner,
             ptr::null_mut(),
             ptr::null_mut(),
             ptr::null_mut(),
-            &mut descriptor,
+            &raw mut descriptor,
         );
         if got != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(got as i32));
+            return Err(io::Error::from_raw_os_error(got.cast_signed()));
         }
-
         let same = !owner.is_null() && EqualSid(owner, user.sid()) != 0;
         LocalFree(descriptor);
         Ok(same)
     }
 }
 
-/// Stop this process's stdin, stdout and stderr being inherited by the processes it starts.
-///
-/// A child on Windows inherits every handle of its parent that may be inherited, these
-/// included. A node started from a command holding them would hold open whatever reads the
-/// command's output, a pipe in a script say, so `noos start | more` would never end.
 pub fn detach_std_handles() {
     for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // SAFETY: a handle this process holds, or none; one that is not there, or that cannot
-        // be changed, is one nothing can inherit through here anyway.
+        // SAFETY: a handle this process holds, or none; one that can't be changed can't be inherited either.
         unsafe {
             let handle = GetStdHandle(which);
             if !handle.is_null() {
@@ -308,10 +269,6 @@ pub fn detach_std_handles() {
     }
 }
 
-/// Let Ctrl+C reach this process's handlers even if whatever started it chose to ignore it.
-///
-/// Ignoring Ctrl+C is inherited on Windows, and a process started in a new process group
-/// begins ignoring it, so a node in the foreground has to say it wants it.
 pub fn honour_ctrl_c() {
     // SAFETY: no handler, FALSE: clears this process's flag to ignore Ctrl+C.
     unsafe {
