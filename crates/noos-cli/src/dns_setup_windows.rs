@@ -28,22 +28,23 @@
 //! # The node runs as the user
 //!
 //! A process started from an elevated shell is elevated too, and so would be a node that a
-//! command run there starts. `noos dns setup` and `noos dns remove` always run elevated, so the
-//! node they start, and, while the device is set up, the node any other command starts, starts
-//! through `runas /trustlevel:0x20000`, Windows' own way of running a program with the rights of
-//! a basic user: the same user, with the Administrators group used for deny only and the
-//! privileges of an administrator taken away. `runas` starts the program with that user's
-//! environment, not this one's, and takes only a command line, so the program it runs is `noos
-//! --start-as-user <FILE>`, which no help shows, which starts the node as `noos start` does, with
-//! this command's environment, read from a file private to the user that it deletes.
+//! command run there starts in the background: `noos start`, `noos dns setup`, or any command
+//! that starts the node. So from an elevated shell every command starts it through `runas
+//! /trustlevel:0x20000`, Windows' own way of running a program with the rights of a basic user:
+//! the same user, with the Administrators group used for deny only and the privileges of an
+//! administrator taken away. `runas` starts the program with that user's environment, not this
+//! one's, and takes only a command line, so the program it runs is `noos --start-as-user <FILE>`,
+//! which no help shows, which starts the node as `noos start` does, with this command's
+//! environment, read from a file private to the user that it deletes.
 //!
-//! `noos start` and `noos start --foreground` themselves run the node elevated from an elevated
-//! shell, as before this setup existed: taking a running process's rights away needs a Windows
-//! call that nothing in std, tokio or the dependencies wraps safely. So while the device is set
-//! up, which a file of setup's says ([`marked_set_up`]), they refuse from an elevated shell, with
-//! [`START_ELEVATED`]. A node already running elevated says so in its data directory as it starts
-//! ([`mark_administrator`]), and `noos dns setup` and `noos dns remove` don't reuse it: they fail
-//! with [`ADMINISTRATOR_NODE`], changing nothing.
+//! `noos start --foreground` runs the node in its own process, so from an elevated shell it stays
+//! elevated: taking a running process's rights away needs a Windows call that nothing in std,
+//! tokio or the dependencies wraps safely. So while the device is set up, which a file of
+//! setup's says ([`marked_set_up`]), it refuses from an elevated shell, with [`START_ELEVATED`];
+//! otherwise it runs as it always has. A node run so before setup says so in its data directory
+//! as it starts ([`mark_administrator`]), and `noos dns setup` and `noos dns remove` don't reuse
+//! it: they fail with [`ADMINISTRATOR_NODE`], changing nothing. `noos dns remove` with nothing to
+//! undo succeeds, changing nothing, all the same.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -178,7 +179,7 @@ pub fn is_set_up() -> io::Result<bool> {
 
 /// The file [`setup`] makes, and [`remove`] deletes, which says this device is set up:
 /// `%ProgramData%\noos-dns-setup`, machine-wide as the NRPT rule is. Reading it takes no tool, so
-/// `noos start` can ask on every start from an elevated shell.
+/// `noos start --foreground` can ask on every start.
 fn setup_mark() -> PathBuf {
     let root = std::env::var_os("ProgramData")
         .filter(|root| !root.is_empty())
@@ -186,14 +187,14 @@ fn setup_mark() -> PathBuf {
     Path::new(&root).join("noos-dns-setup")
 }
 
-/// Whether this device is set up, as the file [`setup`] makes says: what `noos start` asks
-/// before it would run a node as an administrator.
+/// Whether this device is set up, as the file [`setup`] makes says: what `noos start
+/// --foreground` asks before it would run a node as an administrator.
 pub fn marked_set_up() -> bool {
     setup_mark().exists()
 }
 
-/// What `noos start` and `noos start --foreground` say from an elevated shell while the device is
-/// set up: the node would run as an administrator.
+/// What `noos start --foreground` says from an elevated shell while the device is set up: the node
+/// would run as an administrator.
 pub const START_ELEVATED: &str = "this device is set up with noos dns setup, so the node can't \
                                   run as an administrator; start it from a shell that isn't \
                                   elevated";

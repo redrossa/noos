@@ -929,11 +929,10 @@ impl App {
         // same call the daemon itself makes, with the same mode.
         config.create_data_dir().map_err(node_error)?;
 
-        // While this device is set up for `noos dns`, a node started from an elevated shell
-        // would be elevated too, and serve members as an administrator: it runs as the user
-        // instead, as `dns_setup_windows` says. Otherwise it starts as everywhere else.
+        // A node started from an elevated shell would be elevated too, and serve members as an
+        // administrator: it runs as the user instead, as `dns_setup_windows` says.
         #[cfg(windows)]
-        if dns_setup_windows::marked_set_up() && dns_setup_windows::elevated() {
+        if dns_setup_windows::elevated() {
             return self.start_daemon_as_user(config);
         }
 
@@ -2322,11 +2321,11 @@ impl Handler for App {
     /// The same start every command that needs a node makes, so a node started here is the
     /// node they would have started. With `--foreground`, run it here instead.
     fn start(&mut self, args: &StartArgs, _out: &mut dyn Write) -> io::Result<()> {
-        // While this device is set up for `noos dns`, a node started from an elevated shell would
-        // run as an administrator, and serve members as one: refused, before anything starts.
-        // Otherwise, as everywhere else.
+        // While this device is set up for `noos dns`, a node run in the foreground from an
+        // elevated shell would run as an administrator, and serve members as one: refused, before
+        // anything starts. Otherwise, as everywhere else.
         #[cfg(windows)]
-        {
+        if args.foreground {
             Self::config()?;
             if dns_setup_windows::marked_set_up() && dns_setup_windows::elevated() {
                 return Err(io::Error::other(dns_setup_windows::START_ELEVATED));
@@ -2486,19 +2485,7 @@ impl App {
 
     /// Start the node when none is running, and turn DNS on or off on it.
     fn set_dns_on_node(&mut self, on: bool) -> io::Result<()> {
-        #[cfg(unix)]
         let config = self.ensure_node()?;
-        // `noos dns setup` and `noos dns remove` run elevated on Windows, so the node they start
-        // runs as the user, through `runas`, whether the device is set up yet or not.
-        #[cfg(windows)]
-        let config = {
-            let config = Self::config()?;
-            if !self.node_answers(&config) {
-                config.create_data_dir().map_err(node_error)?;
-                self.start_daemon_as_user(&config)?;
-            }
-            config
-        };
         self.runtime.block_on(async {
             let mut client = Client::connect(&config).await.map_err(node_error)?;
             client.set_dns(on).await.map_err(node_error)
