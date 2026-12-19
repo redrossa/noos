@@ -274,6 +274,10 @@ pub fn start_as_user(exe: &Path, data_dir: &Path, vars: &[(OsString, OsString)])
         env_file: env_file.clone(),
     };
 
+    // It gets copies of this command's standard handles, and nothing should get the handles
+    // themselves too: the node it starts would inherit them, and hold open whatever reads this
+    // command's output, a pipe in a script say, so `$code = noos invite` would never end.
+    noos_sys::windows::detach_std_handles();
     let mut start =
         noos_sys::basic_user::spawn(exe, &["--start-as-user".as_ref(), env_file.as_os_str()])
             .map_err(|err| io::Error::other(format!("{UNELEVATED_FAILED}: {err}")))?;

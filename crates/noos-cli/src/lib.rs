@@ -1219,6 +1219,9 @@ impl App {
                 "--foreground".as_ref(),
                 "--unelevated".as_ref(),
             ];
+            // The node gets copies of this process's standard handles; the handles themselves,
+            // which it would inherit too, stay here, as `dns_setup_windows::start_as_user` says.
+            noos_sys::windows::detach_std_handles();
             let mut node = noos_sys::basic_user::spawn(&exe, &args).map_err(failed)?;
             tokio::task::spawn_blocking(move || node.wait())
                 .await
