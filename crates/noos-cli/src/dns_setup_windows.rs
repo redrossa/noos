@@ -164,15 +164,10 @@ pub fn remove() -> io::Result<()> {
 /// for a whole environment, so `vars` go through a file in `data_dir`, private to this user,
 /// which `noos --start-as-user` reads and deletes ([`read_environment`]). The [`Started`] this
 /// returns deletes it too, in case it never got to it.
-///
-/// With `foreground`, the name of a pipe this command serves, the node runs in the foreground
-/// instead, for this command, which it reaches through that pipe: see
-/// `App::run_in_foreground_as_user`.
 pub fn start_as_user(
     exe: &Path,
     data_dir: &Path,
     vars: &[(OsString, OsString)],
-    foreground: Option<&Path>,
 ) -> io::Result<Started> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -187,14 +182,11 @@ pub fn start_as_user(
         env_file: env_file.clone(),
     };
 
-    let mut line = format!(
+    let line = format!(
         "\"{}\" --start-as-user \"{}\"",
         exe.display(),
         env_file.display()
     );
-    if let Some(pipe) = foreground {
-        line.push_str(&format!(" \"{}\"", pipe.display()));
-    }
     let output = Command::new(system32("runas.exe"))
         .arg(BASIC_USER)
         .arg(line)
