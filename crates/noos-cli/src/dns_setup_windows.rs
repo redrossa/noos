@@ -39,7 +39,10 @@
 //!
 //! `noos start --foreground` runs the node in its own process, so from an elevated shell it stays
 //! elevated: taking a running process's rights away needs a Windows call that nothing in std,
-//! tokio or the dependencies wraps safely.
+//! tokio or the dependencies wraps safely. Such a node says so in its data directory as it starts
+//! ([`mark_administrator`]), and `noos dns setup` and `noos dns remove` don't reuse it: they fail
+//! with `the running node has administrator rights; stop it with `noos stop` and start it from a
+//! shell that isn't elevated`, changing nothing.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -117,6 +120,35 @@ pub fn elevated() -> bool {
             .iter()
             .any(|privilege| privileges.contains(privilege))
     })
+}
+
+/// What `noos dns setup` and `noos dns remove` say, changing nothing, when the node running runs
+/// as an administrator.
+pub const ADMINISTRATOR_NODE: &str = "the running node has administrator rights; stop it with \
+                                      `noos stop` and start it from a shell that isn't elevated";
+
+/// The file in a node's data directory that says the node running there runs as an
+/// administrator: see [`mark_administrator`].
+const ADMINISTRATOR_MARK: &str = "node-administrator";
+
+/// Say in `config`'s data directory whether the node starting there runs as an administrator,
+/// for [`marked_administrator`] to read: the file [`ADMINISTRATOR_MARK`] when it does, and none
+/// when it doesn't. Only the node that holds the directory calls it, as it starts, so the file
+/// is always the running node's; one a node killed left is gone once the next one starts. A file
+/// that can't be written or removed is left as it is.
+pub fn mark_administrator(config: &noos_node::Config, administrator: bool) {
+    let mark = config.data_dir.join(ADMINISTRATOR_MARK);
+    if administrator {
+        let _ = std::fs::write(&mark, "");
+    } else {
+        let _ = std::fs::remove_file(&mark);
+    }
+}
+
+/// Whether the node running in `config`'s data directory said it runs as an administrator, as
+/// [`mark_administrator`] says it.
+pub fn marked_administrator(config: &noos_node::Config) -> bool {
+    config.data_dir.join(ADMINISTRATOR_MARK).exists()
 }
 
 /// The name server the rule sends the lookups to, for a node that answers DNS queries on

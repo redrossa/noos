@@ -965,8 +965,11 @@ impl App {
             .stderr(Stdio::from(log))
             // The same data directory, so it is the node this command wanted.
             .env(ENV_HOME, &config.data_dir);
-        // The same network mode, so it reaches other nodes the way this command does.
-        if let Ok(value) = std::env::var(ENV_NETWORK) {
+        // The same network mode, so it reaches other nodes the way this command does. A given
+        // environment has this command's already.
+        if env.is_none()
+            && let Ok(value) = std::env::var(ENV_NETWORK)
+        {
             command.env(ENV_NETWORK, value);
         }
         // `--detach` makes the child start a session of its own, and with it a process group
@@ -1130,13 +1133,19 @@ impl App {
         use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
 
         let config = Self::config()?;
+        let administrator = dns_setup_windows::elevated();
 
         self.runtime.block_on(async move {
             // The started line is written once the node has started, before it answers anyone,
             // so it is there by the time `noos start` returns. A failed start writes none.
-            let node = Node::spawn_then(config.clone(), || node_log::append_started(&config))
-                .await
-                .map_err(node_error)?;
+            // Whether this node runs as an administrator, which `noos dns setup` and `noos dns
+            // remove` won't reuse it for, said before it answers anyone.
+            let node = Node::spawn_then(config.clone(), || {
+                dns_setup_windows::mark_administrator(&config, administrator);
+                node_log::append_started(&config)
+            })
+            .await
+            .map_err(node_error)?;
 
             honour_ctrl_c();
             // Listened for at once, rather than when the node first waits for them. A node with
@@ -2430,6 +2439,7 @@ impl App {
             return Err(dns_setup_windows::needs_rights("setup"));
         }
         let config = Self::config()?;
+        self.refuse_an_administrator_node(&config)?;
         // The address the node answers DNS queries on, as it read it when it started: where the
         // rule sends the lookups, even while the node can't answer there.
         let address = if self.node_answers(&config) {
@@ -2450,6 +2460,17 @@ impl App {
                  once the node starts, or `noos dns remove` to undo the setup"
             ))
         })
+    }
+
+    /// Fail, changing nothing, when the node running in `config`'s data directory runs as an
+    /// administrator, as one run in the foreground from an elevated shell does: `noos dns setup`
+    /// and `noos dns remove` don't reuse it, since it would run what members ask as one.
+    #[cfg(windows)]
+    fn refuse_an_administrator_node(&mut self, config: &Config) -> io::Result<()> {
+        if self.node_answers(config) && dns_setup_windows::marked_administrator(config) {
+            return Err(io::Error::other(dns_setup_windows::ADMINISTRATOR_NODE));
+        }
+        Ok(())
     }
 
     /// Start the node when none is running, and turn DNS on or off on it.
@@ -2555,6 +2576,7 @@ impl App {
             return Err(dns_setup_windows::needs_rights("remove"));
         }
         let config = Self::config()?;
+        self.refuse_an_administrator_node(&config)?;
         let pending = config.data_dir.join(DNS_REMOVE_PENDING);
         let set_up = dns_setup_windows::is_set_up()?;
         if !set_up && !pending.exists() {
