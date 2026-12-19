@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.51](https://github.com/redrossa/noos/compare/v0.1.50...v0.1.51) - 2026-12-19
+
+### Added
+
+- set up a windows device to reach the network's services by name ([#209](https://github.com/redrossa/noos/pull/209))
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
 ## [0.1.50](https://github.com/redrossa/noos/compare/v0.1.49...v0.1.50) - 2026-12-18
 
 ### Added
