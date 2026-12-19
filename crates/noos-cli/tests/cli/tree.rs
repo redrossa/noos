@@ -244,6 +244,7 @@ fn the_root_resources_is_what_noos_resources_prints() {
 #[cfg(unix)]
 #[test]
 fn each_node_resources_is_its_block_without_its_first_line() {
+    use std::fmt::Write as _;
     let inviter = Inviter::spawn();
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut noos = joined_node(&home, &inviter);
@@ -252,10 +253,10 @@ fn each_node_resources_is_its_block_without_its_first_line() {
     wait_until("each node's resources to match its block", || {
         let printed = stdout_of(&mut noos, &["resources"]);
         blocks(&printed).into_iter().all(|(node, lines)| {
-            let expected: String = lines
-                .iter()
-                .map(|line| format!("{}\n", line.strip_prefix("  ").expect("indented")))
-                .collect();
+            let expected: String = lines.iter().fold(String::new(), |mut text, line| {
+                let _ = writeln!(text, "{}", line.strip_prefix("  ").expect("indented"));
+                text
+            });
             client
                 .read_text(&format!("nodes/{node}/resources"))
                 .unwrap()
@@ -269,7 +270,7 @@ fn each_node_resources_is_its_block_without_its_first_line() {
 #[cfg(unix)]
 #[test]
 fn a_member_with_no_hardware_reads_unknown() {
-    let old = Inviter::spawn_with(|config| config.share_hardware = false);
+    let old = Inviter::spawn_with(|config| config.withhold(noos_node::Shared::Hardware));
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
     let noos = joined_node(&home, &old);
 
@@ -578,14 +579,14 @@ fn files_are_read_only_and_sized_by_their_contents() {
     let mut client = tree(noos.config());
 
     for dir in [
-        "".to_owned(),
+        String::new(),
         "nodes".to_owned(),
         format!("nodes/{this}"),
         format!("nodes/{}", inviter.id()),
     ] {
         let attr = client.getattr(&dir).unwrap();
         assert!(attr.is_dir(), "{dir:?} is a directory");
-        assert_eq!(attr.mode, 0o040555, "{dir:?}");
+        assert_eq!(attr.mode, 0o040_555, "{dir:?}");
         assert_eq!(attr.uid, user, "{dir:?}");
     }
 
@@ -597,7 +598,7 @@ fn files_are_read_only_and_sized_by_their_contents() {
     ] {
         let attr = client.getattr(&file).unwrap();
         assert!(!attr.is_dir(), "{file} is a file");
-        assert_eq!(attr.mode, 0o100444, "{file}");
+        assert_eq!(attr.mode, 0o100_444, "{file}");
         assert_eq!(attr.uid, user, "{file}");
         let read = client.read(&file).unwrap();
         assert_eq!(attr.size, read.len() as u64, "{file}");
@@ -659,17 +660,17 @@ fn members_on_older_releases_still_join_net_and_ping() {
         (
             "0.1.15",
             |config| {
-                config.share_services = false;
-                config.share_runs = false;
+                config.withhold(noos_node::Shared::Services);
+                config.withhold(noos_node::Shared::Runs);
             },
             "direct, post-quantum",
         ),
         (
             "0.1.12",
             |config| {
-                config.share_services = false;
-                config.share_runs = false;
-                config.share_sockets = false;
+                config.withhold(noos_node::Shared::Services);
+                config.withhold(noos_node::Shared::Runs);
+                config.withhold(noos_node::Shared::Sockets);
             },
             "direct",
         ),

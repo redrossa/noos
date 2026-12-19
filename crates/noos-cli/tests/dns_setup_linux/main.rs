@@ -561,14 +561,12 @@ fn walk(path: &Path, into: &mut BTreeMap<PathBuf, Entry>) {
 
 /// The names in `folder`.
 fn names(folder: &str) -> BTreeSet<String> {
-    std::fs::read_dir(folder)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
+    std::fs::read_dir(folder).map_or_default(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    })
 }
 
 /// The names of the device's network links, as `ip -o link` shows them.
@@ -762,7 +760,7 @@ fn free_port() -> u16 {
     const FIRST: u16 = 20_000;
     const COUNT: u16 = 12_000;
 
-    let start = std::process::id() as u16 % COUNT;
+    let start = u16::try_from(std::process::id() & u32::from(u16::MAX)).expect("16 bits") % COUNT;
     loop {
         let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst) % COUNT) % COUNT;
         if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
@@ -869,8 +867,10 @@ impl Node {
         self.envs
             .iter()
             .find(|(key, _)| key == "NOOS_HOME")
-            .map(|(_, value)| PathBuf::from(value))
-            .unwrap_or_else(|| self.home.path().join("noos"))
+            .map_or_else(
+                || self.home.path().join("noos"),
+                |(_, value)| PathBuf::from(value),
+            )
     }
 
     fn output(&self, args: &[&str]) -> Output {
@@ -992,6 +992,7 @@ impl Drop for Node {
 /// `noos dns`'s output while on and answering on `server`, with one line per `(name, address,
 /// port, listening)`, in the order given and padded as `noos dns` pads them.
 fn listing(server: &str, lines: &[(&str, Ipv4Addr, u16, bool)]) -> String {
+    use std::fmt::Write as _;
     let width = lines.iter().map(|(name, ..)| name.len()).max().unwrap_or(0) + 2;
     let addresses: Vec<String> = lines
         .iter()
@@ -1005,7 +1006,7 @@ fn listing(server: &str, lines: &[(&str, Ipv4Addr, u16, bool)]) -> String {
         } else {
             "not listening"
         };
-        text.push_str(&format!("{name:width$}{address:address_width$}{state}\n"));
+        let _ = writeln!(text, "{name:width$}{address:address_width$}{state}");
     }
     text
 }
@@ -1123,7 +1124,7 @@ fn answer_http(mut stream: TcpStream, label: &str) {
 fn answer_ssh(mut stream: TcpStream, label: &str) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(WAIT));
-    let _ = write!(stream, "SSH-2.0-{label}\r\n");
+    let _ = writeln!(stream, "SSH-2.0-{label}\r");
     let mut line = Vec::new();
     let mut byte = [0];
     while !line.ends_with(b"\n") {
@@ -1212,20 +1213,20 @@ fn setup_reaches_a_service_on_this_node_by_name_at_any_port() {
         return;
     };
     let net = Network::start();
-    let next = Http::serve("next on this node");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("next on this node");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
 
     net.this.setup();
 
     net.this.until_dns(&listing(
         &net.this.server(),
-        &[("next", FIRST, next.port, true)],
+        &[("next", FIRST, server.port, true)],
     ));
     until_looked_up("next.reno.noos", FIRST);
     assert_eq!(getent("next.reno.noos"), [FIRST.to_string()]);
     until_curl("http://next.reno.noos/", "next on this node");
     until_curl(
-        &format!("http://next.reno.noos:{}/", next.port),
+        &format!("http://next.reno.noos:{}/", server.port),
         "next on this node",
     );
     for port in other_ports() {
@@ -1273,7 +1274,7 @@ fn setup_reaches_next_exposed_at_3000_by_name_and_resolvectl_shows_it() {
         return;
     };
     let net = Network::start();
-    let next = Http::serve_on(3000, "next at 3000");
+    let server = Http::serve_on(3000, "next at 3000");
     net.member.quiet(&["expose", "next", "tcp:127.0.0.1:3000"]);
 
     net.this.setup();
@@ -1291,7 +1292,7 @@ fn setup_reaches_next_exposed_at_3000_by_name_and_resolvectl_shows_it() {
     until_resolvectl_shows("next.reno.noos", FIRST);
     until_looked_up("next.reno.noos", FIRST);
     until_curl("http://next.reno.noos/", "next at 3000");
-    drop(next);
+    drop(server);
 }
 
 /// `ssh ssh.reno.noos` reaches the SSH server the service `ssh` is exposed at: `ssh` connects to
@@ -1593,15 +1594,15 @@ fn setup_leaves_the_firewall_and_other_loopback_connections_alone() {
     let before = Snapshot::take();
     until_answered(at(Ipv4Addr::new(127, 78, 0, 1), 9), "their rule's server");
     let net = Network::start();
-    let next = Http::serve("the server itself");
-    net.this.quiet(&["expose", "alone", &next.tcp()]);
+    let server = Http::serve("the server itself");
+    net.this.quiet(&["expose", "alone", &server.tcp()]);
     let other = Http::serve("another server");
 
     net.this.setup();
 
     net.this.until_dns(&listing(
         &net.this.server(),
-        &[("alone", FIRST, next.port, true)],
+        &[("alone", FIRST, server.port, true)],
     ));
     until_curl("http://alone.reno.noos/", "the server itself");
     Snapshot::take().kept(&before);
@@ -1612,7 +1613,7 @@ fn setup_leaves_the_firewall_and_other_loopback_connections_alone() {
     until_answered(at(Ipv4Addr::new(127, 78, 0, 1), 9), "their rule's server");
 
     assert_eq!(
-        get(at(Ipv4Addr::LOCALHOST, next.port)).as_deref(),
+        get(at(Ipv4Addr::LOCALHOST, server.port)).as_deref(),
         Ok("the server itself")
     );
     assert_eq!(
@@ -1651,8 +1652,8 @@ fn names_not_ending_in_noos_resolve_as_before() {
         .collect();
     let internet = !getent("github.com").is_empty();
     let net = Network::start();
-    let next = Http::serve("next");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("next");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
 
     net.this.setup();
 
@@ -1800,8 +1801,8 @@ fn setup_sends_noos_names_to_the_node_past_a_global_dns_server() {
     };
     let global = GlobalDns::start();
     let net = Network::start();
-    let next = Http::serve("next");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("next");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     assert_eq!(
         looked_up("next.reno.noos"),
         Vec::<Ipv4Addr>::new(),
@@ -1893,10 +1894,10 @@ fn setup_points_lookups_at_the_numeric_address_of_the_host() {
         return;
     };
     let mut net = Network::start_with(|node| {
-        node.env("NOOS_DNS_ADDRESS", &format!("localhost:{}", free_port()))
+        node.env("NOOS_DNS_ADDRESS", &format!("localhost:{}", free_port()));
     });
-    let next = Http::serve("by number");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("by number");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.setup();
     until_looked_up("next.reno.noos", FIRST);
     until_curl("http://next.reno.noos/", "by number");
@@ -1911,7 +1912,7 @@ fn setup_points_lookups_at_the_numeric_address_of_the_host() {
     net.this.setup();
     net.this.until_dns(&listing(
         &net.this.server(),
-        &[("next", FIRST, next.port, true)],
+        &[("next", FIRST, server.port, true)],
     ));
     until_looked_up("next.reno.noos", FIRST);
     until_curl("http://next.reno.noos/", "by number");
@@ -1926,16 +1927,16 @@ fn setup_with_a_restrictive_umask_reaches_a_service_at_any_port() {
         return;
     };
     let net = Network::start_with(|node| node.umask = Some(0o077));
-    let next = Http::serve("private by default");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("private by default");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
 
     net.this.setup();
 
     net.this.until_dns(&listing(
         &net.this.server(),
-        &[("next", FIRST, next.port, true)],
+        &[("next", FIRST, server.port, true)],
     ));
-    for port in [next.port].into_iter().chain(other_ports()) {
+    for port in [server.port].into_iter().chain(other_ports()) {
         until_curl(
             &format!("http://next.reno.noos:{port}/"),
             "private by default",
@@ -2027,16 +2028,16 @@ fn setup_sends_the_ports_where_no_other_program_listens() {
     };
     let theirs = Sink::first_free(Ipv4Addr::UNSPECIFIED, 40_000);
     let net = Network::start();
-    let next = Http::serve("not theirs");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("not theirs");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
 
     net.this.setup();
 
     net.this.until_dns(&listing(
         &net.this.server(),
-        &[("next", FIRST, next.port, true)],
+        &[("next", FIRST, server.port, true)],
     ));
-    for port in [next.port].into_iter().chain(other_ports()) {
+    for port in [server.port].into_iter().chain(other_ports()) {
         until_curl(&format!("http://next.reno.noos:{port}/"), "not theirs");
     }
     assert_eq!(theirs.got(), b"", "the other program was sent nothing");
@@ -2056,8 +2057,8 @@ fn listeners_of_other_programs_on_localhost_get_none_of_the_connections() {
         40_254.max(others[1].port + 1),
     ));
     let net = Network::start();
-    let next = Http::serve("not theirs");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("not theirs");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.setup();
 
     for restart in [false, true] {
@@ -2067,9 +2068,9 @@ fn listeners_of_other_programs_on_localhost_get_none_of_the_connections() {
         }
         net.this.until_dns(&listing(
             &net.this.server(),
-            &[("next", FIRST, next.port, true)],
+            &[("next", FIRST, server.port, true)],
         ));
-        for port in [next.port].into_iter().chain(other_ports()) {
+        for port in [server.port].into_iter().chain(other_ports()) {
             until_curl(&format!("http://next.reno.noos:{port}/"), "not theirs");
         }
     }
@@ -2146,8 +2147,8 @@ fn a_state_folder_that_was_there_stays_as_it_was() {
     let folder = Path::new("/var/lib/noos");
     assert!(sudo(&["mkdir", "-m", "711", "/var/lib/noos"]).0);
     let net = Network::start();
-    let next = Http::serve("next");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("next");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
 
     net.this.setup();
 
@@ -2339,8 +2340,8 @@ fn ctrl_c_at_the_prompt_is_a_refusal() {
         return;
     };
     let mut net = Network::start();
-    let next = Http::serve("interrupted");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("interrupted");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     let refusing = SudoStub::new(Refusal::AtThePrompt);
     refusing.put_on(&mut net.this);
 
@@ -2383,8 +2384,8 @@ fn a_failing_step_says_what_is_left_and_remove_undoes_it() {
         return;
     };
     let mut net = Network::start();
-    let next = Http::serve("half set up");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("half set up");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "unit");
 
     net.this.fails(
@@ -2433,8 +2434,8 @@ fn setup_whose_node_cannot_start_says_so_and_runs_again() {
         return;
     };
     let net = Network::start();
-    let next = Http::serve("after a retry");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("after a retry");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.stop();
     let put_back = break_the_node(&net.this);
 
@@ -2454,7 +2455,7 @@ fn setup_whose_node_cannot_start_says_so_and_runs_again() {
     net.this.setup();
     net.this.until_dns(&listing(
         &net.this.server(),
-        &[("next", FIRST, next.port, true)],
+        &[("next", FIRST, server.port, true)],
     ));
     until_curl("http://next.reno.noos/", "after a retry");
 }
@@ -2467,8 +2468,8 @@ fn remove_whose_node_cannot_start_says_so_and_runs_again() {
         return;
     };
     let net = Network::start();
-    let next = Http::serve("before a retry");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("before a retry");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.setup();
     until_curl("http://next.reno.noos/", "before a retry");
     net.this.stop();

@@ -540,14 +540,15 @@ impl Snapshot {
                 .into_iter()
                 .map(|setting| run(firewall, &[setting]).1)
                 .collect(),
-            resolvers: std::fs::read_dir("/etc/resolver")
-                .map(|entries| {
+            resolvers: std::fs::read_dir("/etc/resolver").map_or_else(
+                |_| BTreeSet::new(),
+                |entries| {
                     entries
                         .filter_map(Result::ok)
                         .map(|entry| entry.file_name().to_string_lossy().into_owned())
                         .collect()
-                })
-                .unwrap_or_default(),
+                },
+            ),
             loopback: loopback(),
             job: job().map(|_| job_path().unwrap_or_default()),
             noos_files: noos_files(),
@@ -598,7 +599,7 @@ fn free_port() -> u16 {
     const FIRST: u16 = 20_000;
     const COUNT: u16 = 12_000;
 
-    let start = std::process::id() as u16 % COUNT;
+    let start = u16::try_from(std::process::id() & u32::from(u16::MAX)).expect("16 bits") % COUNT;
     loop {
         let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst)) % COUNT;
         if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
@@ -820,6 +821,7 @@ impl Drop for Node {
 /// `noos dns`'s output while on and answering on `server`, with one line per `(name, address,
 /// port, listening)`, in the order given and padded as `noos dns` pads them.
 fn listing(server: &str, lines: &[(&str, Ipv4Addr, u16, bool)]) -> String {
+    use std::fmt::Write as _;
     let width = lines.iter().map(|(name, ..)| name.len()).max().unwrap_or(0) + 2;
     let addresses: Vec<String> = lines
         .iter()
@@ -833,7 +835,7 @@ fn listing(server: &str, lines: &[(&str, Ipv4Addr, u16, bool)]) -> String {
         } else {
             "not listening"
         };
-        text.push_str(&format!("{name:width$}{address:address_width$}{state}\n"));
+        let _ = writeln!(text, "{name:width$}{address:address_width$}{state}");
     }
     text
 }
@@ -1014,19 +1016,19 @@ fn setup_reaches_a_service_on_this_node_by_name_at_any_port() {
         return;
     };
     let net = Network::start();
-    let next = Http::serve("next on this node");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("next on this node");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
 
     net.this.setup();
 
     net.this.until_dns(&listing(
         &net.this.server(),
-        &[("next", FIRST, next.port, true)],
+        &[("next", FIRST, server.port, true)],
     ));
     until_looked_up("next.reno.noos", FIRST);
     until_curl("http://next.reno.noos/", "next on this node");
     until_curl(
-        &format!("http://next.reno.noos:{}/", next.port),
+        &format!("http://next.reno.noos:{}/", server.port),
         "next on this node",
     );
     for port in other_ports() {
@@ -1135,6 +1137,22 @@ fn setup_returns_once_its_job_ran() {
     );
 }
 
+/// The value at `key` in the plist at `path`, as `plutil -extract <KEY> raw` prints it.
+fn plist_value(path: &Path, key: &str) -> String {
+    sudo(&[
+        "plutil",
+        "-extract",
+        key,
+        "raw",
+        "-o",
+        "-",
+        &path.to_string_lossy(),
+    ])
+    .1
+    .trim()
+    .to_owned()
+}
+
 /// What `noos dns setup` sets up is the Mac's: the lookups of `.noos` names go to the node's DNS
 /// address, set in `/etc/resolver/noos`; `lo0` has `127.77.0.1` to `127.77.0.254` and no other
 /// `127.77.x.x` address; and launchd has the job `com.github.redrossa.noos.loopback`, from a plist
@@ -1150,8 +1168,8 @@ fn setup_is_kept_by_macos() {
     let exe = copy.path().join("noos");
     std::fs::copy(env!("CARGO_BIN_EXE_noos"), &exe).expect("copy noos");
     let mut net = Network::start_with(|node| node.exe = exe.clone());
-    let next = Http::serve("kept by macos");
-    net.this.quiet(&["expose", "kept", &next.tcp()]);
+    let server = Http::serve("kept by macos");
+    net.this.quiet(&["expose", "kept", &server.tcp()]);
 
     net.this.setup();
 
@@ -1181,34 +1199,14 @@ fn setup_is_kept_by_macos() {
         plist.display()
     );
     assert_eq!(
-        sudo(&[
-            "plutil",
-            "-extract",
-            "RunAtLoad",
-            "raw",
-            "-o",
-            "-",
-            &plist.to_string_lossy()
-        ])
-        .1
-        .trim(),
+        plist_value(&plist, "RunAtLoad"),
         "true",
         "launchd runs the job at every boot"
     );
 
     // What the job runs is a copy of noos only root can change, not the one the user ran.
     assert_eq!(
-        sudo(&[
-            "plutil",
-            "-extract",
-            "ProgramArguments.0",
-            "raw",
-            "-o",
-            "-",
-            &plist.to_string_lossy()
-        ])
-        .1
-        .trim(),
+        plist_value(&plist, "ProgramArguments.0"),
         HELPER,
         "the job runs {HELPER}"
     );
@@ -1258,9 +1256,9 @@ fn setup_is_kept_by_macos() {
     }
     net.this.until_dns(&listing(
         &net.this.server(),
-        &[("kept", FIRST, next.port, true)],
+        &[("kept", FIRST, server.port, true)],
     ));
-    for port in [next.port].into_iter().chain(other_ports()) {
+    for port in [server.port].into_iter().chain(other_ports()) {
         until_curl(&format!("http://kept.reno.noos:{port}/"), "kept by macos");
     }
 }
@@ -1274,20 +1272,20 @@ fn setup_leaves_the_firewall_and_other_loopback_connections_alone() {
         return;
     };
     let net = Network::start();
-    let next = Http::serve("the server itself");
-    net.this.quiet(&["expose", "alone", &next.tcp()]);
+    let server = Http::serve("the server itself");
+    net.this.quiet(&["expose", "alone", &server.tcp()]);
     let other = Http::serve("another server");
 
     net.this.setup();
 
     net.this.until_dns(&listing(
         &net.this.server(),
-        &[("alone", FIRST, next.port, true)],
+        &[("alone", FIRST, server.port, true)],
     ));
     until_curl("http://alone.reno.noos/", "the server itself");
     Snapshot::take().kept(&machine.before);
 
-    let localhost = SocketAddr::from((Ipv4Addr::LOCALHOST, next.port));
+    let localhost = SocketAddr::from((Ipv4Addr::LOCALHOST, server.port));
     assert_eq!(get(localhost).as_deref(), Ok("the server itself"));
     let elsewhere = SocketAddr::from((Ipv4Addr::LOCALHOST, other.port));
     assert_eq!(get(elsewhere).as_deref(), Ok("another server"));
@@ -1600,8 +1598,8 @@ fn setup_and_remove_keep_a_resolver_and_addresses_that_were_there() {
     let before = Snapshot::take();
 
     let net = Network::start();
-    let next = Http::serve("over theirs");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("over theirs");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.setup();
     until_curl("http://next.reno.noos/", "over theirs");
     net.this.quiet(&["dns", "remove"]);
@@ -1637,8 +1635,8 @@ fn setup_and_remove_leave_pf_on_for_another_program() {
         .expect("pfctl -E says its reference");
 
     let net = Network::start();
-    let next = Http::serve("with another pf user");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("with another pf user");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     for _ in 0..2 {
         net.this.setup();
         net.this.setup();
@@ -1666,8 +1664,8 @@ fn setup_points_lookups_at_the_numeric_address_of_the_host() {
     let first = free_port();
     let mut net =
         Network::start_with(|node| node.env("NOOS_DNS_ADDRESS", &format!("localhost:{first}")));
-    let next = Http::serve("by number");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("by number");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.setup();
 
     let resolver = noos_resolver().expect("the system has a resolver for .noos");
@@ -1715,8 +1713,8 @@ fn listeners_of_other_programs_on_localhost_get_none_of_the_connections() {
         .filter_map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
         .collect();
     let net = Network::start();
-    let next = Http::serve("not theirs");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("not theirs");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.setup();
 
     for restart in [false, true] {
@@ -1726,9 +1724,9 @@ fn listeners_of_other_programs_on_localhost_get_none_of_the_connections() {
         }
         net.this.until_dns(&listing(
             &net.this.server(),
-            &[("next", FIRST, next.port, true)],
+            &[("next", FIRST, server.port, true)],
         ));
-        for port in [next.port].into_iter().chain(other_ports()) {
+        for port in [server.port].into_iter().chain(other_ports()) {
             until_curl(&format!("http://next.reno.noos:{port}/"), "not theirs");
         }
     }
@@ -1752,8 +1750,8 @@ fn a_node_with_256_files_serves_with_dns_on_and_after_setup() {
         return;
     };
     let net = Network::start_with(|node| node.files = Some(256));
-    let next = Http::serve("few files");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("few files");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     // The ports of 127.0.0.1 the node took for setup connections before: those free now stay
     // free.
     let free: Vec<u16> = (40_000..=40_254)
@@ -1773,9 +1771,9 @@ fn a_node_with_256_files_serves_with_dns_on_and_after_setup() {
     net.this.setup();
     net.this.until_dns(&listing(
         &net.this.server(),
-        &[("next", FIRST, next.port, true)],
+        &[("next", FIRST, server.port, true)],
     ));
-    for port in [next.port].into_iter().chain(other_ports()) {
+    for port in [server.port].into_iter().chain(other_ports()) {
         until_curl(&format!("http://next.reno.noos:{port}/"), "few files");
     }
 }
@@ -1789,8 +1787,8 @@ fn a_failing_step_says_what_is_left_and_remove_undoes_it() {
         return;
     };
     let mut net = Network::start();
-    let next = Http::serve("half set up");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("half set up");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "firewall");
 
     net.this.fails(
@@ -1860,8 +1858,8 @@ fn ctrl_c_at_the_prompt_is_a_refusal() {
         return;
     };
     let mut net = Network::start();
-    let next = Http::serve("interrupted");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("interrupted");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     let refusing = SudoStub::new(Refusal::AtThePrompt);
     refusing.put_on(&mut net.this);
 
@@ -1904,8 +1902,8 @@ fn remove_releases_pf_after_the_time_zone_changes() {
     };
     let zone = TimeZone::take();
     let net = Network::start();
-    let next = Http::serve("elsewhere");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("elsewhere");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.setup();
     until_curl("http://next.reno.noos/", "elsewhere");
 
@@ -1985,8 +1983,8 @@ fn setup_whose_node_cannot_start_says_so_and_runs_again() {
         return;
     };
     let net = Network::start();
-    let next = Http::serve("after a retry");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("after a retry");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.stop();
     let put_back = break_the_node(&net.this);
 
@@ -2002,7 +2000,7 @@ fn setup_whose_node_cannot_start_says_so_and_runs_again() {
     net.this.setup();
     net.this.until_dns(&listing(
         &net.this.server(),
-        &[("next", FIRST, next.port, true)],
+        &[("next", FIRST, server.port, true)],
     ));
     until_curl("http://next.reno.noos/", "after a retry");
 }
@@ -2015,8 +2013,8 @@ fn remove_whose_node_cannot_start_says_so_and_runs_again() {
         return;
     };
     let net = Network::start();
-    let next = Http::serve("before a retry");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("before a retry");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.setup();
     until_curl("http://next.reno.noos/", "before a retry");
     net.this.stop();
@@ -2056,8 +2054,8 @@ fn remove_run_again_after_a_failure_keeps_the_resolver_that_was_there() {
     );
     let before = Snapshot::take();
     let mut net = Network::start();
-    let next = Http::serve("twice");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("twice");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.setup();
     until_curl("http://next.reno.noos/", "twice");
 
@@ -2143,16 +2141,16 @@ fn setup_sends_the_ports_where_no_other_program_listens() {
     };
     let theirs = RootListener::on(40_000);
     let net = Network::start();
-    let next = Http::serve("not root's");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("not root's");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
 
     net.this.setup();
 
     net.this.until_dns(&listing(
         &net.this.server(),
-        &[("next", FIRST, next.port, true)],
+        &[("next", FIRST, server.port, true)],
     ));
-    for port in [next.port].into_iter().chain(other_ports()) {
+    for port in [server.port].into_iter().chain(other_ports()) {
         until_curl(&format!("http://next.reno.noos:{port}/"), "not root's");
     }
     assert_eq!(theirs.got(), "", "root's listener was sent nothing");
@@ -2166,8 +2164,8 @@ fn remove_that_cannot_read_the_firewall_can_run_again() {
         return;
     };
     let mut net = Network::start();
-    let next = Http::serve("read again");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("read again");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.setup();
     until_curl("http://next.reno.noos/", "read again");
 
@@ -2205,10 +2203,10 @@ fn remove_that_cannot_keep_its_note_changes_nothing_and_runs_again() {
         return;
     };
     let net = Network::start();
-    let next = Http::serve("noted");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("noted");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.setup();
-    let expected = listing(&net.this.server(), &[("next", FIRST, next.port, true)]);
+    let expected = listing(&net.this.server(), &[("next", FIRST, server.port, true)]);
     net.this.until_dns(&expected);
     let set_up = Snapshot::take();
     // A folder where the note goes keeps it from being written.
@@ -2236,10 +2234,10 @@ fn remove_refused_leaves_the_data_directory_as_it_was() {
         return;
     };
     let net = Network::start();
-    let next = Http::serve("set up by another");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("set up by another");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     net.this.setup();
-    let expected = listing(&net.this.server(), &[("next", FIRST, next.port, true)]);
+    let expected = listing(&net.this.server(), &[("next", FIRST, server.port, true)]);
     net.this.until_dns(&expected);
     let set_up = Snapshot::take();
 
@@ -2388,8 +2386,8 @@ fn remove_after_a_restart_keeps_the_main_rules_macos_loaded() {
     }
     let empty = EmptyMainRules::take();
     let mut net = Network::start();
-    let next = Http::serve("across a restart");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("across a restart");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
     // The setup, in this boot, and the job that loading it runs, which acts in this boot too and
     // holds the setup's pf enable reference once it's done.
     net.this.setup();
@@ -2428,16 +2426,16 @@ fn setup_with_a_restrictive_umask_reaches_a_service_at_any_port() {
         "a fresh Mac has no {STATE_DIR}"
     );
     let net = Network::start_with(|node| node.umask = Some(0o077));
-    let next = Http::serve("private by default");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("private by default");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
 
     net.this.setup();
 
     net.this.until_dns(&listing(
         &net.this.server(),
-        &[("next", FIRST, next.port, true)],
+        &[("next", FIRST, server.port, true)],
     ));
-    for port in [next.port].into_iter().chain(other_ports()) {
+    for port in [server.port].into_iter().chain(other_ports()) {
         until_curl(
             &format!("http://next.reno.noos:{port}/"),
             "private by default",
@@ -2454,7 +2452,7 @@ fn setup_reaches_next_exposed_at_3000_by_name_at_any_port() {
         return;
     };
     let net = Network::start();
-    let next = Http::serve_on(3000, "next at 3000");
+    let server = Http::serve_on(3000, "next at 3000");
     net.member.quiet(&["expose", "next", "tcp:127.0.0.1:3000"]);
 
     net.this.setup();
@@ -2467,7 +2465,7 @@ fn setup_reaches_next_exposed_at_3000_by_name_at_any_port() {
     for port in other_ports() {
         until_curl(&format!("http://next.reno.noos:{port}/"), "next at 3000");
     }
-    drop(next);
+    drop(server);
 }
 
 /// A DNS server on `127.0.0.1` at a port of its own, which the system sends the lookups of names
@@ -2644,8 +2642,8 @@ fn names_not_ending_in_noos_resolve_as_before() {
     let name = format!("web.{}", theirs.domain);
     until_looked_up_afresh(&name, &theirs, address);
     let net = Network::start();
-    let next = Http::serve("next");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("next");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
 
     net.this.setup();
 
@@ -2858,8 +2856,8 @@ fn setup_ends_while_another_program_sends_to_its_port() {
         return;
     };
     let net = Network::start();
-    let next = Http::serve("checked");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve("checked");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
 
     let output = setup_while_flooded(&net.this);
 
@@ -2868,7 +2866,7 @@ fn setup_ends_while_another_program_sends_to_its_port() {
         "`noos dns setup` failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    for port in [next.port].into_iter().chain(other_ports()) {
+    for port in [server.port].into_iter().chain(other_ports()) {
         until_curl(&format!("http://next.reno.noos:{port}/"), "checked");
     }
 }

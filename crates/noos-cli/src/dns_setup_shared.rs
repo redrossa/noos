@@ -86,8 +86,8 @@ pub(crate) fn run(runtime: &Runtime, mut command: Command, action: &str) -> io::
 
 /// Report how the machine work ended, on stdout, for the user's command, and end with exit 1 when
 /// it failed. `left` says what a failure after a change leaves, and what to run.
-pub(crate) fn report(result: Result<(), Failure>, left: &str) {
-    let line = match &result {
+pub(crate) fn report(result: &Result<(), Failure>, left: &str) {
+    let line = match result {
         Ok(()) => format!("{REPORT}done"),
         Err(Failure { error, changed }) if *changed => format!("{REPORT}error: {error}; {left}"),
         Err(Failure { error, .. }) => format!("{REPORT}error: {error}"),

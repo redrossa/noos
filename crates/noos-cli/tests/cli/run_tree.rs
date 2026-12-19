@@ -185,12 +185,12 @@ fn the_root_and_each_member_have_a_run_directory() {
 
         // `new` and `stdin` take writes, and the rest are read-only, as everything else is.
         let mode = |client: &mut Client, path: &str| client.getattr(path).unwrap().mode;
-        assert_eq!(mode(&mut client, &dir), 0o040555);
-        assert_eq!(mode(&mut client, &format!("{dir}/new")), 0o100666);
-        assert_eq!(mode(&mut client, &format!("{dir}/1")), 0o040555);
-        assert_eq!(mode(&mut client, &format!("{dir}/1/stdin")), 0o100222);
+        assert_eq!(mode(&mut client, &dir), 0o040_555);
+        assert_eq!(mode(&mut client, &format!("{dir}/new")), 0o100_666);
+        assert_eq!(mode(&mut client, &format!("{dir}/1")), 0o040_555);
+        assert_eq!(mode(&mut client, &format!("{dir}/1/stdin")), 0o100_222);
         for file in ["node", "status", "stderr", "stdout"] {
-            assert_eq!(mode(&mut client, &format!("{dir}/1/{file}")), 0o100444);
+            assert_eq!(mode(&mut client, &format!("{dir}/1/{file}")), 0o100_444);
         }
     }
 }
@@ -454,7 +454,9 @@ fn a_large_output_reads_back_whole_in_small_reads() {
     }
     client.clunk(fid).unwrap();
 
-    let expected: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+    let expected: Vec<u8> = (0..SIZE)
+        .map(|i| u8::try_from(i % 251).expect("a byte"))
+        .collect();
     assert!(
         read == expected,
         "read {} bytes, not what was written",
@@ -541,7 +543,7 @@ fn a_request_that_is_not_one_json_line_fails_with_einval() {
     };
 
     let refused_everywhere = [
-        "".to_owned(),
+        String::new(),
         "\n".to_owned(),
         "not json\n".to_owned(),
         format!("[\"{program}\"]\n"),

@@ -155,11 +155,12 @@ fn run_ok(program: &str, args: &[&str]) {
 
 /// A short random suffix, so names a test creates on the machine cannot clash.
 fn suffix() -> String {
+    use std::fmt::Write as _;
     let dir = tempfile::tempdir().expect("a temp dir to name things after");
     let name = dir.path().file_name().expect("a temp dir has a name");
     let mut hex = String::new();
     for byte in name.as_encoded_bytes() {
-        hex.push_str(&format!("{byte:02x}"));
+        let _ = write!(hex, "{byte:02x}");
     }
     hex.chars().rev().take(8).collect()
 }
@@ -1252,6 +1253,7 @@ fn another_user_cannot_open_a_foreground_node_s_log() {
 /// Run as an administrator, the test runs it through `runas` as a basic user, as noos does.
 #[test]
 fn start_as_user_starts_the_node_with_the_environment_of_its_file() {
+    use std::fmt::Write as _;
     let run = noos();
     let mut other = noos();
     let dir = tempfile::tempdir().expect("a temp dir for the file");
@@ -1261,12 +1263,13 @@ fn start_as_user_starts_the_node_with_the_environment_of_its_file() {
         if key.starts_with("NOOS_") || key.contains('=') {
             continue;
         }
-        text.push_str(&format!("{key}\0{value}\0"));
+        let _ = write!(text, "{key}\0{value}\0");
     }
-    text.push_str(&format!(
+    let _ = write!(
+        text,
         "{ENV_HOME}\0{}\0NOOS_NETWORK\0local\0",
         run.config().data_dir.display()
-    ));
+    );
     std::fs::write(&file, text).expect("write the file");
 
     if elevated() {

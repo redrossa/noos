@@ -42,7 +42,7 @@ impl Machine {
         Machine { dir }
     }
 
-    /// A whole machine: an x86_64 Linux box whose CPU is `model`, with 6 cores of 2 threads,
+    /// A whole machine: an `x86_64` Linux box whose CPU is `model`, with 6 cores of 2 threads,
     /// 31.2 GiB of memory of which 19.5 GiB is available, two disks and one GPU with 22.5 GiB
     /// of its 24.0 GiB free.
     ///
@@ -87,6 +87,7 @@ impl Machine {
     /// [`STAT_START`] plus what `added` gives for that CPU, and whose aggregate `cpu` line has
     /// their sum.
     pub(crate) fn stat(&self, added: impl Fn(u32) -> [u64; 10]) {
+        use std::fmt::Write as _;
         let last = allowed_cpu_list().into_iter().max().unwrap_or(0).max(11);
         let mut lines = Vec::new();
         let mut total = [0u64; 10];
@@ -105,7 +106,7 @@ impl Machine {
         let total: Vec<String> = total.iter().map(u64::to_string).collect();
         let mut text = format!("cpu {}\n", total.join(" "));
         for line in lines {
-            text.push_str(&format!("{line}\n"));
+            let _ = writeln!(text, "{line}");
         }
         text.push_str("ctxt 1234\n");
         self.file("/proc/stat", &text);
@@ -162,12 +163,14 @@ impl Machine {
 
     /// A `df -B1` that knows the sizes in `sizes`, in bytes, and fails for anything else.
     fn df(&self, sizes: &[(&str, u64)]) {
+        use std::fmt::Write as _;
         let mut script = String::from("[ \"$1\" = -B1 ] || exit 9\ncase \"$2\" in\n");
         for (path, size) in sizes {
-            script.push_str(&format!(
+            let _ = writeln!(
+                script,
                 "'{path}') printf '%s\\n' 'Filesystem 1B-blocks Used Available Use% Mounted on' \
-                 '/dev/x {size} 1 2 1% {path}';;\n"
-            ));
+                 '/dev/x {size} 1 2 1% {path}';;"
+            );
         }
         script.push_str("*) exit 1;;\nesac");
         self.tool("df", &script);
@@ -202,11 +205,10 @@ fn allowed_cpu_list() -> Vec<u32> {
         .expect("a Cpus_allowed_list line")
         .trim();
     list.split(',')
-        .flat_map(|part| match part.split_once('-') {
-            Some((from, to)) => {
+        .flat_map(|part| {
+            if let Some((from, to)) = part.split_once('-') {
                 from.parse::<u32>().expect("a cpu")..=to.parse::<u32>().expect("a cpu")
-            }
-            None => {
+            } else {
                 let cpu = part.parse::<u32>().expect("a cpu");
                 cpu..=cpu
             }
@@ -227,12 +229,13 @@ fn allowed_cores() -> usize {
 }
 
 /// The ticks each CPU of a [`Machine::full`] starts with in `/proc/stat`: user, nice, system,
-/// idle, iowait, irq, softirq, steal, guest and guest_nice.
+/// idle, iowait, irq, softirq, steal, guest and `guest_nice`.
 const STAT_START: [u64; 10] = [1000, 10, 500, 8000, 50, 1, 1, 0, 0, 0];
 
 /// What `noos resources` prints without its usage: no `busy` or `free` lines, and no free
 /// memory at the end of a `gpu` line. What the tests of hardware compare.
 fn without_usage(shown: &str) -> String {
+    use std::fmt::Write as _;
     shown
         .lines()
         .filter(|line| !line.starts_with("  busy    ") && !line.starts_with("  free    "))
@@ -240,8 +243,10 @@ fn without_usage(shown: &str) -> String {
             Some(at) if line.starts_with("  gpu     ") && line.ends_with(" free") => &line[..at],
             _ => line,
         })
-        .map(|line| format!("{line}\n"))
-        .collect()
+        .fold(String::new(), |mut text, line| {
+            let _ = writeln!(text, "{line}");
+            text
+        })
 }
 
 /// The block a [`Machine::full`] node with CPU `model` prints as, without its first line,
@@ -347,6 +352,7 @@ fn outside_a_network_it_prints_only_this_nodes_block() {
 
 #[test]
 fn prints_this_node_first_then_every_member_by_node_id_with_an_empty_line_between() {
+    use std::fmt::Write as _;
     let machines = [
         Machine::full("Self CPU"),
         Machine::full("Inviter CPU"),
@@ -368,7 +374,7 @@ fn prints_this_node_first_then_every_member_by_node_id_with_an_empty_line_betwee
     members.sort_by_key(|(id, _)| id.to_string());
     let mut expected = format!("{this} (self)\n{}", full_lines("Self CPU"));
     for (id, model) in members {
-        expected.push_str(&format!("\n{id}\n{}", full_lines(model)));
+        let _ = write!(expected, "\n{id}\n{}", full_lines(model));
     }
 
     until_resources(&mut run, &expected);
@@ -399,7 +405,7 @@ fn a_member_whose_hardware_has_not_arrived_shows_unknown() {
 #[test]
 fn a_member_on_noos_0_1_0_shows_unknown() {
     let machine = Machine::full(MODEL);
-    let old = Inviter::spawn_with(|config| config.share_hardware = false);
+    let old = Inviter::spawn_with(|config| config.withhold(noos_node::Shared::Hardware));
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = Noos::in_dir(&dir);
     machine
@@ -978,7 +984,7 @@ fn a_member_on_noos_0_1_11_shows_its_hardware_with_unknown_usage() {
     let machines = [Machine::full("Self CPU"), Machine::full("Old CPU")];
     let old = Inviter::spawn_with(|config| {
         machines[1].host_config(config);
-        config.share_usage = false;
+        config.withhold(noos_node::Shared::Usage);
     });
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = Noos::in_dir(&dir);

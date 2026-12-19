@@ -223,8 +223,7 @@ impl Connect {
         let stderr = self
             .stderr
             .take()
-            .map(|thread| thread.join().expect("read stderr"))
-            .unwrap_or_default();
+            .map_or_default(|thread| thread.join().expect("read stderr"));
 
         Finished {
             code: status.code(),
@@ -718,7 +717,9 @@ fn a_name_no_node_exposes_is_reported() {
 fn by_name_tries_each_previous_release_member_in_turn() {
     let mut nodes = TwoNodes::start();
     let old = |inviter: &Inviter| {
-        Member::join_with(inviter, |config| config.share_exposure_times = false)
+        Member::join_with(inviter, |config| {
+            config.withhold(noos_node::Shared::ExposureTimes);
+        })
     };
     // The inviter tells this node of each join on a connection the two hold.
     reach(&mut nodes.run, nodes.inviter.id());
@@ -830,7 +831,7 @@ fn a_member_on_an_older_release_does_not_expose_anything() {
     let port = free_port();
     let _server = Server::echo(v4(port));
     // A node that doesn't speak the protocol, as noos 0.1.12 doesn't, though it has the name.
-    let inviter = Inviter::spawn_with(|config| config.share_sockets = false);
+    let inviter = Inviter::spawn_with(|config| config.withhold(noos_node::Shared::Sockets));
     inviter.node().expose_tcp("web", &tcp(port));
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = joined_node(&home, &inviter);
@@ -896,7 +897,7 @@ fn a_target_that_is_not_a_node_id_and_a_name_is_a_usage_error() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{target}: {stderr}");
         assert!(stderr.starts_with("error: invalid value"), "{stderr}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
         assert!(!node_running(noos.config()), "{target}: started no node");
     }
 }
@@ -974,16 +975,18 @@ struct SshdSession {
 impl russh::server::Handler for SshdSession {
     type Error = russh::Error;
 
-    async fn auth_publickey(
+    fn auth_publickey(
         &mut self,
         _user: &str,
         key: russh::server::VerifiedPublicKey<'_>,
-    ) -> Result<russh::server::Auth, Self::Error> {
-        Ok(if key.public_key.key_data() == self.user_key.key_data() {
-            russh::server::Auth::Accept
-        } else {
-            russh::server::Auth::reject()
-        })
+    ) -> impl Future<Output = Result<russh::server::Auth, Self::Error>> + Send {
+        std::future::ready(Ok(
+            if key.public_key.key_data() == self.user_key.key_data() {
+                russh::server::Auth::Accept
+            } else {
+                russh::server::Auth::reject()
+            },
+        ))
     }
 
     async fn channel_open_session(
@@ -996,23 +999,34 @@ impl russh::server::Handler for SshdSession {
         Ok(())
     }
 
-    async fn exec_request(
+    fn exec_request(
         &mut self,
         channel: russh::ChannelId,
         data: &[u8],
         session: &mut russh::server::Session,
-    ) -> Result<(), Self::Error> {
-        let Some(words) = data.strip_prefix(b"echo ") else {
-            session.channel_failure(channel)?;
-            return Ok(());
-        };
-        session.channel_success(channel)?;
-        session.data(channel, [words, b"\n"].concat())?;
-        session.exit_status_request(channel, 0)?;
-        session.eof(channel)?;
-        session.close(channel)?;
-        Ok(())
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        std::future::ready(echo(channel, data, session))
     }
+}
+
+/// Answer the command `data` asks the session's `channel` for: `echo <WORDS>` prints the words,
+/// and anything else fails.
+#[cfg(unix)]
+fn echo(
+    channel: russh::ChannelId,
+    data: &[u8],
+    session: &mut russh::server::Session,
+) -> Result<(), russh::Error> {
+    let Some(words) = data.strip_prefix(b"echo ") else {
+        session.channel_failure(channel)?;
+        return Ok(());
+    };
+    session.channel_success(channel)?;
+    session.data(channel, [words, b"\n"].concat())?;
+    session.exit_status_request(channel, 0)?;
+    session.eof(channel)?;
+    session.close(channel)?;
+    Ok(())
 }
 
 /// The ssh side: it trusts any host key, as `StrictHostKeyChecking=no` does.
@@ -1023,11 +1037,11 @@ struct SshClient;
 impl russh::client::Handler for SshClient {
     type Error = russh::Error;
 
-    async fn check_server_key(
+    fn check_server_key(
         &mut self,
         _key: &russh::keys::PublicKeyOrCertificate,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        std::future::ready(Ok(true))
     }
 }
 

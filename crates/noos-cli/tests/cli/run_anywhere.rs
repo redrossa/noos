@@ -229,7 +229,7 @@ fn invalid_requirements_are_usage_errors_that_exit_255() {
             Some(RUN_FAILURE),
             "{options:?}: {stderr}"
         );
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
         assert!(stderr.starts_with("error: "), "{stderr}");
         assert!(
             stderr.ends_with("For more information, try '--help'.\n"),
@@ -281,7 +281,7 @@ fn a_command_run_here_stops_and_exits_as_with_a_member() {
 
     let output = run_anywhere(&mut noos, dir.path(), &[], &["signal", "9"]);
     assert_eq!(output.status.code(), Some(137));
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr, b"");
 
     for (signal, code) in [("TERM", 143), ("INT", 130)] {
         let pid_file = dir.path().join(format!("pid-{signal}"));
@@ -458,14 +458,14 @@ mod machines {
     fn it_passes_over_members_that_do_not_accept_it() {
         let mut net = Network::start();
         let here_id = net.here_id();
-        let (most, next) = (net.most.id(), net.next.id());
+        let (most, next_id) = (net.most.id(), net.next.id());
         let dir = folder();
 
         // Neither accepts: `next` was tried last.
         let output = run_anywhere(&mut net.here, dir.path(), &["--memory", "25GiB"], &[]);
         assert_run_failure(
             &output,
-            &format!("{next} does not accept noos run from this node"),
+            &format!("{next_id} does not accept noos run from this node"),
         );
         // Only `most` fits.
         let output = run_anywhere(&mut net.here, dir.path(), &["--memory", "35GiB"], &[]);

@@ -195,7 +195,7 @@ impl Client {
     }
 
     /// The fid the root is attached as.
-    pub fn root(&self) -> u32 {
+    pub fn root() -> u32 {
         ROOT
     }
 
@@ -226,7 +226,10 @@ impl Client {
         let mut body = Vec::new();
         put_u32(&mut body, fid);
         put_u32(&mut body, newfid);
-        put_u16(&mut body, names.len() as u16);
+        put_u16(
+            &mut body,
+            u16::try_from(names.len()).expect("a length that fits"),
+        );
         for name in names {
             put_str(&mut body, name);
         }
@@ -309,7 +312,10 @@ impl Client {
         let mut body = Vec::new();
         put_u32(&mut body, fid);
         put_u64(&mut body, 0);
-        put_u32(&mut body, bytes.len() as u32);
+        put_u32(
+            &mut body,
+            u32::try_from(bytes.len()).expect("a length that fits"),
+        );
         body.extend_from_slice(bytes);
         let mut reply = self.request(TWRITE, &body)?;
         reply.u32()
@@ -457,7 +463,10 @@ impl Client {
     /// an `Rlerror`.
     fn request_tagged(&mut self, kind: u8, tag: u16, body: &[u8]) -> Result<Reader> {
         let mut message = Vec::with_capacity(7 + body.len());
-        put_u32(&mut message, (7 + body.len()) as u32);
+        put_u32(
+            &mut message,
+            u32::try_from(7 + body.len()).expect("a message that fits"),
+        );
         message.push(kind);
         put_u16(&mut message, tag);
         message.extend_from_slice(body);
@@ -545,6 +554,6 @@ fn put_u64(out: &mut Vec<u8>, value: u64) {
 }
 
 fn put_str(out: &mut Vec<u8>, text: &str) {
-    put_u16(out, text.len() as u16);
+    put_u16(out, u16::try_from(text.len()).expect("a length that fits"));
     out.extend_from_slice(text.as_bytes());
 }

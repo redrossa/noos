@@ -259,8 +259,12 @@ mod scripts {
     }
 
     fn assert_tags(output: &Output, tags: &[&str]) {
+        use std::fmt::Write as _;
         assert_eq!(String::from_utf8_lossy(&output.stderr), "");
-        let expected: String = tags.iter().map(|tag| format!("{IMAGE}:{tag}\n")).collect();
+        let expected: String = tags.iter().fold(String::new(), |mut text, tag| {
+            let _ = writeln!(text, "{IMAGE}:{tag}");
+            text
+        });
         assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
         assert_eq!(output.status.code(), Some(0));
     }
@@ -354,7 +358,10 @@ mod scripts {
 
     /// Bytes no text tool would keep as they are: every byte value, twice.
     fn binary(seed: u8) -> Vec<u8> {
-        (0..512).map(|i| (i as u8).wrapping_add(seed)).collect()
+        (0..=u8::MAX)
+            .chain(0..=u8::MAX)
+            .map(|byte| byte.wrapping_add(seed))
+            .collect()
     }
 
     #[test]
@@ -528,37 +535,36 @@ mod containers {
 
             // `noos net` answers once the node does, and starts none of its own.
             let deadline = Instant::now() + WAIT;
-            while !self.exec(&name, &["noos", "net"]).status.success() {
-                if Instant::now() >= deadline {
-                    panic!(
-                        "the node in {name} did not answer: {}",
-                        text(&docker(&["logs", &name]).stderr)
-                    );
-                }
+            while !Self::exec(&name, &["noos", "net"]).status.success() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the node in {name} did not answer: {}",
+                    text(&docker(&["logs", &name]).stderr)
+                );
                 thread::sleep(POLL);
             }
             name
         }
 
-        fn exec(&self, container: &str, command: &[&str]) -> Output {
+        fn exec(container: &str, command: &[&str]) -> Output {
             let mut args = vec!["exec", container];
             args.extend(command);
             docker(&args)
         }
 
         /// `docker exec <container> noos <args>`, which must work and say nothing on stderr.
-        fn noos(&self, container: &str, args: &[&str]) -> String {
+        fn noos(container: &str, args: &[&str]) -> String {
             let mut command = vec!["noos"];
             command.extend(args);
-            let output = self.exec(container, &command);
+            let output = Self::exec(container, &command);
             assert_eq!(text(&output.stderr), "", "noos {}", args.join(" "));
             assert!(output.status.success(), "noos {} works", args.join(" "));
             text(&output.stdout)
         }
 
         /// The node ID of the node in `container`, from the first line of `noos resources`.
-        fn node_id(&self, container: &str) -> String {
-            let resources = self.noos(container, &["resources"]);
+        fn node_id(container: &str) -> String {
+            let resources = Self::noos(container, &["resources"]);
             let first = resources.lines().next().expect("a first line");
             first
                 .strip_suffix(" (self)")
@@ -567,7 +573,7 @@ mod containers {
         }
 
         /// `docker run --rm` of the image with `args`.
-        fn run(&self, args: &[&str]) -> Output {
+        fn run(args: &[&str]) -> Output {
             let mut all = vec!["run", "--rm"];
             all.extend(args);
             docker(&all)
@@ -575,16 +581,16 @@ mod containers {
 
         /// Joins the node in `joiner` to the network of the node in `inviter`, and waits until
         /// both list each other.
-        fn join(&self, joiner: &str, inviter: &str) {
-            let invite = self.noos(inviter, &["invite"]);
-            assert_eq!(self.noos(joiner, &["join", invite.trim_end()]), "");
-            let joiner_id = self.node_id(joiner);
-            let inviter_id = self.node_id(inviter);
+        fn join(joiner: &str, inviter: &str) {
+            let invite = Self::noos(inviter, &["invite"]);
+            assert_eq!(Self::noos(joiner, &["join", invite.trim_end()]), "");
+            let joiner_id = Self::node_id(joiner);
+            let inviter_id = Self::node_id(inviter);
             wait_for(&format!("{inviter} to list {joiner}"), || {
-                self.noos(inviter, &["net"]).contains(&joiner_id)
+                Self::noos(inviter, &["net"]).contains(&joiner_id)
             });
             assert!(
-                self.noos(joiner, &["net"]).contains(&inviter_id),
+                Self::noos(joiner, &["net"]).contains(&inviter_id),
                 "{joiner} lists {inviter}"
             );
         }
@@ -639,16 +645,16 @@ mod containers {
 
         let docker = Docker::new(image);
         let node = docker.node(None);
-        let cmdline = docker.exec(&node, &["cat", "/proc/1/cmdline"]);
+        let cmdline = Docker::exec(&node, &["cat", "/proc/1/cmdline"]);
         assert_eq!(text(&cmdline.stdout), "noos\0start\0--foreground\0");
-        assert_eq!(docker.noos(&node, &["status"]), "running\n");
+        assert_eq!(Docker::noos(&node, &["status"]), "running\n");
     }
 
     #[test]
     fn image_has_noos_at_usr_local_bin_on_its_path() {
         let Some(image) = image() else { return };
         let docker = Docker::new(image);
-        let output = docker.run(&[&docker.image, "sh", "-c", "command -v noos"]);
+        let output = Docker::run(&[&docker.image, "sh", "-c", "command -v noos"]);
         assert_eq!(text(&output.stdout), "/usr/local/bin/noos\n");
         assert_eq!(output.status.code(), Some(0));
     }
@@ -676,7 +682,7 @@ mod containers {
         assert!(expected.status.success(), "tar reads noos from {archive}");
 
         let docker = Docker::new(image);
-        let actual = docker.run(&["--entrypoint", "cat", &docker.image, "/usr/local/bin/noos"]);
+        let actual = Docker::run(&["--entrypoint", "cat", &docker.image, "/usr/local/bin/noos"]);
         assert!(actual.status.success(), "cat reads the image's noos");
         assert!(
             actual.stdout == expected.stdout,
@@ -705,7 +711,7 @@ mod containers {
         let Some(image) = image() else { return };
         assert_eq!(inspect(&image, ".Config.User"), serde_json::json!("noos"));
         let docker = Docker::new(image);
-        let output = docker.run(&[&docker.image, "id"]);
+        let output = Docker::run(&[&docker.image, "id"]);
         assert_eq!(
             text(&output.stdout),
             "uid=1000(noos) gid=1000(noos) groups=1000(noos)\n"
@@ -716,7 +722,7 @@ mod containers {
     fn image_data_belongs_to_noos_with_mode_0700() {
         let Some(image) = image() else { return };
         let docker = Docker::new(image);
-        let output = docker.run(&[&docker.image, "stat", "-c", "%u %g %a", "/data"]);
+        let output = Docker::run(&[&docker.image, "stat", "-c", "%u %g %a", "/data"]);
         assert_eq!(text(&output.stdout), "1000 1000 700\n");
     }
 
@@ -726,7 +732,7 @@ mod containers {
         let docker = Docker::new(image);
         let volume = docker.volume();
         let mount = format!("{volume}:/data");
-        let output = docker.run(&[
+        let output = Docker::run(&[
             "--volume",
             &mount,
             &docker.image,
@@ -738,8 +744,8 @@ mod containers {
         assert_eq!(text(&output.stdout), "1000 1000 700\n");
 
         let node = docker.node(Some(&volume));
-        assert_eq!(docker.noos(&node, &["status"]), "running\n");
-        let listed = docker.exec(&node, &["ls", "/data"]);
+        assert_eq!(Docker::noos(&node, &["status"]), "running\n");
+        let listed = Docker::exec(&node, &["ls", "/data"]);
         assert!(
             text(&listed.stdout).lines().count() > 0,
             "the node keeps its state in the volume"
@@ -752,20 +758,20 @@ mod containers {
         let docker = Docker::new(image);
         let node = docker.node(None);
 
-        assert_eq!(docker.noos(&node, &["status"]), "running\n");
-        assert_eq!(docker.noos(&node, &["net"]), "not in a network\n");
-        let invite = docker.noos(&node, &["invite"]);
+        assert_eq!(Docker::noos(&node, &["status"]), "running\n");
+        assert_eq!(Docker::noos(&node, &["net"]), "not in a network\n");
+        let invite = Docker::noos(&node, &["invite"]);
         assert!(
             invite.starts_with("noos1") && invite.ends_with('\n'),
             "an invite code: {invite}"
         );
-        let resources = docker.noos(&node, &["resources"]);
+        let resources = Docker::noos(&node, &["resources"]);
         assert!(
             resources.lines().next().unwrap_or("").ends_with(" (self)"),
             "this node's block comes first: {resources}"
         );
 
-        let leave = docker.exec(&node, &["noos", "leave"]);
+        let leave = Docker::exec(&node, &["noos", "leave"]);
         assert_eq!(text(&leave.stderr), "noos: this node is not in a network\n");
         assert_eq!(leave.status.code(), Some(1));
     }
@@ -776,31 +782,31 @@ mod containers {
         let docker = Docker::new(image);
         let desktop = docker.node(None);
         let laptop = docker.node(None);
-        docker.join(&laptop, &desktop);
+        Docker::join(&laptop, &desktop);
 
-        let desktop_id = docker.node_id(&desktop);
-        let laptop_id = docker.node_id(&laptop);
-        let net = docker.noos(&laptop, &["net"]);
+        let desktop_id = Docker::node_id(&desktop);
+        let laptop_id = Docker::node_id(&laptop);
+        let net = Docker::noos(&laptop, &["net"]);
         assert!(net.starts_with("network  "), "{net}");
         assert!(net.contains(&format!("self     {laptop_id}  ")), "{net}");
         assert!(net.contains(&format!("member   {desktop_id}  ")), "{net}");
 
         for (from, to) in [(&laptop, &desktop_id), (&desktop, &laptop_id)] {
-            let pong = docker.noos(from, &["ping", to]);
+            let pong = Docker::noos(from, &["ping", to]);
             assert!(
                 pong.ends_with(" ms, direct, post-quantum\n"),
                 "a pong: {pong}"
             );
         }
 
-        let resources = docker.noos(&laptop, &["resources"]);
+        let resources = Docker::noos(&laptop, &["resources"]);
         assert!(
             resources.contains(&format!("\n\n{desktop_id}\n")),
             "the desktop has a block: {resources}"
         );
 
-        assert_eq!(docker.noos(&laptop, &["leave"]), "");
-        assert_eq!(docker.noos(&laptop, &["net"]), "not in a network\n");
+        assert_eq!(Docker::noos(&laptop, &["leave"]), "");
+        assert_eq!(Docker::noos(&laptop, &["net"]), "not in a network\n");
     }
 
     #[test]
@@ -810,17 +816,17 @@ mod containers {
         let volume = docker.volume();
         let first = docker.node(Some(&volume));
         let other = docker.node(None);
-        docker.join(&first, &other);
-        let before = identity(&docker.noos(&first, &["net"]));
+        Docker::join(&first, &other);
+        let before = identity(&Docker::noos(&first, &["net"]));
         assert_eq!(before.len(), 2, "a network and a node ID: {before:?}");
 
         docker_ok(&["stop", &first]);
         docker_ok(&["rm", &first]);
         let second = docker.node(Some(&volume));
 
-        let net = docker.noos(&second, &["net"]);
+        let net = Docker::noos(&second, &["net"]);
         assert_eq!(identity(&net), before, "{net}");
-        assert!(net.contains(&docker.node_id(&other)), "{net}");
+        assert!(net.contains(&Docker::node_id(&other)), "{net}");
     }
 
     #[test]
@@ -847,7 +853,7 @@ mod containers {
     fn image_prints_its_version() {
         let Some(image) = image() else { return };
         let docker = Docker::new(image);
-        let output = docker.run(&[&docker.image, "noos", "--version"]);
+        let output = Docker::run(&[&docker.image, "noos", "--version"]);
         assert_eq!(
             text(&output.stdout),
             format!("noos {}\n", env!("CARGO_PKG_VERSION"))

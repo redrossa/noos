@@ -234,6 +234,16 @@ const STOP_POLL: Duration = Duration::from_millis(20);
 /// spaces.
 const NET_COLUMNS: usize = "network".len() + 2;
 
+/// What `noos connect --help` says, after its summary: the doc comment of
+/// [`Command::Connect`], with the SSH example, whose `ProxyCommand` is SSH's option written as
+/// SSH takes it.
+const CONNECT_LONG_ABOUT: &str = "Join standard input and output to a member's exposed socket.\n\n\
+     Opens one connection to the socket, copies standard input to it and what it sends to \
+     standard output, and exits once the socket's side has closed. The member may be this node. \
+     Without a node ID, it goes to the node that exposes the name, which may be this node.\n\n\
+     For example, as SSH's proxy command, to log in to an sshd a member exposes as `ssh`:\n\n\
+     ssh -o ProxyCommand='noos connect ssh' me@any-host";
+
 /// Private distributed harness for personal assistant agents.
 //
 // Only the `///` lines above are help text: clap prints every paragraph of them in `--help`, so
@@ -265,9 +275,9 @@ pub enum Command {
     /// node. Without a node ID, it goes to the node that exposes the name, which may be this
     /// node.
     ///
-    /// For example, as SSH's proxy command, to log in to an sshd a member exposes as `ssh`:
-    ///
-    /// ssh -o ProxyCommand='noos connect ssh' me@any-host
+    /// For example, as SSH's proxy command, to log in to an sshd a member exposes as `ssh`, as
+    /// [`CONNECT_LONG_ABOUT`] shows.
+    #[command(long_about = CONNECT_LONG_ABOUT)]
     Connect(ConnectArgs),
     /// Serve the network's services on addresses of their own on this device
     ///
@@ -457,6 +467,7 @@ fn usage_error(message: &str) -> io::Error {
 }
 
 /// Whether `err` is a [`UsageError`], which exits 2.
+#[must_use]
 pub fn is_usage_error(err: &io::Error) -> bool {
     err.get_ref()
         .is_some_and(|inner| inner.downcast_ref::<UsageError>().is_some())
@@ -492,6 +503,7 @@ impl std::fmt::Display for RunFailure {
 impl std::error::Error for RunFailure {}
 
 /// The exit code of the command `noos run` ran, when `err` carries one.
+#[must_use]
 pub fn command_exit(err: &io::Error) -> Option<i32> {
     err.get_ref()
         .and_then(|inner| inner.downcast_ref::<CommandExit>())
@@ -499,6 +511,7 @@ pub fn command_exit(err: &io::Error) -> Option<i32> {
 }
 
 /// Whether `err` is a [`RunFailure`], which exits [`RUN_FAILURE`].
+#[must_use]
 pub fn is_run_failure(err: &io::Error) -> bool {
     err.get_ref()
         .is_some_and(|inner| inner.downcast_ref::<RunFailure>().is_some())
@@ -506,6 +519,7 @@ pub fn is_run_failure(err: &io::Error) -> bool {
 
 /// The exit code of a usage error clap found in `args`, the program's arguments with the program
 /// first: [`RUN_FAILURE`] for `noos run`, and clap's own otherwise.
+#[must_use]
 pub fn usage_exit_code(args: &[OsString], clap_code: i32) -> i32 {
     if args.get(1).is_some_and(|command| command == "run") {
         i32::from(RUN_FAILURE)
@@ -881,6 +895,7 @@ impl App {
     ///
     /// One thread is enough: each command waits on one node, and the runtime keeps
     /// polling that node's tasks while it waits.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             runtime: Builder::new_current_thread()
@@ -1102,7 +1117,7 @@ impl App {
             let _sighup = catch_signal(SignalKind::hangup())?;
 
             let reason = tokio::select! {
-                _ = node.shutdown_requested() => StopReason::NoosStop,
+                () = node.shutdown_requested() => StopReason::NoosStop,
                 _ = tokio::signal::ctrl_c() => StopReason::CtrlC,
                 _ = sigterm.recv() => StopReason::Sigterm,
             };
@@ -1394,11 +1409,12 @@ impl App {
     ) -> io::Result<i32> {
         let program = command[0].to_string_lossy().into_owned();
         let command: Vec<Vec<u8>> = command.iter().map(|arg| os_bytes(arg)).collect();
-        let folder = match here {
-            true => Some(std::env::current_dir().map_err(|_| {
+        let folder = if here {
+            Some(std::env::current_dir().map_err(|_| {
                 io::Error::other(RunFailure("could not copy the current folder".to_owned()))
-            })?),
-            false => None,
+            })?)
+        } else {
+            None
         };
         let lost = match folder {
             Some(_) => "the command was stopped and its changes were not brought back",
@@ -1408,46 +1424,30 @@ impl App {
         self.runtime.block_on(async {
             let mut signals = Signals::catch()?;
 
-            // Each node in turn, passing over one that can't be reached or doesn't accept the run
-            // while there is another to try.
-            let mut started = None;
-            for (at, node) in nodes.iter().copied().enumerate() {
-                let client = Client::connect(config).await.map_err(node_error)?;
-                let command = command.clone();
-                let starting = async {
-                    match &folder {
-                        Some(folder) => client.run_here(node, command, folder).await,
-                        None => client.run(node, command).await,
-                    }
-                };
-                let tried = tokio::select! {
-                    tried = starting => tried,
-                    code = signals.recv() => return Ok(code),
-                };
-                match tried {
-                    Ok(halves) => {
-                        started = Some((node, halves));
-                        break;
-                    }
-                    Err(err) if placement::tries_next(&err) && at + 1 < nodes.len() => continue,
-                    Err(err) => return Err(run_error(err, node, &program)),
-                }
-            }
-            let Some((node, (mut input, mut output))) = started else {
-                return Err(io::Error::other(RunFailure(NO_ROOM.to_owned())));
+            let started = start_run(
+                config,
+                nodes,
+                folder.as_ref(),
+                &command,
+                &program,
+                &mut signals,
+            );
+            let (node, mut input, mut output) = match started.await? {
+                Ok(started) => started,
+                Err(code) => return Ok(code),
             };
-            let stopper = input.stopper();
+            let run_stop = input.stopper();
 
             // Read in a task of their own, since a read that is cut short loses what it had read.
             let (events_sent, mut events) = tokio::sync::mpsc::channel(16);
             let reading = tokio::spawn(async move {
                 loop {
-                    let event = output.next().await;
-                    let last = !matches!(
-                        event,
+                    let received = output.next().await;
+                    let ends = !matches!(
+                        received,
                         Ok(RunEvent::Stdout(_) | RunEvent::Stderr(_) | RunEvent::Kept { .. })
                     );
-                    if events_sent.send(event).await.is_err() || last {
+                    if events_sent.send(received).await.is_err() || ends {
                         return;
                     }
                 }
@@ -1479,7 +1479,7 @@ impl App {
                             return Ok(code);
                         }
                         stopped = Some(code);
-                        if stopper.stop().await.is_err() {
+                        if run_stop.stop().await.is_err() {
                             return Ok(code);
                         }
                     }
@@ -1507,7 +1507,7 @@ impl App {
                         Some(Err(err @ NodeError::CouldNotBringBack { .. })) => {
                             return Err(io::Error::other(RunFailure(err.to_string())));
                         }
-                        Some(Ok(RunEvent::Lost)) | Some(Err(_)) | None => {
+                        Some(Ok(RunEvent::Lost) | Err(_)) | None => {
                             return Err(io::Error::other(RunFailure(format!(
                                 "lost the connection to {node}; {lost}"
                             ))));
@@ -1517,6 +1517,41 @@ impl App {
             }
         })
     }
+}
+
+/// Start `command` on each of `nodes` in turn, passing over one that can't be reached or doesn't
+/// accept the run while there is another to try, in a copy of `folder` if there is one. `program`
+/// is the command's name, for its errors.
+///
+/// A signal that comes while a node is asked stops this, with the signal's exit code.
+async fn start_run(
+    config: &Config,
+    nodes: &[NodeId],
+    folder: Option<&PathBuf>,
+    command: &[Vec<u8>],
+    program: &str,
+    signals: &mut Signals,
+) -> io::Result<Result<(NodeId, noos_node::RunInput, noos_node::RunOutput), i32>> {
+    for (at, node) in nodes.iter().copied().enumerate() {
+        let client = Client::connect(config).await.map_err(node_error)?;
+        let command = command.to_vec();
+        let starting = async {
+            match folder {
+                Some(folder) => client.run_here(node, command, folder).await,
+                None => client.run(node, command).await,
+            }
+        };
+        let tried = tokio::select! {
+            tried = starting => tried,
+            code = signals.recv() => return Ok(Err(code)),
+        };
+        match tried {
+            Ok((input, output)) => return Ok(Ok((node, input, output))),
+            Err(err) if placement::tries_next(&err) && at + 1 < nodes.len() => {}
+            Err(err) => return Err(run_error(err, node, program)),
+        }
+    }
+    Err(io::Error::other(RunFailure(NO_ROOM.to_owned())))
 }
 
 impl App {
@@ -1749,7 +1784,7 @@ impl Handler for App {
                         joined = Some(halves);
                         break;
                     }
-                    Err(_err) if chosen.is_none() && at + 1 < nodes.len() => continue,
+                    Err(_err) if chosen.is_none() && at + 1 < nodes.len() => {}
                     Err(err) => {
                         return Err(match chosen {
                             Some(_) => forward_error(err, node, &target.name),
@@ -2955,8 +2990,7 @@ async fn join_any(local: Box<dyn LocalStream>, config: Config, name: SocketName)
         let nodes = services
             .into_iter()
             .find(|service| service.name == name)
-            .map(|service| service.nodes)
-            .unwrap_or_default();
+            .map_or_default(|service| service.nodes);
         Ok::<_, NodeError>(nodes)
     };
     let nodes = match nodes.await {
@@ -3015,8 +3049,7 @@ async fn connect_targets(
             let nodes = services
                 .into_iter()
                 .find(|service| &service.name == name)
-                .map(|service| service.nodes)
-                .unwrap_or_default();
+                .map_or_default(|service| service.nodes);
             Ok(nodes)
         }
     }
@@ -3314,10 +3347,13 @@ mod tests {
 
     /// The lines `noos resources` prints for `hardware` and `usage`, after a block's first.
     fn block(hardware: &Hardware, usage: &Usage) -> String {
+        use std::fmt::Write as _;
         hardware_lines(Some(hardware), usage)
             .lines()
-            .map(|line| format!("  {line}\n"))
-            .collect()
+            .fold(String::new(), |mut text, line| {
+                let _ = writeln!(text, "  {line}");
+                text
+            })
     }
 
     fn linux() -> Hardware {

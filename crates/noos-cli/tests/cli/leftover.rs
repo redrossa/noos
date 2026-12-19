@@ -64,9 +64,8 @@ fn home_with(leftover: Leftover) -> TempDir {
 /// Whether the socket path holds a socket a node answers on.
 fn holds_a_live_socket(run: &Noos) -> bool {
     let socket = &run.config().socket_path;
-    let is_socket = std::fs::symlink_metadata(socket)
-        .map(|meta| meta.file_type().is_socket())
-        .unwrap_or(false);
+    let is_socket =
+        std::fs::symlink_metadata(socket).is_ok_and(|meta| meta.file_type().is_socket());
 
     is_socket && node_running(run.config())
 }

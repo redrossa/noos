@@ -229,10 +229,13 @@ fn fixture(key: &str, make: impl FnOnce(&Path)) -> PathBuf {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
     Sha256::digest(bytes)
         .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+        .fold(String::new(), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
 }
 
 /// A short hash of some bytes, to name a fixture after what it holds.
@@ -314,7 +317,11 @@ struct Run {
 impl Run {
     /// Asserts it exited `code`, printed exactly `lines` on stderr, and nothing on stdout.
     fn assert(&self, code: i32, lines: &[String]) {
-        let expected: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        use std::fmt::Write as _;
+        let expected: String = lines.iter().fold(String::new(), |mut text, line| {
+            let _ = writeln!(text, "{line}");
+            text
+        });
         assert_eq!(self.stderr, expected, "stderr");
         assert_eq!(self.stdout, "", "stdout");
         assert_eq!(self.code, Some(code), "exit code");
@@ -504,19 +511,18 @@ impl World {
 
     /// The session's PowerShell around the installer, in `Iex` mode.
     fn session(&self) -> String {
+        use std::fmt::Write as _;
         // The setup's own progress, such as PowerShell's "Preparing modules for first use", is
         // hidden; the installer runs with the default.
         let mut script = String::from("$ProgressPreference = 'SilentlyContinue'\n");
         let quote = |path: &Path| ps_quote(&path.display().to_string());
-        script.push_str(&format!(
-            "$NoosTestRegistry = {}\n",
-            ps_quote(&self.registry)
-        ));
-        script.push_str(&format!("$NoosTestWebLog = {}\n", quote(&self.web_log())));
-        script.push_str(&format!(
-            "$NoosTestPathFails = ${}\n",
+        let _ = writeln!(script, "$NoosTestRegistry = {}", ps_quote(&self.registry));
+        let _ = writeln!(script, "$NoosTestWebLog = {}", quote(&self.web_log()));
+        let _ = writeln!(
+            script,
+            "$NoosTestPathFails = ${}",
             if self.path_fails { "true" } else { "false" }
-        ));
+        );
         // The fake keys are made before PowerShell starts, by `create_keys`.
         script.push_str("$NoosTestWeb = @{}\n");
         for (index, (url, reply)) in self.web.iter().enumerate() {
@@ -529,19 +535,21 @@ impl World {
                 Reply::File(file) => format!("@{{ Kind = 'file'; Path = {} }}", quote(file)),
                 Reply::Status(code) => format!("@{{ Kind = 'status'; Code = {code} }}"),
             };
-            script.push_str(&format!("$NoosTestWeb[{}] = {entry}\n", ps_quote(url)));
+            let _ = writeln!(script, "$NoosTestWeb[{}] = {entry}", ps_quote(url));
         }
         script.push_str(SHADOWS);
         script.push_str(&self.before);
-        script.push_str(&format!(
+        let _ = writeln!(
+            script,
             "\n$ProgressPreference = 'Continue'\n\
              Get-Content -Raw -LiteralPath {} | Invoke-Expression\n\
-             $NoosTestExit = $LASTEXITCODE\n$ProgressPreference = 'SilentlyContinue'\n",
+             $NoosTestExit = $LASTEXITCODE\n$ProgressPreference = 'SilentlyContinue'",
             quote(&install_ps1())
-        ));
+        );
         script.push_str(&self.after);
         // The user's PATH as the run left it, then the fake keys go.
-        script.push_str(&format!(
+        let _ = write!(
+            script,
             r#"
 $key = Microsoft.PowerShell.Management\Get-Item -LiteralPath "$NoosTestRegistry\User"
 $value = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
@@ -552,7 +560,7 @@ $key.Close()
 Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recurse -Force
 "#,
             quote(&self.root().join("registry.txt"))
-        ));
+        );
         script
     }
 

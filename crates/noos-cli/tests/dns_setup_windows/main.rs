@@ -335,11 +335,12 @@ fn port_53_is_free() -> bool {
 
 /// A short random suffix, so names a test creates on the machine can't clash.
 fn suffix() -> String {
+    use std::fmt::Write as _;
     let dir = tempfile::tempdir().expect("a temp dir to name things after");
     let name = dir.path().file_name().expect("a temp dir has a name");
     let mut hex = String::new();
     for byte in name.as_encoded_bytes() {
-        hex.push_str(&format!("{byte:02x}"));
+        let _ = write!(hex, "{byte:02x}");
     }
     hex.chars().rev().take(8).collect()
 }
@@ -737,6 +738,7 @@ impl Drop for Node {
 /// `noos dns`'s output while on and answering on [`SERVER`], with one line per `(name, address,
 /// port, listening)`, in the order given and padded as `noos dns` pads them.
 fn listing(lines: &[(&str, Ipv4Addr, u16, bool)]) -> String {
+    use std::fmt::Write as _;
     let width = lines.iter().map(|(name, ..)| name.len()).max().unwrap_or(0) + 2;
     let addresses: Vec<String> = lines
         .iter()
@@ -750,7 +752,7 @@ fn listing(lines: &[(&str, Ipv4Addr, u16, bool)]) -> String {
         } else {
             "not listening"
         };
-        text.push_str(&format!("{name:width$}{address:address_width$}{state}\n"));
+        let _ = writeln!(text, "{name:width$}{address:address_width$}{state}");
     }
     text
 }
@@ -915,33 +917,33 @@ impl StandardUser {
     /// Run `noos <args>` as this user, with its `NOOS_HOME`, `NOOS_NETWORK=local`, no
     /// `NOOS_DNS_ADDRESS` but in `envs`, and `envs`, and wait for it to end.
     fn noos(&self, args: &[&str], envs: &[(&str, &str)]) -> Ran {
+        use std::fmt::Write as _;
         let file = |name: &str| self.dir.join(name).display().to_string();
         for name in ["stdout.txt", "stderr.txt", "code.txt", "code.tmp"] {
             let _ = std::fs::remove_file(self.dir.join(name));
         }
         let mut script = String::from("@echo off\r\n");
-        script.push_str(&format!(
-            "set \"NOOS_HOME={}\"\r\n",
-            self.noos_home().display()
-        ));
+        let _ = writeln!(script, "set \"NOOS_HOME={}\"\r", self.noos_home().display());
         script.push_str("set \"NOOS_NETWORK=local\"\r\n");
         script.push_str("set \"NOOS_DNS_ADDRESS=\"\r\n");
         for (key, value) in envs {
-            script.push_str(&format!("set \"{key}={value}\"\r\n"));
+            let _ = writeln!(script, "set \"{key}={value}\"\r");
         }
-        script.push_str(&format!(
-            "\"{}\" {} > \"{}\" 2> \"{}\"\r\n",
+        let _ = writeln!(
+            script,
+            "\"{}\" {} > \"{}\" 2> \"{}\"\r",
             file("noos.exe"),
             args.join(" "),
             file("stdout.txt"),
-            file("stderr.txt"),
-        ));
-        script.push_str(&format!("> \"{}\" echo %ERRORLEVEL%\r\n", file("code.tmp")));
-        script.push_str(&format!(
-            "move /y \"{}\" \"{}\" > nul\r\n",
+            file("stderr.txt")
+        );
+        let _ = writeln!(script, "> \"{}\" echo %ERRORLEVEL%\r", file("code.tmp"));
+        let _ = writeln!(
+            script,
+            "move /y \"{}\" \"{}\" > nul\r",
             file("code.tmp"),
             file("code.txt")
-        ));
+        );
         std::fs::write(self.dir.join("job.cmd"), script).expect("write the job");
 
         // Allowed to start, and to keep running, on a laptop's battery, which a task by default
@@ -1093,7 +1095,7 @@ fn next_is_reached_only_at_the_port_it_was_exposed_at() {
         eprintln!("note: something outside noos listens on {}", at(FIRST, 80));
     }
     let net = Network::start();
-    let next = Http::serve_on(3000, "next at 3000");
+    let server = Http::serve_on(3000, "next at 3000");
     net.member.quiet(&["expose", "next", "tcp:127.0.0.1:3000"]);
 
     net.this.setup();
@@ -1114,7 +1116,7 @@ fn next_is_reached_only_at_the_port_it_was_exposed_at() {
         );
         refused(at(FIRST, 80));
     }
-    drop(next);
+    drop(server);
 }
 
 /// A name that doesn't end in `.noos` resolves as before `noos dns setup`, for every program:
@@ -1133,12 +1135,12 @@ fn names_not_ending_in_noos_resolve_as_before() {
         .collect();
     let internet = !host_addresses("github.com").is_empty();
     let net = Network::start();
-    let next = Http::serve_on(free_port(), "next");
-    net.this.quiet(&["expose", "next", &next.tcp()]);
+    let server = Http::serve_on(free_port(), "next");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
 
     net.this.setup();
 
-    until_curl(&format!("http://next.reno.noos:{}/", next.port), "next");
+    until_curl(&format!("http://next.reno.noos:{}/", server.port), "next");
     for (name, found) in &local {
         assert_eq!(&host_addresses(name), found, "{name} resolves as before");
     }
