@@ -28,7 +28,7 @@ async fn the_invite_names_this_node_and_carries_an_address() {
             "the invite carries an address to dial: {invite:?}",
         );
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -60,7 +60,7 @@ async fn a_new_invite_retires_the_code_before_it() {
             "and the replaced one is not valid any more",
         );
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -81,7 +81,7 @@ async fn inviting_alone_does_not_create_a_network() {
         // network.
         assert_eq!(invite.node_id(), a.id());
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -105,7 +105,7 @@ async fn a_code_stops_working_once_its_ttl_has_passed() {
             "the node should have stopped accepting it once its lifetime passed",
         );
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -127,5 +127,5 @@ async fn a_restart_empties_the_slot() {
             "and it holds no invite from before the restart",
         );
     })
-    .await
+    .await;
 }

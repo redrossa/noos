@@ -20,7 +20,7 @@ use tokio::{
 };
 
 use crate::{
-    Config, Error, Invite, NetworkMode, NodeId, Result, SocketName,
+    Config, Error, Invite, NetworkMode, NodeId, Result, Shared, SocketName,
     accept_runs::{AcceptRuns, Adding},
     connections::Connections,
     dnsd::{DnsServing, DnsStore},
@@ -191,10 +191,14 @@ impl Drop for TcpTreeServer {
 /// hex characters.
 fn tree_token() -> String {
     use rand::Rng;
+    use std::fmt::Write as _;
 
     let mut bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut bytes);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes.iter().fold(String::new(), |mut token, byte| {
+        let _ = write!(token, "{byte:02x}");
+        token
+    })
 }
 
 /// Write `token` and a newline to `path`, which only the user this node runs as can read: a new
@@ -261,6 +265,443 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// What a node opens in its data directory as it starts, before it binds anything but the TCP
+/// address its tree may serve on.
+struct Opened {
+    /// The lock on the data directory, so no other node starts in it.
+    lock: NodeLock,
+    /// The TCP address the tree is served on, if any, bound early.
+    tree_listeners: Option<Vec<tokio::net::TcpListener>>,
+    secret_key: SecretKey,
+    stores: Stores,
+}
+
+/// The records a node keeps on disk, shared by everything that answers.
+struct Stores {
+    network: Arc<NetworkStore>,
+    exposed: Arc<ExposedStore>,
+    services: Arc<ServicesStore>,
+    names: Arc<NamesStore>,
+    network_name: Arc<NetworkNameStore>,
+    accept_runs: Arc<AcceptRuns>,
+}
+
+impl Opened {
+    async fn open(config: &Config) -> Result<Opened> {
+        // Private to the owner, because it holds the secret key.
+        config.create_data_dir()?;
+
+        // Before anything is read or written: a second node starting at the same
+        // moment must not share this directory.
+        let lock = NodeLock::acquire(config)?;
+
+        // The copies of folders that runs left when this node last stopped without deleting them:
+        // no run is left to bring their changes back.
+        crate::folder::remove_all(&config.runs_path());
+
+        // A token a node that was killed left is no one's now: only a node serving its tree on a
+        // TCP address has one, and that node writes a new one. Then the address, early, so a node
+        // that can't listen there fails before it binds anything else.
+        fs::remove_if_present(&config.tree_token_path())?;
+        let tree_listeners = match &config.tree_address {
+            Some(address) => Some(crate::ninep::bind_tcp(address).await?),
+            None => None,
+        };
+
+        let secret_key = load_or_create_secret_key(&config.secret_key_path())?;
+        let stores = Stores::open(config, NodeId::from(secret_key.public()))?;
+
+        Ok(Opened {
+            lock,
+            tree_listeners,
+            secret_key,
+            stores,
+        })
+    }
+}
+
+impl Stores {
+    /// The records of the node `this`.
+    fn open(config: &Config, this: NodeId) -> Result<Stores> {
+        // The network record is read before the socket exists, so a node that cannot
+        // make sense of its own membership fails here rather than answering requests
+        // with an empty network.
+        let network = Arc::new(NetworkStore::open(config.network_path(), this)?);
+
+        // The names this node offers its sockets under, which a node that can't read them
+        // doesn't start without, as with its network record.
+        let exposed = Arc::new(
+            ExposedStore::open(config.exposed_path(), &config.data_dir)?
+                .clocked(config.test_exposed_at),
+        );
+        // The names each member gave, beside this node's own.
+        let services = Arc::new(ServicesStore::open(
+            config.services_path(),
+            Arc::clone(&exposed),
+            this,
+            config.shares(Shared::ExposureTimes),
+        ));
+
+        // This node's name, from the file its owner set or cleared it in, or from the hostname
+        // it has as it starts, and what each member last gave it.
+        let hostname = match &config.test_hostname {
+            Some(hostname) => Some(hostname.clone()),
+            None => names::machine_hostname(),
+        };
+        let names = Arc::new(NamesStore::open(config.name_path(), hostname.as_deref()));
+
+        // This node's network's name, which the network record holds beside the network.
+        let network_name = Arc::new(NetworkNameStore::new(Arc::clone(&network)));
+
+        // The members that may run commands on this node, kept in step with the network record
+        // from here on, and read like it: a node that can't read them doesn't start.
+        let accept_runs = AcceptRuns::open(config.accept_runs_path(), &network)?;
+
+        Ok(Stores {
+            network,
+            exposed,
+            services,
+            names,
+            network_name,
+            accept_runs,
+        })
+    }
+}
+
+/// What a node knows of the machine it runs on, and the reading of it.
+struct Probed {
+    hardware: Arc<HardwareStore>,
+    usage: Arc<UsageStore>,
+    /// The reading of this node's hardware, in the background.
+    probing: AbortOnDrop,
+}
+
+impl Probed {
+    /// Start reading the machine, and the meter of this node's usage if it shares it.
+    fn start(config: &Config) -> (Probed, Option<Meter>) {
+        // What a node reports is the machine it started on, read in the background so a slow
+        // tool never holds up the start. Until the reading is done, asking for this node's
+        // hardware waits for it.
+        let probe = Probe::new(
+            Os::host(),
+            config.test_root.clone(),
+            config.tool_path.clone(),
+        );
+        let hardware = Arc::new(HardwareStore::open(config.resources_path()));
+        // Its usage is measured against the CPU times it has as it starts, so they are read
+        // now, before anything answers: the first measurement is 10 seconds from here.
+        let meter = config
+            .shares(Shared::Usage)
+            .then(|| Meter::start(probe.clone()));
+        let usage = Arc::new(UsageStore::default());
+        let probing = {
+            let hardware = Arc::clone(&hardware);
+            AbortOnDrop(tokio::spawn(async move {
+                hardware.set_own(probe.hardware().await);
+            }))
+        };
+        let probed = Probed {
+            hardware,
+            usage,
+            probing,
+        };
+        (probed, meter)
+    }
+}
+
+/// The handlers of the protocols a node speaks to its members, beside joining.
+struct Handlers {
+    member: remote::MemberHandler,
+    resources: Option<ResourcesHandler>,
+    removals: RemovalsHandler,
+    services: Option<ServicesHandler>,
+    names: Option<NamesHandler>,
+    network_name: Option<NetworkNameHandler>,
+    usage: Option<(UsageHandler, Meter)>,
+}
+
+impl Handlers {
+    fn new(
+        config: &Config,
+        stores: &Stores,
+        probed: &Probed,
+        meter: Option<Meter>,
+        connections: &Connections,
+        (endpoint, dialled): (&Endpoint, &Dialled),
+    ) -> Handlers {
+        let network = &stores.network;
+        // A node on noos 0.1.0 has no resources protocol, so one that stands in for it in a test
+        // neither offers it nor dials it.
+        let resources = config.shares(Shared::Hardware).then(|| {
+            ResourcesHandler::new(
+                Arc::clone(network),
+                Arc::clone(&probed.hardware),
+                endpoint.clone(),
+                dialled.clone(),
+            )
+        });
+        // A node on noos 0.1.15 or earlier has no services protocol, so one that stands in for it
+        // in a test neither offers it nor dials it.
+        let services = config.shares(Shared::Services).then(|| {
+            ServicesHandler::new(
+                Arc::clone(network),
+                Arc::clone(&stores.services),
+                endpoint.clone(),
+                dialled.clone(),
+            )
+        });
+        // A node on noos 0.1.33 or earlier has no names protocol, so one that stands in for it
+        // in a test neither offers it nor dials it.
+        let names = config.shares(Shared::Names).then(|| {
+            NamesHandler::new(
+                Arc::clone(network),
+                Arc::clone(&stores.names),
+                endpoint.clone(),
+                dialled.clone(),
+            )
+        });
+        // A node on noos 0.1.40 or earlier has no network name protocol, so one that stands in
+        // for it in a test neither offers it nor dials it.
+        let network_name = config.shares(Shared::NetworkName).then(|| {
+            NetworkNameHandler::new(
+                Arc::clone(network),
+                Arc::clone(&stores.network_name),
+                endpoint.clone(),
+                dialled.clone(),
+            )
+        });
+        // A node on noos 0.1.11 or earlier has no usage protocol, so one that stands in for it in
+        // a test neither offers it nor dials it.
+        let usage = meter.map(|meter| {
+            let handler = UsageHandler::new(
+                Arc::clone(network),
+                Arc::clone(&probed.usage),
+                endpoint.clone(),
+                dialled.clone(),
+            );
+            (handler, meter)
+        });
+        Handlers {
+            member: remote::MemberHandler::new(
+                Arc::clone(network),
+                connections.clone(),
+                endpoint.clone(),
+            ),
+            resources,
+            // Removals are this node's own as soon as it makes or learns one, whether or not it
+            // gives them on: a node on noos 0.1.9, which a test stands in for by not sharing
+            // them, neither offers nor dials their protocol.
+            removals: RemovalsHandler::new(
+                Arc::clone(network),
+                Arc::clone(&probed.hardware),
+                connections.clone(),
+                endpoint.clone(),
+                dialled.clone(),
+            ),
+            services,
+            names,
+            network_name,
+            usage,
+        }
+    }
+
+    /// The router that answers `endpoint`'s dials with the protocols this node offers.
+    fn router(
+        &self,
+        config: &Config,
+        stores: &Stores,
+        endpoint: &Endpoint,
+        invites: &Arc<InviteSlot>,
+    ) -> Router {
+        let network = &stores.network;
+        let mut router = Router::builder(endpoint.clone())
+            .accept(
+                remote::JOIN_ALPN,
+                JoinHandler::new(
+                    Arc::clone(network),
+                    Arc::clone(invites),
+                    endpoint.clone(),
+                    config.announce_timeout,
+                    config.join_limit,
+                    self.member.clone(),
+                ),
+            )
+            .accept(remote::MEMBER_ALPN, self.member.clone());
+        if let Some(resources) = &self.resources {
+            router = router.accept(RESOURCES_ALPN, resources.clone());
+        }
+        if config.shares(Shared::Removals) {
+            router = router.accept(REMOVALS_ALPN, self.removals.clone());
+        }
+        // A node on noos 0.1.12 or earlier has no forward protocol, so one that stands in for it
+        // in a test doesn't offer it. `noos/forward/2`, which `noos connect` dials, goes with it.
+        if config.shares(Shared::Sockets) {
+            router = router.accept(
+                FORWARD_ALPN,
+                ForwardHandler::new(
+                    Arc::clone(network),
+                    Arc::clone(&stores.exposed),
+                    FORWARD_ALPN,
+                ),
+            );
+            router = router.accept(
+                CONNECT_ALPN,
+                ForwardHandler::new(
+                    Arc::clone(network),
+                    Arc::clone(&stores.exposed),
+                    CONNECT_ALPN,
+                ),
+            );
+        }
+        // A node on noos 0.1.15 or earlier has no run protocol, so one that stands in for it in a
+        // test doesn't offer it.
+        if config.shares(Shared::Runs) {
+            router = router.accept(
+                RUN_ALPN,
+                RunHandler::new(
+                    Arc::clone(network),
+                    Arc::clone(&stores.accept_runs),
+                    Arc::new(RunsLog::new(config.runs_log_path())),
+                    config.runs_path(),
+                ),
+            );
+        }
+        if let Some(handler) = &self.services {
+            router = router.accept(SERVICES_ALPN, handler.clone());
+        }
+        if let Some(handler) = &self.names {
+            router = router.accept(names::NAMES_ALPN, handler.clone());
+        }
+        if let Some(handler) = &self.network_name {
+            router = router.accept(NETWORK_NAME_ALPN, handler.clone());
+        }
+        if let Some((handler, _)) = &self.usage {
+            router = router.accept(USAGE_ALPN, handler.clone());
+        }
+        router.spawn()
+    }
+}
+
+/// Whether DNS is on and the address each name took, kept at `dns.json`, and the listeners that
+/// serve the names while it is on: see the `dnsd` module.
+fn dns_serving(
+    config: &Config,
+    stores: &Stores,
+    endpoint: &Endpoint,
+    dialled: &Dialled,
+    handlers: &Handlers,
+) -> DnsServing {
+    let dns = Arc::new(DnsStore::open(config.dns_path(), config.dns_addresses));
+    DnsServing::new(
+        dns,
+        Arc::clone(&stores.services),
+        Arc::clone(&stores.exposed),
+        Arc::clone(&stores.network),
+        remote::Dialler {
+            endpoint,
+            dialled,
+            members: &handlers.member,
+        },
+        config,
+    )
+}
+
+/// The file tree a node serves its members' runs, and its own clients.
+fn network_tree(
+    config: &Config,
+    stores: &Stores,
+    probed: &Probed,
+    endpoint: &Endpoint,
+    handlers: &Handlers,
+) -> Arc<crate::tree::NetworkTree> {
+    Arc::new(crate::tree::NetworkTree {
+        this: NodeId::from(endpoint.id()),
+        endpoint: endpoint.clone(),
+        store: Arc::clone(&stores.network),
+        hardware: Arc::clone(&probed.hardware),
+        usage: Arc::clone(&probed.usage),
+        exposed: Arc::clone(&stores.exposed),
+        member: handlers.member.clone(),
+        ping_limit: config.ping_limit,
+        runs: crate::tree_runs::TreeRuns::new(config.clone(), NodeId::from(endpoint.id())),
+    })
+}
+
+/// What a node answers its clients on, bound but not yet served.
+struct Bound {
+    #[cfg(unix)]
+    tree_socket: (RemoveOnDrop, tokio::net::UnixListener),
+    tcp_tree: Option<(Vec<tokio::net::TcpListener>, String, RemoveOnDrop)>,
+    listener: Listener,
+}
+
+/// What a node serves its clients with: dropping them stops it.
+struct Served {
+    #[cfg(unix)]
+    tree: TreeServer,
+    tcp_tree: Option<TcpTreeServer>,
+    accept: JoinHandle<()>,
+}
+
+impl Bound {
+    /// Bind the file tree, on its socket and on its TCP address with the token written first,
+    /// then the socket, which a client finds a node by.
+    ///
+    /// A socket file left by a node that was killed is not a node, nor is any other file
+    /// there: this one owns the directory now, so binding clears the leftover before a new
+    /// socket appears. Everything is bound before anything is served, so that every step that
+    /// could fail the start is behind it when `started` runs, and nothing answers until it has.
+    fn bind(
+        config: &Config,
+        tree_listeners: Option<Vec<tokio::net::TcpListener>>,
+    ) -> Result<Bound> {
+        #[cfg(unix)]
+        let tree_socket = {
+            let socket = config.tree_path();
+            let listener = crate::ninep::bind(&socket)?;
+            (RemoveOnDrop(Some(socket)), listener)
+        };
+        let tcp_tree = match tree_listeners {
+            Some(listeners) => {
+                let token = tree_token();
+                let path = config.tree_token_path();
+                write_tree_token(&path, &token)?;
+                Some((listeners, token, RemoveOnDrop(Some(path))))
+            }
+            None => None,
+        };
+        let listener = Listener::bind(&config.socket_path)?;
+        Ok(Bound {
+            #[cfg(unix)]
+            tree_socket,
+            tcp_tree,
+            listener,
+        })
+    }
+
+    /// Serve `network_tree` and `requests`.
+    fn serve(self, network_tree: Arc<crate::tree::NetworkTree>, requests: LocalRequests) -> Served {
+        #[cfg(unix)]
+        let tree = {
+            let (socket, listener) = self.tree_socket;
+            TreeServer {
+                task: crate::ninep::serve(listener, Arc::clone(&network_tree)),
+                socket: socket.keep(),
+            }
+        };
+        let tcp_tree = self.tcp_tree.map(|(listeners, token, path)| TcpTreeServer {
+            task: crate::ninep::serve_tcp(listeners, network_tree, token),
+            token: path.keep(),
+        });
+        Served {
+            #[cfg(unix)]
+            tree,
+            tcp_tree,
+            accept: serve_local_requests(self.listener, requests),
+        }
+    }
+}
+
 /// How long [`Node::spawn`] waits for the node to read its machine before it returns
 /// anyway: well within the time the CLI gives a node to start.
 const PROBE_WAIT: Duration = Duration::from_secs(1);
@@ -295,84 +736,19 @@ impl Node {
     /// So `started` runs only for a node that starts, and has returned by the time anything can
     /// see the node. The CLI writes the `started` line of `node.log` there.
     pub async fn spawn_then(config: Config, started: impl FnOnce()) -> Result<Node> {
-        // Private to the owner, because it holds the secret key.
-        config.create_data_dir()?;
+        // A start holds a lot while it runs: boxed, so whatever awaits it doesn't have to.
+        Box::pin(Self::start(config, started)).await
+    }
 
-        // Before anything is read or written: a second node starting at the same
-        // moment must not share this directory.
-        let lock = NodeLock::acquire(&config)?;
-
-        // The copies of folders that runs left when this node last stopped without deleting them:
-        // no run is left to bring their changes back.
-        crate::folder::remove_all(&config.runs_path());
-
-        // A token a node that was killed left is no one's now: only a node serving its tree on a
-        // TCP address has one, and that node writes a new one. Then the address, early, so a node
-        // that can't listen there fails before it binds anything else.
-        fs::remove_if_present(&config.tree_token_path())?;
-        let tree_listeners = match &config.tree_address {
-            Some(address) => Some(crate::ninep::bind_tcp(address).await?),
-            None => None,
-        };
-
-        let secret_key = load_or_create_secret_key(&config.secret_key_path())?;
-
-        // The network record is read before the socket exists, so a node that cannot
-        // make sense of its own membership fails here rather than answering requests
-        // with an empty network.
-        let network = Arc::new(NetworkStore::open(
-            config.network_path(),
-            NodeId::from(secret_key.public()),
-        )?);
-
-        // The names this node offers its sockets under, which a node that can't read them
-        // doesn't start without, as with its network record.
-        let exposed = Arc::new(
-            ExposedStore::open(config.exposed_path(), &config.data_dir)?
-                .clocked(config.test_exposed_at),
-        );
-        // The names each member gave, beside this node's own.
-        let services = Arc::new(ServicesStore::open(
-            config.services_path(),
-            Arc::clone(&exposed),
-            NodeId::from(secret_key.public()),
-            config.share_exposure_times,
-        ));
-
-        // This node's name, from the file its owner set or cleared it in, or from the hostname
-        // it has as it starts, and what each member last gave it.
-        let hostname = match &config.test_hostname {
-            Some(hostname) => Some(hostname.clone()),
-            None => names::machine_hostname(),
-        };
-        let names = Arc::new(NamesStore::open(config.name_path(), hostname));
-
-        // This node's network's name, which the network record holds beside the network.
-        let network_name = Arc::new(NetworkNameStore::new(Arc::clone(&network)));
-
-        // The members that may run commands on this node, kept in step with the network record
-        // from here on, and read like it: a node that can't read them doesn't start.
-        let accept_runs = AcceptRuns::open(config.accept_runs_path(), &network)?;
-
-        // What a node reports is the machine it started on, read in the background so a slow
-        // tool never holds up the start. Until the reading is done, asking for this node's
-        // hardware waits for it.
-        let probe = Probe::new(
-            Os::host(),
-            config.test_root.clone(),
-            config.tool_path.clone(),
-        );
-        let hardware = Arc::new(HardwareStore::open(config.resources_path()));
-        // Its usage is measured against the CPU times it has as it starts, so they are read
-        // now, before anything answers: the first measurement is 10 seconds from here.
-        let meter = config.share_usage.then(|| Meter::start(probe.clone()));
-        let usage = Arc::new(UsageStore::default());
-        let probing = {
-            let hardware = Arc::clone(&hardware);
-            AbortOnDrop(tokio::spawn(async move {
-                hardware.set_own(probe.hardware().await);
-            }))
-        };
+    /// What [`spawn_then`](Self::spawn_then) does, step by step.
+    async fn start(config: Config, started: impl FnOnce()) -> Result<Node> {
+        let Opened {
+            lock,
+            tree_listeners,
+            secret_key,
+            stores,
+        } = Opened::open(&config).await?;
+        let (probed, meter) = Probed::start(&config);
 
         let (endpoint, dialled) = bind_endpoint(&config, secret_key).await?;
 
@@ -388,225 +764,54 @@ impl Node {
         // dial this node, and it is what dials the members this node reaches out to. It holds the
         // connections the node has to its members, which is what a member's link reports.
         let connections = Connections::new(config.idle_limit);
-        let member =
-            remote::MemberHandler::new(Arc::clone(&network), connections.clone(), endpoint.clone());
-
-        // Whether DNS is on and the address each name took, kept at `dns.json`, and the
-        // listeners that serve the names while it is on: see the `dnsd` module.
-        let dns = Arc::new(DnsStore::open(config.dns_path(), config.dns_addresses));
-        let dns_serving = DnsServing::new(
-            Arc::clone(&dns),
-            Arc::clone(&services),
-            Arc::clone(&exposed),
-            Arc::clone(&network),
-            endpoint.clone(),
-            dialled.clone(),
-            member.clone(),
-            NodeId::from(endpoint.id()),
-            config.ping_limit,
-            config.dns_address.clone(),
+        let handlers = Handlers::new(
+            &config,
+            &stores,
+            &probed,
+            meter,
+            &connections,
+            (&endpoint, &dialled),
         );
 
-        // A node on noos 0.1.0 has no resources protocol, so one that stands in for it in a test
-        // neither offers it nor dials it.
-        let resources = config.share_hardware.then(|| {
-            ResourcesHandler::new(
-                Arc::clone(&network),
-                Arc::clone(&hardware),
-                endpoint.clone(),
-                dialled.clone(),
-            )
-        });
+        let dns_serving = dns_serving(&config, &stores, &endpoint, &dialled, &handlers);
 
-        // Removals are this node's own as soon as it makes or learns one, whether or not it
-        // gives them on: a node on noos 0.1.9, which a test stands in for by not sharing them,
-        // neither offers nor dials their protocol.
-        let removals = RemovalsHandler::new(
-            Arc::clone(&network),
-            Arc::clone(&hardware),
-            connections.clone(),
-            endpoint.clone(),
-            dialled.clone(),
-        );
-
-        let mut router = Router::builder(endpoint.clone())
-            .accept(
-                remote::JOIN_ALPN,
-                JoinHandler::new(
-                    Arc::clone(&network),
-                    Arc::clone(&invites),
-                    endpoint.clone(),
-                    config.announce_timeout,
-                    config.join_limit,
-                    member.clone(),
-                ),
-            )
-            .accept(remote::MEMBER_ALPN, member.clone());
-        if let Some(resources) = &resources {
-            router = router.accept(RESOURCES_ALPN, resources.clone());
-        }
-        if config.share_removals {
-            router = router.accept(REMOVALS_ALPN, removals.clone());
-        }
-        // A node on noos 0.1.12 or earlier has no forward protocol, so one that stands in for it
-        // in a test doesn't offer it. `noos/forward/2`, which `noos connect` dials, goes with it.
-        if config.share_sockets {
-            router = router.accept(
-                FORWARD_ALPN,
-                ForwardHandler::new(Arc::clone(&network), Arc::clone(&exposed), FORWARD_ALPN),
-            );
-            router = router.accept(
-                CONNECT_ALPN,
-                ForwardHandler::new(Arc::clone(&network), Arc::clone(&exposed), CONNECT_ALPN),
-            );
-        }
-        // A node on noos 0.1.15 or earlier has no run protocol, so one that stands in for it in a
-        // test doesn't offer it.
-        if config.share_runs {
-            router = router.accept(
-                RUN_ALPN,
-                RunHandler::new(
-                    Arc::clone(&network),
-                    Arc::clone(&accept_runs),
-                    Arc::new(RunsLog::new(config.runs_log_path())),
-                    config.runs_path(),
-                ),
-            );
-        }
-        // A node on noos 0.1.15 or earlier has no services protocol, so one that stands in for it
-        // in a test neither offers it nor dials it.
-        let services_handler = config.share_services.then(|| {
-            ServicesHandler::new(
-                Arc::clone(&network),
-                Arc::clone(&services),
-                endpoint.clone(),
-                dialled.clone(),
-            )
-        });
-        if let Some(handler) = &services_handler {
-            router = router.accept(SERVICES_ALPN, handler.clone());
-        }
-        // A node on noos 0.1.33 or earlier has no names protocol, so one that stands in for it
-        // in a test neither offers it nor dials it.
-        let names_handler = config.share_names.then(|| {
-            NamesHandler::new(
-                Arc::clone(&network),
-                Arc::clone(&names),
-                endpoint.clone(),
-                dialled.clone(),
-            )
-        });
-        if let Some(handler) = &names_handler {
-            router = router.accept(names::NAMES_ALPN, handler.clone());
-        }
-        // A node on noos 0.1.40 or earlier has no network name protocol, so one that stands in
-        // for it in a test neither offers it nor dials it.
-        let network_name_handler = config.share_network_name.then(|| {
-            NetworkNameHandler::new(
-                Arc::clone(&network),
-                Arc::clone(&network_name),
-                endpoint.clone(),
-                dialled.clone(),
-            )
-        });
-        if let Some(handler) = &network_name_handler {
-            router = router.accept(NETWORK_NAME_ALPN, handler.clone());
-        }
-        // A node on noos 0.1.11 or earlier has no usage protocol, so one that stands in for it in
-        // a test neither offers it nor dials it.
-        let usage_handler = meter.map(|meter| {
-            let handler = UsageHandler::new(
-                Arc::clone(&network),
-                Arc::clone(&usage),
-                endpoint.clone(),
-                dialled.clone(),
-            );
-            (handler, meter)
-        });
-        if let Some((handler, _)) = &usage_handler {
-            router = router.accept(USAGE_ALPN, handler.clone());
-        }
-        let router = router.spawn();
+        let router = handlers.router(&config, &stores, &endpoint, &invites);
 
         // A machine usually reads in milliseconds, so the start waits a moment for it before
         // it answers anyone: then a node that answers has read its machine, as it was, and no
         // tool it runs outlives the command that started it. A slow tool is left to finish
         // in the background.
-        let _ = tokio::time::timeout(PROBE_WAIT, hardware.own()).await;
+        let _ = tokio::time::timeout(PROBE_WAIT, probed.hardware.own()).await;
 
         // The socket comes last, after the lock, the key, the endpoint and its
         // protocols, so that a socket which answers means a node is ready to answer
-        // both its own commands and other nodes. A socket file left by a node that was
-        // killed is not a node, nor is any other file there: this one owns the directory
-        // now, so binding clears the leftover before a new socket appears.
-        //
-        // The file tree goes just before it, so it is there once the socket answers: on its
-        // socket, and on its TCP address with the token written first.
-        let network_tree = Arc::new(crate::tree::NetworkTree {
-            this: NodeId::from(endpoint.id()),
-            endpoint: endpoint.clone(),
-            store: Arc::clone(&network),
-            hardware: Arc::clone(&hardware),
-            usage: Arc::clone(&usage),
-            exposed: Arc::clone(&exposed),
-            member: member.clone(),
-            ping_limit: config.ping_limit,
-            runs: crate::tree_runs::TreeRuns::new(config.clone(), NodeId::from(endpoint.id())),
-        });
-        //
-        // Everything is bound before anything is served, so that every step that could fail the
-        // start is behind it when `started` runs, and nothing answers until it has.
-        #[cfg(unix)]
-        let tree_socket = {
-            let socket = config.tree_path();
-            let listener = crate::ninep::bind(&socket)?;
-            (RemoveOnDrop(Some(socket)), listener)
-        };
-        let tcp_tree_listeners = match tree_listeners {
-            Some(listeners) => {
-                let token = tree_token();
-                let path = config.tree_token_path();
-                write_tree_token(&path, &token)?;
-                Some((listeners, token, RemoveOnDrop(Some(path))))
-            }
-            None => None,
-        };
-        let listener = Listener::bind(&config.socket_path)?;
+        // both its own commands and other nodes. The file tree goes just before it, so it is
+        // there once the socket answers.
+        let network_tree = network_tree(&config, &stores, &probed, &endpoint, &handlers);
+        let bound = Bound::bind(&config, tree_listeners)?;
 
         started();
 
-        #[cfg(unix)]
-        let tree = {
-            let (socket, listener) = tree_socket;
-            TreeServer {
-                task: crate::ninep::serve(listener, Arc::clone(&network_tree)),
-                socket: socket.keep(),
-            }
-        };
-        let tcp_tree = tcp_tree_listeners.map(|(listeners, token, path)| TcpTreeServer {
-            task: crate::ninep::serve_tcp(listeners, network_tree, token),
-            token: path.keep(),
-        });
         let (open, closed) = mpsc::channel(1);
         let requests = LocalRequests {
             endpoint: endpoint.clone(),
-            dialled: dialled.clone(),
+            dialled,
             invites: Arc::clone(&invites),
-            store: network,
-            hardware: Arc::clone(&hardware),
-            usage,
+            store: stores.network,
+            hardware: Arc::clone(&probed.hardware),
+            usage: probed.usage,
             // What this node holds to its members, shared by every task that answers a request or
             // speaks the member protocol: a ping one client asked for is what puts a link in the
             // next `noos net`.
             connections,
-            member: member.clone(),
-            removals: removals.clone(),
-            exposed,
-            accept_runs,
-            services,
-            names,
+            member: handlers.member.clone(),
+            removals: handlers.removals.clone(),
+            exposed: stores.exposed,
+            accept_runs: stores.accept_runs,
+            services: stores.services,
+            names: stores.names,
             dns_serving: dns_serving.clone(),
-            network_name,
+            network_name: stores.network_name,
             network: config.network,
             join_limit: config.join_limit,
             ping_limit: config.ping_limit,
@@ -614,28 +819,16 @@ impl Node {
             shutdown: shutdown_tx.clone(),
             _open: open,
         };
-
-        let accept = serve_local_requests(listener, requests);
+        let served = bound.serve(network_tree, requests);
 
         // Last, and in the background: the node is ready before any member answers, and a
         // member that never does costs the start nothing. In no network this dials no one.
         let start_up = {
-            let member = member.clone();
+            let member = handlers.member.clone();
             let within = config.announce_timeout;
             tokio::spawn(async move { member.sync_with_members(within).await })
         };
-        let sharing = resources.map(|resources| tokio::spawn(resources.share()));
-        let removing = config
-            .share_removals
-            .then(|| tokio::spawn(removals.share()));
-        let measuring = usage_handler.map(|(handler, meter)| tokio::spawn(handler.share(meter)));
-        let naming = services_handler.map(|handler| tokio::spawn(handler.share()));
-        let named = names_handler.map(|handler| tokio::spawn(handler.share()));
-        // The node keeps a handle of its own on the DNS listeners, to stop them and wait for
-        // them when it stops: see [`shutdown`](Self::shutdown_then).
-        let dns = dns_serving.clone();
-        let dnsd = tokio::spawn(dns_serving.run());
-        let net_named = network_name_handler.map(|handler| tokio::spawn(handler.share()));
+        let shares_removals = config.shares(Shared::Removals);
 
         Ok(Node {
             config,
@@ -645,25 +838,36 @@ impl Node {
             shutdown_rx,
             invites,
             router,
-            accept,
+            accept: served.accept,
             closed,
             start_up,
-            probing,
-            sharing,
-            removing,
-            measuring,
-            naming,
-            named,
-            dnsd,
-            dns,
-            net_named,
+            probing: probed.probing,
+            sharing: handlers
+                .resources
+                .map(|resources| tokio::spawn(resources.share())),
+            removing: shares_removals.then(|| tokio::spawn(handlers.removals.share())),
+            measuring: handlers
+                .usage
+                .map(|(handler, meter)| tokio::spawn(handler.share(meter))),
+            naming: handlers
+                .services
+                .map(|handler| tokio::spawn(handler.share())),
+            named: handlers.names.map(|handler| tokio::spawn(handler.share())),
+            // The node keeps a handle of its own on the DNS listeners, to stop them and wait for
+            // them when it stops: see [`shutdown`](Self::shutdown_then).
+            dnsd: tokio::spawn(dns_serving.clone().run()),
+            dns: dns_serving,
+            net_named: handlers
+                .network_name
+                .map(|handler| tokio::spawn(handler.share())),
             #[cfg(unix)]
-            tree: Some(tree),
-            tcp_tree,
+            tree: Some(served.tree),
+            tcp_tree: served.tcp_tree,
         })
     }
 
     /// This node's ID, which other nodes dial.
+    #[must_use]
     pub fn id(&self) -> NodeId {
         NodeId::from(self.endpoint.id())
     }
@@ -680,6 +884,7 @@ impl Node {
     /// [`NetworkMode::LocalOnly`]: crate::NetworkMode::LocalOnly
     /// [`NetworkMode::N0`]: crate::NetworkMode::N0
     /// [`Config::invite_ttl`]: crate::Config::invite_ttl
+    #[must_use]
     pub fn addr(&self) -> EndpointAddr {
         self.endpoint.addr()
     }
@@ -695,6 +900,7 @@ impl Node {
     /// [`Config::invite_ttl`] running out, a join that used it, or this node stopping.
     ///
     /// [`Config::invite_ttl`]: crate::Config::invite_ttl
+    #[must_use]
     pub fn holds_invite(&self, secret: &[u8]) -> bool {
         self.invites.holds(secret)
     }
@@ -862,6 +1068,17 @@ struct LocalRequests {
     _open: mpsc::Sender<()>,
 }
 
+impl LocalRequests {
+    /// What this node dials its members with.
+    fn dialler(&self) -> remote::Dialler<'_> {
+        remote::Dialler {
+            endpoint: &self.endpoint,
+            dialled: &self.dialled,
+            members: &self.member,
+        }
+    }
+}
+
 /// Accept local requests until this node is asked to stop or its socket is gone.
 ///
 /// Each connection is answered by its own task, so a command that has to wait for a
@@ -873,7 +1090,7 @@ fn serve_local_requests(mut listener: Listener, requests: LocalRequests) -> Join
         let mut stopping = requests.shutdown.subscribe();
         loop {
             tokio::select! {
-                _ = stopped(&mut stopping) => break,
+                () = stopped(&mut stopping) => break,
                 accepted = listener.accept() => match accepted {
                     Ok(stream) => {
                         // Answered until the client hangs up or this node stops, whichever
@@ -882,8 +1099,8 @@ fn serve_local_requests(mut listener: Listener, requests: LocalRequests) -> Join
                         let mut stopping = requests.shutdown.subscribe();
                         tokio::spawn(async move {
                             tokio::select! {
-                                _ = answer_local_requests(stream, requests.clone()) => (),
-                                _ = stopped(&mut stopping) => (),
+                                () = answer_local_requests(stream, requests.clone()) => (),
+                                () = stopped(&mut stopping) => (),
                             }
                         });
                     }
@@ -898,518 +1115,386 @@ fn serve_local_requests(mut listener: Listener, requests: LocalRequests) -> Join
 /// Answer one client's requests, until it hangs up or asks this node to stop.
 async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests) {
     loop {
-        let request = match frame::recv(&mut stream).await {
-            Ok(Some(request)) => request,
-            // The client hung up, or sent a frame that cannot be read. There is no
-            // logging to report the latter with yet.
-            Ok(None) | Err(_) => return,
+        // The client hung up, or sent a frame that cannot be read. There is no logging to
+        // report the latter with yet.
+        let Ok(Some(request)) = frame::recv(&mut stream).await else {
+            return;
         };
 
-        match request {
-            Request::Hello => {
-                let reply = Reply::Hello {
-                    node: *requests.endpoint.id().as_bytes(),
-                    protocol: PROTOCOL_VERSION,
-                };
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
+        let reply = match request {
             Request::Shutdown => {
                 // Answer first: the client is waiting for its command to finish.
                 let _ = frame::send(&mut stream, &Reply::Shutdown).await;
                 let _ = requests.shutdown.send(true);
                 return;
             }
-            Request::Invite => {
-                // The new code is in the slot from here, and the one before it is gone.
-                let secret = requests.invites.issue();
-                let invite = Invite::new(
-                    reachable_addr(&requests.endpoint, requests.network).await,
-                    secret,
-                );
-
-                if frame::send(
-                    &mut stream,
-                    &Reply::Invite {
-                        ticket: invite.to_string(),
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    return;
-                }
-            }
-            Request::Network => {
-                // Straight from the record this node read at startup: no other node is
-                // asked, and nothing is dialled to answer. What each member is reachable on is
-                // not in that record, so it comes from what this node's own dials saw.
-                let report = requests.store.network();
-                let reply = Reply::Network {
-                    network: report.network.map(|id| *id.as_bytes()),
-                    members: report
-                        .members
-                        .iter()
-                        .map(|member| ReportedMember {
-                            node: *EndpointId::from(member.node).as_bytes(),
-                            route: requests.connections.route(member.node),
-                        })
-                        .collect(),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::Join { secret, inviter } => {
-                // This is the one request that dials another node, and it is the node that
-                // waits for it: a command on the socket is not the connection to the
-                // inviter, and there is nothing to cancel if the command gives up. So the
-                // node sets its own limit on the join here, and answers with what ran out of
-                // it, which is how a person running `noos join` is told the join ended
-                // rather than left to wonder what their node is still doing.
-                let budget = JoinBudget::start(requests.join_limit);
-
-                // Getting an address the inviter can dial is part of the join, not a step
-                // before it: in NetworkMode::N0 it waits for a relay, and a join that cannot
-                // make itself dialable has run out just as much as one nobody answered.
-                let joined = async {
-                    let joiner = timeout_at(
-                        budget.deadline(),
-                        reachable_addr(&requests.endpoint, requests.network),
-                    )
-                    .await
-                    .map_err(|_expired| Failure::Timeout {
-                        after: budget.limit(),
-                    })?;
-
-                    remote::offer_join(
-                        &requests.endpoint,
-                        &requests.store,
-                        joiner,
-                        &inviter,
-                        &secret,
-                        &budget,
-                    )
-                    .await
-                };
-
-                let reply = match joined.await {
-                    Ok(()) => Reply::Joined,
-                    Err(failure) => Reply::Failed(failure),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            request @ (Request::Ping { .. } | Request::PingWithKeyExchange { .. }) => {
-                // A command on protocol 10 or earlier asks with `Ping`, and reads only a `Pong`.
-                let (node, with_key_exchange) = match request {
-                    Request::PingWithKeyExchange { node } => (node, true),
-                    Request::Ping { node } => (node, false),
-                    _ => unreachable!("matched above"),
-                };
-                // Who to ping is settled against this node's own network first. A node ID it
-                // does not list is not a member it is failing to reach, it is somebody else's
-                // node, and dialling it to find that out would send traffic to a stranger on the
-                // strength of nothing.
-                let target = match EndpointId::from_bytes(&node) {
-                    Ok(id) => NodeId::from(id),
-                    Err(err) => {
-                        let reply = Reply::Failed(Failure::Io {
-                            message: format!("that is not a node id: {err}"),
-                        });
-
-                        if frame::send(&mut stream, &reply).await.is_err() {
-                            return;
-                        }
-                        continue;
-                    }
-                };
-
-                let member = match requests.store.member_addr(target) {
-                    Some(addr) => addr,
-                    None => {
-                        let reply = Reply::Failed(Failure::NotMember { node });
-
-                        if frame::send(&mut stream, &reply).await.is_err() {
-                            return;
-                        }
-                        continue;
-                    }
-                };
-
-                // What the member is dialled on comes from the record of connections this node
-                // holds: an answer that arrived is what makes a link reportable, and one that did
-                // not takes it back out. Membership is nothing to do with it.
-                let pong = requests
-                    .member
-                    .ping(&requests.endpoint, &member, requests.ping_limit)
-                    .await;
-
-                let reply = match pong {
-                    Ok(pong) if with_key_exchange => Reply::PongWithKeyExchange {
-                        rtt: pong.rtt,
-                        route: pong.route,
-                        post_quantum: pong.post_quantum,
-                    },
-                    Ok(pong) => Reply::Pong {
-                        rtt: pong.rtt,
-                        route: pong.route,
-                    },
-                    Err(failure) => Reply::Failed(failure),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::Resources => {
-                // Like the network, straight from what this node holds: nothing is dialled.
-                let members = requests
-                    .hardware
-                    .report(&requests.store)
-                    .into_iter()
-                    .map(|(node, hardware)| ReportedHardware {
-                        node: *EndpointId::from(node).as_bytes(),
-                        hardware,
-                    })
-                    .collect();
-                // This node's own may still be being read, for a node that just started.
-                let reply = Reply::Resources {
-                    hardware: requests.hardware.own().await,
-                    members,
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::Usage => {
-                // Like the resources, straight from what this node holds: nothing is dialled.
-                let members = requests
-                    .usage
-                    .report(&requests.store)
-                    .into_iter()
-                    .map(|(node, usage)| ReportedUsage {
-                        node: *EndpointId::from(node).as_bytes(),
-                        usage,
-                    })
-                    .collect();
-                let reply = Reply::Usage {
-                    usage: requests.usage.own(),
-                    members,
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::Remove { node } => {
-                let reply = match remove(&requests, node) {
-                    Ok(()) => Reply::Removed,
-                    Err(failure) => Reply::Failed(failure),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::Expose { name, path } => {
-                let reply = match expose(&requests, &name, &path) {
-                    Ok(()) => Reply::Exposed,
-                    Err(failure) => Reply::Failed(failure),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::ExposeTcp { name, address } => {
-                let reply = match expose_tcp(&requests, &name, &address) {
-                    Ok(()) => Reply::Exposed,
-                    Err(failure) => Reply::Failed(failure),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::Unexpose { name } => {
-                let reply = match unexpose(&requests, &name) {
-                    Ok(()) => Reply::Unexposed,
-                    Err(failure) => Reply::Failed(failure),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::Exposed => {
-                let sockets = requests
-                    .exposed
-                    .list()
-                    .into_iter()
-                    .map(|socket| ReportedSocket {
-                        name: socket.name.to_string(),
-                        path: crate::sockets::address_text(&socket.address),
-                    })
-                    .collect();
-
-                if frame::send(&mut stream, &Reply::Sockets { sockets })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Request::Services => {
-                // Like the resources, straight from what this node holds: nothing is dialled.
-                let services = requests
-                    .services
-                    .report(&requests.store)
-                    .into_iter()
-                    .map(|service| ReportedService {
-                        name: service.name.to_string(),
-                        port: service.port,
-                        nodes: service
-                            .nodes
-                            .into_iter()
-                            .map(|node| *EndpointId::from(node).as_bytes())
-                            .collect(),
-                    })
-                    .collect();
-
-                if frame::send(&mut stream, &Reply::Services { services })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
+            // Joined, the connection is the socket's until either end closes, and then there
+            // is nothing more to answer on it.
             Request::Forward { node, name } => {
-                // Joined, the connection is the socket's until either end closes, and then
-                // there is nothing more to answer on it.
-                let refused = match forward_to(&mut stream, &requests, node, &name).await {
+                match forward_to(&mut stream, &requests, node, &name).await {
                     Ok(()) => return,
-                    Err(failure) => failure,
-                };
-
-                if frame::send(&mut stream, &Reply::Failed(refused))
-                    .await
-                    .is_err()
-                {
-                    return;
+                    Err(refused) => Reply::Failed(refused),
                 }
             }
+            // Joined, the connection carries the command's frames until the socket's side has
+            // closed, and then there is nothing more to answer on it.
             Request::Connect { node, name } => {
-                // Joined, the connection carries the command's frames until the socket's side
-                // has closed, and then there is nothing more to answer on it.
-                let refused = match connect_to(&mut stream, &requests, node, &name).await {
+                match connect_to(&mut stream, &requests, node, &name).await {
                     Ok(()) => return,
-                    Err(failure) => failure,
-                };
-
-                if frame::send(&mut stream, &Reply::Failed(refused))
-                    .await
-                    .is_err()
-                {
-                    return;
+                    Err(refused) => Reply::Failed(refused),
                 }
             }
-            Request::AcceptRuns => {
-                let nodes = requests
-                    .accept_runs
-                    .list()
-                    .into_iter()
-                    .map(|node| *EndpointId::from(node).as_bytes())
-                    .collect();
-
-                if frame::send(&mut stream, &Reply::AcceptedRuns { nodes })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Request::AcceptRunsAdd { node } => {
-                let reply = match accept_runs_add(&requests, node) {
-                    Ok(()) => Reply::AcceptRunsChanged,
-                    Err(failure) => Reply::Failed(failure),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::AcceptRunsRemove { node } => {
-                let reply = match accept_runs_remove(&requests, node) {
-                    Ok(()) => Reply::AcceptRunsChanged,
-                    Err(failure) => Reply::Failed(failure),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
+            // Running, the connection is the run's until it ends, and then there is nothing
+            // more to answer on it.
             Request::Run { node, command } => {
-                // Running, the connection is the run's until it ends, and then there is nothing
-                // more to answer on it.
-                let refused = match run_on(&mut stream, &requests, node, command).await {
+                match run_on(&mut stream, &requests, node, command).await {
                     Ok(()) => return,
-                    Err(failure) => failure,
-                };
-
-                if frame::send(&mut stream, &Reply::Failed(refused))
-                    .await
-                    .is_err()
-                {
-                    return;
+                    Err(refused) => Reply::Failed(refused),
                 }
             }
+            // As for a run, the connection is the run's once it is answered.
             Request::RunHere {
                 node,
                 command,
                 ignore,
-            } => {
-                // As for a run, the connection is the run's once it is answered.
-                let refused = match run_here_on(&mut stream, &requests, node, command, ignore).await
-                {
-                    Ok(()) => return,
-                    Err(failure) => failure,
-                };
+            } => match run_here_on(&mut stream, &requests, node, command, ignore).await {
+                Ok(()) => return,
+                Err(refused) => Reply::Failed(refused),
+            },
+            request => answer(&requests, request).await,
+        };
 
-                if frame::send(&mut stream, &Reply::Failed(refused))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Request::Names => {
-                // Like the services, straight from what this node holds: nothing is dialled.
-                let this = NodeId::from(requests.endpoint.id());
-                let nodes = requests
-                    .names
-                    .report(&requests.store, this)
-                    .into_iter()
-                    .map(|named| ReportedNode {
-                        node: *EndpointId::from(named.node).as_bytes(),
-                        name: named.name.to_string(),
-                    })
-                    .collect();
-
-                if frame::send(&mut stream, &Reply::Names { nodes })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Request::SetName { name } => {
-                let parsed = match name.as_deref() {
-                    Some(text) => text.parse::<crate::NodeName>().map(Some),
-                    None => Ok(None),
-                };
-                let name = match parsed {
-                    Ok(name) => name,
-                    Err(err) => {
-                        let reply = Reply::Failed(io_failure(err));
-
-                        if frame::send(&mut stream, &reply).await.is_err() {
-                            return;
-                        }
-                        continue;
-                    }
-                };
-
-                let reply = match requests.names.set(name) {
-                    Ok(()) => Reply::NameSet,
-                    Err(err) => Reply::Failed(io_failure(err)),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::Dns => {
-                // Like the services, straight from what this node holds: nothing is dialled.
-                // Refreshed first, so a name this node learned since the last round already
-                // has its address.
-                requests.dns_serving.refresh().await;
-                let dns = requests.dns_serving.report();
-                let reply = Reply::Dns {
-                    on: dns.on,
-                    address: dns.address.to_string(),
-                    answering: dns.answering,
-                    services: dns
-                        .services
-                        .into_iter()
-                        .map(|service| ReportedDnsService {
-                            name: service.name.to_string(),
-                            address: service.address.octets(),
-                            port: service.port,
-                            listening: service.listening,
-                        })
-                        .collect(),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::SetDns { on } => {
-                let reply = match requests.dns_serving.set_on(on) {
-                    Ok(()) => Reply::DnsSet,
-                    Err(err) => Reply::Failed(io_failure(err)),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::NetworkName => {
-                // Like the network, straight from what this node holds: nothing is dialled.
-                let reply = match requests.network_name.current() {
-                    Ok(name) => Reply::NetworkName {
-                        name: name.map(|name| name.to_string()),
-                    },
-                    Err(Error::NotInNetwork) => Reply::Failed(Failure::NotInNetwork),
-                    Err(err) => Reply::Failed(io_failure(err)),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::SetNetworkName { name } => {
-                let parsed = match name.as_deref() {
-                    Some(text) => text.parse::<crate::NetworkName>().map(Some),
-                    None => Ok(None),
-                };
-                let reply = match parsed.and_then(|name| requests.network_name.set(name)) {
-                    Ok(()) => Reply::NetworkNameSet,
-                    Err(Error::NotInNetwork) => Reply::Failed(Failure::NotInNetwork),
-                    Err(err) => Reply::Failed(io_failure(err)),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
-            Request::Leave => {
-                let reply = match leave(&requests).await {
-                    Ok(()) => Reply::Left,
-                    Err(failure) => Reply::Failed(failure),
-                };
-
-                if frame::send(&mut stream, &reply).await.is_err() {
-                    return;
-                }
-            }
+        if frame::send(&mut stream, &reply).await.is_err() {
+            return;
         }
+    }
+}
+
+/// The reply to `request`, one that leaves the connection to answer the next request.
+async fn answer(requests: &LocalRequests, request: Request) -> Reply {
+    match request {
+        Request::Hello => Reply::Hello {
+            node: *requests.endpoint.id().as_bytes(),
+            protocol: PROTOCOL_VERSION,
+        },
+        Request::Invite => invite(requests).await,
+        Request::Network => network_reply(requests),
+        Request::Join { secret, inviter } => join(requests, secret, &inviter).await,
+        Request::PingWithKeyExchange { node } => ping(requests, node, true).await,
+        // A command on protocol 10 or earlier asks with `Ping`, and reads only a `Pong`.
+        Request::Ping { node } => ping(requests, node, false).await,
+        Request::Resources => resources_reply(requests).await,
+        Request::Usage => usage_reply(requests),
+        Request::Remove { node } => replied(remove(requests, node), Reply::Removed),
+        Request::Expose { name, path } => replied(expose(requests, &name, &path), Reply::Exposed),
+        Request::ExposeTcp { name, address } => {
+            replied(expose_tcp(requests, &name, &address), Reply::Exposed)
+        }
+        Request::Unexpose { name } => replied(unexpose(requests, &name), Reply::Unexposed),
+        Request::Exposed => exposed_reply(requests),
+        Request::Services => services_reply(requests),
+        Request::AcceptRuns => Reply::AcceptedRuns {
+            nodes: requests
+                .accept_runs
+                .list()
+                .into_iter()
+                .map(|node| *EndpointId::from(node).as_bytes())
+                .collect(),
+        },
+        Request::AcceptRunsAdd { node } => {
+            replied(accept_runs_add(requests, node), Reply::AcceptRunsChanged)
+        }
+        Request::AcceptRunsRemove { node } => {
+            replied(accept_runs_remove(requests, node), Reply::AcceptRunsChanged)
+        }
+        Request::Names => names_reply(requests),
+        Request::SetName { name } => set_name(requests, name.as_deref()),
+        Request::Dns => dns_reply(requests).await,
+        Request::SetDns { on } => match requests.dns_serving.set_on(on) {
+            Ok(()) => Reply::DnsSet,
+            Err(err) => Reply::Failed(io_failure(&err)),
+        },
+        Request::NetworkName => network_name_reply(requests),
+        Request::SetNetworkName { name } => set_network_name(requests, name.as_deref()),
+        Request::Leave => replied(leave(requests).await, Reply::Left),
+        // Answered by [`answer_local_requests`], which hands them the connection.
+        Request::Shutdown
+        | Request::Forward { .. }
+        | Request::Connect { .. }
+        | Request::Run { .. }
+        | Request::RunHere { .. } => unreachable!("answered with the connection"),
+    }
+}
+
+/// `done` if `result` is a success, and its failure otherwise.
+fn replied(result: Result<(), Failure>, done: Reply) -> Reply {
+    match result {
+        Ok(()) => done,
+        Err(failure) => Reply::Failed(failure),
+    }
+}
+
+/// A new invite to this node's network: its code is in the slot from here, and the one before
+/// it is gone.
+async fn invite(requests: &LocalRequests) -> Reply {
+    let secret = requests.invites.issue();
+    let invite = Invite::new(
+        reachable_addr(&requests.endpoint, requests.network).await,
+        secret,
+    );
+    Reply::Invite {
+        ticket: invite.to_string(),
+    }
+}
+
+/// This node's network, straight from the record this node read at startup: no other node is
+/// asked, and nothing is dialled to answer. What each member is reachable on is not in that
+/// record, so it comes from what this node's own dials saw.
+fn network_reply(requests: &LocalRequests) -> Reply {
+    let report = requests.store.network();
+    Reply::Network {
+        network: report.network.map(|id| *id.as_bytes()),
+        members: report
+            .members
+            .iter()
+            .map(|member| ReportedMember {
+                node: *EndpointId::from(member.node).as_bytes(),
+                route: requests.connections.route(member.node),
+            })
+            .collect(),
+    }
+}
+
+/// Join the network `inviter` invites this node to with `secret`.
+async fn join(
+    requests: &LocalRequests,
+    secret: [u8; Invite::SECRET_LEN],
+    inviter: &EndpointAddr,
+) -> Reply {
+    // This is the one request that dials another node, and it is the node that waits for
+    // it: a command on the socket is not the connection to the inviter, and there is nothing
+    // to cancel if the command gives up. So the node sets its own limit on the join here, and
+    // answers with what ran out of it, which is how a person running `noos join` is told the
+    // join ended rather than left to wonder what their node is still doing.
+    let budget = JoinBudget::start(requests.join_limit);
+
+    // Getting an address the inviter can dial is part of the join, not a step before it: in
+    // NetworkMode::N0 it waits for a relay, and a join that cannot make itself dialable has
+    // run out just as much as one nobody answered.
+    let joined = async {
+        let joiner = timeout_at(
+            budget.deadline(),
+            reachable_addr(&requests.endpoint, requests.network),
+        )
+        .await
+        .map_err(|_expired| Failure::Timeout {
+            after: budget.limit(),
+        })?;
+
+        remote::offer_join(
+            &requests.endpoint,
+            &requests.store,
+            joiner,
+            inviter,
+            &secret,
+            &budget,
+        )
+        .await
+    };
+
+    replied(joined.await, Reply::Joined)
+}
+
+/// Ping the member `node`, answered with a `PongWithKeyExchange` when `with_key_exchange`, and
+/// a `Pong` otherwise.
+async fn ping(requests: &LocalRequests, node: [u8; 32], with_key_exchange: bool) -> Reply {
+    // Who to ping is settled against this node's own network first. A node ID it does not
+    // list is not a member it is failing to reach, it is somebody else's node, and dialling it
+    // to find that out would send traffic to a stranger on the strength of nothing.
+    let target = match EndpointId::from_bytes(&node) {
+        Ok(id) => NodeId::from(id),
+        Err(err) => {
+            return Reply::Failed(Failure::Io {
+                message: format!("that is not a node id: {err}"),
+            });
+        }
+    };
+
+    let Some(member) = requests.store.member_addr(target) else {
+        return Reply::Failed(Failure::NotMember { node });
+    };
+
+    // What the member is dialled on comes from the record of connections this node holds: an
+    // answer that arrived is what makes a link reportable, and one that did not takes it back
+    // out. Membership is nothing to do with it.
+    let pong = requests
+        .member
+        .ping(&requests.endpoint, &member, requests.ping_limit)
+        .await;
+
+    match pong {
+        Ok(pong) if with_key_exchange => Reply::PongWithKeyExchange {
+            rtt: pong.rtt,
+            route: pong.route,
+            post_quantum: pong.post_quantum,
+        },
+        Ok(pong) => Reply::Pong {
+            rtt: pong.rtt,
+            route: pong.route,
+        },
+        Err(failure) => Reply::Failed(failure),
+    }
+}
+
+/// The hardware of this node and of its members. Like the network, straight from what this
+/// node holds: nothing is dialled.
+async fn resources_reply(requests: &LocalRequests) -> Reply {
+    let members = requests
+        .hardware
+        .report(&requests.store)
+        .into_iter()
+        .map(|(node, hardware)| ReportedHardware {
+            node: *EndpointId::from(node).as_bytes(),
+            hardware,
+        })
+        .collect();
+    // This node's own may still be being read, for a node that just started.
+    Reply::Resources {
+        hardware: requests.hardware.own().await,
+        members,
+    }
+}
+
+/// The usage of this node and of its members. Like the resources, straight from what this
+/// node holds: nothing is dialled.
+fn usage_reply(requests: &LocalRequests) -> Reply {
+    let members = requests
+        .usage
+        .report(&requests.store)
+        .into_iter()
+        .map(|(node, usage)| ReportedUsage {
+            node: *EndpointId::from(node).as_bytes(),
+            usage,
+        })
+        .collect();
+    Reply::Usage {
+        usage: requests.usage.own(),
+        members,
+    }
+}
+
+/// The sockets this node offers its members.
+fn exposed_reply(requests: &LocalRequests) -> Reply {
+    let sockets = requests
+        .exposed
+        .list()
+        .into_iter()
+        .map(|socket| ReportedSocket {
+            name: socket.name.to_string(),
+            path: crate::sockets::address_text(&socket.address),
+        })
+        .collect();
+    Reply::Sockets { sockets }
+}
+
+/// The names the network's sockets are offered under. Like the resources, straight from what
+/// this node holds: nothing is dialled.
+fn services_reply(requests: &LocalRequests) -> Reply {
+    let services = requests
+        .services
+        .report(&requests.store)
+        .into_iter()
+        .map(|service| ReportedService {
+            name: service.name.to_string(),
+            port: service.port,
+            nodes: service
+                .nodes
+                .into_iter()
+                .map(|node| *EndpointId::from(node).as_bytes())
+                .collect(),
+        })
+        .collect();
+    Reply::Services { services }
+}
+
+/// The names of this node and its members. Like the services, straight from what this node
+/// holds: nothing is dialled.
+fn names_reply(requests: &LocalRequests) -> Reply {
+    let this = NodeId::from(requests.endpoint.id());
+    let nodes = requests
+        .names
+        .report(&requests.store, this)
+        .into_iter()
+        .map(|named| ReportedNode {
+            node: *EndpointId::from(named.node).as_bytes(),
+            name: named.name.to_string(),
+        })
+        .collect();
+    Reply::Names { nodes }
+}
+
+/// Set this node's name to `name`, or clear it for `None`.
+fn set_name(requests: &LocalRequests, name: Option<&str>) -> Reply {
+    let parsed = match name {
+        Some(text) => text.parse::<crate::NodeName>().map(Some),
+        None => Ok(None),
+    };
+    let name = match parsed {
+        Ok(name) => name,
+        Err(err) => return Reply::Failed(io_failure(&err)),
+    };
+
+    match requests.names.set(name) {
+        Ok(()) => Reply::NameSet,
+        Err(err) => Reply::Failed(io_failure(&err)),
+    }
+}
+
+/// Whether DNS is on, and the names it serves. Like the services, straight from what this node
+/// holds: nothing is dialled. Refreshed first, so a name this node learned since the last
+/// round already has its address.
+async fn dns_reply(requests: &LocalRequests) -> Reply {
+    requests.dns_serving.refresh().await;
+    let dns = requests.dns_serving.report();
+    Reply::Dns {
+        on: dns.on,
+        address: dns.address.to_string(),
+        answering: dns.answering,
+        services: dns
+            .services
+            .into_iter()
+            .map(|service| ReportedDnsService {
+                name: service.name.to_string(),
+                address: service.address.octets(),
+                port: service.port,
+                listening: service.listening,
+            })
+            .collect(),
+    }
+}
+
+/// This node's network's name. Like the network, straight from what this node holds: nothing
+/// is dialled.
+fn network_name_reply(requests: &LocalRequests) -> Reply {
+    match requests.network_name.current() {
+        Ok(name) => Reply::NetworkName {
+            name: name.map(|name| name.to_string()),
+        },
+        Err(Error::NotInNetwork) => Reply::Failed(Failure::NotInNetwork),
+        Err(err) => Reply::Failed(io_failure(&err)),
+    }
+}
+
+/// Set this node's network's name to `name`, or clear it for `None`.
+fn set_network_name(requests: &LocalRequests, name: Option<&str>) -> Reply {
+    let parsed = match name {
+        Some(text) => text.parse::<crate::NetworkName>().map(Some),
+        None => Ok(None),
+    };
+    match parsed.and_then(|name| requests.network_name.set(name)) {
+        Ok(()) => Reply::NetworkNameSet,
+        Err(Error::NotInNetwork) => Reply::Failed(Failure::NotInNetwork),
+        Err(err) => Reply::Failed(io_failure(&err)),
     }
 }
 
@@ -1424,7 +1509,10 @@ async fn answer_local_requests(mut stream: ServerStream, requests: LocalRequests
 /// network" when it dials this node. Forgetting comes last, and keeps the counter. Hanging
 /// up is what makes a member that still holds a connection to this node dial it again.
 async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
-    let stamped = requests.store.stamp_leave().map_err(io_failure)?;
+    let stamped = requests
+        .store
+        .stamp_leave()
+        .map_err(|err| io_failure(&err))?;
     let Some((left, members)) = stamped else {
         return Err(Failure::NotInNetwork);
     };
@@ -1443,7 +1531,10 @@ async fn leave(requests: &LocalRequests) -> Result<(), Failure> {
         )
         .await;
 
-    requests.store.forget_network().map_err(io_failure)?;
+    requests
+        .store
+        .forget_network()
+        .map_err(|err| io_failure(&err))?;
     requests.connections.forget_all();
     // What the members gave was theirs to give as members of the network this node left.
     requests.hardware.forget_all();
@@ -1464,7 +1555,11 @@ fn remove(requests: &LocalRequests, node: [u8; 32]) -> Result<(), Failure> {
             message: format!("that is not a node id: {err}"),
         })?;
 
-    match requests.removals.remove(target).map_err(io_failure)? {
+    match requests
+        .removals
+        .remove(target)
+        .map_err(|err| io_failure(&err))?
+    {
         Removal::Removed => Ok(()),
         Removal::NotInNetwork => Err(Failure::NotInNetwork),
         Removal::Itself => Err(Failure::RemoveSelf),
@@ -1474,12 +1569,12 @@ fn remove(requests: &LocalRequests, node: [u8; 32]) -> Result<(), Failure> {
 
 /// Offer the socket at `path` as `name`, unless the path is inside the data folder.
 fn expose(requests: &LocalRequests, name: &str, path: &str) -> Result<(), Failure> {
-    let name: SocketName = name.parse().map_err(io_failure)?;
+    let name: SocketName = name.parse().map_err(|err| io_failure(&err))?;
 
     match requests
         .exposed
         .expose(name, Path::new(path))
-        .map_err(io_failure)?
+        .map_err(|err| io_failure(&err))?
     {
         Exposing::Exposed => {
             requests.services.changed();
@@ -1493,13 +1588,13 @@ fn expose(requests: &LocalRequests, name: &str, path: &str) -> Result<(), Failur
 
 /// Offer the TCP address `address`, `tcp:<HOST>:<PORT>`, as `name`.
 fn expose_tcp(requests: &LocalRequests, name: &str, address: &str) -> Result<(), Failure> {
-    let name: SocketName = name.parse().map_err(io_failure)?;
-    let address = address.parse().map_err(io_failure)?;
+    let name: SocketName = name.parse().map_err(|err| io_failure(&err))?;
+    let address = address.parse().map_err(|err| io_failure(&err))?;
 
     requests
         .exposed
         .expose_tcp(name, address)
-        .map_err(io_failure)?;
+        .map_err(|err| io_failure(&err))?;
     requests.services.changed();
     Ok(())
 }
@@ -1511,7 +1606,11 @@ fn unexpose(requests: &LocalRequests, name: &str) -> Result<(), Failure> {
     };
     let name: SocketName = name.parse().map_err(|_| not_exposed())?;
 
-    if requests.exposed.unexpose(&name).map_err(io_failure)? {
+    if requests
+        .exposed
+        .unexpose(&name)
+        .map_err(|err| io_failure(&err))?
+    {
         requests.services.changed();
         Ok(())
     } else {
@@ -1640,9 +1739,7 @@ async fn join_target(
         .ok_or(Failure::NotMember { node })?;
 
     let (connection, send, recv) = crate::forward::open(
-        &requests.endpoint,
-        &requests.dialled,
-        &requests.member,
+        requests.dialler(),
         &member,
         network,
         name,
@@ -1673,7 +1770,7 @@ fn accept_runs_add(requests: &LocalRequests, node: [u8; 32]) -> Result<(), Failu
     match requests
         .accept_runs
         .add(&requests.store, target)
-        .map_err(io_failure)?
+        .map_err(|err| io_failure(&err))?
     {
         Adding::Added => Ok(()),
         Adding::NotMember => Err(Failure::NotMember { node }),
@@ -1684,7 +1781,11 @@ fn accept_runs_add(requests: &LocalRequests, node: [u8; 32]) -> Result<(), Failu
 fn accept_runs_remove(requests: &LocalRequests, node: [u8; 32]) -> Result<(), Failure> {
     let target = node_from(node)?;
 
-    if requests.accept_runs.remove(target).map_err(io_failure)? {
+    if requests
+        .accept_runs
+        .remove(target)
+        .map_err(|err| io_failure(&err))?
+    {
         Ok(())
     } else {
         Err(Failure::NotAllowedToRun { node })
@@ -1711,9 +1812,7 @@ async fn run_on(
         .ok_or(Failure::NotMember { node })?;
 
     let (connection, send, recv) = crate::run::open(
-        &requests.endpoint,
-        &requests.dialled,
-        &requests.member,
+        requests.dialler(),
         &member,
         network,
         command,
@@ -1750,9 +1849,7 @@ async fn run_here_on(
         .ok_or(Failure::NotMember { node })?;
 
     let (connection, mut send, mut recv) = crate::run::open(
-        &requests.endpoint,
-        &requests.dialled,
-        &requests.member,
+        requests.dialler(),
         &member,
         network,
         command,
@@ -1783,7 +1880,7 @@ async fn run_here_on(
 }
 
 /// A failure with no shape of its own, as the message it would print.
-fn io_failure(err: Error) -> Failure {
+fn io_failure(err: &Error) -> Failure {
     Failure::Io {
         message: err.to_string(),
     }
@@ -1848,10 +1945,10 @@ async fn bind_endpoint(config: &Config, secret_key: SecretKey) -> Result<(Endpoi
     // [`key_exchange`]. A node standing in for a release without one of the protocols is
     // standing in for one from before 0.1.15, and so without X25519MLKEM768 too.
     let post_quantum = config.post_quantum
-        && config.share_hardware
-        && config.share_removals
-        && config.share_usage
-        && config.share_sockets;
+        && config.shares(Shared::Hardware)
+        && config.shares(Shared::Removals)
+        && config.shares(Shared::Usage)
+        && config.shares(Shared::Sockets);
     let builder = builder.crypto_provider(key_exchange::provider(post_quantum));
     let dialled = Dialled::default();
     let builder = builder.hooks(dialled.clone());

@@ -8,10 +8,10 @@
 //! ([`Config::bind_port`]), so it comes back on the address they hold for it.
 //!
 //! A node on noos 0.1.9 doesn't speak the protocol removals travel on. A node with
-//! [`Config::share_removals`] off stands in for one.
+//! [`Shared::Removals`] withheld stands in for one.
 //!
 //! [`Config::bind_port`]: noos_node::Config::bind_port
-//! [`Config::share_removals`]: noos_node::Config::share_removals
+//! [`Shared::Removals`]: noos_node::Shared::Removals
 
 use std::time::Duration;
 
@@ -74,7 +74,7 @@ async fn spawn(kind: Kind) -> TestNode {
             config.bind_port = Some(free_port());
         }
         if kind.old {
-            config.share_removals = false;
+            config.withhold(noos_node::Shared::Removals);
         }
     })
     .await
@@ -173,7 +173,7 @@ async fn a_removed_member_is_not_listed_and_is_refused() {
         }
         expect_refused(&b, &a).await;
     })
-    .await
+    .await;
 }
 
 /// A removal is kept on disk: a node that restarts still lists the removed node nowhere and still
@@ -193,7 +193,7 @@ async fn a_removal_survives_a_restart() {
         until_lists(&a, "A after a restart", &[c.id()], &[b.id()]).await;
         expect_refused(&b, &a).await;
     })
-    .await
+    .await;
 }
 
 /// When [`remove_and_tell`] returns, the members it waited for already list the removed node
@@ -212,7 +212,7 @@ async fn a_removal_waited_for_has_reached_the_members_told() {
         assert!(!network_c.is_member(b.id()), "{network_c:?}");
         assert!(network_c.is_member(a.id()), "{network_c:?}");
     })
-    .await
+    .await;
 }
 
 /// What `remove` refuses, changing nothing: a node in no network, this node itself, and a node it
@@ -255,7 +255,7 @@ async fn remove_refuses_no_network_itself_and_non_members() {
         }
         assert!(client_a.network().await.expect("A").is_member(c.id()));
     })
-    .await
+    .await;
 }
 
 /// Every other member learns of a removal within 10 seconds while both run, and then refuses the
@@ -274,7 +274,7 @@ async fn every_member_learns_of_a_removal_within_10_seconds() {
         until_lists(&c, "C learns that B was removed", &[a.id()], &[b.id()]).await;
         expect_refused(&b, &c).await;
     })
-    .await
+    .await;
 }
 
 /// A member that was not running during a removal learns of it the next time it reaches a member
@@ -303,7 +303,7 @@ async fn a_member_that_was_offline_learns_of_a_removal_when_it_starts() {
         .await;
         expect_refused(&b, &c).await;
     })
-    .await
+    .await;
 }
 
 /// A member that learned of a removal passes it on, including one another member made: D hears of
@@ -334,7 +334,7 @@ async fn a_member_passes_on_a_removal_it_learned() {
         until_lists(&d, "D learns from C", &[c.id()], &[b.id()]).await;
         expect_refused(&b, &d).await;
     })
-    .await
+    .await;
 }
 
 /// A removed node never joins that network again: after leaving, its join with an invite from a
@@ -366,7 +366,7 @@ async fn a_removed_node_cannot_join_again() {
         let network_a = client_a.network().await.expect("A's network");
         assert!(!network_a.is_member(b.id()), "{network_a:?}");
     })
-    .await
+    .await;
 }
 
 /// A member that let a removed node join before it heard of the removal removes it again once it
@@ -394,7 +394,7 @@ async fn a_member_that_let_a_removed_node_join_removes_it_once_it_hears() {
         until_lists(&m, "M hears of the removal", &[a.id()], &[b.id()]).await;
         expect_refused(&b, &m).await;
     })
-    .await
+    .await;
 }
 
 /// A removes B while B removes A, and C reaches both. C hears of A's removal first, so it refuses B
@@ -456,7 +456,7 @@ async fn removals_made_at_once_hold_at_each_member_as_heard_first() {
         )
         .await;
     })
-    .await
+    .await;
 }
 
 /// A member on noos 0.1.9 doesn't learn of removals: it keeps the removed node as a member, while
@@ -478,7 +478,7 @@ async fn a_member_on_0_1_9_keeps_a_removed_node() {
         assert!(network.is_member(b.id()), "{network:?}");
         assert!(network.is_member(a.id()), "{network:?}");
     })
-    .await
+    .await;
 }
 
 /// A removal beats an old member's record that still lists the removed node: a node that joins
@@ -526,7 +526,7 @@ async fn a_removal_beats_an_old_members_record() {
         )
         .await;
     })
-    .await
+    .await;
 }
 
 /// A connection the removed node holds to a member from before the removal doesn't carry its pings
@@ -543,5 +543,5 @@ async fn a_removed_node_is_refused_on_a_connection_it_already_held() {
         // B isn't told, so it still lists A.
         assert!(client_b.network().await.expect("B").is_member(a.id()));
     })
-    .await
+    .await;
 }

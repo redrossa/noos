@@ -174,7 +174,7 @@ async fn only_members_may_open_the_member_protocol() {
 
         stranger.close().await;
     })
-    .await
+    .await;
 }
 
 /// A stranger that claims the node's network is refused before its state is read: a sync
@@ -221,7 +221,7 @@ async fn a_stranger_cannot_sync() {
         pushed.close().await;
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A node not in the network a dialler claims says so, with its counter and nothing else,
@@ -259,7 +259,7 @@ async fn a_hello_for_another_network_is_answered_not_in_your_network() {
         };
         write_frame(&mut send, &sync).await.ok();
         let _ = send.finish();
-        member.close_connection(&connection).await;
+        close_connection(&connection);
 
         let own = node
             .client()
@@ -282,7 +282,7 @@ async fn a_hello_for_another_network_is_answered_not_in_your_network() {
         member.close().await;
         pushed.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member's new connection starts with a sync, and the node has merged the member's state
@@ -335,7 +335,7 @@ async fn a_member_syncs_before_anything_else_on_a_new_connection() {
         member.close().await;
         other.close().await;
     })
-    .await
+    .await;
 }
 
 /// A node's sync carries the address it is on now, so the member it syncs with can dial it
@@ -360,7 +360,7 @@ async fn a_sync_carries_the_senders_own_address() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member's own address in its sync replaces the one a node had for it, stamped with the
@@ -390,7 +390,7 @@ async fn a_members_own_address_in_its_sync_replaces_an_older_one() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// An address in a sync is taken only as the sender's own: one naming another node is
@@ -420,7 +420,7 @@ async fn an_address_in_a_sync_for_another_node_is_ignored() {
         member.close().await;
         other.close().await;
     })
-    .await
+    .await;
 }
 
 /// `node` on an address nothing answers on.
@@ -483,8 +483,11 @@ async fn a_node_part_way_through_a_join_refuses_a_hello_without_a_stamp() {
         );
 
         answer.notify_one();
-        let joined = joining.await.expect("the join task");
-        assert!(matches!(joined, Err(Error::Rejected { .. })), "{joined:?}");
+        let outcome = joining.await.expect("the join task");
+        assert!(
+            matches!(outcome, Err(Error::Rejected { .. })),
+            "{outcome:?}"
+        );
 
         let connection = member
             .dial(joiner.addr(), MEMBER_ALPN)
@@ -500,7 +503,7 @@ async fn a_node_part_way_through_a_join_refuses_a_hello_without_a_stamp() {
         member.close().await;
         inviter.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member connection that starts with anything but a hello is closed unanswered: nothing
@@ -532,7 +535,7 @@ async fn a_member_connection_that_does_not_start_with_a_hello_is_closed() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member that answers for a different network is not merged, whatever it sends.
@@ -566,7 +569,7 @@ async fn a_sync_for_another_network_is_not_merged() {
         member.close().await;
         pushed.close().await;
     })
-    .await
+    .await;
 }
 
 /// A stranger that pushes an announcement anyway changes nothing: the node decides who
@@ -614,7 +617,7 @@ async fn an_announcement_from_a_stranger_changes_nothing() {
         stranger.close().await;
         announced.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member's announcement adds the node it names, to the node's memory and to its
@@ -680,7 +683,7 @@ async fn an_announcement_from_a_member_adds_the_node_it_names() {
         member.close().await;
         joiner.close().await;
     })
-    .await
+    .await;
 }
 
 /// An announcement carries the stamp its join was given, and a receiver holding a newer
@@ -735,7 +738,7 @@ async fn a_late_older_announcement_does_not_re_add_a_node_that_left() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member saying it is leaving is recorded as having left, with the stamp it sent, and
@@ -772,7 +775,7 @@ async fn a_member_that_says_it_is_leaving_is_recorded_as_left() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A leave is only the sender's to say: a `Leaving` recorded by another node, or one that
@@ -798,7 +801,7 @@ async fn a_leaving_that_is_not_the_senders_own_leave_changes_nothing() {
         member.close().await;
         other.close().await;
     })
-    .await
+    .await;
 }
 
 /// An announcement is kept with the stamp it came with, and the receiver's counter moves
@@ -832,7 +835,7 @@ async fn an_announcement_keeps_its_stamp_and_moves_the_counter_past_it() {
         member.close().await;
         joiner.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member list holds the *other* members, so an announcement naming this node itself
@@ -861,7 +864,7 @@ async fn an_announcement_naming_this_node_is_dropped() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A joiner is not a member yet, so `noos/join/2` answers it without asking whether it
@@ -916,7 +919,7 @@ async fn the_join_protocol_does_not_ask_whether_the_dialler_is_a_member() {
 
         stranger.close().await;
     })
-    .await
+    .await;
 }
 
 /// An offer has to name the node that is dialling, so that admitting a join cannot add a
@@ -960,7 +963,7 @@ async fn a_join_offer_naming_another_node_is_refused() {
         dialler.close().await;
         named.close().await;
     })
-    .await
+    .await;
 }
 
 /// A join is an offer or nothing: a node does not wait forever for one, and does not
@@ -998,7 +1001,7 @@ async fn a_join_connection_that_offers_nothing_is_closed() {
 
         stranger.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member may ask a node whether it is there, and the answer carries the nonce the
@@ -1046,7 +1049,7 @@ async fn a_member_is_answered_a_pong_for_the_nonce_it_sent() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A pong for a ping nobody sent is not an answer: a node believes only what carries the
@@ -1096,7 +1099,7 @@ async fn a_pong_for_another_ping_is_not_taken_as_an_answer() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member that finishes one stream and opens another on the same connection gets an answer
@@ -1138,7 +1141,7 @@ async fn a_member_may_ping_again_on_the_connection_it_already_has() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A node that already holds a connection to a member uses it, rather than dialling a new one
@@ -1180,7 +1183,7 @@ async fn a_second_ping_reuses_the_connection_this_node_already_holds() {
 
         s.close().await;
     })
-    .await
+    .await;
 }
 
 /// A peer that dials the join protocol and then does nothing at all is dropped within the
@@ -1219,7 +1222,7 @@ async fn a_join_that_never_offers_anything_is_dropped_within_the_limit() {
 
         stranger.close().await;
     })
-    .await
+    .await;
 }
 
 /// The two ALPNs are the whole door: a node does not answer a protocol it did not
@@ -1241,7 +1244,7 @@ async fn a_node_does_not_answer_a_protocol_it_did_not_register() {
 
         stranger.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member that answers the dial and then says nothing costs a join its announcement
@@ -1309,7 +1312,7 @@ async fn a_member_that_never_answers_costs_only_the_announcement_limit() {
 
         silent.close().await;
     })
-    .await
+    .await;
 }
 
 /// A node that [reached](reach) a member holds a connection to it, so what it tells that member
@@ -1333,7 +1336,7 @@ async fn a_node_holds_a_connection_to_a_member_it_reached() {
             "A holds a connection to B: {network_a:?}",
         );
     })
-    .await
+    .await;
 }
 
 // Helpers.
@@ -1430,11 +1433,6 @@ impl Peer {
     /// protocol.
     pub async fn dial(&self, node: EndpointAddr, alpn: &[u8]) -> Result<Connection, ConnectError> {
         self.endpoint.connect(node, alpn).await
-    }
-
-    /// Hang up one connection, leaving this peer running.
-    pub async fn close_connection(&self, connection: &Connection) {
-        connection.close(0u32.into(), b"done");
     }
 
     /// Stop it. A peer that is not closed keeps its port for the rest of the test run.
@@ -1794,7 +1792,7 @@ async fn offer(
     let answer = read_frame(&mut recv).await;
     // Reading the answer first, then closing: a node keeps the connection open until the
     // dialler hangs up, because its own answer may still be on its way out.
-    dialler.close_connection(&connection).await;
+    close_connection(&connection);
 
     answer
 }
@@ -1990,7 +1988,7 @@ async fn a_stranger_cannot_reach_an_exposed_socket() {
         stranger.close().await;
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member that claims another network is refused the same way.
@@ -2023,7 +2021,7 @@ async fn a_member_claiming_another_network_cannot_reach_an_exposed_socket() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member is told a name the node doesn't expose is not exposed, and is joined to the socket of
@@ -2041,7 +2039,7 @@ async fn a_member_reaches_only_the_names_a_node_exposes() {
             .expect("a node offers the forward protocol");
         let (_send, _recv, answer) = open_forward(&connection, network, "db").await;
         assert!(matches!(answer, ForwardWire::NotExposed), "{answer:?}");
-        member.close_connection(&connection).await;
+        close_connection(&connection);
 
         let connection = member
             .dial(node.addr(), FORWARD_ALPN)
@@ -2062,10 +2060,10 @@ async fn a_member_reaches_only_the_names_a_node_exposes() {
             .expect("read the answer");
         assert_eq!(&answered, b"pong");
 
-        member.close_connection(&connection).await;
+        close_connection(&connection);
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member is told a node couldn't connect to a name whose socket has nothing accepting on it.
@@ -2084,10 +2082,10 @@ async fn a_name_with_nothing_accepting_is_answered_could_not_connect() {
         let (_send, _recv, answer) = open_forward(&connection, network, "web").await;
         assert!(matches!(answer, ForwardWire::CouldNotConnect), "{answer:?}");
 
-        member.close_connection(&connection).await;
+        close_connection(&connection);
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// The ALPN a member runs a command on another node on, spelled out for the same reason as the
@@ -2174,7 +2172,7 @@ async fn a_stranger_cannot_run_a_command() {
         stranger.close().await;
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member that claims another network is refused the same way, even one this node lets run
@@ -2203,7 +2201,7 @@ async fn a_member_claiming_another_network_cannot_run_a_command() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member this node doesn't let run commands is answered `NotAllowed`, and the refusal is
@@ -2234,10 +2232,10 @@ async fn a_member_not_allowed_is_refused_and_the_refusal_logged() {
             lines[0]
         );
 
-        member.close_connection(&connection).await;
+        close_connection(&connection);
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// An allowed member that asks for a program the node doesn't have is answered `CouldNotStart`.
@@ -2262,10 +2260,10 @@ async fn a_command_that_cannot_start_is_answered_could_not_start() {
 
         assert!(matches!(answer, RunWire::CouldNotStart), "{answer:?}");
 
-        member.close_connection(&connection).await;
+        close_connection(&connection);
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// An allowed member's command runs: it is answered `Started`, its stdout comes on a stream of its
@@ -2305,8 +2303,13 @@ async fn an_allowed_member_runs_a_command() {
         let ended: RunWire = read_frame(&mut recv).await;
         assert!(matches!(ended, RunWire::Ended { code: 0 }), "{ended:?}");
 
-        member.close_connection(&connection).await;
+        close_connection(&connection);
         member.close().await;
     })
-    .await
+    .await;
+}
+
+/// Hang up one connection, leaving the peer that holds it running.
+fn close_connection(connection: &Connection) {
+    connection.close(0u32.into(), b"done");
 }

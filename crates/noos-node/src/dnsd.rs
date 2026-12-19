@@ -71,9 +71,9 @@ use tokio::{
 };
 
 use crate::{
-    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_LINUX_PORT_FILE, DNS_SETUP_PLIST,
-    DNS_SETUP_PORT_FILE, DNS_SETUP_UNIT_FILE, Dns, DnsAddress, DnsService, Error, NodeId, Result,
-    SocketName,
+    Config, DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_LINUX_PORT_FILE,
+    DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DNS_SETUP_UNIT_FILE, Dns, DnsAddress, DnsService, Error,
+    NodeId, Result, SocketName,
     forward::{self, FORWARD_ALPN},
     fs,
     key_exchange::Dialled,
@@ -343,18 +343,15 @@ pub(crate) struct DnsServing {
 }
 
 impl DnsServing {
-    #[allow(clippy::too_many_arguments)]
+    /// The listeners of the node that `dialler` dials from, with the limits and the address in
+    /// its `config`.
     pub(crate) fn new(
         store: Arc<DnsStore>,
         services: Arc<ServicesStore>,
         exposed: Arc<ExposedStore>,
         network: Arc<NetworkStore>,
-        endpoint: Endpoint,
-        dialled: Dialled,
-        member: remote::MemberHandler,
-        this: NodeId,
-        ping_limit: Duration,
-        dns_address: DnsAddress,
+        dialler: remote::Dialler<'_>,
+        config: &Config,
     ) -> DnsServing {
         let dns_on = watch::channel(store.on()).0;
         let (stopping, _) = watch::channel(false);
@@ -364,12 +361,12 @@ impl DnsServing {
             services,
             exposed,
             network,
-            endpoint,
-            dialled,
-            member,
-            this,
-            ping_limit,
-            dns_address,
+            endpoint: dialler.endpoint.clone(),
+            dialled: dialler.dialled.clone(),
+            member: dialler.members.clone(),
+            this: NodeId::from(dialler.endpoint.id()),
+            ping_limit: config.ping_limit,
+            dns_address: config.dns_address.clone(),
             serving: Arc::new(Mutex::new(Serving::default())),
             queries: Arc::new(Mutex::new(Queries::default())),
             proxies: Arc::new(Mutex::new(Proxies::default())),
@@ -432,9 +429,8 @@ impl DnsServing {
         // same address and port only one of them can, the other finding it taken.
         for (name, address, port) in wanting {
             let bound = timeout(BIND_LIMIT, TcpListener::bind((address, port))).await;
-            let listener = match bound {
-                Ok(Ok(listener)) => listener,
-                _ => continue,
+            let Ok(Ok(listener)) = bound else {
+                continue;
             };
             let (stop, stopped) = watch::channel(false);
             let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
@@ -636,8 +632,7 @@ impl DnsServing {
             .report(&self.network)
             .into_iter()
             .find(|service| service.name == name)
-            .map(|service| service.nodes)
-            .unwrap_or_default();
+            .map_or_default(|service| service.nodes);
 
         let mut nodes = nodes.into_iter().peekable();
         let mut stream = Some(stream);
@@ -669,26 +664,26 @@ impl DnsServing {
     /// either end closes. `false` when this node can't join it.
     async fn join(&self, name: &SocketName, node: NodeId, stream: TcpStream) -> bool {
         if node == self.this {
-            let socket = match self.exposed.connect(name.as_str()).await {
-                Ok(socket) => socket,
-                Err(_) => return false,
+            let Ok(socket) = self.exposed.connect(name.as_str()).await else {
+                return false;
             };
             forward::join_streams(stream, socket).await;
             return true;
         }
 
-        let network = match self.network.network_id() {
-            Some(network) => network,
-            None => return false,
+        let Some(network) = self.network.network_id() else {
+            return false;
         };
-        let member = match self.network.member_addr(node) {
-            Some(member) => member,
-            None => return false,
+        let Some(member) = self.network.member_addr(node) else {
+            return false;
+        };
+        let dialler = remote::Dialler {
+            endpoint: &self.endpoint,
+            dialled: &self.dialled,
+            members: &self.member,
         };
         let opened = forward::open(
-            &self.endpoint,
-            &self.dialled,
-            &self.member,
+            dialler,
             &member,
             network,
             name.as_str(),
@@ -696,9 +691,8 @@ impl DnsServing {
             FORWARD_ALPN,
         )
         .await;
-        let (connection, send, recv) = match opened {
-            Ok(joined) => joined,
-            Err(_) => return false,
+        let Ok((connection, send, recv)) = opened else {
+            return false;
         };
         forward::carry(&connection, stream, send, recv).await;
         connection.close(0u32.into(), b"done");
@@ -914,7 +908,8 @@ impl DnsServing {
                 return;
             };
             let mut framed = Vec::with_capacity(answer.len() + 2);
-            framed.extend_from_slice(&(answer.len() as u16).to_be_bytes());
+            let length = u16::try_from(answer.len()).expect("an answer is one A record at most");
+            framed.extend_from_slice(&length.to_be_bytes());
             framed.extend_from_slice(&answer);
             if stream.write_all(&framed).await.is_err() {
                 return;
@@ -1022,11 +1017,10 @@ impl DnsServing {
         for (name, (address, port)) in wanting {
             let addr = SocketAddr::from((address, port));
             let bound = timeout(BIND_LIMIT, TcpListener::bind(addr)).await;
-            let listener = match bound {
-                Ok(Ok(listener)) => listener,
-                // A bind that failed or stalled, such as on an address and port in use: tried
-                // again the next round.
-                _ => continue,
+            // A bind that failed or stalled, such as on an address and port in use: tried
+            // again the next round.
+            let Ok(Ok(listener)) = bound else {
+                continue;
             };
             let (stop, stopped) = watch::channel(false);
             let id = NEXT_PROXY_ID.fetch_add(1, Ordering::SeqCst);
@@ -1286,7 +1280,7 @@ impl Reader<'_> {
 }
 
 /// What a query is answered with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     /// One A record with this address, and no error.
     A(Ipv4Addr),
@@ -1523,7 +1517,7 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // no records
         ];
         for label in ["web", "reno", "noos"] {
-            bytes.push(label.len() as u8);
+            bytes.push(u8::try_from(label.len()).expect("a short label"));
             bytes.extend_from_slice(label.as_bytes());
         }
         bytes.push(0);
@@ -1705,7 +1699,7 @@ mod tests {
         let name = |lengths: [usize; 4]| {
             let mut bytes = Vec::new();
             for len in lengths {
-                bytes.push(len as u8);
+                bytes.push(u8::try_from(len).expect("a label of 63 bytes at most"));
                 bytes.extend(std::iter::repeat_n(b'a', len));
             }
             bytes.push(0);

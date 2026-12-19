@@ -99,6 +99,7 @@ impl NetworkName {
     pub const MAX_LEN: usize = 32;
 
     /// The name, as it was given.
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }

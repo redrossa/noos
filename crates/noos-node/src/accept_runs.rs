@@ -93,7 +93,7 @@ impl AcceptRuns {
     /// Every node that may, ordered as their IDs are written.
     pub(crate) fn list(&self) -> Vec<NodeId> {
         let mut nodes: Vec<NodeId> = self.lock().iter().copied().collect();
-        nodes.sort_by_key(|node| node.to_string());
+        nodes.sort_by_key(std::string::ToString::to_string);
         nodes
     }
 

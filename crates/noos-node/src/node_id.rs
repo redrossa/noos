@@ -24,6 +24,7 @@ impl NodeId {
     /// Short friendly form of this ID, for logs and terminal output.
     ///
     /// Not a stable identifier: use [`Display`] for anything that must round-trip.
+    #[must_use]
     pub fn fmt_short(&self) -> impl Display + Copy + 'static {
         self.0.fmt_short()
     }

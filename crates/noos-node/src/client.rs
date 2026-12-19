@@ -1017,7 +1017,7 @@ impl Client {
         self.speaks(NAMES_PROTOCOL)?;
 
         let asked = Request::SetName {
-            name: name.map(|name| name.to_string()),
+            name: name.map(std::string::ToString::to_string),
         };
         match request(&mut self.stream, &self.socket_path, asked).await? {
             Reply::NameSet => Ok(()),
@@ -1094,7 +1094,7 @@ impl Client {
         self.speaks(NETWORK_NAME_PROTOCOL)?;
 
         let asked = Request::SetNetworkName {
-            name: name.map(|name| name.to_string()),
+            name: name.map(std::string::ToString::to_string),
         };
         match request(&mut self.stream, &self.socket_path, asked).await? {
             Reply::NetworkNameSet => Ok(()),

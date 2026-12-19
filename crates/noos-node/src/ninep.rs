@@ -207,7 +207,6 @@ const TRENAME: u8 = 20;
 const TREADLINK: u8 = 22;
 const TGETATTR: u8 = 24;
 const TSETATTR: u8 = 26;
-const TXATTRWALK: u8 = 30;
 const TXATTRCREATE: u8 = 32;
 const TREADDIR: u8 = 40;
 const TFSYNC: u8 = 50;
@@ -448,9 +447,8 @@ where
     let mut running: HashMap<u16, Running> = HashMap::new();
 
     loop {
-        let message = match read_message(&mut reader, msize.max(MAX_MSIZE)).await {
-            Ok(message) => message,
-            Err(_) => break,
+        let Ok(message) = read_message(&mut reader, msize.max(MAX_MSIZE)).await else {
+            break;
         };
         running.retain(|_, task| !task.0.is_finished());
         let (kind, tag, body) = message;
@@ -463,7 +461,7 @@ where
                 }
                 fids.lock().expect("fids lock").clear();
                 let reply = version(&body, &mut msize);
-                if replies.send(encode(kind + 1, tag, reply)).await.is_err() {
+                if replies.send(encode(kind + 1, tag, &reply)).await.is_err() {
                     break;
                 }
             }
@@ -474,11 +472,7 @@ where
                 {
                     task.stop().await;
                 }
-                if replies
-                    .send(encode(kind + 1, tag, Vec::new()))
-                    .await
-                    .is_err()
-                {
+                if replies.send(encode(kind + 1, tag, &[])).await.is_err() {
                     break;
                 }
             }
@@ -494,8 +488,8 @@ where
                         msize,
                     };
                     let reply = match answer(&*tree, session, kind, &body).await {
-                        Ok(fields) => encode(kind + 1, tag, fields),
-                        Err(errno) => encode(RLERROR, tag, errno.to_le_bytes().to_vec()),
+                        Ok(fields) => encode(kind + 1, tag, &fields),
+                        Err(errno) => encode(RLERROR, tag, &errno.to_le_bytes()),
                     };
                     let _ = replies.send(reply).await;
                 }));
@@ -533,12 +527,13 @@ async fn read_message(
 }
 
 /// A message of `kind` with `tag` and `fields`, as it goes on the wire.
-fn encode(kind: u8, tag: u16, fields: Vec<u8>) -> Vec<u8> {
+fn encode(kind: u8, tag: u16, fields: &[u8]) -> Vec<u8> {
     let mut message = Vec::with_capacity(HEADER as usize + fields.len());
-    message.extend_from_slice(&(HEADER + fields.len() as u32).to_le_bytes());
+    let length = u32::try_from(fields.len()).expect("a reply fits in its msize");
+    message.extend_from_slice(&(HEADER + length).to_le_bytes());
     message.push(kind);
     message.extend_from_slice(&tag.to_le_bytes());
-    message.extend_from_slice(&fields);
+    message.extend_from_slice(fields);
     message
 }
 
@@ -598,25 +593,7 @@ async fn answer<T: Tree>(
     }
 
     match kind {
-        TATTACH => {
-            let fid = fields.u32()?;
-            let _afid = fields.u32()?;
-            let _uname = fields.string()?;
-            let aname = fields.string()?;
-            if let Some(token) = token
-                && !is_token(&aname, token)
-            {
-                return Err(EACCES);
-            }
-            fids.lock().expect("fids lock").insert(
-                fid,
-                Fid {
-                    path: Vec::new(),
-                    open: None,
-                },
-            );
-            Ok(qid(&[], Kind::Dir))
-        }
+        TATTACH => attach(fids, token, &mut fields),
         TWALK => walk(tree, fids, &mut fields),
         TGETATTR => getattr(tree, fids, fields.u32()?).await,
         TLOPEN => {
@@ -661,39 +638,71 @@ async fn answer<T: Tree>(
             fids.lock().expect("fids lock").remove(&fields.u32()?);
             Err(EACCES)
         }
-        TSTATFS => {
-            let mut reply = Vec::new();
-            put_u32(&mut reply, V9FS_MAGIC);
-            put_u32(&mut reply, 4096);
-            for _ in 0..6 {
-                put_u64(&mut reply, 0);
-            }
-            put_u32(&mut reply, 255);
-            Ok(reply)
-        }
+        TSTATFS => Ok(statfs()),
         TFSYNC => Ok(Vec::new()),
         // Nothing can change, so a lock has nothing to protect, and is always given.
         TLOCK => Ok(vec![0]),
-        TGETLOCK => {
-            fields.u32()?;
-            fields.u8()?;
-            let start = fields.u64()?;
-            let length = fields.u64()?;
-            let proc_id = fields.u32()?;
-            let client_id = fields.string()?;
-            let mut reply = vec![F_UNLCK];
-            put_u64(&mut reply, start);
-            put_u64(&mut reply, length);
-            put_u32(&mut reply, proc_id);
-            put_str(&mut reply, &client_id);
-            Ok(reply)
-        }
+        TGETLOCK => getlock(&mut fields),
         TLCREATE | TSYMLINK | TMKNOD | TRENAME | TXATTRCREATE | TLINK | TMKDIR | TRENAMEAT
         | TUNLINKAT => Err(EACCES),
         TREADLINK => Err(EINVAL),
-        TAUTH | TXATTRWALK => Err(EOPNOTSUPP),
+        // `Tauth` and `Txattrwalk` (30) among them: no authentication, and no extended attributes.
         _ => Err(EOPNOTSUPP),
     }
+}
+
+/// `Tattach`: a fid at the tree's root, for the token if the tree has one.
+fn attach<H>(
+    fids: &Fids<H>,
+    token: Option<&str>,
+    fields: &mut Fields,
+) -> std::result::Result<Vec<u8>, u32> {
+    let fid = fields.u32()?;
+    let _afid = fields.u32()?;
+    let _uname = fields.string()?;
+    let aname = fields.string()?;
+    if let Some(token) = token
+        && !is_token(&aname, token)
+    {
+        return Err(EACCES);
+    }
+    fids.lock().expect("fids lock").insert(
+        fid,
+        Fid {
+            path: Vec::new(),
+            open: None,
+        },
+    );
+    Ok(qid(&[], Kind::Dir))
+}
+
+/// `Tstatfs`: a file system of 4096-byte blocks, none of them free, and names of up to 255
+/// bytes.
+fn statfs() -> Vec<u8> {
+    let mut reply = Vec::new();
+    put_u32(&mut reply, V9FS_MAGIC);
+    put_u32(&mut reply, 4096);
+    for _ in 0..6 {
+        put_u64(&mut reply, 0);
+    }
+    put_u32(&mut reply, 255);
+    reply
+}
+
+/// `Tgetlock`: the lock asked about, unlocked.
+fn getlock(fields: &mut Fields) -> std::result::Result<Vec<u8>, u32> {
+    fields.u32()?;
+    fields.u8()?;
+    let start = fields.u64()?;
+    let length = fields.u64()?;
+    let proc_id = fields.u32()?;
+    let client_id = fields.string()?;
+    let mut reply = vec![F_UNLCK];
+    put_u64(&mut reply, start);
+    put_u64(&mut reply, length);
+    put_u32(&mut reply, proc_id);
+    put_str(&mut reply, &client_id);
+    Ok(reply)
 }
 
 /// `Twalk`: walk the names from a fid, as a new fid or the same one.
@@ -751,7 +760,7 @@ fn walk<T: Tree>(
     }
 
     let mut reply = Vec::new();
-    put_u16(&mut reply, walked as u16);
+    put_u16(&mut reply, u16::try_from(walked).expect("16 names at most"));
     reply.extend_from_slice(&qids);
     Ok(reply)
 }
@@ -898,7 +907,10 @@ async fn read<T: Tree>(
             let mut bytes = tree.read(&handle, offset, count).await?;
             bytes.truncate(count as usize);
             let mut reply = Vec::with_capacity(4 + bytes.len());
-            put_u32(&mut reply, bytes.len() as u32);
+            put_u32(
+                &mut reply,
+                u32::try_from(bytes.len()).expect("`count` bytes at most"),
+            );
             reply.extend_from_slice(&bytes);
             return Ok(reply);
         }
@@ -910,7 +922,10 @@ async fn read<T: Tree>(
         .min(contents.len());
     let end = start.saturating_add(count as usize).min(contents.len());
     let mut reply = Vec::with_capacity(4 + end - start);
-    put_u32(&mut reply, (end - start) as u32);
+    put_u32(
+        &mut reply,
+        u32::try_from(end - start).expect("`count` bytes at most"),
+    );
     reply.extend_from_slice(&contents[start..end]);
     Ok(reply)
 }
@@ -1001,7 +1016,10 @@ fn readdir<H>(
     }
 
     let mut reply = Vec::with_capacity(4 + data.len());
-    put_u32(&mut reply, data.len() as u32);
+    put_u32(
+        &mut reply,
+        u32::try_from(data.len()).expect("`count` bytes at most"),
+    );
     reply.extend_from_slice(&data);
     Ok(reply)
 }
@@ -1088,7 +1106,7 @@ fn put_u64(out: &mut Vec<u8>, value: u64) {
 }
 
 fn put_str(out: &mut Vec<u8>, text: &str) {
-    put_u16(out, text.len() as u16);
+    put_u16(out, u16::try_from(text.len()).expect("a name under 64 KiB"));
     out.extend_from_slice(text.as_bytes());
 }
 
@@ -1126,14 +1144,14 @@ mod tests {
             Some(Contents::Fixed(Ok(b"hi".to_vec())))
         }
 
-        async fn peek(&self, _path: &[String]) -> Option<Vec<u8>> {
-            Some(b"hi".to_vec())
+        fn peek(&self, _path: &[String]) -> impl Future<Output = Option<Vec<u8>>> + Send {
+            std::future::ready(Some(b"hi".to_vec()))
         }
     }
 
     /// Send a message of `kind` with `tag` and `fields`.
     async fn send(stream: &mut (impl AsyncWrite + Unpin), kind: u8, tag: u16, fields: Vec<u8>) {
-        stream.write_all(&encode(kind, tag, fields)).await.unwrap();
+        stream.write_all(&encode(kind, tag, &fields)).await.unwrap();
     }
 
     /// The next message: its type, tag and fields.
@@ -1151,7 +1169,10 @@ mod tests {
         let mut fields = Vec::new();
         put_u32(&mut fields, fid);
         put_u32(&mut fields, newfid);
-        put_u16(&mut fields, names.len() as u16);
+        put_u16(
+            &mut fields,
+            u16::try_from(names.len()).expect("a few names"),
+        );
         for name in names {
             put_str(&mut fields, name);
         }

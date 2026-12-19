@@ -38,6 +38,7 @@ impl NodeName {
     pub const MAX_LEN: usize = 32;
 
     /// The name, as it was given.
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -49,6 +50,7 @@ impl NodeName {
     /// replaced by one `-`, cut to its first [`MAX_LEN`](Self::MAX_LEN) characters, and then with
     /// its leading and trailing `-` removed. So `My_Laptop.local` is `my-laptop-local`, and a
     /// hostname of `...`, or an empty one, gives no name.
+    #[must_use]
     pub fn from_hostname(hostname: &str) -> Option<NodeName> {
         let made: String = hostname
             .to_lowercase()

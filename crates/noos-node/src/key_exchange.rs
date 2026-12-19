@@ -52,7 +52,7 @@
 //! # Why not aws-lc-rs
 //!
 //! rustls's own X25519MLKEM768 comes with its aws-lc-rs provider, which builds a C library
-//! with CMake, and NASM on Windows. This one takes X25519 from ring, which iroh already uses,
+//! with `CMake`, and NASM on Windows. This one takes X25519 from ring, which iroh already uses,
 //! and ML-KEM-768 from the `ml-kem` crate, which is Rust alone, so every release target builds
 //! it with the toolchain it already has.
 
@@ -145,7 +145,9 @@ struct Learnt {
 
 impl Dialled {
     fn learnt(&self) -> std::sync::MutexGuard<'_, Learnt> {
-        self.0.lock().unwrap_or_else(|err| err.into_inner())
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether a dial to `node` would be the first to a node known to be on an older release:
@@ -328,7 +330,10 @@ impl KeyExchangeLog {
         };
         let line = format!("{} {group}\n", String::from_utf8_lossy(connection.alpn()));
 
-        let _writing = self.writing.lock().unwrap_or_else(|err| err.into_inner());
+        let _writing = self
+            .writing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -474,8 +479,11 @@ mod tests {
     struct MemberOnly;
 
     impl iroh::protocol::ProtocolHandler for MemberOnly {
-        async fn accept(&self, _: Connection) -> Result<(), iroh::protocol::AcceptError> {
-            Ok(())
+        fn accept(
+            &self,
+            _: Connection,
+        ) -> impl Future<Output = Result<(), iroh::protocol::AcceptError>> + Send {
+            std::future::ready(Ok(()))
         }
     }
 

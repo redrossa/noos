@@ -218,8 +218,7 @@ fn exposing(services: &[Service], text: &str) -> Vec<NodeId> {
     services
         .iter()
         .find(|service| service.name.as_str() == text)
-        .map(|service| service.nodes.clone())
-        .unwrap_or_default()
+        .map_or_default(|service| service.nodes.clone())
 }
 
 /// The port `services` lists for `text`, and the nodes, or `None` when it doesn't list `text`.
@@ -294,7 +293,7 @@ async fn a_stranger_is_given_no_names_and_its_names_are_never_listed() {
         stranger.close().await;
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member that gives its names is given this node's, names alone, and is listed with its own.
@@ -343,7 +342,7 @@ async fn a_member_that_gives_its_names_is_given_this_nodes() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member is given, after this node's names in the answer, the newest event this node knows for
@@ -396,7 +395,7 @@ async fn a_member_is_given_when_each_name_was_exposed_and_unexposed() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member that gives a name with a later time than this node exposed it at takes it over: this
@@ -443,7 +442,7 @@ async fn a_member_that_gives_a_later_time_for_a_name_takes_it_over() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// When a node exposes a name another member exposes, every member ends with only the new node
@@ -475,7 +474,7 @@ async fn a_name_exposed_on_another_member_moves_to_it() {
         );
         until_exposing(&a, "web", &[b.id()], "A lists B's web after a restart").await;
     })
-    .await
+    .await;
 }
 
 /// A member that was offline while a name was taken from it gives it up when it next reaches the
@@ -497,7 +496,7 @@ async fn a_member_that_was_offline_gives_up_a_name_taken_while_it_was_away() {
         until_not_exposed_here(&a, "web", "A gives web up once it is back").await;
         until_exposing(&a, "web", &[b.id()], "A lists B's web").await;
     })
-    .await
+    .await;
 }
 
 /// A free UDP port, for a node that starts again where its members can still reach it.
@@ -548,7 +547,7 @@ async fn of_names_exposed_apart_the_one_exposed_last_by_its_clock_wins() {
         until_not_exposed_here(&b, "web", "B gives web up").await;
         assert_eq!(exposed_here(&a).await, ["web"]);
     })
-    .await
+    .await;
 }
 
 /// Of names exposed apart at the same time, the one on the greater node ID wins.
@@ -569,7 +568,7 @@ async fn of_names_exposed_apart_at_the_same_time_the_greater_node_id_wins() {
         }
         until_not_exposed_here(loser, "web", "the other gives web up").await;
     })
-    .await
+    .await;
 }
 
 /// Exposing a name again counts as exposing it anew: a node takes back a name taken from it.
@@ -599,7 +598,7 @@ async fn exposing_a_name_again_takes_it_back() {
         }
         until_not_exposed_here(&b, "web", "B gives web up").await;
     })
-    .await
+    .await;
 }
 
 /// `noos unexpose` on the node that has the name removes it from the network, and the node it was
@@ -626,7 +625,7 @@ async fn unexposing_a_taken_name_removes_it_and_the_node_it_was_taken_from_does_
         assert_eq!(exposing(&services(&a).await, "web"), [], "still none");
         assert_eq!(exposed_here(&a).await, Vec::<String>::new());
     })
-    .await
+    .await;
 }
 
 /// A node that was offline while its name was taken and then unexposed doesn't get it back when
@@ -653,7 +652,7 @@ async fn a_node_offline_through_a_takeover_and_unexpose_does_not_get_the_name_ba
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(exposing(&services(&b).await, "web"), [], "B lists none");
     })
-    .await
+    .await;
 }
 
 /// A member that was offline while a name was taken from it gives it up when it next reaches any
@@ -680,7 +679,7 @@ async fn a_member_that_was_offline_hears_of_a_takeover_from_any_member_that_know
         until_not_exposed_here(&a, "web", "A gives web up, told by C").await;
         until_exposing(&a, "web", &[b_id], "A lists B's web").await;
     })
-    .await
+    .await;
 }
 
 /// A name a member on the previous release exposes is used only while no member on this release
@@ -690,7 +689,7 @@ async fn a_previous_release_members_name_is_used_only_while_no_newer_member_expo
     bounded(async {
         let a = TestNode::spawn().await;
         let b = TestNode::spawn().await;
-        let old = node_with(|config| config.share_exposure_times = false).await;
+        let old = node_with(|config| config.withhold(noos_node::Shared::ExposureTimes)).await;
         join(&b, &a).await;
         join(&old, &a).await;
         expose(&old, "web").await;
@@ -705,7 +704,7 @@ async fn a_previous_release_members_name_is_used_only_while_no_newer_member_expo
         unexpose(&b, "web").await;
         until_exposing(&a, "web", &[old.id()], "A lists the old member's web again").await;
     })
-    .await
+    .await;
 }
 
 /// Several members on the previous release that expose the same name, and no newer one, are all
@@ -714,8 +713,8 @@ async fn a_previous_release_members_name_is_used_only_while_no_newer_member_expo
 async fn previous_release_members_with_the_same_name_are_all_listed() {
     bounded(async {
         let a = TestNode::spawn().await;
-        let first = node_with(|config| config.share_exposure_times = false).await;
-        let second = node_with(|config| config.share_exposure_times = false).await;
+        let first = node_with(|config| config.withhold(noos_node::Shared::ExposureTimes)).await;
+        let second = node_with(|config| config.withhold(noos_node::Shared::ExposureTimes)).await;
         join(&first, &a).await;
         join(&second, &a).await;
         expose(&first, "web").await;
@@ -723,7 +722,7 @@ async fn previous_release_members_with_the_same_name_are_all_listed() {
 
         until_exposing(&a, "web", &[first.id(), second.id()], "A lists both").await;
     })
-    .await
+    .await;
 }
 
 /// A name exposed at a TCP address, `tcp:<HOST>:<PORT>`, has that `<PORT>` as its port, whatever
@@ -788,7 +787,7 @@ async fn a_name_has_the_port_of_its_tcp_address_and_none_at_a_path() {
             );
         }
     })
-    .await
+    .await;
 }
 
 /// Every member learns the port of each name another member exposes, and each change to it: a
@@ -843,7 +842,7 @@ async fn every_member_learns_each_names_port_and_each_change_to_it() {
             .await;
         }
     })
-    .await
+    .await;
 }
 
 /// What a member is given for each name holds its port, and nothing else of where it is: the
@@ -932,7 +931,7 @@ async fn a_member_is_given_each_names_port_and_not_its_host_or_path() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A port a member gives for a name it exposes is listed with that name, and a name it exposes at
@@ -977,7 +976,7 @@ async fn a_port_a_member_gives_is_listed_with_its_name() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member on the previous release gives its names without ports, so they are listed with none,
@@ -988,7 +987,7 @@ async fn a_previous_release_members_names_are_listed_without_ports() {
     bounded(async {
         let a = TestNode::spawn().await;
         let b = TestNode::spawn().await;
-        let old = node_with(|config| config.share_exposure_times = false).await;
+        let old = node_with(|config| config.withhold(noos_node::Shared::ExposureTimes)).await;
         join(&b, &a).await;
         join(&old, &a).await;
         expose_at(&old, "db", "tcp:127.0.0.1:5432").await;
@@ -1027,5 +1026,5 @@ async fn a_previous_release_members_names_are_listed_without_ports() {
         )
         .await;
     })
-    .await
+    .await;
 }

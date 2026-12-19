@@ -107,7 +107,7 @@ async fn a_ping_leaves_both_nodes_connected_to_each_other() {
             "B holds the connection it answered A on",
         );
     })
-    .await
+    .await;
 }
 
 /// A pair with the default idle window still holds a ping's connection after several of
@@ -133,7 +133,7 @@ async fn a_pair_with_the_default_idle_window_holds_a_connection_past_idle() {
             "and B the one it answered",
         );
     })
-    .await
+    .await;
 }
 
 /// A member nobody has dialled is a member with no link, next to one that has just answered.
@@ -178,7 +178,7 @@ async fn a_member_nobody_has_dialled_reports_no_link() {
             "B is still a member nobody has dialled",
         );
     })
-    .await
+    .await;
 }
 
 /// A connection nobody uses is closed, and both sides stop reporting it.
@@ -220,7 +220,7 @@ async fn a_connection_nobody_uses_is_closed_after_its_idle_window() {
             "A hung up on B, so B's entry for A went with it",
         );
     })
-    .await
+    .await;
 }
 
 /// A connection that is being used is not closed by the idle window.
@@ -276,7 +276,7 @@ async fn a_connection_someone_keeps_using_outlives_its_idle_window() {
 
         s.close().await;
     })
-    .await
+    .await;
 }
 
 /// Asking a node what its network looks like dials nobody.
@@ -310,7 +310,7 @@ async fn reporting_a_network_dials_nobody() {
 
         s.close().await;
     })
-    .await
+    .await;
 }
 
 /// The idle window is longer than the requests a connection is held for.

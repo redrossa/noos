@@ -101,7 +101,7 @@ async fn connect_without_a_node_reports_node_not_running() {
             other => panic!("expected NodeNotRunning, got {other:?}"),
         }
     })
-    .await
+    .await;
 }
 
 // A file at the socket path: Windows nodes have a named pipe instead.
@@ -120,7 +120,7 @@ async fn connect_to_a_stale_socket_reports_node_not_running() {
 
         assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
     })
-    .await
+    .await;
 }
 
 // A file at the socket path: Windows nodes have a named pipe instead.
@@ -138,7 +138,7 @@ async fn connect_to_a_directory_at_the_socket_path_reports_node_not_running() {
 
         assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
     })
-    .await
+    .await;
 }
 
 // A file at the socket path: Windows nodes have a named pipe instead.
@@ -161,7 +161,7 @@ async fn spawn_replaces_an_empty_directory_at_the_socket_path() {
 
         node.shutdown().await.expect("shut node down");
     })
-    .await
+    .await;
 }
 
 // A file at the socket path: Windows nodes have a named pipe instead.
@@ -182,7 +182,7 @@ async fn spawn_keeps_a_directory_with_contents_at_the_socket_path() {
         assert!(matches!(err, Error::Io(_)), "{err:?}");
         assert_eq!(std::fs::read(&kept).expect("still there"), b"mine");
     })
-    .await
+    .await;
 }
 
 // A file at the socket path: Windows nodes have a named pipe instead.
@@ -213,7 +213,7 @@ async fn connect_replaces_a_socket_left_by_an_unclean_exit() {
 
         node.shutdown().await.expect("shut node down");
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -229,7 +229,7 @@ async fn connect_reports_which_node_it_reached() {
             "Hello answered with the node's ID"
         );
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -244,7 +244,7 @@ async fn a_client_hanging_up_does_not_stop_the_node() {
         let again = node.client().await;
         assert_eq!(again.node_id(), node.id(), "the node still answers");
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -276,7 +276,7 @@ async fn client_shutdown_stops_the_node() {
             .expect_err("nothing answers any more");
         assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -302,5 +302,5 @@ async fn shutdown_removes_the_socket_and_leaves_the_state() {
         let again = stopped.start().await;
         assert_eq!(again.id(), id, "the key survived the shutdown");
     })
-    .await
+    .await;
 }

@@ -50,9 +50,8 @@ pub enum Place {
 /// `--cpus`: a whole number from 1, in decimal digits alone.
 pub fn parse_cpus(input: &str) -> Result<u64, String> {
     match whole_number(input) {
-        Some(0) => Err("expected a whole number from 1".to_owned()),
+        Some(0) | None => Err("expected a whole number from 1".to_owned()),
         Some(cpus) => Ok(cpus),
-        None => Err("expected a whole number from 1".to_owned()),
     }
 }
 
@@ -84,6 +83,7 @@ fn whole_number(input: &str) -> Option<u64> {
 
 /// How many threads a node has free: its threads times one minus its busy share, rounded down.
 /// `None` when either is unknown.
+#[must_use]
 pub fn free_threads(hardware: Option<&Hardware>, usage: &Usage) -> Option<u64> {
     let threads = u64::from(hardware?.cpu.as_ref()?.threads);
     let busy = u64::from(usage.busy?.min(100));
@@ -91,6 +91,7 @@ pub fn free_threads(hardware: Option<&Hardware>, usage: &Usage) -> Option<u64> {
 }
 
 /// Whether a node with `hardware` and `usage` has room for `needs`.
+#[must_use]
 pub fn fits(needs: &Needs, hardware: Option<&Hardware>, usage: &Usage) -> bool {
     let cpus = needs
         .cpus
@@ -109,6 +110,7 @@ pub fn fits(needs: &Needs, hardware: Option<&Hardware>, usage: &Usage) -> bool {
 
 /// The nodes to try for `needs`, in order: this node when it fits, then every member that fits,
 /// by most free memory, most free threads and smallest node ID. Empty when none fits.
+#[must_use]
 pub fn places(needs: &Needs, resources: &Resources) -> Vec<Place> {
     let mut members: Vec<_> = resources
         .members
@@ -133,6 +135,7 @@ pub fn places(needs: &Needs, resources: &Resources) -> Vec<Place> {
 
 /// Whether a member that failed to start a run with `err` is passed over for the next one: it
 /// can't be reached, or doesn't accept `noos run` from this node.
+#[must_use]
 pub fn tries_next(err: &NodeError) -> bool {
     matches!(
         err,

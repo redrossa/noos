@@ -168,15 +168,9 @@ fn os_string(bytes: &[u8]) -> std::ffi::OsString {
 
 /// A file name's bytes, or `None` for a name Windows has that isn't Unicode, which can't travel.
 fn name_bytes(name: &std::ffi::OsStr) -> Option<Vec<u8>> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        Some(name.as_bytes().to_vec())
-    }
-    #[cfg(not(unix))]
-    {
-        name.to_str().map(|name| name.as_bytes().to_vec())
-    }
+    // On Unix a name's encoded bytes are the name's own bytes, and on Windows they are its UTF-8
+    // when it is Unicode.
+    (cfg!(unix) || name.to_str().is_some()).then(|| name.as_encoded_bytes().to_vec())
 }
 
 /// Whether `path` names something under a folder, and nothing outside it: at least one part, and
@@ -342,15 +336,18 @@ fn writable(path: &Path) -> bool {
 }
 
 /// Whether a file's executable bit is set: `None` on Windows, which has none.
-#[cfg(unix)]
 fn executable(meta: &fs::Metadata) -> Option<bool> {
-    use std::os::unix::fs::PermissionsExt;
-    Some(meta.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn executable(_meta: &fs::Metadata) -> Option<bool> {
-    None
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode())
+    };
+    #[cfg(not(unix))]
+    let mode: Option<u32> = {
+        let _ = meta;
+        None
+    };
+    mode.map(|mode| mode & 0o111 != 0)
 }
 
 /// A link's target as bytes.
@@ -561,16 +558,16 @@ impl Writing {
         self.file.write_all(bytes)
     }
 
-    fn state(self) -> io::Result<(RelPath, PathBuf, State)> {
+    fn state(self) -> (RelPath, PathBuf, State) {
         self.file.sync_all().ok();
-        Ok((
+        (
             self.path,
             self.at,
             State::File {
                 executable: self.executable,
                 hash: self.hash.finalize().into(),
             },
-        ))
+        )
     }
 }
 
@@ -639,7 +636,7 @@ impl Copy {
             return match item {
                 Item::Chunk(bytes) => writing.write(&bytes).map(|()| false),
                 Item::FileEnd => {
-                    let (path, _, state) = self.file.take().expect("a file").state()?;
+                    let (path, _, state) = self.file.take().expect("a file").state();
                     self.original.insert(path, state);
                     Ok(false)
                 }
@@ -835,7 +832,7 @@ impl Change {
 /// deleted when this is dropped.
 pub(crate) struct Changes {
     dir: PathBuf,
-    changes: BTreeMap<RelPath, Change>,
+    received: BTreeMap<RelPath, Change>,
     file: Option<Writing>,
     done: bool,
 }
@@ -849,7 +846,7 @@ impl Changes {
         create_private_dir(&dir)?;
         Ok(Self {
             dir,
-            changes: BTreeMap::new(),
+            received: BTreeMap::new(),
             file: None,
             done: false,
         })
@@ -866,11 +863,11 @@ impl Changes {
             return match item {
                 Item::Chunk(bytes) => writing.write(&bytes),
                 Item::FileEnd => {
-                    let (path, staged, state) = self.file.take().expect("a file").state()?;
+                    let (path, staged, state) = self.file.take().expect("a file").state();
                     let State::File { executable, hash } = state else {
                         unreachable!("a file's state");
                     };
-                    self.changes.insert(
+                    self.received.insert(
                         path,
                         Change::File {
                             executable,
@@ -899,9 +896,9 @@ impl Changes {
                 if !valid(&path) {
                     return Err(out_of_place("a path that is not in the folder"));
                 }
-                let at = self.dir.join(self.changes.len().to_string());
+                let at = self.dir.join(self.received.len().to_string());
                 let file = create_file(&at, false)?;
-                self.changes.insert(path.clone(), Change::Removed);
+                self.received.insert(path.clone(), Change::Removed);
                 self.file = Some(Writing {
                     path,
                     executable,
@@ -916,7 +913,7 @@ impl Changes {
         if !valid(&path) {
             return Err(out_of_place("a path that is not in the folder"));
         }
-        self.changes.insert(path, change);
+        self.received.insert(path, change);
         Ok(())
     }
 }
@@ -950,7 +947,7 @@ pub(crate) fn apply(
     let mut applied = Applied::default();
 
     let mut wanted: Vec<(&RelPath, &Change)> = changes
-        .changes
+        .received
         .iter()
         .filter(|(path, change)| {
             let is_dir = match change {
@@ -970,7 +967,6 @@ pub(crate) fn apply(
             bring_back_one(
                 root,
                 path,
-                &at,
                 change,
                 original.get(path),
                 run,
@@ -1011,20 +1007,19 @@ pub(crate) fn apply(
     applied
 }
 
-/// Bring back one change, to `path` at `at`: see [`apply`]. `redirects` holds the folders whose
-/// run's version went beside them, where what the run put in them goes too. `Err` when it can't
-/// be written.
-#[allow(clippy::too_many_arguments)]
+/// Bring back one change, to `path` in the folder at `root`: see [`apply`]. `redirects` holds the
+/// folders whose run's version went beside them, where what the run put in them goes too. `Err`
+/// when it can't be written.
 fn bring_back_one(
     root: &Path,
     path: &RelPath,
-    at: &Path,
     change: &Change,
     was: Option<&State>,
     run: &str,
     redirects: &mut Vec<(RelPath, PathBuf)>,
     kept: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<(), ()> {
+    let at = &join(root, path);
     // In a folder whose run's version went beside it: it goes there too, where nothing was.
     if let Some((folder, beside)) = redirects
         .iter()
@@ -1101,7 +1096,7 @@ fn bring_back_one(
     if matches!(change, Change::Dir) {
         redirects.push((path.clone(), beside.clone()));
     }
-    kept.push((at.to_path_buf(), beside));
+    kept.push((at.clone(), beside));
     Ok(())
 }
 
