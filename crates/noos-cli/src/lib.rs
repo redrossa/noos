@@ -2599,12 +2599,14 @@ impl App {
             return Err(dns_setup_windows::needs_rights("remove"));
         }
         let config = Self::config()?;
-        self.refuse_an_administrator_node(&config)?;
         let pending = config.data_dir.join(DNS_REMOVE_PENDING);
         let set_up = dns_setup_windows::is_set_up()?;
         if !set_up && !pending.exists() {
             return Ok(());
         }
+        // Only a removal with something to undo reuses the node, so only it refuses one running
+        // as an administrator.
+        self.refuse_an_administrator_node(&config)?;
         let left = |err: io::Error| {
             io::Error::other(format!(
                 "{err}; this device's setup is undone, but noos dns may still be on; run `noos \
