@@ -1563,19 +1563,33 @@ fn an_elevated_start_then_setup_runs_the_node_as_the_user_not_as_an_administrato
 const ADMINISTRATOR_NODE: &str = "noos: the running node has administrator rights; stop it with \
                                   `noos stop` and start it from a shell that isn't elevated\n";
 
-/// A node run with `noos start --foreground` from an elevated shell runs as an administrator, as
-/// on `main`, so `noos dns setup` and `noos dns remove` from an elevated shell don't reuse it: they
-/// fail with `the running node has administrator rights; stop it with `noos stop` and start it
-/// from a shell that isn't elevated`, exit 1, print nothing, and change nothing: the device is as
-/// it was, `noos dns` stays off, and the node keeps running in the foreground.
-#[test]
-fn setup_and_remove_refuse_a_node_running_as_an_administrator() {
-    let Some(machine) = Machine::take() else {
-        return;
-    };
-    assert!(elevated(), "this test runs as an administrator");
-    let this = Node::new();
+/// The message of `noos start` and `noos start --foreground` from an elevated shell while the
+/// device is set up.
+const START_ELEVATED: &str = "noos: this device is set up with noos dns setup, so the node can't \
+                              run as an administrator; start it from a shell that isn't elevated\n";
 
+/// Wait up to 10 seconds for `foreground`, a `noos start --foreground`, to end after `noos stop`,
+/// and expect it to exit 0.
+#[track_caller]
+fn stop_in_the_foreground(this: &Node, foreground: &mut std::process::Child) {
+    this.stop();
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = foreground.try_wait().expect("poll it") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = foreground.kill();
+            panic!("`noos start --foreground` was still running after `noos stop`");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(0), "it exits 0 after `noos stop`");
+}
+
+/// `noos start --foreground` from an elevated shell, which runs the node as an administrator as
+/// it does on `main`, started and waited for until it answers.
+fn start_in_the_foreground(this: &Node) -> std::process::Child {
     let mut foreground = this
         .command(&["start", "--foreground"])
         .stdout(Stdio::null())
@@ -1588,46 +1602,85 @@ fn setup_and_remove_refuse_a_node_running_as_an_administrator() {
             Instant::now() < deadline,
             "the foreground node answers on its socket"
         );
+        assert!(
+            foreground.try_wait().expect("poll it").is_none(),
+            "`noos start --foreground` is still running"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    foreground
+}
+
+/// While the device is set up, `noos start` and `noos start --foreground` from an elevated shell
+/// refuse, since the node would run as an administrator and serve members as one: they fail
+/// with `this device is set up with noos dns setup, so the node can't run as an administrator;
+/// start it from a shell that isn't elevated`, exit 1, print nothing, and start no node. That is
+/// the sequence `noos dns setup`, `noos stop`, `noos start --foreground` in one elevated shell.
+/// `noos dns remove` from it then succeeds, starting the node as the user to turn `noos dns` off,
+/// and leaves the device as it was; after it, an elevated `noos start --foreground` runs as on
+/// `main` again. `noos dns setup` doesn't reuse that node, which runs as an administrator: it
+/// fails with `the running node has administrator rights; stop it with `noos stop` and start it
+/// from a shell that isn't elevated`, exit 1, and changes nothing.
+#[test]
+fn an_elevated_start_is_refused_while_the_device_is_set_up() {
+    let Some(machine) = Machine::take() else {
+        return;
+    };
+    assert!(elevated(), "this test runs as an administrator");
+    let this = Node::new();
+    this.setup();
+    this.stop();
+    let deadline = Instant::now() + WAIT;
+    while this.running() {
+        assert!(Instant::now() < deadline, "the node stopped");
         thread::sleep(Duration::from_millis(50));
     }
 
-    for action in ["setup", "remove"] {
-        let output = this.output(&["dns", action]);
+    for args in [&["start", "--foreground"][..], &["start"]] {
+        let output = this.output(args);
 
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            ADMINISTRATOR_NODE,
-            "`noos dns {action}` said"
+            START_ELEVATED,
+            "`noos {}` said",
+            args.join(" ")
         );
         assert_eq!(
             output.status.code(),
             Some(1),
-            "`noos dns {action}` exit code"
+            "`noos {}` exit code",
+            args.join(" ")
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             "",
-            "`noos dns {action}` printed"
+            "`noos {}` printed",
+            args.join(" ")
         );
-        assert_eq!(
-            Snapshot::take(),
-            machine.before,
-            "{action}: the device is as it was"
-        );
-        assert_eq!(this.dns(), "off\n", "{action}: `noos dns` is still off");
-        assert!(
-            foreground.try_wait().expect("poll it").is_none(),
-            "{action}: the foreground node still runs"
-        );
+        assert!(!this.running(), "`noos {}` started no node", args.join(" "));
+        Snapshot::take().added_the_rule_to(&machine.before);
     }
 
+    this.remove();
+
+    assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
+    assert_eq!(this.dns(), "off\n");
     this.stop();
     let deadline = Instant::now() + WAIT;
-    while foreground.try_wait().expect("poll it").is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "`noos start --foreground` ended after `noos stop`"
-        );
+    while this.running() {
+        assert!(Instant::now() < deadline, "the node stopped");
         thread::sleep(Duration::from_millis(50));
     }
+
+    let mut foreground = start_in_the_foreground(&this);
+    let output = this.output(&["dns", "setup"]);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        ADMINISTRATOR_NODE,
+        "`noos dns setup` said"
+    );
+    assert_eq!(output.status.code(), Some(1), "`noos dns setup` exit code");
+    assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
+    assert_eq!(this.dns(), "off\n", "`noos dns` is still off");
+    stop_in_the_foreground(&this, &mut foreground);
 }
