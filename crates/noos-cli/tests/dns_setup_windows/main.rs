@@ -416,15 +416,16 @@ fn folders() -> Vec<PathBuf> {
 
 /// The names in `folder` with `noos` in them, in any letter case.
 fn noos_names(folder: &Path) -> BTreeSet<String> {
-    std::fs::read_dir(folder)
-        .map(|entries| {
+    std::fs::read_dir(folder).map_or_else(
+        |_| BTreeSet::new(),
+        |entries| {
             entries
                 .filter_map(Result::ok)
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .filter(|name| name.to_ascii_lowercase().contains("noos"))
                 .collect()
-        })
-        .unwrap_or_default()
+        },
+    )
 }
 
 /// What the tests check is kept, or put back, on the device.
@@ -505,7 +506,7 @@ fn free_port() -> u16 {
     const FIRST_PORT: u16 = 20_000;
     const COUNT: u16 = 12_000;
 
-    let start = std::process::id() as u16 % COUNT;
+    let start = u16::try_from(std::process::id() & u32::from(u16::MAX)).expect("16 bits") % COUNT;
     loop {
         let port = FIRST_PORT + (start + NEXT.fetch_add(1, Ordering::SeqCst) % COUNT) % COUNT;
         if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
@@ -978,9 +979,10 @@ impl StandardUser {
             thread::sleep(Duration::from_millis(200));
         }
         let read = |name: &str| {
-            std::fs::read(self.dir.join(name))
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default()
+            std::fs::read(self.dir.join(name)).map_or_else(
+                |_| String::new(),
+                |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+            )
         };
         Ran {
             code: read("code.txt").trim().parse().ok(),

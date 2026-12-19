@@ -1075,6 +1075,7 @@ impl App {
 /// The file of `noos --start-as-user <FILE>`, when `args` are exactly that: see
 /// [`App::start_as_user`]. Only on Windows; the CLI never shows it.
 #[cfg(windows)]
+#[must_use]
 pub fn start_as_user_file(args: &[std::ffi::OsString]) -> Option<PathBuf> {
     match args {
         [_, flag, file] if flag == "--start-as-user" => Some(PathBuf::from(file)),
@@ -1157,7 +1158,7 @@ impl App {
             // remove` won't reuse it for, said before it answers anyone.
             let node = Node::spawn_then(config.clone(), || {
                 dns_setup_windows::mark_administrator(&config, administrator);
-                node_log::append_started(&config)
+                node_log::append_started(&config);
             })
             .await
             .map_err(node_error)?;
@@ -1188,10 +1189,10 @@ impl App {
             };
 
             let reason = tokio::select! {
-                _ = node.shutdown_requested() => StopReason::NoosStop,
-                _ = ctrl_c => StopReason::CtrlC,
-                _ = ctrl_break => StopReason::CtrlBreak,
-                _ = ctrl_close => StopReason::ConsoleClosing,
+                () = node.shutdown_requested() => StopReason::NoosStop,
+                () = ctrl_c => StopReason::CtrlC,
+                () = ctrl_break => StopReason::CtrlBreak,
+                () = ctrl_close => StopReason::ConsoleClosing,
             };
 
             // The stopped line comes once the node has shut down, before it lets go of its data
@@ -1366,7 +1367,10 @@ impl App {
 
             // Caught before the socket exists, so a signal sent as soon as it appears is a stop
             // like any other, rather than the end of a process that leaves its socket behind.
+            #[cfg(unix)]
             let signals = Signals::catch()?;
+            #[cfg(windows)]
+            let signals = Signals::catch();
 
             let listener = match (tcp, path) {
                 (Some(listeners), _) => LocalListener::Tcp(listeners),
@@ -1422,7 +1426,10 @@ impl App {
         };
 
         self.runtime.block_on(async {
+            #[cfg(unix)]
             let mut signals = Signals::catch()?;
+            #[cfg(windows)]
+            let mut signals = Signals::catch();
 
             let started = start_run(
                 config,
@@ -1603,7 +1610,10 @@ impl App {
         let program = command[0].to_string_lossy().into_owned();
 
         self.runtime.block_on(async {
+            #[cfg(unix)]
             let mut signals = Signals::catch()?;
+            #[cfg(windows)]
+            let mut signals = Signals::catch();
 
             let mut child = tokio::process::Command::new(&command[0])
                 .args(&command[1..])
@@ -2726,43 +2736,46 @@ impl Signals {
 
 #[cfg(windows)]
 struct Signals {
-    ctrl_c: Option<tokio::signal::windows::CtrlC>,
-    ctrl_break: Option<tokio::signal::windows::CtrlBreak>,
-    ctrl_close: Option<tokio::signal::windows::CtrlClose>,
+    /// Ctrl+C.
+    interrupt: Option<tokio::signal::windows::CtrlC>,
+    /// Ctrl+Break.
+    break_key: Option<tokio::signal::windows::CtrlBreak>,
+    /// The console closing.
+    closing: Option<tokio::signal::windows::CtrlClose>,
 }
 
 #[cfg(windows)]
 impl Signals {
-    fn catch() -> io::Result<Self> {
+    fn catch() -> Self {
         use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
 
         honour_ctrl_c();
         // A process with no console gets none of these, so one that cannot be listened for is
         // one that never comes.
-        Ok(Self {
-            ctrl_c: ctrl_c().ok(),
-            ctrl_break: ctrl_break().ok(),
-            ctrl_close: ctrl_close().ok(),
-        })
+        Self {
+            interrupt: ctrl_c().ok(),
+            break_key: ctrl_break().ok(),
+            closing: ctrl_close().ok(),
+        }
     }
 
     /// Wait for the first of them, and return what a process it ended would exit with: 130 for
     /// Ctrl+C and Ctrl+Break, and 143 for its console closing, as for SIGTERM.
     async fn recv(&mut self) -> i32 {
         let ctrl_c = async {
-            match &mut self.ctrl_c {
+            match &mut self.interrupt {
                 Some(events) => drop(events.recv().await),
                 None => std::future::pending().await,
             }
         };
         let ctrl_break = async {
-            match &mut self.ctrl_break {
+            match &mut self.break_key {
                 Some(events) => drop(events.recv().await),
                 None => std::future::pending().await,
             }
         };
         let ctrl_close = async {
-            match &mut self.ctrl_close {
+            match &mut self.closing {
                 Some(events) => drop(events.recv().await),
                 None => std::future::pending().await,
             }
@@ -3326,7 +3339,7 @@ fn spawn_detached(command: &mut ProcessCommand) -> io::Result<std::process::Chil
         .creation_flags(detached | CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
     {
-        Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+        Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed()) => {
             command.creation_flags(detached).spawn()
         }
         spawned => spawned,

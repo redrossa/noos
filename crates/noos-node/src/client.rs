@@ -146,6 +146,7 @@ impl Client {
     /// The node this client talks to.
     ///
     /// This is the ID every other node dials to reach it.
+    #[must_use]
     pub fn node_id(&self) -> NodeId {
         self.node
     }

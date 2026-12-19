@@ -71,7 +71,7 @@ fn console_helper() {
                 drop(console);
                 std::process::exit(HAS_CONSOLE);
             }
-            Err(err) if err.raw_os_error() == Some(ERROR_INVALID_HANDLE as i32) => {
+            Err(err) if err.raw_os_error() == Some(ERROR_INVALID_HANDLE.cast_signed()) => {
                 std::process::exit(NO_CONSOLE);
             }
             Err(err) => panic!("could not attach to {pid}'s console: {err}"),
@@ -1052,7 +1052,9 @@ impl PseudoconsoleNode {
                     break;
                 }
                 if buf[..read].windows(4).any(|bytes| bytes == b"\x1b[6n") {
-                    let mut input = answers.lock().unwrap_or_else(|err| err.into_inner());
+                    let mut input = answers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let _ = io::Write::write_all(&mut *input, b"\x1b[1;1R");
                     let _ = io::Write::flush(&mut *input);
                 }
@@ -1070,7 +1072,10 @@ impl PseudoconsoleNode {
 
     /// Type `keys` into the console.
     fn type_keys(&self, keys: &[u8]) {
-        let mut input = self.input.lock().unwrap_or_else(|err| err.into_inner());
+        let mut input = self
+            .input
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         io::Write::write_all(&mut *input, keys).expect("type into the console");
         io::Write::flush(&mut *input).expect("type into the console");
     }

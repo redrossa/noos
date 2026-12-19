@@ -56,7 +56,7 @@ enum Shell {
     Core,
 }
 
-/// The two PowerShells a node owner may paste the command into.
+/// The two versions of PowerShell a node owner may paste the command into.
 const SHELLS: [Shell; 2] = [Shell::Desktop, Shell::Core];
 
 impl Shell {
@@ -89,11 +89,11 @@ impl Turn {
         let (count, freed) = &RUNNING;
         let mut running = count
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while *running >= TURNS {
             running = freed
                 .wait(running)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         *running += 1;
         Turn
@@ -105,7 +105,7 @@ impl Drop for Turn {
         let (count, freed) = &RUNNING;
         *count
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) -= 1;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
         freed.notify_one();
     }
 }
@@ -211,7 +211,7 @@ fn fixture(key: &str, make: impl FnOnce(&Path)) -> PathBuf {
     static MAKING: Mutex<()> = Mutex::new(());
     let _making = MAKING
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let done = fixtures().join(key);
     if done.is_dir() {
         return done;
@@ -813,7 +813,7 @@ fn assert_nothing_installed(world: &World) {
     );
 }
 
-/// Runs a failing install in both PowerShells, into a missing install folder, and checks it
+/// Runs a failing install in both versions of PowerShell, into a missing install folder, and checks it
 /// printed `lines` and changed nothing. With `with_node`, it also runs it over an old stub noos
 /// whose node runs, in Windows PowerShell, and checks that noos.exe and the node are as they
 /// were and that it was not stopped.
@@ -1366,12 +1366,12 @@ fn install_folder_is_checked_before_the_node_is_stopped() {
     world.place_old(&stub_exe(OLD));
     world.set_state("running");
     world.archive(&zip_of(&stub_exe(NEW)));
-    let _denied = DenyWrites::to(&world.install_dir());
+    let denied = DenyWrites::to(&world.install_dir());
     world.run(Shell::Desktop).assert_fails(&[
         say(&format!("downloading noos {LOCAL} for {TARGET}")),
         error(&format!("could not install {}", world.exe().display())),
     ]);
-    drop(_denied);
+    drop(denied);
     assert_old_node_untouched(&world);
 }
 
@@ -1590,7 +1590,7 @@ fn checksum_matches_ignoring_case_and_what_follows_it() {
         .assert(0, &installed(LOCAL, NEW, &world.exe()));
 }
 
-/// A zip of its own, made from files in a staging folder, as a case's NOOS_TEST_ARCHIVE.
+/// A zip of its own, made from files in a staging folder, as a case's `NOOS_TEST_ARCHIVE`.
 fn custom_archive(world: &mut World, files: &[(&str, &[u8])]) {
     let staging = world.root().join("staging");
     for (path, bytes) in files {

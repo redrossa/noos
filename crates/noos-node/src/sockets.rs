@@ -526,7 +526,12 @@ impl ExposedStore {
             .ok_or(Refusal::NotExposed)?;
 
         match address {
+            #[cfg(unix)]
             Address::Unix(path) => self.connect_unix(&path).await,
+            // Windows has no Unix sockets, so a path, which only a file copied from elsewhere
+            // could hold there, is never connected to.
+            #[cfg(not(unix))]
+            Address::Unix(_) => Err(Refusal::CouldNotConnect),
             Address::Tcp(tcp) => connect_tcp(&tcp)
                 .await
                 .map(|stream| Box::new(stream) as Box<dyn Duplex>)
@@ -549,13 +554,6 @@ impl ExposedStore {
             Ok(stream) => Ok(Box::new(stream)),
             Err(_) => Err(Refusal::CouldNotConnect),
         }
-    }
-
-    /// Windows has no Unix sockets, so a path, which only a file copied from elsewhere could hold
-    /// there, is never connected to.
-    #[cfg(not(unix))]
-    async fn connect_unix(&self, _path: &Path) -> Result<Box<dyn Duplex>, Refusal> {
-        Err(Refusal::CouldNotConnect)
     }
 
     fn lock(&self) -> MutexGuard<'_, Names> {
