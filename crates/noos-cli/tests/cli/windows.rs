@@ -1286,3 +1286,100 @@ fn start_as_user_starts_the_node_with_the_environment_of_its_file() {
     );
     assert!(!file.exists(), "the file is deleted");
 }
+
+/// A pipe as an elevated `noos start --foreground` serves it to the node it runs as the user, on
+/// a runtime of its own, which it is to be used on, and that node, `noos --foreground-for
+/// <PIPE>`, started with `run`'s environment and connected.
+fn foreground_for(
+    run: &mut Noos,
+) -> (
+    tokio::runtime::Runtime,
+    tokio::net::windows::named_pipe::NamedPipeServer,
+    std::process::Child,
+) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the pipe");
+    let name = format!(r"\\.\pipe\noos-test-foreground-{}", suffix());
+    let server = runtime
+        .block_on(async {
+            tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&name)
+        })
+        .expect("create the pipe");
+    run.args(["--foreground-for", &name]);
+    let node = run
+        .std_command()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start noos --foreground-for");
+    runtime
+        .block_on(server.connect())
+        .expect("the node connects");
+    wait_for_client(run.config());
+    crate::log_lifecycle::wait_for_lines(run.config(), 1);
+    (runtime, server, node)
+}
+
+/// The node an elevated `noos start --foreground` runs as the user stops for the console events
+/// that command passes on through their pipe, as for its own, and logs them so: here Ctrl+C. It
+/// then says `ok` through the pipe, for that command to exit 0 with, and exits 0 itself.
+#[test]
+fn a_foreground_node_for_another_command_stops_for_its_ctrl_c() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::log_lifecycle::{assert_started, assert_stopped, lines, log, now};
+
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+    let from = now();
+    let (runtime, mut server, mut node) = foreground_for(&mut run);
+
+    let stopping = now();
+    let answer = runtime
+        .block_on(async {
+            server.write_all(b"c").await?;
+            let mut answer = String::new();
+            server.read_to_string(&mut answer).await?;
+            Ok::<_, io::Error>(answer)
+        })
+        .expect("talk to the node");
+    exits_0(&mut node);
+    let to = now();
+
+    assert_eq!(answer, "ok\n");
+    let text = log(run.config());
+    let lines = lines(&text);
+    assert_eq!(lines.len(), 2, "two lines: {text:?}");
+    assert_started(lines[0], from, stopping);
+    assert_stopped(lines[1], "Ctrl+C", stopping, to);
+}
+
+/// When the command it runs for ends, as if killed, so does that node: at once, exit code 1,
+/// with no `stopped` line, as a foreground node killed with no chance to shut down.
+#[test]
+fn a_foreground_node_for_another_command_ends_with_it() {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+    let (runtime, server, mut node) = foreground_for(&mut run);
+
+    drop(server);
+    drop(runtime);
+
+    assert!(
+        wait_for_exit(node.id(), Duration::from_secs(10)),
+        "the node exited",
+    );
+    assert_eq!(node.wait().expect("wait for it").code(), Some(1));
+    let text = crate::log_lifecycle::log(run.config());
+    assert_eq!(
+        crate::log_lifecycle::lines(&text).len(),
+        1,
+        "only its started line: {text:?}"
+    );
+    assert!(!node_running(run.config()), "the node is gone");
+}

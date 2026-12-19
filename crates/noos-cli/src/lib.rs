@@ -965,8 +965,11 @@ impl App {
             .stderr(Stdio::from(log))
             // The same data directory, so it is the node this command wanted.
             .env(ENV_HOME, &config.data_dir);
-        // The same network mode, so it reaches other nodes the way this command does.
-        if let Ok(value) = std::env::var(ENV_NETWORK) {
+        // The same network mode, so it reaches other nodes the way this command does. A given
+        // environment has this command's already.
+        if env.is_none()
+            && let Ok(value) = std::env::var(ENV_NETWORK)
+        {
             command.env(ENV_NETWORK, value);
         }
         // `--detach` makes the child start a session of its own, and with it a process group
@@ -1012,12 +1015,12 @@ impl App {
     /// `dns_setup_windows` says. It waits until the node answers, as `start_daemon` does.
     #[cfg(windows)]
     fn start_daemon_as_user(&mut self, config: &Config) -> io::Result<()> {
-        let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-            .filter(|(key, _)| !key.to_string_lossy().eq_ignore_ascii_case(ENV_HOME))
-            .collect();
-        vars.push((ENV_HOME.into(), config.data_dir.clone().into()));
-        let started =
-            dns_setup_windows::start_as_user(&std::env::current_exe()?, &config.data_dir, &vars)?;
+        let started = dns_setup_windows::start_as_user(
+            &std::env::current_exe()?,
+            &config.data_dir,
+            &environment_for(config),
+            None,
+        )?;
 
         let deadline = Instant::now() + START_AS_USER_TIMEOUT;
         while !self.node_answers(config) {
@@ -1037,9 +1040,31 @@ impl App {
     /// It is what `runas` runs for a command run from an elevated shell, as this user, so the node
     /// it starts runs as the user: see `dns_setup_windows`. It is no command of the CLI's:
     /// [`start_as_user_file`] finds it before clap parses anything.
+    ///
+    /// With `foreground`, the pipe of a `noos start --foreground` run from an elevated shell, it
+    /// starts `noos --foreground-for <PIPE>` instead, with that environment, and doesn't wait:
+    /// that node is the foreground command's, which waits for it. See
+    /// [`App::run_in_foreground_as_user`].
     #[cfg(windows)]
-    pub fn start_as_user(&mut self, file: &std::path::Path) -> io::Result<()> {
+    pub fn start_as_user(
+        &mut self,
+        file: &std::path::Path,
+        foreground: Option<&std::path::Path>,
+    ) -> io::Result<()> {
         let env = dns_setup_windows::read_environment(file)?;
+        if let Some(pipe) = foreground {
+            let mut command = ProcessCommand::new(std::env::current_exe()?);
+            command
+                .env_clear()
+                .envs(env.iter().map(|(key, value)| (key, value)))
+                .arg("--foreground-for")
+                .arg(pipe)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            spawn_detached(&mut command)?;
+            return Ok(());
+        }
         let config = Config::from_vars(|name| {
             env.iter()
                 .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(name))
@@ -1054,15 +1079,76 @@ impl App {
     }
 }
 
-/// The file of `noos --start-as-user <FILE>`, when `args` are exactly that: see
-/// [`App::start_as_user`]. Only on Windows; the CLI never shows it.
+/// The forms of `noos` that only noos runs, on Windows, to run the node as the user from an
+/// elevated shell: `noos --start-as-user <FILE> [<PIPE>]` ([`App::start_as_user`]) and `noos
+/// --foreground-for <PIPE>` ([`App::foreground_for`]). When `args` are one of them, this runs it
+/// and returns what the process exits with; otherwise `None`, and they are the CLI's. The CLI
+/// never shows them.
 #[cfg(windows)]
-pub fn start_as_user_file(args: &[std::ffi::OsString]) -> Option<PathBuf> {
-    match args {
-        [_, flag, file] if flag == "--start-as-user" => Some(PathBuf::from(file)),
-        _ => None,
+pub fn run_internal(args: &[std::ffi::OsString]) -> Option<u8> {
+    let started = match args {
+        [_, flag, file] if flag == "--start-as-user" => {
+            App::new().start_as_user(std::path::Path::new(file), None)
+        }
+        [_, flag, file, pipe] if flag == "--start-as-user" => {
+            App::new().start_as_user(std::path::Path::new(file), Some(std::path::Path::new(pipe)))
+        }
+        [_, flag, pipe] if flag == "--foreground-for" => {
+            return Some(App::new().foreground_for(std::path::Path::new(pipe)));
+        }
+        _ => return None,
+    };
+    Some(match started {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("noos: {err}");
+            1
+        }
+    })
+}
+
+/// This command's environment, for a node started as the user from an elevated shell, with
+/// `config`'s data directory: what [`App::start_daemon`] gives the node it starts itself.
+#[cfg(windows)]
+fn environment_for(config: &Config) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(key, _)| !key.to_string_lossy().eq_ignore_ascii_case(ENV_HOME))
+        .collect();
+    vars.push((ENV_HOME.into(), config.data_dir.clone().into()));
+    vars
+}
+
+/// What the command in the foreground asks of a node it runs as the user, through their pipe,
+/// one byte each: a console event its console had, which the node stops for as if it were its
+/// own. The pipe ending is the command ending, as if killed with the node in it: the node ends at
+/// once, as it would have.
+#[cfg(windows)]
+async fn foreground_event(
+    reader: &mut tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeClient>,
+) -> StopReason {
+    use tokio::io::AsyncReadExt;
+
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte).await {
+            Ok(1) => match byte[0] {
+                FOREGROUND_CTRL_C => return StopReason::CtrlC,
+                FOREGROUND_CTRL_BREAK => return StopReason::CtrlBreak,
+                FOREGROUND_CONSOLE_CLOSING => return StopReason::ConsoleClosing,
+                _ => continue,
+            },
+            _ => std::process::exit(1),
+        }
     }
 }
+
+/// The bytes of [`foreground_event`].
+#[cfg(windows)]
+const FOREGROUND_CTRL_C: u8 = b'c';
+#[cfg(windows)]
+const FOREGROUND_CTRL_BREAK: u8 = b'b';
+#[cfg(windows)]
+const FOREGROUND_CONSOLE_CLOSING: u8 = b'x';
 
 impl Default for App {
     fn default() -> Self {
@@ -1125,11 +1211,28 @@ impl App {
     /// Its log, `node.log` in the data folder, says when it started and why it stopped: see
     /// [`node_log`]. A start that fails writes neither line, and a node killed with no chance
     /// to shut down leaves its `started` line alone.
+    ///
+    /// From an elevated shell, the node runs as the user instead, in a process of its own, and
+    /// this command stays in the foreground for it: see [`App::run_in_foreground_as_user`].
     #[cfg(windows)]
     fn run_in_foreground(&mut self, _detach: bool) -> io::Result<()> {
-        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
-
         let config = Self::config()?;
+        if dns_setup_windows::elevated() {
+            return self.run_in_foreground_as_user(&config);
+        }
+        self.serve_in_foreground(config, None)
+    }
+
+    /// The work of [`App::run_in_foreground`]: run the node here, with `config`, until a console
+    /// event, a shutdown request, or, with `control`, what the command in the foreground asks
+    /// through it ([`foreground_event`]) stops it.
+    #[cfg(windows)]
+    fn serve_in_foreground(
+        &mut self,
+        config: Config,
+        control: Option<tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeClient>>,
+    ) -> io::Result<()> {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
 
         self.runtime.block_on(async move {
             // The started line is written once the node has started, before it answers anyone,
@@ -1163,11 +1266,19 @@ impl App {
                 }
             };
 
+            let control = async move {
+                match control {
+                    Some(mut reader) => foreground_event(&mut reader).await,
+                    None => std::future::pending().await,
+                }
+            };
+
             let reason = tokio::select! {
                 _ = node.shutdown_requested() => StopReason::NoosStop,
                 _ = ctrl_c => StopReason::CtrlC,
                 _ = ctrl_break => StopReason::CtrlBreak,
                 _ = ctrl_close => StopReason::ConsoleClosing,
+                reason = control => reason,
             };
 
             // The stopped line comes once the node has shut down, before it lets go of its data
@@ -1177,6 +1288,126 @@ impl App {
                 .await
                 .map_err(node_error)
         })
+    }
+
+    /// [`App::run_in_foreground`] from an elevated shell: the node runs as the user, in a process
+    /// of its own, and this command stays in the foreground for it, as if it were the node.
+    ///
+    /// `runas` runs `noos --start-as-user <FILE> <PIPE>` as the user, which starts `noos
+    /// --foreground-for <PIPE>`, the node, with this command's environment and no console. The
+    /// pipe is this command's, open to this user only, and joins the two: the console events this
+    /// command gets go to the node ([`foreground_event`]), which stops for them as for its own and
+    /// logs them so; and the node says how it ended, `ok` or `err <message>`, which this command
+    /// then ends with, as the node would have. A node that ends saying nothing, killed, ends this
+    /// command with exit code 1 and nothing said; and this command ending ends the node.
+    #[cfg(windows)]
+    fn run_in_foreground_as_user(&mut self, config: &Config) -> io::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+
+        config.create_data_dir().map_err(node_error)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let pipe = PathBuf::from(format!(
+            r"\\.\pipe\noos-foreground-{}-{nanos}",
+            std::process::id()
+        ));
+        let exe = std::env::current_exe()?;
+        let vars = environment_for(config);
+        let failed = || {
+            node_error(NodeError::DaemonFailedToStart {
+                log: config.log_path(),
+            })
+        };
+
+        let answer = self.runtime.block_on(async {
+            let server = noos_sys::windows::Private::object()?.pipe_instance(&pipe, true)?;
+            let started =
+                dns_setup_windows::start_as_user(&exe, &config.data_dir, &vars, Some(&pipe))?;
+            match tokio::time::timeout(START_AS_USER_TIMEOUT, server.connect()).await {
+                Ok(Ok(())) => {}
+                _ => return Err(failed()),
+            }
+            drop(started);
+
+            honour_ctrl_c();
+            let (mut ctrl_c, mut ctrl_break, mut ctrl_close) =
+                (ctrl_c().ok(), ctrl_break().ok(), ctrl_close().ok());
+            let (mut reader, mut writer) = tokio::io::split(server);
+            let mut answer = Vec::new();
+            let read = reader.read_to_end(&mut answer);
+            tokio::pin!(read);
+            loop {
+                let event = tokio::select! {
+                    _ = &mut read => break,
+                    Some(()) = async {
+                        match ctrl_c.as_mut() {
+                            Some(events) => events.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => FOREGROUND_CTRL_C,
+                    Some(()) = async {
+                        match ctrl_break.as_mut() {
+                            Some(events) => events.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => FOREGROUND_CTRL_BREAK,
+                    Some(()) = async {
+                        match ctrl_close.as_mut() {
+                            Some(events) => events.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => FOREGROUND_CONSOLE_CLOSING,
+                };
+                // A node that can't be told has ended, which the read finds.
+                let _ = writer.write_all(&[event]).await;
+                let _ = writer.flush().await;
+            }
+            Ok(answer)
+        })?;
+
+        let answer = String::from_utf8_lossy(&answer);
+        let answer = answer.strip_suffix('\n').unwrap_or(&answer);
+        match answer.strip_prefix("err ") {
+            _ if answer == "ok" => Ok(()),
+            Some(message) => Err(io::Error::other(message.to_owned())),
+            None => std::process::exit(1),
+        }
+    }
+
+    /// `noos --foreground-for <PIPE>`: run the node in the foreground for the elevated `noos start
+    /// --foreground` that serves `pipe`, as the user, and tell it how the node ended: see
+    /// [`App::run_in_foreground_as_user`]. Returns the exit code. A pipe that isn't this user's
+    /// is no command's of this user, and this ends at once.
+    #[cfg(windows)]
+    pub fn foreground_for(&mut self, pipe: &std::path::Path) -> u8 {
+        use tokio::io::AsyncWriteExt;
+
+        let connected = self.runtime.block_on(async {
+            let client = tokio::net::windows::named_pipe::ClientOptions::new().open(pipe)?;
+            if !noos_sys::windows::owned_by_this_user(&client)? {
+                return Err(io::Error::other("the pipe isn't this user's"));
+            }
+            Ok::<_, io::Error>(client)
+        });
+        let Ok(client) = connected else {
+            return 1;
+        };
+        let (reader, mut writer) = tokio::io::split(client);
+
+        let result =
+            Self::config().and_then(|config| self.serve_in_foreground(config, Some(reader)));
+
+        let answer = match &result {
+            Ok(()) => "ok\n".to_owned(),
+            Err(err) => format!("err {err}\n"),
+        };
+        let _ = self.runtime.block_on(async {
+            writer.write_all(answer.as_bytes()).await?;
+            writer.flush().await
+        });
+        u8::from(result.is_err())
     }
 }
 
