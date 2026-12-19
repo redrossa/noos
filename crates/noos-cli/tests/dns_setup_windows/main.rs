@@ -1455,9 +1455,16 @@ fn run_on(node: &Node, member: &Node, command: &[&str]) -> String {
 
 /// Expect `groups`, as [`groups_of_the_node`] gives them, not to act as an administrator: the
 /// Administrators group, `S-1-5-32-544`, is not among the groups it acts as, but, at most, a group
-/// used for deny only.
+/// used for deny only; and the integrity level is neither high, `S-1-16-12288`, nor system,
+/// `S-1-16-16384`.
 #[track_caller]
 fn not_an_administrator(groups: &[String], what: &str) {
+    for line in groups {
+        assert!(
+            !line.contains("\"S-1-16-12288\"") && !line.contains("\"S-1-16-16384\""),
+            "{what}: the node runs at a high integrity level: {line}"
+        );
+    }
     assert!(
         groups.iter().any(|line| line.contains("S-1-5-32-545")),
         "{what}: `whoami /groups` shows the node's groups, Users among them:\n{}",
@@ -1557,15 +1564,6 @@ fn while_set_up_an_elevated_command_starts_the_node_as_the_user_not_as_an_admini
     assert_eq!(this.dns(), "off\n");
 }
 
-/// The message of `noos dns setup` and `noos dns remove` when the running node runs as an
-/// administrator.
-const ADMINISTRATOR_NODE: &str = "noos: the running node has administrator rights; stop it with \
-                                  `noos stop` and start it from a shell that isn't elevated\n";
-
-/// The message of `noos start --foreground` from an elevated shell while the device is set up.
-const START_ELEVATED: &str = "noos: this device is set up with noos dns setup, so the node can't \
-                              run as an administrator; start it from a shell that isn't elevated\n";
-
 /// Wait up to 10 seconds for `foreground`, a `noos start --foreground`, to end after `noos stop`,
 /// and expect it to exit 0.
 #[track_caller]
@@ -1585,8 +1583,7 @@ fn stop_in_the_foreground(this: &Node, foreground: &mut std::process::Child) {
     assert_eq!(status.code(), Some(0), "it exits 0 after `noos stop`");
 }
 
-/// `noos start --foreground` from an elevated shell, which runs the node as an administrator as
-/// it does on `main`, started and waited for until it answers.
+/// `noos start --foreground` from an elevated shell, started and waited for until it answers.
 fn start_in_the_foreground(this: &Node) -> std::process::Child {
     let mut foreground = this
         .command(&["start", "--foreground"])
@@ -1609,65 +1606,25 @@ fn start_in_the_foreground(this: &Node) -> std::process::Child {
     foreground
 }
 
-/// While the device is set up, `noos start --foreground` from an elevated shell refuses, since
-/// the node would run in it as an administrator and serve members as one: it fails with `this
-/// device is set up with noos dns setup, so the node can't run as an administrator; start it from
-/// a shell that isn't elevated`, exit 1, prints nothing, and starts no node. That is the sequence
-/// `noos dns setup`, `noos stop`, `noos start --foreground` in one elevated shell. `noos start`
-/// from it starts the node in the background, as the user, as ever. `noos dns remove` then
-/// succeeds and leaves the device as it was; after it, an elevated `noos start --foreground` runs
-/// as on `main` again. `noos dns setup` doesn't reuse that node, which runs as an administrator:
-/// it fails with `the running node has administrator rights; stop it with `noos stop` and start
-/// it from a shell that isn't elevated`, exit 1, and changes nothing.
+/// While the device is set up, `noos start --foreground` from an elevated shell is no longer
+/// refused: it starts a node without administrator rights, which runs what a member asks as this
+/// user, with no Administrators group enabled and no high integrity level, and which `noos stop`
+/// stops, `noos start --foreground` exiting 0. That is the sequence `noos dns setup`, `noos stop`,
+/// `noos start --foreground` in one elevated shell. `noos start` from it starts the node in the
+/// background without administrator rights too. `noos dns remove` then succeeds and leaves the
+/// device as it was.
 #[test]
-fn an_elevated_foreground_start_is_refused_while_the_device_is_set_up() {
+fn an_elevated_foreground_start_runs_the_node_without_administrator_rights_while_set_up() {
     let Some(machine) = Machine::take() else {
         return;
     };
     assert!(elevated(), "this test runs as an administrator");
+    let user = run_ok("whoami", &[]).trim().to_owned();
     let this = Node::new();
     this.setup();
-    this.stop();
-    let deadline = Instant::now() + WAIT;
-    while this.running() {
-        assert!(Instant::now() < deadline, "the node stopped");
-        thread::sleep(Duration::from_millis(50));
-    }
-
-    {
-        let args = &["start", "--foreground"][..];
-        let output = this.output(args);
-
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            START_ELEVATED,
-            "`noos {}` said",
-            args.join(" ")
-        );
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "`noos {}` exit code",
-            args.join(" ")
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "",
-            "`noos {}` printed",
-            args.join(" ")
-        );
-        assert!(!this.running(), "`noos {}` started no node", args.join(" "));
-        Snapshot::take().added_the_rule_to(&machine.before);
-    }
-
-    // In the background, it starts the node as the user, set up or not.
-    this.quiet(&["start"]);
-    assert!(this.running(), "`noos start` started the node");
-
-    this.remove();
-
-    assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
-    assert_eq!(this.dns(), "off\n");
+    let member = Node::member();
+    this.invite(&member);
+    this.quiet(&["accept-runs", "add", &member.id()]);
     this.stop();
     let deadline = Instant::now() + WAIT;
     while this.running() {
@@ -1676,16 +1633,28 @@ fn an_elevated_foreground_start_is_refused_while_the_device_is_set_up() {
     }
 
     let mut foreground = start_in_the_foreground(&this);
-    let output = this.output(&["dns", "setup"]);
+
+    Snapshot::take().added_the_rule_to(&machine.before);
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        ADMINISTRATOR_NODE,
-        "`noos dns setup` said"
+        run_on(&this, &member, &["whoami"]).trim(),
+        user,
+        "the node runs as this user"
     );
-    assert_eq!(output.status.code(), Some(1), "`noos dns setup` exit code");
-    assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
-    assert_eq!(this.dns(), "off\n", "`noos dns` is still off");
+    not_an_administrator(
+        &groups_of_the_node(&this, &member),
+        "`noos start --foreground`",
+    );
     stop_in_the_foreground(&this, &mut foreground);
+
+    // In the background, it starts the node without administrator rights too.
+    this.quiet(&["start"]);
+    assert!(this.running(), "`noos start` started the node");
+    not_an_administrator(&groups_of_the_node(&this, &member), "`noos start`");
+
+    this.remove();
+
+    assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
+    assert_eq!(this.dns(), "off\n");
 }
 
 /// On a device that isn't set up, a command run from an elevated shell, here `noos invite`, starts

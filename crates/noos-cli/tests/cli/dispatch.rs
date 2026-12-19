@@ -348,6 +348,7 @@ fn every_command_runs_its_own_handler() {
             Call::Start(StartArgs {
                 foreground: false,
                 detach: false,
+                unelevated: false,
             }),
         ),
         (&["status"], Call::Status),
@@ -389,6 +390,7 @@ fn start_receives_the_foreground_flag() {
         [Call::Start(StartArgs {
             foreground: true,
             detach: false,
+            unelevated: false,
         })],
     );
 }
@@ -402,11 +404,31 @@ fn start_receives_the_detach_flag_only_with_foreground() {
         [Call::Start(StartArgs {
             foreground: true,
             detach: true,
+            unelevated: false,
         })],
     );
     assert!(
         Cli::try_parse_from(["noos", "start", "--detach"]).is_err(),
         "--detach without --foreground",
+    );
+}
+
+/// `--unelevated`, the hidden flag of the node `noos start --foreground` starts again without
+/// administrator rights from an elevated shell on Windows, reaches the handler with
+/// `--foreground`, and is a usage error without it.
+#[test]
+fn start_receives_the_unelevated_flag_only_with_foreground() {
+    assert_eq!(
+        calls_for(&["start", "--foreground", "--unelevated"]),
+        [Call::Start(StartArgs {
+            foreground: true,
+            detach: false,
+            unelevated: true,
+        })],
+    );
+    assert!(
+        Cli::try_parse_from(["noos", "start", "--unelevated"]).is_err(),
+        "--unelevated without --foreground",
     );
 }
 

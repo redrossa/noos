@@ -102,3 +102,6 @@ mod tree;
 mod tree_tcp;
 #[cfg(windows)]
 mod windows;
+// A node started from an elevated shell on Windows, which runs without administrator rights.
+#[cfg(windows)]
+mod windows_elevated;
