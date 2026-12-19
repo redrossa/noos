@@ -28,23 +28,30 @@
 //! # The node runs as the user
 //!
 //! A process started from an elevated shell is elevated too, and so would be a node that a
-//! command run there starts in the background: `noos start`, `noos dns setup`, or any command
-//! that starts the node. So from an elevated shell every command starts it through `runas
-//! /trustlevel:0x20000`, Windows' own way of running a program with the rights of a basic user:
-//! the same user, with the Administrators group used for deny only and the privileges of an
-//! administrator taken away. `runas` starts the program with that user's environment, not this
-//! one's, and takes only a command line, so the program it runs is `noos --start-as-user <FILE>`,
-//! which no help shows, which starts the node as `noos start` does, with this command's
-//! environment, read from a file private to the user that it deletes.
+//! command run there starts, in the foreground or in the background: `noos start --foreground`,
+//! `noos start`, `noos dns setup`, or any command that starts the node. Members' commands would
+//! then run as an administrator. Windows can't take rights away from a running process, so from
+//! an elevated shell noos starts itself again with the rights of a basic user, as `runas
+//! /trustlevel:0x20000` gives them: the same user, with the Administrators group used for deny
+//! only, the privileges of an administrator taken away, and a medium integrity level.
+//! `noos_sys::basic_user` starts it so, in this console, with this process's environment, folder
+//! and standard handles.
 //!
-//! `noos start --foreground` runs the node in its own process, so from an elevated shell it stays
-//! elevated: taking a running process's rights away needs a Windows call that nothing in std,
-//! tokio or the dependencies wraps safely. So while the device is set up, which a file of
-//! setup's says ([`marked_set_up`]), it refuses from an elevated shell, with [`START_ELEVATED`];
-//! otherwise it runs as it always has. A node run so before setup says so in its data directory
-//! as it starts ([`mark_administrator`]), and `noos dns setup` and `noos dns remove` don't reuse
-//! it: they fail with [`ADMINISTRATOR_NODE`], changing nothing. `noos dns remove` with nothing to
-//! undo succeeds, changing nothing, all the same.
+//! `noos start --foreground` starts `noos start --foreground --unelevated`, waits for it, and
+//! exits as it exits, saying nothing of its own: the node shares its console, so it logs and
+//! stops on Ctrl+C, Ctrl+Break and the console closing as ever, and `noos stop` stops it. With
+//! `--unelevated`, a node that still finds itself elevated fails rather than start itself again.
+//! A command that starts the node in the background starts `noos --start-as-user <FILE>`, which no
+//! help shows, which starts the node as `noos start` does, with this command's environment, read
+//! from a file private to the user that it deletes, and says nothing: the command waits for it,
+//! then for the node, and says what failed itself. Either way, when the program can't be started
+//! without administrator rights, the command fails, and no node starts.
+//!
+//! An older noos ran a node in the foreground from an elevated shell as an administrator, and said
+//! so in its data directory as it started ([`ADMINISTRATOR_MARK`]). `noos dns setup` and `noos dns
+//! remove` don't reuse such a node, which may still run: they fail with
+//! [`ADMINISTRATOR_NODE`], changing nothing. `noos dns remove` with nothing to undo succeeds,
+//! changing nothing, all the same.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -75,13 +82,14 @@ const ELEVATED_LEVELS: [&str; 2] = ["\"S-1-16-12288\"", "\"S-1-16-16384\""];
 /// The Administrators group's SID, as `whoami /groups` shows it.
 const ADMINISTRATORS: &str = "\"S-1-5-32-544\"";
 
-/// The SAFER level `runas` gives the node: a basic user, with no administrator's rights.
-const BASIC_USER: &str = "/trustlevel:0x20000";
-
 /// The error of `noos dns <action>` run from a shell that isn't elevated.
 pub fn needs_rights(action: &str) -> io::Error {
     io::Error::other(format!("noos dns {action} needs administrator rights"))
 }
+
+/// What a command run from an elevated shell fails with when it can't start the node without
+/// administrator rights, before the reason.
+pub const UNELEVATED_FAILED: &str = "couldn't start the node without administrator rights";
 
 /// Privileges that only an administrator's token holds, as `whoami /priv` names them, which no
 /// language changes. A basic user's token, as `runas /trustlevel:0x20000` makes it, has none of
@@ -130,25 +138,21 @@ pub const ADMINISTRATOR_NODE: &str = "the running node has administrator rights;
                                       `noos stop` and start it from a shell that isn't elevated";
 
 /// The file in a node's data directory that says the node running there runs as an
-/// administrator: see [`mark_administrator`].
+/// administrator, as a node of an older noos run from an elevated shell wrote it: see
+/// [`clear_administrator_mark`].
 const ADMINISTRATOR_MARK: &str = "node-administrator";
 
-/// Say in `config`'s data directory whether the node starting there runs as an administrator,
-/// for [`marked_administrator`] to read: the file [`ADMINISTRATOR_MARK`] when it does, and none
-/// when it doesn't. Only the node that holds the directory calls it, as it starts, so the file
-/// is always the running node's; one a node killed left is gone once the next one starts. A file
-/// that can't be written or removed is left as it is.
-pub fn mark_administrator(config: &noos_node::Config, administrator: bool) {
-    let mark = config.data_dir.join(ADMINISTRATOR_MARK);
-    if administrator {
-        let _ = std::fs::write(&mark, "");
-    } else {
-        let _ = std::fs::remove_file(&mark);
-    }
+/// Say in `config`'s data directory that the node starting there doesn't run as an
+/// administrator, for [`marked_administrator`] to read: no file [`ADMINISTRATOR_MARK`]. A node of
+/// an older noos, run as an administrator, wrote one as it started. Only the node that holds the
+/// directory calls it, as it starts, so the file is always the running node's; one a node killed
+/// left is gone once the next one starts. A file that can't be removed is left as it is.
+pub fn clear_administrator_mark(config: &noos_node::Config) {
+    let _ = std::fs::remove_file(config.data_dir.join(ADMINISTRATOR_MARK));
 }
 
-/// Whether the node running in `config`'s data directory said it runs as an administrator, as
-/// [`mark_administrator`] says it.
+/// Whether the node running in `config`'s data directory said it runs as an administrator, in
+/// [`ADMINISTRATOR_MARK`].
 pub fn marked_administrator(config: &noos_node::Config) -> bool {
     config.data_dir.join(ADMINISTRATOR_MARK).exists()
 }
@@ -178,8 +182,7 @@ pub fn is_set_up() -> io::Result<bool> {
 }
 
 /// The file [`setup`] makes, and [`remove`] deletes, which says this device is set up:
-/// `%ProgramData%\noos-dns-setup`, machine-wide as the NRPT rule is. Reading it takes no tool, so
-/// `noos start --foreground` can ask on every start.
+/// `%ProgramData%\noos-dns-setup`, machine-wide as the NRPT rule is.
 fn setup_mark() -> PathBuf {
     let root = std::env::var_os("ProgramData")
         .filter(|root| !root.is_empty())
@@ -187,17 +190,10 @@ fn setup_mark() -> PathBuf {
     Path::new(&root).join("noos-dns-setup")
 }
 
-/// Whether this device is set up, as the file [`setup`] makes says: what `noos start
-/// --foreground` asks before it would run a node as an administrator.
-pub fn marked_set_up() -> bool {
+/// Whether this device is set up, as the file [`setup`] makes says.
+fn marked_set_up() -> bool {
     setup_mark().exists()
 }
-
-/// What `noos start --foreground` says from an elevated shell while the device is set up: the node
-/// would run as an administrator.
-pub const START_ELEVATED: &str = "this device is set up with noos dns setup, so the node can't \
-                                  run as an administrator; start it from a shell that isn't \
-                                  elevated";
 
 /// The rules of the NRPT that `noos dns setup` added, in PowerShell.
 const OURS: &str = "Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq 'noos' -and \
@@ -258,19 +254,13 @@ pub fn remove() -> io::Result<()> {
     }
 }
 
-/// Run `exe --start-as-user`, which starts the node, as a basic user, through `runas`, with `vars`
-/// as its whole environment, as the module says. `runas` returns once it has started it, so the
-/// caller waits for the node.
+/// Run `exe --start-as-user`, which starts the node, without administrator rights, with `vars` as
+/// its whole environment, as the module says, and wait for it to end. It ends once the node
+/// answers, or once it has given up on it, so the caller then asks the node.
 ///
-/// `runas` gives the program it runs the user's own environment, and a command line too short
-/// for a whole environment, so `vars` go through a file in `data_dir`, private to this user,
-/// which `noos --start-as-user` reads and deletes ([`read_environment`]). The [`Started`] this
-/// returns deletes it too, in case it never got to it.
-pub fn start_as_user(
-    exe: &Path,
-    data_dir: &Path,
-    vars: &[(OsString, OsString)],
-) -> io::Result<Started> {
+/// `vars` go through a file in `data_dir`, private to this user, which `noos --start-as-user`
+/// reads and deletes ([`read_environment`]). It is deleted here too, in case it never got to it.
+pub fn start_as_user(exe: &Path, data_dir: &Path, vars: &[(OsString, OsString)]) -> io::Result<()> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
@@ -280,28 +270,15 @@ pub fn start_as_user(
         let mut file = noos_sys::windows::create_new(&env_file)?;
         file.write_all(environment_text(vars).as_bytes())?;
     }
-    let started = Started {
+    let _started = Started {
         env_file: env_file.clone(),
     };
 
-    let line = format!(
-        "\"{}\" --start-as-user \"{}\"",
-        exe.display(),
-        env_file.display()
-    );
-    let output = Command::new(system32("runas.exe"))
-        .arg(BASIC_USER)
-        .arg(line)
-        .stdin(Stdio::null())
-        .output()?;
-    if output.status.success() {
-        Ok(started)
-    } else {
-        Err(io::Error::other(format!(
-            "`runas {BASIC_USER}` couldn't start the node as this user{}",
-            said(&output.stdout, &output.stderr)
-        )))
-    }
+    let mut start =
+        noos_sys::basic_user::spawn(exe, &["--start-as-user".as_ref(), env_file.as_os_str()])
+            .map_err(|err| io::Error::other(format!("{UNELEVATED_FAILED}: {err}")))?;
+    start.wait()?;
+    Ok(())
 }
 
 /// `vars` as the file [`start_as_user`] writes: each name and value followed by a NUL, which
@@ -337,8 +314,8 @@ pub fn read_environment(path: &Path) -> io::Result<Vec<(OsString, OsString)>> {
     Ok(vars)
 }
 
-/// A `noos start` that [`start_as_user`] started: deletes the file of its environment when it
-/// goes, if the script hasn't.
+/// A `noos --start-as-user` that [`start_as_user`] started: deletes the file of its environment
+/// when it goes, if that hasn't.
 pub struct Started {
     env_file: PathBuf,
 }

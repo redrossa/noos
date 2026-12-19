@@ -10,6 +10,10 @@
 //! there. A node in the background is `noos start --foreground` with no terminal, and on Linux
 //! and macOS in a session of its own, so the two are one node run two ways.
 //!
+//! On Windows, a node started from an elevated shell runs without administrator rights, in the
+//! foreground or in the background, so the commands members run on it never run as an
+//! administrator: see `dns_setup_windows`. A node that can't be started so isn't started at all.
+//!
 //! `noos start` and `noos stop` say nothing and exit 0 when the node ends up the way they
 //! were asked for, including when it already was: a running node for `start`, and none for
 //! `stop`. `noos stop` returns once the node has exited, so a `noos start` straight after it
@@ -213,7 +217,7 @@ use tokio::signal::unix::{SignalKind, signal};
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a command run from an elevated shell on Windows waits for a node it started as the
-/// user to answer on its socket: `runas` starts `noos --start-as-user`, which starts the node and
+/// user to answer on its socket: it starts `noos --start-as-user`, which starts the node and
 /// waits for it, up to [`START_TIMEOUT`], itself.
 #[cfg(windows)]
 const START_AS_USER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -808,6 +812,11 @@ pub struct StartArgs {
     /// the session `noos start` ran in. Hidden, because it is how noos starts itself.
     #[arg(long, hide = true, requires = "foreground")]
     pub detach: bool,
+    /// Only for the node `noos start --foreground` starts again without administrator rights from
+    /// an elevated shell on Windows: it fails rather than run with them, so it never starts itself
+    /// again in turn. Elsewhere it changes nothing. Hidden, because it is how noos starts itself.
+    #[arg(long, hide = true, requires = "foreground")]
+    pub unelevated: bool,
 }
 
 /// Behavior behind each command. [`App`] is the real implementation.
@@ -1011,7 +1020,7 @@ impl App {
     }
 
     /// [`App::start_daemon`] from an elevated shell: `noos --start-as-user` run as this user,
-    /// through `runas`, with this command's environment and data directory, as
+    /// without administrator rights, with this command's environment and data directory, as
     /// `dns_setup_windows` says. It waits until the node answers, as `start_daemon` does.
     #[cfg(windows)]
     fn start_daemon_as_user(&mut self, config: &Config) -> io::Result<()> {
@@ -1019,13 +1028,11 @@ impl App {
             .filter(|(key, _)| !key.to_string_lossy().eq_ignore_ascii_case(ENV_HOME))
             .collect();
         vars.push((ENV_HOME.into(), config.data_dir.clone().into()));
-        let started =
-            dns_setup_windows::start_as_user(&std::env::current_exe()?, &config.data_dir, &vars)?;
+        dns_setup_windows::start_as_user(&std::env::current_exe()?, &config.data_dir, &vars)?;
 
         let deadline = Instant::now() + START_AS_USER_TIMEOUT;
         while !self.node_answers(config) {
             if Instant::now() >= deadline {
-                drop(started);
                 return Err(node_error(NodeError::DaemonFailedToStart {
                     log: config.log_path(),
                 }));
@@ -1037,8 +1044,8 @@ impl App {
 
     /// `noos --start-as-user <FILE>`: read the environment in `FILE`, delete it, and start the
     /// node in the background with that environment, as `noos start` does, unless one is running.
-    /// It is what `runas` runs for a command run from an elevated shell, as this user, so the node
-    /// it starts runs as the user: see `dns_setup_windows`. It is no command of the CLI's:
+    /// It is what a command run from an elevated shell runs without administrator rights, so the
+    /// node it starts runs as the user: see `dns_setup_windows`. It is no command of the CLI's:
     /// [`start_as_user_file`] finds it before clap parses anything.
     #[cfg(windows)]
     pub fn start_as_user(&mut self, file: &std::path::Path) -> io::Result<()> {
@@ -1133,15 +1140,14 @@ impl App {
         use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
 
         let config = Self::config()?;
-        let administrator = dns_setup_windows::elevated();
 
         self.runtime.block_on(async move {
             // The started line is written once the node has started, before it answers anyone,
             // so it is there by the time `noos start` returns. A failed start writes none.
-            // Whether this node runs as an administrator, which `noos dns setup` and `noos dns
-            // remove` won't reuse it for, said before it answers anyone.
+            // That this node runs without administrator rights, as `start` made sure, said before
+            // it answers anyone: a node of an older noos may have said otherwise.
             let node = Node::spawn_then(config.clone(), || {
-                dns_setup_windows::mark_administrator(&config, administrator);
+                dns_setup_windows::clear_administrator_mark(&config);
                 node_log::append_started(&config)
             })
             .await
@@ -1186,6 +1192,44 @@ impl App {
                 .await
                 .map_err(node_error)
         })
+    }
+}
+
+#[cfg(windows)]
+impl App {
+    /// `noos start --foreground` from an elevated shell on Windows: run `noos start --foreground
+    /// --unelevated` without administrator rights, in this console, with this process's
+    /// environment, folder and standard handles, wait for it, and exit as it exits, saying nothing
+    /// of its own, as `dns_setup_windows` says.
+    ///
+    /// Console events, Ctrl+C, Ctrl+Break and the console closing, reach every process in a
+    /// console, this one too: it listens for them, so they don't end it, and leaves them to the
+    /// node, which logs them and stops.
+    fn run_in_foreground_unelevated(&mut self) -> io::Result<()> {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+
+        let failed = |err: io::Error| {
+            io::Error::other(format!("{}: {err}", dns_setup_windows::UNELEVATED_FAILED))
+        };
+        let exe = std::env::current_exe().map_err(failed)?;
+        let code = self.runtime.block_on(async move {
+            let _events = (ctrl_c().ok(), ctrl_break().ok(), ctrl_close().ok());
+            let args: [&std::ffi::OsStr; 3] = [
+                "start".as_ref(),
+                "--foreground".as_ref(),
+                "--unelevated".as_ref(),
+            ];
+            let mut node = noos_sys::basic_user::spawn(&exe, &args).map_err(failed)?;
+            tokio::task::spawn_blocking(move || node.wait())
+                .await
+                .map_err(io::Error::other)?
+        })?;
+        match code {
+            0 => Ok(()),
+            code => Err(io::Error::other(CommandExit(i32::from_ne_bytes(
+                code.to_ne_bytes(),
+            )))),
+        }
     }
 }
 
@@ -2321,14 +2365,20 @@ impl Handler for App {
     /// The same start every command that needs a node makes, so a node started here is the
     /// node they would have started. With `--foreground`, run it here instead.
     fn start(&mut self, args: &StartArgs, _out: &mut dyn Write) -> io::Result<()> {
-        // While this device is set up for `noos dns`, a node run in the foreground from an
-        // elevated shell would run as an administrator, and serve members as one: refused, before
-        // anything starts. Otherwise, as everywhere else.
+        // A node run in the foreground from an elevated shell would run as an administrator, and
+        // serve members as one: it runs in a process of its own without administrator rights
+        // instead, which `--unelevated` marks, and which fails rather than run with them.
         #[cfg(windows)]
         if args.foreground {
             Self::config()?;
-            if dns_setup_windows::marked_set_up() && dns_setup_windows::elevated() {
-                return Err(io::Error::other(dns_setup_windows::START_ELEVATED));
+            if dns_setup_windows::elevated() {
+                if args.unelevated {
+                    return Err(io::Error::other(format!(
+                        "{}: it still has them",
+                        dns_setup_windows::UNELEVATED_FAILED
+                    )));
+                }
+                return self.run_in_foreground_unelevated();
             }
         }
         if args.foreground {
