@@ -20,15 +20,13 @@ Set TypingSpeed 35ms
 # Two nodes, "desktop" and "laptop", each with its own data folder, on a local-only network
 # named `reno`, and a web server on 127.0.0.1:3000, exposed by the laptop as `next`. noos runs
 # once first, off camera: Windows checks a program the first time it starts, which would
-# otherwise be what the recording shows. The desktop's node is started off camera by a setup
-# that is undone at once, so it runs as the user: from this elevated shell, `noos start` would
-# run it as an administrator, which `noos dns setup` refuses to reuse.
+# otherwise be what the recording shows.
 Hide
 Type `$env:NOOS_NETWORK = "local"; $env:NOOS_DNS_ADDRESS = ""; $D = New-Item -ItemType Directory (Join-Path $env:TEMP ([guid]::NewGuid()))` Enter
 Wait@120s />\s*$/
 Type `function desktop { $env:NOOS_HOME = "$D\desktop"; noos @args }; function laptop { $env:NOOS_HOME = "$D\laptop"; noos @args }` Enter
 Wait@120s />\s*$/
-Type `noos --version | Out-Null; desktop dns setup; desktop dns remove; laptop join (desktop invite); desktop net name reno` Enter
+Type `noos --version | Out-Null; desktop start; laptop join (desktop invite); desktop net name reno` Enter
 Wait@120s />\s*$/
 Type `$web = Start-Job { $n = [char]13 + [char]10; $l = [Net.Sockets.TcpListener]::new([ipaddress]'127.0.0.1', 3000); $l.Start(); while ($true) { $c = $l.AcceptTcpClient(); $s = $c.GetStream(); $r = [IO.StreamReader]::new($s); while ($r.ReadLine()) {}; $b = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK$($n)Content-Length: 16$($n)Connection: close$($n)$($n)hello from next" + [char]10); $s.Write($b, 0, $b.Length); $c.Close() } }` Enter
 Wait@120s />\s*$/
