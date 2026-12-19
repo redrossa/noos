@@ -98,7 +98,7 @@ fn console_helper() {
 
 /// Run [`console_helper`] with no console of its own, to do `action` to `pid`'s console, and
 /// return its exit code.
-fn run_helper(action: &str, pid: u32) -> i32 {
+pub(crate) fn run_helper(action: &str, pid: u32) -> i32 {
     let output = StdCommand::new(std::env::current_exe().expect("this test binary"))
         .args(["--exact", "windows::console_helper", "--nocapture"])
         .env(HELPER_JOB, format!("{action} {pid}"))
@@ -116,7 +116,7 @@ fn run_helper(action: &str, pid: u32) -> i32 {
 }
 
 /// The ID of the process serving `config`'s node: the server end of its named pipe.
-fn node_pid(config: &Config) -> u32 {
+pub(crate) fn node_pid(config: &Config) -> u32 {
     wait_for_client(config);
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -168,7 +168,7 @@ fn suffix() -> String {
 ///
 /// On CI it has to: a runner there that is not an administrator fails the test rather than
 /// letting it pass without checking anything.
-fn can_administer(what: &str) -> bool {
+pub(crate) fn can_administer(what: &str) -> bool {
     if elevated() {
         return true;
     }
@@ -950,7 +950,7 @@ fn another_user_cannot_open_a_runs_copy_of_a_folder() {
 /// Start `run`'s foreground node in a console of its own, as in a person's console window, so a
 /// console event there reaches it alone, and wait until it has written its `started` line. Its
 /// output is dropped: a foreground node prints nothing, which `log_lifecycle` checks.
-fn foreground_in_own_console(run: &mut Noos) -> Child {
+pub(crate) fn foreground_in_own_console(run: &mut Noos) -> Child {
     run.args(["start", "--foreground"]);
     let node = run
         .std_command()
@@ -966,7 +966,7 @@ fn foreground_in_own_console(run: &mut Noos) -> Child {
 }
 
 /// Wait up to 10 seconds for `node` to exit, and check it exited 0.
-fn exits_0(node: &mut Child) {
+pub(crate) fn exits_0(node: &mut Child) {
     assert!(
         wait_for_exit(node.id(), Duration::from_secs(10)),
         "the node exited",
@@ -1000,9 +1000,9 @@ fn ctrl_c_is_logged_for_a_foreground_node() {
 /// A foreground node running in a pseudoconsole, the kind of console Windows Terminal gives each
 /// of its tabs, with this test as its terminal: what the test types reaches the console as a
 /// person's keys would, and dropping `console` closes it as closing the tab does.
-struct PseudoconsoleNode {
+pub(crate) struct PseudoconsoleNode {
     console: portable_pty::PtyPair,
-    node: Box<dyn portable_pty::Child + Send + Sync>,
+    pub(crate) node: Box<dyn portable_pty::Child + Send + Sync>,
     /// The console's input, shared with the thread that answers what it asks the terminal.
     input: std::sync::Arc<std::sync::Mutex<Box<dyn io::Write + Send>>>,
 }
@@ -1010,7 +1010,7 @@ struct PseudoconsoleNode {
 impl PseudoconsoleNode {
     /// Start `run`'s foreground node in a pseudoconsole of its own, and wait until it has written
     /// its `started` line.
-    fn start(run: &mut Noos) -> PseudoconsoleNode {
+    pub(crate) fn start(run: &mut Noos) -> PseudoconsoleNode {
         use std::{
             io::Read,
             sync::{Arc, Mutex},
@@ -1068,7 +1068,7 @@ impl PseudoconsoleNode {
     }
 
     /// Type `keys` into the console.
-    fn type_keys(&self, keys: &[u8]) {
+    pub(crate) fn type_keys(&self, keys: &[u8]) {
         let mut input = self.input.lock().unwrap_or_else(|err| err.into_inner());
         io::Write::write_all(&mut *input, keys).expect("type into the console");
         io::Write::flush(&mut *input).expect("type into the console");
@@ -1076,14 +1076,14 @@ impl PseudoconsoleNode {
 
     /// Close the console, on a thread the test doesn't wait for, since closing a pseudoconsole
     /// may wait for its processes to exit, and return the node's process, which the test ends.
-    fn close(self) -> Box<dyn portable_pty::Child + Send + Sync> {
+    pub(crate) fn close(self) -> Box<dyn portable_pty::Child + Send + Sync> {
         let console = self.console;
         std::thread::spawn(move || drop(console));
         self.node
     }
 
     /// End the node's process, if it is still there, and close the console.
-    fn end(mut self) {
+    pub(crate) fn end(mut self) {
         let _ = portable_pty::ChildKiller::kill(&mut *self.node);
         drop(self.close());
     }
@@ -1092,7 +1092,7 @@ impl PseudoconsoleNode {
 /// Wait up to 10 seconds for `config`'s log to have its `stopped` line, and return the log. When
 /// it doesn't come, fail saying what `node` was doing instead: whether its process ended, and
 /// with what, and whether it still answered on its pipe, which it stops doing as it shuts down.
-fn wait_for_stopped_line(
+pub(crate) fn wait_for_stopped_line(
     config: &Config,
     node: &mut (dyn portable_pty::Child + Send + Sync),
 ) -> String {
