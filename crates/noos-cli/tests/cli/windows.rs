@@ -1249,6 +1249,7 @@ fn another_user_cannot_open_a_foreground_node_s_log() {
 /// through `runas`, to start the node as the user: it starts the node with the environment in
 /// `FILE`, NUL-separated names and values, and none of its own, and deletes the file. Its
 /// `NOOS_HOME` is the file's, so the node runs there and not where the command's own points.
+/// Run as an administrator, the test runs it through `runas` as a basic user, as noos does.
 #[test]
 fn start_as_user_starts_the_node_with_the_environment_of_its_file() {
     let run = noos();
@@ -1268,13 +1269,31 @@ fn start_as_user_starts_the_node_with_the_environment_of_its_file() {
     ));
     std::fs::write(&file, text).expect("write the file");
 
-    other
-        .arg("--start-as-user")
-        .arg(&file)
-        .assert()
-        .success()
-        .stdout("")
-        .stderr("");
+    if elevated() {
+        // As an administrator, as on CI, it runs as `runas` runs it, as a basic user, which is
+        // the only way noos runs it: run as an administrator itself, it would start a node as one.
+        let exe = other.std_command().get_program().to_owned();
+        run_ok(
+            r"C:\Windows\System32\runas.exe",
+            &[
+                "/trustlevel:0x20000",
+                &format!(
+                    "\"{}\" --start-as-user \"{}\"",
+                    Path::new(&exe).display(),
+                    file.display()
+                ),
+            ],
+        );
+        wait_for_client(run.config());
+    } else {
+        other
+            .arg("--start-as-user")
+            .arg(&file)
+            .assert()
+            .success()
+            .stdout("")
+            .stderr("");
+    }
 
     assert!(
         node_running(run.config()),
