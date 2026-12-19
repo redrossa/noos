@@ -129,7 +129,12 @@ fn the_workspace_turns_on_pedantic_lints_for_noos_cli_and_noos_node_but_not_noos
     );
     assert_eq!(
         table(&sys, "[lints.clippy]").map(|lines| pairs(&lines)),
-        Some(vec![("undocumented_unsafe_blocks", "\"deny\"")]),
+        Some(vec![
+            ("undocumented_unsafe_blocks", "\"deny\""),
+            ("pedantic", "{ level = \"warn\", priority = -1 }"),
+            ("missing_errors_doc", "\"allow\""),
+            ("missing_panics_doc", "\"allow\""),
+        ]),
         "noos-sys's clippy lints are unchanged"
     );
 
