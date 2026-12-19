@@ -37,9 +37,9 @@
 //! starts the node as `noos start` does, with this command's environment, read from a file
 //! private to the user that it deletes.
 //!
-//! `noos start --foreground` from an elevated shell runs the node as the user the same way, as
-//! `noos --foreground-for <PIPE>`, and stays in the foreground for it, passing on its console
-//! events through a pipe: see `App::run_in_foreground_as_user`.
+//! `noos start --foreground` runs the node in its own process, so from an elevated shell it stays
+//! elevated: taking a running process's rights away needs a Windows call that nothing in std,
+//! tokio or the dependencies wraps safely.
 
 use std::{
     ffi::{OsStr, OsString},
