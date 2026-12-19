@@ -57,7 +57,11 @@ fn the_program_writes_to_the_callers_standard_output() {
         &["/c", "echo hello from a basic user"],
     );
     assert_eq!(code, 0);
-    assert_eq!(out.trim(), "hello from a basic user");
+    // The test harness may write its own lines there meanwhile.
+    assert!(
+        out.lines().any(|l| l.trim() == "hello from a basic user"),
+        "{out}"
+    );
 }
 
 #[test]
