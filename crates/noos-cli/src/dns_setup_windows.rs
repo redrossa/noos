@@ -28,21 +28,22 @@
 //! # The node runs as the user
 //!
 //! A process started from an elevated shell is elevated too, and so would be a node that a
-//! command run there starts: `noos start`, `noos dns setup`, or any command that starts the node.
-//! So from an elevated shell every command starts it through `runas /trustlevel:0x20000`,
-//! Windows' own way of running a program with the rights of a basic user: the same user, with the
-//! Administrators group used for deny only and the privileges of an administrator taken away.
-//! `runas` starts the program with that user's environment, not this one's, and takes only a
-//! command line, so the program it runs is `noos --start-as-user <FILE>`, which no help shows,
-//! starts the node as `noos start` does, with this command's environment, read from a file
-//! private to the user that it deletes.
+//! command run there starts. `noos dns setup` and `noos dns remove` always run elevated, so the
+//! node they start, and, while the device is set up, the node any other command starts, starts
+//! through `runas /trustlevel:0x20000`, Windows' own way of running a program with the rights of
+//! a basic user: the same user, with the Administrators group used for deny only and the
+//! privileges of an administrator taken away. `runas` starts the program with that user's
+//! environment, not this one's, and takes only a command line, so the program it runs is `noos
+//! --start-as-user <FILE>`, which no help shows, which starts the node as `noos start` does, with
+//! this command's environment, read from a file private to the user that it deletes.
 //!
-//! `noos start --foreground` runs the node in its own process, so from an elevated shell it stays
-//! elevated: taking a running process's rights away needs a Windows call that nothing in std,
-//! tokio or the dependencies wraps safely. Such a node says so in its data directory as it starts
+//! `noos start` and `noos start --foreground` themselves run the node elevated from an elevated
+//! shell, as before this setup existed: taking a running process's rights away needs a Windows
+//! call that nothing in std, tokio or the dependencies wraps safely. So while the device is set
+//! up, which a file of setup's says ([`marked_set_up`]), they refuse from an elevated shell, with
+//! [`START_ELEVATED`]. A node already running elevated says so in its data directory as it starts
 //! ([`mark_administrator`]), and `noos dns setup` and `noos dns remove` don't reuse it: they fail
-//! with `the running node has administrator rights; stop it with `noos stop` and start it from a
-//! shell that isn't elevated`, changing nothing.
+//! with [`ADMINISTRATOR_NODE`], changing nothing.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -168,11 +169,34 @@ pub fn name_server(address: &DnsAddress) -> io::Result<String> {
     Ok(at.ip().to_string())
 }
 
-/// Whether this device is set up: the NRPT has the rule [`setup`] adds.
+/// Whether this device is set up: the NRPT has the rule [`setup`] adds, or the file that says
+/// so is there ([`marked_set_up`]), which [`remove`] takes away with it.
 pub fn is_set_up() -> io::Result<bool> {
     let count = powershell(&format!("@({OURS}).Count"))?;
-    Ok(count.trim() != "0")
+    Ok(count.trim() != "0" || marked_set_up())
 }
+
+/// The file [`setup`] makes, and [`remove`] deletes, which says this device is set up:
+/// `%ProgramData%\noos-dns-setup`, machine-wide as the NRPT rule is. Reading it takes no tool, so
+/// `noos start` can ask on every start from an elevated shell.
+fn setup_mark() -> PathBuf {
+    let root = std::env::var_os("ProgramData")
+        .filter(|root| !root.is_empty())
+        .unwrap_or_else(|| OsString::from(r"C:\ProgramData"));
+    Path::new(&root).join("noos-dns-setup")
+}
+
+/// Whether this device is set up, as the file [`setup`] makes says: what `noos start` asks
+/// before it would run a node as an administrator.
+pub fn marked_set_up() -> bool {
+    setup_mark().exists()
+}
+
+/// What `noos start` and `noos start --foreground` say from an elevated shell while the device is
+/// set up: the node would run as an administrator.
+pub const START_ELEVATED: &str = "this device is set up with noos dns setup, so the node can't \
+                                  run as an administrator; start it from a shell that isn't \
+                                  elevated";
 
 /// The rules of the NRPT that `noos dns setup` added, in PowerShell.
 const OURS: &str = "Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq 'noos' -and \
@@ -181,9 +205,16 @@ const OURS: &str = "Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq 'n
 /// Add the rule sending every lookup of a name ending in `.noos` to `name_server`, unless it is
 /// there already. A rule of ours that sends them elsewhere, from a setup for a node that answered
 /// elsewhere, is replaced.
+///
+/// The file that says the device is set up ([`marked_set_up`]) is made first, and taken away
+/// again if the rule can't be added.
 pub fn setup(name_server: &str) -> io::Result<()> {
+    let mark = setup_mark();
+    let made = !mark.exists();
+    std::fs::write(&mark, "")
+        .map_err(|err| io::Error::other(format!("couldn't write {}: {err}", mark.display())))?;
     let name_server = quoted(name_server);
-    powershell(&format!(
+    let added = powershell(&format!(
         "$ours = @({OURS}); \
          if ($ours.Count -eq 1 -and (@($ours[0].Namespace) -join ',') -eq '{NAMESPACE}' -and \
              (@($ours[0].NameServers) -join ',') -eq {name_server}) {{ exit 0 }}; \
@@ -192,23 +223,38 @@ pub fn setup(name_server: &str) -> io::Result<()> {
              -DisplayName '{RULE_NAME}' -Comment {comment} | Out-Null; \
          Clear-DnsClientCache",
         comment = quoted(RULE_COMMENT),
-    ))
-    .map(drop)
-    .map_err(|err| io::Error::other(format!("couldn't add the NRPT rule for .noos names: {err}")))
+    ));
+    if let Err(err) = added {
+        if made {
+            let _ = std::fs::remove_file(&mark);
+        }
+        return Err(io::Error::other(format!(
+            "couldn't add the NRPT rule for .noos names: {err}"
+        )));
+    }
+    Ok(())
 }
 
-/// Take away the rule [`setup`] added, and clear the DNS client's cache of the names it answered.
+/// Take away the rule [`setup`] added, and clear the DNS client's cache of the names it answered;
+/// then the file that says the device is set up.
 pub fn remove() -> io::Result<()> {
     powershell(&format!(
         "@({OURS}) | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}; \
          Clear-DnsClientCache"
     ))
-    .map(drop)
     .map_err(|err| {
         io::Error::other(format!(
             "couldn't remove the NRPT rule for .noos names: {err}"
         ))
-    })
+    })?;
+    let mark = setup_mark();
+    match std::fs::remove_file(&mark) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(io::Error::other(format!(
+            "couldn't remove {}: {err}",
+            mark.display()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Run `exe --start-as-user`, which starts the node, as a basic user, through `runas`, with `vars`
