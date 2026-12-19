@@ -34,7 +34,8 @@ ENV MISE_DATA_DIR=/opt/mise \
 
 WORKDIR /opt/tools
 COPY --chown=ubuntu:ubuntu mise.toml ./
-RUN mise install rust cargo-deny cargo-dist github:bnjbvr/cargo-machete rumdl shellcheck
+RUN mise install rust cargo-deny cargo-dist github:bnjbvr/cargo-machete rumdl shellcheck jscpd \
+    github:sourcefrog/cargo-mutants
 
 WORKDIR /work
 ENTRYPOINT ["mise", "x", "--"]
