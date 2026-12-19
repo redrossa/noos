@@ -30,3 +30,4 @@ tempfile.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 tokio.workspace = true
+windows-sys.workspace = true
