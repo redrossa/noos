@@ -1558,28 +1558,73 @@ fn an_elevated_start_then_setup_runs_the_node_as_the_user_not_as_an_administrato
     not_an_administrator(&groups_of_the_node(&this, &member), "after remove");
 }
 
-/// From an elevated shell, `noos start --foreground` refuses: the node would run in that process,
-/// as an administrator. It fails with `noos start --foreground can't run as an administrator; run
-/// it from a shell that isn't elevated, or use noos start`, exit 1, printing nothing, and changes
-/// nothing: no node runs, and its data directory isn't made. So `noos dns setup` after it starts
-/// a node of its own, as the user.
+/// From an elevated shell, `noos start --foreground` runs a node that runs as the user, not as
+/// an administrator, and stays in the foreground: `noos dns setup` from another elevated shell
+/// keeps that node, which still runs what a member asks as this user, not acting as the
+/// Administrators group; and `noos stop` ends the foreground command, which exits 0.
 #[test]
-fn an_elevated_foreground_start_is_refused() {
+fn an_elevated_foreground_start_then_setup_runs_the_node_as_the_user_not_as_an_administrator() {
     let Some(_machine) = Machine::take() else {
         return;
     };
     assert!(elevated(), "this test runs as an administrator");
+    let user = run_ok("whoami", &[]).trim().to_owned();
     let this = Node::new();
 
-    let output = this.output(&["start", "--foreground"]);
+    let mut foreground = this
+        .command(&["start", "--foreground"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start a foreground node");
+    let deadline = Instant::now() + 3 * WAIT;
+    while !this.running() {
+        assert!(
+            Instant::now() < deadline,
+            "the foreground node answers on its socket"
+        );
+        assert!(
+            foreground.try_wait().expect("poll it").is_none(),
+            "`noos start --foreground` is still running"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 
+    let member = Node::member();
+    this.invite(&member);
+    this.quiet(&["accept-runs", "add", &member.id()]);
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        "noos: noos start --foreground can't run as an administrator; run it from a shell that \
-         isn't elevated, or use noos start\n"
+        run_on(&this, &member, &["whoami"]).trim(),
+        user,
+        "the node runs as this user"
     );
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
-    assert!(!this.running(), "no node runs");
-    assert!(!this.noos_home().exists(), "its data directory isn't made");
+    not_an_administrator(
+        &groups_of_the_node(&this, &member),
+        "after start --foreground",
+    );
+
+    this.setup();
+
+    this.until_dns_first_line(&format!("on, answering on {SERVER}"));
+    not_an_administrator(&groups_of_the_node(&this, &member), "after setup");
+    assert!(
+        foreground.try_wait().expect("poll it").is_none(),
+        "`noos start --foreground` is still running"
+    );
+
+    this.remove();
+    this.stop();
+
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = foreground.try_wait().expect("poll it") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = foreground.kill();
+            panic!("`noos start --foreground` was still running after `noos stop`");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(0), "it exits 0 after `noos stop`");
 }
