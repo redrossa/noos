@@ -27,8 +27,12 @@ Type `function desktop { $env:NOOS_HOME = "$D\desktop"; noos @args }; function l
 Wait@120s />\s*$/
 Type `function rights { $input | ConvertFrom-Csv | Where-Object 'Group Name' -Match 'Administrators|Mandatory Level' | Format-Table 'Group Name', Attributes | Out-String -Width 140 | ForEach-Object Trim }` Enter
 Wait@120s />\s*$/
-Type `noos --version | Out-Null; laptop join (desktop invite); desktop name desktop; laptop name laptop; Start-Sleep 10; desktop accept-runs add laptop; desktop stop` Enter
-Wait@120s />\s*$/
+Type `noos --version | Out-Null; $code = desktop invite` Enter
+Wait@180s />\s*$/
+Type `laptop join $code; desktop name desktop; laptop name laptop` Enter
+Wait@180s />\s*$/
+Type `Start-Sleep 10; desktop accept-runs add laptop; desktop stop` Enter
+Wait@180s />\s*$/
 Type `function prompt { "> " }; Clear-Host` Enter
 Wait@120s /^>\s*$/
 Sleep 2s
