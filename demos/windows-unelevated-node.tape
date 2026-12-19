@@ -43,11 +43,11 @@ Type "whoami /groups /fo csv | rights" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep
 
 Type `$env:NOOS_HOME = "$D\desktop"; $node = Start-Process noos 'start', '--foreground' -WindowStyle Hidden -PassThru; Start-Sleep 3` Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 1s
 Type "# A foreground node started from it runs without administrator rights:" Sleep 300ms Enter Wait@60s /^>\s*$/
-Type "laptop run desktop -- whoami /groups /fo csv | rights" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 3s
+Type "laptop run desktop '--' whoami /groups /fo csv | rights" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 3s
 Type "desktop stop; $node.WaitForExit(); $node.ExitCode" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 2s
 
 Type "# So does a node started in the background:" Sleep 300ms Enter Wait@60s /^>\s*$/
-Type "desktop start; laptop run desktop -- whoami /groups /fo csv | rights" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 3s
+Type "desktop start; laptop run desktop '--' whoami /groups /fo csv | rights" Sleep 300ms Enter Wait@60s /^>\s*$/ Sleep 3s
 
 Hide
 Type `laptop stop; desktop stop; Remove-Item -Recurse -Force $D` Enter
