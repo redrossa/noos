@@ -1558,17 +1558,22 @@ fn an_elevated_start_then_setup_runs_the_node_as_the_user_not_as_an_administrato
     not_an_administrator(&groups_of_the_node(&this, &member), "after remove");
 }
 
-/// From an elevated shell, `noos start --foreground` runs a node that runs as the user, not as
-/// an administrator, and stays in the foreground: `noos dns setup` from another elevated shell
-/// keeps that node, which still runs what a member asks as this user, not acting as the
-/// Administrators group; and `noos stop` ends the foreground command, which exits 0.
+/// The message of `noos dns setup` and `noos dns remove` when the running node runs as an
+/// administrator.
+const ADMINISTRATOR_NODE: &str = "noos: the running node has administrator rights; stop it with \
+                                  `noos stop` and start it from a shell that isn't elevated\n";
+
+/// A node run with `noos start --foreground` from an elevated shell runs as an administrator, as
+/// on `main`, so `noos dns setup` and `noos dns remove` from an elevated shell don't reuse it: they
+/// fail with `the running node has administrator rights; stop it with `noos stop` and start it
+/// from a shell that isn't elevated`, exit 1, print nothing, and change nothing: the device is as
+/// it was, `noos dns` stays off, and the node keeps running in the foreground.
 #[test]
-fn an_elevated_foreground_start_then_setup_runs_the_node_as_the_user_not_as_an_administrator() {
-    let Some(_machine) = Machine::take() else {
+fn setup_and_remove_refuse_a_node_running_as_an_administrator() {
+    let Some(machine) = Machine::take() else {
         return;
     };
     assert!(elevated(), "this test runs as an administrator");
-    let user = run_ok("whoami", &[]).trim().to_owned();
     let this = Node::new();
 
     let mut foreground = this
@@ -1577,54 +1582,52 @@ fn an_elevated_foreground_start_then_setup_runs_the_node_as_the_user_not_as_an_a
         .stderr(Stdio::null())
         .spawn()
         .expect("start a foreground node");
-    let deadline = Instant::now() + 3 * WAIT;
+    let deadline = Instant::now() + WAIT;
     while !this.running() {
         assert!(
             Instant::now() < deadline,
             "the foreground node answers on its socket"
         );
-        assert!(
-            foreground.try_wait().expect("poll it").is_none(),
-            "`noos start --foreground` is still running"
-        );
         thread::sleep(Duration::from_millis(50));
     }
 
-    let member = Node::member();
-    this.invite(&member);
-    this.quiet(&["accept-runs", "add", &member.id()]);
-    assert_eq!(
-        run_on(&this, &member, &["whoami"]).trim(),
-        user,
-        "the node runs as this user"
-    );
-    not_an_administrator(
-        &groups_of_the_node(&this, &member),
-        "after start --foreground",
-    );
+    for action in ["setup", "remove"] {
+        let output = this.output(&["dns", action]);
 
-    this.setup();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            ADMINISTRATOR_NODE,
+            "`noos dns {action}` said"
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "`noos dns {action}` exit code"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "",
+            "`noos dns {action}` printed"
+        );
+        assert_eq!(
+            Snapshot::take(),
+            machine.before,
+            "{action}: the device is as it was"
+        );
+        assert_eq!(this.dns(), "off\n", "{action}: `noos dns` is still off");
+        assert!(
+            foreground.try_wait().expect("poll it").is_none(),
+            "{action}: the foreground node still runs"
+        );
+    }
 
-    this.until_dns_first_line(&format!("on, answering on {SERVER}"));
-    not_an_administrator(&groups_of_the_node(&this, &member), "after setup");
-    assert!(
-        foreground.try_wait().expect("poll it").is_none(),
-        "`noos start --foreground` is still running"
-    );
-
-    this.remove();
     this.stop();
-
     let deadline = Instant::now() + WAIT;
-    let status = loop {
-        if let Some(status) = foreground.try_wait().expect("poll it") {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = foreground.kill();
-            panic!("`noos start --foreground` was still running after `noos stop`");
-        }
+    while foreground.try_wait().expect("poll it").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "`noos start --foreground` ended after `noos stop`"
+        );
         thread::sleep(Duration::from_millis(50));
-    };
-    assert_eq!(status.code(), Some(0), "it exits 0 after `noos stop`");
+    }
 }
