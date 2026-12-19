@@ -1,14 +1,9 @@
-//! Windows calls only tests make: inspecting consoles, windows, pipes, processes and accounts.
-//!
-//! Built only with the `testing` feature, which the tests turn on through their
-//! dev-dependency, so the noos binary never has it.
-
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs::File,
     io,
     os::windows::{
-        ffi::{OsStrExt, OsStringExt},
+        ffi::OsStringExt,
         io::{AsHandle, AsRawHandle},
     },
     path::{Path, PathBuf},
@@ -39,32 +34,23 @@ use windows_sys::Win32::{
     },
 };
 
-/// A string as the `W` calls take it.
-fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
-    text.as_ref().encode_wide().chain([0]).collect()
-}
+use crate::windows::{last_error, size_u32, wide};
 
-/// This process attached to another process's console, until dropped.
-///
-/// A process is attached to at most one console, so a test runs this in a process of its own.
+const PATH_BUFFER_LEN: u32 = 1024;
+
 pub struct AttachedConsole(());
 
-/// Attach this process to the console of process `pid`. The error is Windows' own:
-/// `ERROR_INVALID_HANDLE` when that process has no console.
 pub fn attach_console(pid: u32) -> io::Result<AttachedConsole> {
     // SAFETY: a process ID, and this process's own console state.
     if unsafe { AttachConsole(pid) } == 0 {
         // SAFETY: reads this thread's last error, right after the failed call.
-        return Err(io::Error::from_raw_os_error(
-            unsafe { GetLastError() } as i32
-        ));
+        let code = unsafe { GetLastError() };
+        return Err(io::Error::from_raw_os_error(code.cast_signed()));
     }
     Ok(AttachedConsole(()))
 }
 
 impl AttachedConsole {
-    /// Press Ctrl+C on this console. It reaches every process on it, this one included, which
-    /// ignores it from here on.
     pub fn press_ctrl_c(&self) -> io::Result<()> {
         // SAFETY: no handler, TRUE: this process ignores Ctrl+C; then an event on its console.
         let pressed = unsafe {
@@ -72,12 +58,11 @@ impl AttachedConsole {
             GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)
         };
         if pressed == 0 {
-            return Err(io::Error::last_os_error());
+            return Err(last_error());
         }
         Ok(())
     }
 
-    /// Send the console's window what clicking its close button sends.
     pub fn close_window(&self) -> io::Result<()> {
         // SAFETY: the window of the console this process is attached to, or null.
         let window = unsafe { GetConsoleWindow() };
@@ -86,7 +71,7 @@ impl AttachedConsole {
         }
         // SAFETY: a window handle Windows just gave, and a message that takes no pointers.
         if unsafe { PostMessageW(window, WM_CLOSE, 0, 0) } == 0 {
-            return Err(io::Error::last_os_error());
+            return Err(last_error());
         }
         Ok(())
     }
@@ -99,34 +84,33 @@ impl Drop for AttachedConsole {
     }
 }
 
-/// The process ID of the server end of the pipe `pipe` is connected to.
 pub fn pipe_server_pid(pipe: &impl AsHandle) -> io::Result<u32> {
     let mut pid = 0;
     // SAFETY: an open pipe handle, borrowed for the length of the call.
     let found = unsafe {
-        GetNamedPipeServerProcessId(pipe.as_handle().as_raw_handle() as HANDLE, &mut pid)
+        GetNamedPipeServerProcessId(pipe.as_handle().as_raw_handle() as HANDLE, &raw mut pid)
     };
     if found == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(last_error());
     }
     Ok(pid)
 }
 
-/// Wait up to `limit` for process `pid` to end. A process that is already gone has ended.
+#[must_use]
 pub fn wait_for_exit(pid: u32, limit: Duration) -> bool {
+    let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
     // SAFETY: a handle opened here and closed here, waited on in between.
     unsafe {
         let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
         if process.is_null() {
             return true;
         }
-        let waited = WaitForSingleObject(process, limit.as_millis() as u32);
+        let waited = WaitForSingleObject(process, millis);
         CloseHandle(process);
         waited == WAIT_OBJECT_0
     }
 }
 
-/// The visible top-level windows process `pid` owns.
 pub fn visible_windows(pid: u32) -> usize {
     struct Search {
         pid: u32,
@@ -138,7 +122,7 @@ pub fn visible_windows(pid: u32) -> usize {
         unsafe {
             let search = &mut *(search as *mut Search);
             let mut owner = 0;
-            GetWindowThreadProcessId(window, &mut owner);
+            GetWindowThreadProcessId(window, &raw mut owner);
             if owner == search.pid && IsWindowVisible(window) != 0 {
                 search.found += 1;
             }
@@ -148,16 +132,16 @@ pub fn visible_windows(pid: u32) -> usize {
 
     let mut search = Search { pid, found: 0 };
     // SAFETY: `visit` only touches `search`, which outlives the call.
-    unsafe { EnumWindows(Some(visit), &mut search as *mut Search as LPARAM) };
+    unsafe { EnumWindows(Some(visit), (&raw mut search) as LPARAM) };
     search.found
 }
 
-/// Whether this process runs as an administrator.
+#[must_use]
 pub fn elevated() -> bool {
     // SAFETY: a token handle opened here and closed here, and a fixed-size struct it fills.
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 {
             return false;
         }
         let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
@@ -165,25 +149,24 @@ pub fn elevated() -> bool {
         let read = GetTokenInformation(
             token,
             TokenElevation,
-            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut length,
+            (&raw mut elevation).cast(),
+            size_u32::<TOKEN_ELEVATION>(),
+            &raw mut length,
         );
         CloseHandle(token);
         read != 0 && elevation.TokenIsElevated != 0
     }
 }
 
-/// End process `pid` at once, with no chance to clean up: the call `taskkill /F` makes.
 pub fn terminate(pid: u32) -> io::Result<()> {
     // SAFETY: a handle opened here and closed here, used once in between.
     unsafe {
         let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
         if process.is_null() {
-            return Err(io::Error::last_os_error());
+            return Err(last_error());
         }
         let ended = TerminateProcess(process, 1) != 0;
-        let error = io::Error::last_os_error();
+        let error = last_error();
         CloseHandle(process);
         if !ended {
             return Err(error);
@@ -192,14 +175,11 @@ pub fn terminate(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// A local account logged on, so a test can act as it. Logged off when dropped.
 pub struct LoggedOnUser {
     token: HANDLE,
 }
 
 impl LoggedOnUser {
-    /// Log on as the local account `name`, over the network if Windows allows, or else
-    /// interactively.
     pub fn log_on(name: &str, password: &str) -> io::Result<Self> {
         let (user, domain, secret) = (wide(name), wide("."), wide(password));
         let mut token: HANDLE = std::ptr::null_mut();
@@ -214,27 +194,21 @@ impl LoggedOnUser {
                         secret.as_ptr(),
                         kind,
                         LOGON32_PROVIDER_DEFAULT,
-                        &mut token,
+                        &raw mut token,
                     ) != 0
                 }
             });
         if !logged_on {
-            return Err(io::Error::last_os_error());
+            return Err(last_error());
         }
         Ok(Self { token })
     }
 
-    /// Open `path` for reading as this user.
-    ///
-    /// # Panics
-    ///
-    /// If this thread can't go back to being itself afterwards, which would leave every later
-    /// test acting as this user.
     pub fn open(&self, path: &Path) -> io::Result<File> {
         // SAFETY: impersonation of this thread only, undone before returning.
         unsafe {
             if ImpersonateLoggedOnUser(self.token) == 0 {
-                return Err(io::Error::last_os_error());
+                return Err(last_error());
             }
             let opened = File::open(path);
             assert!(RevertToSelf() != 0, "stop acting as another user");
@@ -250,17 +224,16 @@ impl Drop for LoggedOnUser {
     }
 }
 
-/// Ask a `W` path call for its answer in a buffer.
 fn path_call(
     path: &Path,
     call: unsafe extern "system" fn(*const u16, *mut u16, u32) -> u32,
 ) -> io::Result<PathBuf> {
-    let wide = wide(path.as_os_str());
-    let mut out = vec![0u16; 1024];
+    let wide_path = wide(path.as_os_str());
+    let mut out = vec![0u16; PATH_BUFFER_LEN as usize];
     // SAFETY: a NUL-terminated path and a buffer of the length given.
-    let len = unsafe { call(wide.as_ptr(), out.as_mut_ptr(), out.len() as u32) } as usize;
+    let len = unsafe { call(wide_path.as_ptr(), out.as_mut_ptr(), PATH_BUFFER_LEN) } as usize;
     if len == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(last_error());
     }
     if len >= out.len() {
         return Err(io::Error::other(format!("{} is too long", path.display())));
@@ -268,13 +241,10 @@ fn path_call(
     Ok(PathBuf::from(OsString::from_wide(&out[..len])))
 }
 
-/// `path` with every 8.3 short name in it lengthened, as `RUNNER~1` to `runneradmin`.
 pub fn long_path(path: &Path) -> io::Result<PathBuf> {
     path_call(path, GetLongPathNameW)
 }
 
-/// The 8.3 short name Windows gives `path`, such as `LONGFO~1` for `Long folder`, or `path`
-/// itself where the volume makes no short names.
 pub fn short_path(path: &Path) -> io::Result<PathBuf> {
     path_call(path, GetShortPathNameW)
 }
@@ -298,17 +268,17 @@ mod tests {
 
     #[test]
     fn a_process_is_waited_for_and_ended() {
-        // About 30 seconds of pinging itself, whatever its stdin is.
-        let mut child = Command::new("ping")
+        let mut thirty_seconds_of_pings = Command::new("ping")
             .args(["-n", "30", "127.0.0.1"])
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        assert!(!wait_for_exit(child.id(), Duration::from_millis(50)));
-        terminate(child.id()).unwrap();
-        assert!(wait_for_exit(child.id(), Duration::from_secs(10)));
-        child.wait().unwrap();
-        assert!(terminate(child.id()).is_err(), "it is gone");
+        let pid = thirty_seconds_of_pings.id();
+        assert!(!wait_for_exit(pid, Duration::from_millis(50)));
+        terminate(pid).unwrap();
+        assert!(wait_for_exit(pid, Duration::from_secs(10)));
+        thirty_seconds_of_pings.wait().unwrap();
+        assert!(terminate(pid).is_err(), "it is gone");
     }
 
     #[tokio::test]
@@ -324,9 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn a_process_with_no_console_can_t_be_attached_to() {
-        // The tests' own process is attached to a console already, or has none: either way
-        // attaching to a process ID nothing has fails.
+    fn attaching_to_a_process_id_nothing_has_fails() {
         assert!(attach_console(u32::MAX - 1).is_err());
     }
 

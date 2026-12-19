@@ -99,6 +99,30 @@ a pull request, and its nightly run tests `main`'s head on GitHub's runners.
 `sh scripts/test-gate-inputs.sh` fails if any other workflow names one. Start a
 self-hosted run only for a commit you trust.
 
+## Code rules
+
+CONTRIBUTING.md's [code rules](../CONTRIBUTING.md#code) each have a check:
+
+```sh
+cargo clippy --all-targets --locked -- -D warnings -W clippy::pedantic \
+  -A clippy::missing_errors_doc -A clippy::missing_panics_doc	# pedantic lints
+sh scripts/no-comments.sh $(git ls-files 'crates/*.rs')	# no comments
+jscpd						# no duplicated code, as .jscpd.json says
+git diff origin/main... > change.diff	# your change, then:
+cargo mutants --in-diff change.diff	# mutants caught
+```
+
+The existing code doesn't meet the first three yet: #220, #221 and #222 bring
+it up to them, one at a time. Each check joins `scripts/checks.sh`, and so every
+PR, once the code meets it; the pedantic lints then come from the workspace's
+lints, so the usual clippy check holds them.
+
+`cargo mutants --in-diff` mutates only the code a change touches, and runs the
+tests of each mutated crate for every mutant, so it takes minutes to an hour.
+It isn't in `scripts/checks.sh`: noos-worker runs it on Linux in its gate, on
+each change it makes, and sends each mutant no test caught back to the
+implementer. Run it yourself on your change before you mark a PR ready.
+
 ## Flaky tests
 
 A test that fails and then passes with no change is a bug, not bad luck.
