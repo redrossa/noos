@@ -1,91 +1,3 @@
-//! The node's network record: what it is in, who is in it with it, how each of them was
-//! last reached, and this node's counter.
-//!
-//! [`NetworkStore`] is the only thing that reads or writes
-//! [`Config::network_path`](crate::Config::network_path). It keeps the record in memory
-//! behind a lock, which is what the local socket answers come from, and writes the file
-//! after every change, so the file is never behind the memory and a restart picks up
-//! where the last run left off.
-//!
-//! What the entries and stamps mean, and how two records merge, is in
-//! [`membership`](crate::membership).
-//!
-//! # The file
-//!
-//! JSON, so a person can read their own node's state:
-//!
-//! ```json
-//! {
-//!   "version": 2,
-//!   "counter": 5,
-//!   "network": "6b1ce0a2f3d40785c9e1b6a5d4c3b2a1",
-//!   "nodes": [
-//!     {
-//!       "id": "ae58ff88…02b6",
-//!       "addr": { "stamp": 4, "addrs": [{ "Ip": "10.0.0.2:44300" }] },
-//!       "change": { "status": "joined", "stamp": 4, "by": "5f0c…91aa" }
-//!     }
-//!   ],
-//!   "removed": ["9a1b…77c0"]
-//! }
-//! ```
-//!
-//! - **`version`** is the shape of the file, not of the network. A record of a version
-//!   this build does not understand is reported, never half-read. Version 1 had no stamps
-//!   and no removal markers; it is refused rather than upgraded.
-//! - **`counter`** is this node's counter: the highest stamp it has given or heard of. It
-//!   is kept even when the node is in no network, because a node that left and joins
-//!   again must stamp its changes above its own earlier leave.
-//! - **`network`** is this node's [`NetworkId`], or `null` for no network.
-//! - **`nodes`** holds one entry per other node this network has had: its node ID, the
-//!   addresses it was last known on with the stamp they were learned at, and its latest
-//!   join or leave. A node that left stays here as a removal marker, and is not a member.
-//!   The addresses are stored because there is often no way to look one up. In
-//!   [`NetworkMode::LocalOnly`](crate::NetworkMode::LocalOnly) a member is only
-//!   dialable on an address a member was told about.
-//!
-//! - **`removed`** holds every node removed from the network that this node knows of, and is
-//!   left out when there is none: see [removals](#removals).
-//! - **`network_name`** holds the latest change to the network's name this node knows of, its
-//!   name or `null` for a clear, its stamp and the node that made it, and is left out when there
-//!   is none: see [`network_name`](crate::network_name). It goes with the network, so leaving
-//!   forgets it in the same write.
-//!
-//! A node that has never been in a network writes no file at all, so the file's absence
-//! means **no network and a counter of 0**. Mode `0600`, like the secret key: the record
-//! names who this node trusts.
-//!
-//! # Removals
-//!
-//! A removal is permanent for a node ID, so it is not a change with a stamp that a later join
-//! could beat: it is a set of node IDs beside the entries, and a node in it is not a member,
-//! whatever its entry says. The set only grows, so two sets merge by union, in any order.
-//!
-//! The entries are left as they are. That is what lets a removal beat a member on noos 0.1.9,
-//! which doesn't know of removals: its record still lists the removed node as joined, and a
-//! sync with it merges that entry as before, while the removal keeps the node out.
-//!
-//! The field was added to version 2 rather than making a version 3: an older build ignores a
-//! field it doesn't know, so a record with removals is still one it reads, and it then holds
-//! no removals, as a node on that build should.
-//!
-//! # Who else hears of a change
-//!
-//! Some things a node keeps belong to the members of its network and go with them, such as the
-//! members it lets run commands on it: see [`accept_runs`](crate::accept_runs). Whoever keeps one
-//! registers with [`NetworkStore::on_members_changed`], and hears the members there are after
-//! every change, under the record's lock, so no change to the members is missed in between.
-//!
-//! # Writing it
-//!
-//! A change is written to `<network.json>.tmp`, synced, then renamed over the record, and
-//! the directory is synced so the rename itself survives a crash. A reader therefore sees
-//! either the whole old record or the whole new one, never half of either. A
-//! `.tmp` left by a run that was killed part-way is not a record: it is removed when the
-//! record is opened next, before anything reads it.
-//!
-//! [`EndpointAddr`]: iroh::EndpointAddr
-
 use std::{
     collections::BTreeSet,
     fmt,
@@ -103,40 +15,20 @@ use crate::{
     membership::{self, Addr, Change, Entry, Stamp, Status},
 };
 
-/// The record shape this build reads and writes.
-///
-/// Bump it when [`StoredRecord`] changes shape, so an older or newer file is refused by
-/// name rather than misread. A field an older build can ignore, like `removed`, is not a new
-/// shape.
 const RECORD_VERSION: u32 = 2;
 
-/// The node's network record, in memory and on disk.
 #[derive(Debug)]
 pub(crate) struct NetworkStore {
-    /// `<data_dir>/network.json`: where the record is saved.
     path: PathBuf,
-    /// This node, which is who the changes it makes itself are recorded by.
     this_node: NodeId,
-    /// The record every request reports and every change updates.
-    ///
-    /// The lock is held for the whole of a change, including its write, which is a short
-    /// local file write. It is never held across an `await`.
     state: Mutex<NetworkState>,
-    /// The address this node last advertised in a sync, in this run: see
-    /// [`advertise`](Self::advertise). Not saved, so a restarted node's first sync always
-    /// counts as a new address.
     advertised: Mutex<Option<EndpointAddr>>,
-    /// Whether a join this node made is in flight: see [`start_join`](Self::start_join).
-    /// Only ever locked while `state` is.
     joining: Mutex<bool>,
-    /// Who hears the members after every change: see [`on_members_changed`](Self::on_members_changed).
     members_changed: OnceLock<MembersChanged>,
 }
 
-/// Something that hears the members there are: see [`NetworkStore::on_members_changed`].
 type HearMembers = dyn Fn(&BTreeSet<NodeId>) + Send + Sync;
 
-/// What [`NetworkStore::on_members_changed`] calls.
 struct MembersChanged(Box<HearMembers>);
 
 impl fmt::Debug for MembersChanged {
@@ -145,11 +37,8 @@ impl fmt::Debug for MembersChanged {
     }
 }
 
-/// A join this node has started, from [`NetworkStore::start_join`]. Dropping it ends the
-/// join, however it ended.
 pub(crate) struct JoinInFlight<'a> {
     store: &'a NetworkStore,
-    /// This node's counter as the join started: what the offer carries.
     pub(crate) counter: Stamp,
 }
 
@@ -160,25 +49,16 @@ impl Drop for JoinInFlight<'_> {
     }
 }
 
-/// The in-memory record: the counter, which network, every other node it has had, and the
-/// nodes removed from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NetworkState {
-    /// This node's counter. It only goes up, and it is never below a stamp in `entries`.
     counter: Stamp,
-    /// The network this node is in, or `None` for none.
     network: Option<NetworkId>,
-    /// Every other node of the network, members and removal markers, sorted by node ID.
     entries: Vec<Entry>,
-    /// Every node removed from the network that this node knows of: see [removals](self#removals).
     removed: BTreeSet<NodeId>,
-    /// The latest change to the network's name this node knows of, or `None` when it knows of
-    /// none: see [`network_name`](crate::network_name). Only ever held with a network.
     name: Option<NameChange>,
 }
 
 impl NetworkState {
-    /// The record of a node that has never been in a network.
     fn empty() -> Self {
         Self {
             counter: 0,
@@ -189,28 +69,17 @@ impl NetworkState {
         }
     }
 
-    /// The next value of the counter, for a change this node is making now.
     fn tick(&mut self) -> Stamp {
-        // Saturating, because another node's counter is what this one moves past, and a
-        // node that sent the largest counter there is must not make this one panic.
         self.counter = self.counter.saturating_add(1);
         self.counter
     }
 
-    /// Merge `theirs` into this record by the merge rule, and move the counter past every
-    /// stamp in it.
     fn absorb(&mut self, theirs: &[Entry]) {
         self.entries = membership::merge(&self.entries, theirs);
         let newest = theirs.iter().map(Entry::newest_stamp).max().unwrap_or(0);
         self.counter = self.counter.max(newest);
     }
 
-    /// Merge what another node told this one: `theirs`, from the record of a node whose
-    /// counter was at least `counter`.
-    ///
-    /// The counter moves past everything heard, entries about this node included. Those
-    /// entries are then dropped, because a record holds the *other* nodes: whatever
-    /// another node says about this one, this node is the one that knows.
     fn learn(&mut self, this_node: NodeId, counter: Stamp, theirs: &[Entry]) {
         self.counter = self.counter.max(counter);
         let newest = theirs.iter().map(Entry::newest_stamp).max().unwrap_or(0);
@@ -224,20 +93,16 @@ impl NetworkState {
         self.absorb(&others);
     }
 
-    /// The entries that are members: neither removal markers nor nodes removed from the
-    /// network.
     fn members(&self) -> impl Iterator<Item = &Entry> {
         self.entries
             .iter()
             .filter(|entry| entry.is_member() && !self.removed.contains(&entry.node))
     }
 
-    /// The entry for `node`, if it is a member.
     fn member(&self, node: NodeId) -> Option<&Entry> {
         self.members().find(|entry| entry.node == node)
     }
 
-    /// Every member's node ID: none in no network.
     fn member_ids(&self) -> BTreeSet<NodeId> {
         if self.network.is_none() {
             return BTreeSet::new();
@@ -246,83 +111,43 @@ impl NetworkState {
     }
 }
 
-/// How a node answers a hello: see [`NetworkStore::greet`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Greeting {
-    /// Same network, and the dialler is a member: a sync follows.
-    Welcome {
-        /// This node's network, which is the one claimed.
-        network: NetworkId,
-        /// This node's counter.
-        counter: Stamp,
-    },
-    /// This node is not in the claimed network, as of this stamp.
-    NotInNetwork {
-        /// A fresh stamp from this node's counter, which the dialler records its leave at.
-        counter: Stamp,
-    },
-    /// Same network, and the dialler is not a member.
+    Welcome { network: NetworkId, counter: Stamp },
+    NotInNetwork { counter: Stamp },
     NotMember,
-    /// Not in the claimed network, and part-way through a join, so not saying anything
-    /// stamped: see [`NetworkStore::start_join`].
     Joining,
 }
 
-/// What asking to remove a node came to: see [`NetworkStore::remove`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Removal {
-    /// The node is removed from this node's network from now on.
     Removed,
-    /// This node is in no network, so there is nobody to remove.
     NotInNetwork,
-    /// The node is this node, which leaves rather than being removed.
     Itself,
-    /// This node doesn't list the node as a member: it never was one, it left, or it was
-    /// removed already.
     NotMember,
 }
 
-/// What admitting a joiner produced: what the joiner is answered with, and who to tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Admitted {
-    /// The network the joiner is in now.
     pub(crate) network: NetworkId,
-    /// The joiner's new entry, with the stamp its join was given: what the other members
-    /// are told.
     pub(crate) joined: Entry,
-    /// This node's counter once the join was stamped, which the joiner moves past.
     pub(crate) counter: Stamp,
-    /// This node's whole record, removal markers and the joiner's own entry included: what
-    /// the joiner merges.
     pub(crate) entries: Vec<Entry>,
-    /// Every member except the joiner, on the address this node has for it: who to tell.
     pub(crate) others: Vec<EndpointAddr>,
 }
 
-/// The file: [`RECORD_VERSION`] and the record.
 #[derive(Serialize, Deserialize)]
 struct StoredRecord {
-    /// The shape of this file: [`RECORD_VERSION`].
     version: u32,
-    /// This node's counter.
     counter: Stamp,
-    /// The network ID as hex, or `null` for no network.
     network: Option<String>,
-    /// One entry per other node, members and removal markers.
     nodes: Vec<StoredEntry>,
-    /// The nodes removed from the network, as hex. Left out when there are none, so a record
-    /// with none is the record an older build wrote, and an older build reads one with some by
-    /// ignoring them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     removed: Vec<EndpointId>,
-    /// The latest change to the network's name, left out when there is none, so an older build
-    /// reads the record by ignoring it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     network_name: Option<StoredName>,
 }
 
-/// A change to the network's name as the file holds it: the name, or `null` for a clear, its
-/// stamp, and the node that made it.
 #[derive(Serialize, Deserialize)]
 struct StoredName {
     name: Option<String>,
@@ -330,34 +155,26 @@ struct StoredName {
     by: EndpointId,
 }
 
-/// One [`Entry`] as the file holds it.
 #[derive(Serialize, Deserialize)]
 struct StoredEntry {
-    /// The node this entry is about, as hex.
     id: EndpointId,
-    /// Where it was last known to be dialable.
     addr: StoredAddr,
-    /// Its latest join or leave.
     change: StoredChange,
 }
 
-/// An [`Addr`] as the file holds it: the ID is the entry's, so only the addresses are here.
 #[derive(Serialize, Deserialize)]
 struct StoredAddr {
     stamp: Stamp,
     addrs: BTreeSet<TransportAddr>,
 }
 
-/// A [`Change`] as the file holds it.
 #[derive(Serialize, Deserialize)]
 struct StoredChange {
     status: StoredStatus,
     stamp: Stamp,
-    /// The node that recorded the change, as hex.
     by: EndpointId,
 }
 
-/// A [`Status`] as the file holds it.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum StoredStatus {
@@ -366,15 +183,7 @@ enum StoredStatus {
 }
 
 impl NetworkStore {
-    /// Read the record at `path`, or start an empty one where the file is not there.
-    /// `this_node` is the node the record belongs to, which every change it makes itself
-    /// is recorded by.
-    ///
-    /// A record this build cannot read is an error, not an empty network: a node that
-    /// silently started over would quietly stop trusting the members it had.
     pub(crate) fn open(path: PathBuf, this_node: NodeId) -> Result<NetworkStore> {
-        // A `.tmp` left by a run killed between writing and renaming is not a record, and
-        // nothing here reads it, so it goes before anything looks at the directory again.
         fs::remove_if_present(&temp_path(&path))?;
 
         let state = read_record(&path)?.unwrap_or_else(NetworkState::empty);
@@ -389,13 +198,6 @@ impl NetworkStore {
         })
     }
 
-    /// Call `hear` with the members there are after every change to the record, under the
-    /// record's lock: what keeps something that belongs to the members, such as who may run
-    /// commands on this node, from outliving a member's leave or removal. Only the first call
-    /// registers anything.
-    ///
-    /// `hear` must not call back into this store, and may take a lock of its own, which is then
-    /// always taken after the record's: see [`with_members`](Self::with_members).
     pub(crate) fn on_members_changed(
         &self,
         hear: impl Fn(&BTreeSet<NodeId>) + Send + Sync + 'static,
@@ -403,23 +205,15 @@ impl NetworkStore {
         let _ = self.members_changed.set(MembersChanged(Box::new(hear)));
     }
 
-    /// The members of this node's network now: none in no network.
     pub(crate) fn member_ids(&self) -> BTreeSet<NodeId> {
         self.lock().member_ids()
     }
 
-    /// Run `act` with the members there are, holding the record's lock for as long as it runs, so
-    /// the members can't change in between: what adding something only a member may have does.
     pub(crate) fn with_members<T>(&self, act: impl FnOnce(&BTreeSet<NodeId>) -> T) -> T {
         let state = self.lock();
         act(&state.member_ids())
     }
 
-    /// What this node's network is, as `noos net` reports it.
-    ///
-    /// Only members are reported: a node that left is a removal marker in the record, and
-    /// not a member. Every member is reported with `connection: None`: whether a link is
-    /// open right now is something only a dial can tell, and links come with `ping`.
     pub(crate) fn network(&self) -> Network {
         let state = self.lock();
 
@@ -435,53 +229,26 @@ impl NetworkStore {
         }
     }
 
-    /// Whether `node` is a member of this node's network.
-    ///
-    /// Membership from the record, which is stored rather than observed: `true` says this
-    /// node trusts that node enough to answer it, not that anything is dialable now. A node
-    /// that left is not a member. Only tests ask it on its own: the member protocol asks it as
-    /// part of [`NetworkStore::greet`].
     #[cfg(test)]
     pub(crate) fn is_member(&self, node: NodeId) -> bool {
         self.lock().member(node).is_some()
     }
 
-    /// Where this node would dial `node`, if it is a member: its membership and its dialable
-    /// address, in one lookup.
-    ///
-    /// `None` means this node does not list `node` as a member, which is what lets it refuse
-    /// to act on a node ID it does not trust before dialling anyone. A member whose record
-    /// holds no addresses is still `Some`: it is a member, and it simply cannot be reached
-    /// from what this node has, which is a thing the dial is what reports.
     pub(crate) fn member_addr(&self, node: NodeId) -> Option<EndpointAddr> {
         self.lock()
             .member(node)
             .map(|entry| entry.addr.addr.clone())
     }
 
-    /// The network this node is in, or `None` for none.
-    ///
-    /// A join is refused before anyone is dialled on the strength of this, because a node
-    /// is in one network at a time.
     pub(crate) fn network_id(&self) -> Option<NetworkId> {
         self.lock().network
     }
 
-    /// This node's counter: the highest stamp it has given or heard of.
-    ///
-    /// Only tests ask it on its own: a joiner's offer carries the counter
-    /// [`start_join`](Self::start_join) read.
     #[cfg(test)]
     pub(crate) fn counter(&self) -> Stamp {
         self.lock().counter
     }
 
-    /// Merge `entries`, which a member sent, into the record, and save it.
-    ///
-    /// This is what an announcement does. Each entry keeps the stamp it came with, so an
-    /// announcement that arrives late, after a newer leave for the same node, loses to that
-    /// leave rather than re-adding the node. The counter moves past every stamp in it, and
-    /// an entry about this node is dropped: a record holds the other nodes.
     pub(crate) fn merge(&self, entries: &[Entry]) -> Result<()> {
         let this_node = self.this_node;
 
@@ -491,24 +258,6 @@ impl NetworkStore {
         })
     }
 
-    /// Admit `joiner`, whose counter is `joiner_counter`, to this node's network, starting
-    /// one if it has none, and report what the joiner and the other members need: see
-    /// [`Admitted`].
-    ///
-    /// The join is stamped above both this node's counter and the joiner's. Above this
-    /// node's, so it wins over any leave this node holds for the joiner. Above the
-    /// joiner's, so it wins over a leave of the joiner's own that this node never heard
-    /// of: the joiner stamped that leave from its counter, so its counter is at least that
-    /// stamp. Either way, a node that left can be invited again.
-    ///
-    /// A node already holding a record for `joiner` keeps one, with the address it was
-    /// just offered. That is what makes a join whose answer was lost recoverable: the
-    /// joiner is a member here whether the answer arrived or not, and joining again with
-    /// a new code reports the same network instead of adding the node a second time.
-    ///
-    /// The record is saved before the answer is composed, so nothing the joiner is told
-    /// about outlives the file that says it.
-    ///
     pub(crate) fn accept_join(
         &self,
         joiner: EndpointAddr,
@@ -518,7 +267,6 @@ impl NetworkStore {
         let by = self.this_node;
 
         self.update(|state| {
-            // Removed for good: no code makes it a member again.
             if state.removed.contains(&node) {
                 return Err(Error::Removed { node: by });
             }
@@ -547,18 +295,6 @@ impl NetworkStore {
         })
     }
 
-    /// Record the join this node made: the network it joined, and the state its inviter
-    /// answered with, which this node merges into its own.
-    ///
-    /// `counter` is the inviter's, and this node's counter moves past it and past every
-    /// stamp in `entries`, so nothing this node stamps later loses to a change it was
-    /// just told about. Removal markers are kept like any other entry: they are what stops
-    /// an older member list from re-adding a node that left. An entry about this node is
-    /// dropped, because a record holds the other nodes.
-    ///
-    /// Refused if this node is already in a *different* network. Two member lists merging
-    /// into one network nobody agreed to is worse than refusing the join, and it is the
-    /// same rule the local socket enforces before a join is even dialled.
     pub(crate) fn record_join(
         &self,
         network: NetworkId,
@@ -569,8 +305,6 @@ impl NetworkStore {
 
         self.update(|state| {
             match state.network {
-                // Two member lists merging into one network nobody agreed to is worse than
-                // refusing the join.
                 Some(existing) if existing != network => {
                     return Err(Error::AlreadyInNetwork { network: existing });
                 }
@@ -583,20 +317,6 @@ impl NetworkStore {
         })
     }
 
-    /// How to answer a hello: a dialler `dialler`, whose counter is `dialler_counter`,
-    /// claiming `claimed`.
-    ///
-    /// Network first, then membership. A node not in `claimed` says so whoever asks, and
-    /// says nothing about which network it is in, if any: the dialler records this node's
-    /// leave from that answer, which is how a node that left is dropped by members it could
-    /// not tell. Only then does membership matter: in the same network, a node this one does
-    /// not list is refused.
-    ///
-    /// The "not in your network" counter is a fresh stamp above both counters, kept before it
-    /// is answered. Example: the dialler holds this node joined at 9, recorded by its
-    /// inviter, and this node's counter is 9 too. Answered with 9, the leave would tie with
-    /// the join and lose or win on node IDs alone; answered with 10, it wins. And kept,
-    /// because this node's next join has to be stamped above the leave the dialler now holds.
     pub(crate) fn greet(
         &self,
         claimed: NetworkId,
@@ -618,7 +338,6 @@ impl NetworkStore {
         }
 
         self.update(|state| {
-            // Checked again under the lock that writes: the network may have changed since.
             if state.network == Some(claimed) {
                 return Ok(Greeting::NotMember);
             }
@@ -632,8 +351,6 @@ impl NetworkStore {
         })
     }
 
-    /// What this node sends first in a sync: its network, its counter and every entry,
-    /// removal markers included. `None` when it is in no network, which has nothing to sync.
     pub(crate) fn sync_state(&self) -> Option<(NetworkId, Stamp, Vec<Entry>)> {
         let state = self.lock();
         let network = state.network?;
@@ -641,16 +358,6 @@ impl NetworkStore {
         Some((network, state.counter, state.entries.clone()))
     }
 
-    /// Merge the state `sender` sent in a sync for `network`, save it, and report the merged
-    /// counter and entries to answer with.
-    ///
-    /// `sender_addr` is the address the sender says it is on now, stamped with `counter`. It
-    /// is merged into the sender's entry like any address, so the newer one wins. Only as
-    /// the sender's own, and only into an entry this node has: an address naming another
-    /// node, or one with nothing to dial, is ignored, and an address never adds a node.
-    ///
-    /// `None`, and nothing merged, if this node is not in `network`: lists for different
-    /// networks are never merged, so a node can never be pulled into a stranger's network.
     pub(crate) fn sync(
         &self,
         network: NetworkId,
@@ -684,15 +391,6 @@ impl NetworkStore {
         })
     }
 
-    /// Note that this node is about to advertise `current` as its own address in a sync,
-    /// moving its counter on first if `current` is not what it advertised last.
-    ///
-    /// A sync's address is stamped with the sync's counter, and the newer address wins. A
-    /// node that restarted on a new port may still have the counter it joined with, which
-    /// is the stamp its members hold its old address at: the two would tie, and a tie is
-    /// settled by the addresses themselves, so half the time the old one would win. Moving
-    /// the counter first puts the new address above every address this node advertised
-    /// before. The same address again moves nothing, so syncs do not spend stamps.
     pub(crate) fn advertise(&self, current: &EndpointAddr) -> Result<()> {
         let mut advertised = self.advertised.lock().expect("advertised address lock");
         if advertised.as_ref() == Some(current) {
@@ -708,17 +406,6 @@ impl NetworkStore {
         Ok(())
     }
 
-    /// Start a join this node is making, and read the counter its offer carries, until the
-    /// returned [`JoinInFlight`] is dropped.
-    ///
-    /// The inviter stamps the join above that counter. Until the join is over, a hello for
-    /// a network this node is not in is answered [`Greeting::Joining`], with no stamp,
-    /// rather than "not in your network": that answer is stamped above this node's counter,
-    /// so given now it could beat the join. Example: C offers with counter 4 and B stamps
-    /// the join 5. B, restarting, said hello to C a moment earlier, and C, in no network yet,
-    /// answers "not in your network" at 6. B records C's leave at 6 over the join at 5, and
-    /// tells every member it syncs with. Read under the same lock as a hello is answered
-    /// under, so no answer falls between the counter and the flag.
     pub(crate) fn start_join(&self) -> JoinInFlight<'_> {
         let state = self.lock();
         *self.joining() = true;
@@ -729,8 +416,6 @@ impl NetworkStore {
         }
     }
 
-    /// Who this node dials as it starts: every member, on the address it has for it. Empty
-    /// in no network, whatever the record holds: there is no network to say hello for.
     pub(crate) fn members_to_sync(&self) -> Vec<EndpointAddr> {
         let state = self.lock();
         if state.network.is_none() {
@@ -743,11 +428,6 @@ impl NetworkStore {
             .collect()
     }
 
-    /// Every member, on the address this node has for it, with the join that made it one.
-    /// Empty in no network.
-    ///
-    /// A member's join is what its hardware is kept under: a member that leaves and joins
-    /// again has a new one, so nothing kept from before it left is shown for it.
     pub(crate) fn members_with_joins(&self) -> Vec<(EndpointAddr, Change)> {
         let state = self.lock();
         if state.network.is_none() {
@@ -760,8 +440,6 @@ impl NetworkStore {
             .collect()
     }
 
-    /// The join that made `node` a member of this node's network, or `None` when it is not
-    /// one: this node is in no network, or does not list `node`, or `node` left.
     pub(crate) fn membership(&self, node: NodeId) -> Option<Change> {
         let state = self.lock();
         state.network?;
@@ -769,12 +447,6 @@ impl NetworkStore {
         state.member(node).map(|entry| entry.change)
     }
 
-    /// Record that `node` left, at `stamp` and by `node` itself: what this node does when a
-    /// member answers that it is not in this node's network.
-    ///
-    /// The answer came over a connection iroh authenticated as `node`, so it is `node`
-    /// saying it, and only `node` can. The address this node had for it is kept with the
-    /// marker.
     pub(crate) fn record_left(&self, node: NodeId, stamp: Stamp) -> Result<()> {
         self.update(|state| {
             let addr = state
@@ -802,13 +474,6 @@ impl NetworkStore {
         })
     }
 
-    /// Stamp this node's own leave with the next counter value, and keep that counter before
-    /// anyone is told: the stamp has to stay used even if this node stops halfway.
-    ///
-    /// Reports the leave, recorded by this node, and the addresses of the members to tell.
-    /// `None`, with nothing changed, when this node is in no network. The network itself is
-    /// kept until [`forget_network`](Self::forget_network): the members are told over member
-    /// connections, which start with a hello for this network.
     pub(crate) fn stamp_leave(&self) -> Result<Option<(Change, Vec<EndpointAddr>)>> {
         let this_node = self.this_node;
 
@@ -833,15 +498,10 @@ impl NetworkStore {
         })
     }
 
-    /// Whether `node` was removed from this node's network.
     pub(crate) fn is_removed(&self, node: NodeId) -> bool {
         self.lock().removed.contains(&node)
     }
 
-    /// Remove `node` from this node's network, for good, and save it: what `noos remove` does.
-    ///
-    /// Refused, changing nothing, in this order: this node is in no network; `node` is this
-    /// node; `node` is not a member, which a node removed already is not.
     pub(crate) fn remove(&self, node: NodeId) -> Result<Removal> {
         let this_node = self.this_node;
 
@@ -861,8 +521,6 @@ impl NetworkStore {
         })
     }
 
-    /// The network this node is in and every node removed from it that this node knows of:
-    /// what it gives a member. `None` in no network.
     pub(crate) fn removals(&self) -> Option<(NetworkId, Vec<NodeId>)> {
         let state = self.lock();
         let network = state.network?;
@@ -870,12 +528,6 @@ impl NetworkStore {
         Some((network, state.removed.iter().copied().collect()))
     }
 
-    /// Keep the removals `from` gave for `network`, save them, and report the ones this node
-    /// did not know of.
-    ///
-    /// Taken only from a member: a node this node is in another network from, doesn't list, or
-    /// removed, gives nothing, and `None` says so. A removal of this node itself is not kept,
-    /// because a record holds the other nodes.
     pub(crate) fn learn_removals(
         &self,
         network: NetworkId,
@@ -899,33 +551,21 @@ impl NetworkStore {
         })
     }
 
-    /// Forget the network: its ID, every entry, removal markers included, and every removal.
-    /// The counter is kept, so a later join is stamped above the leave the members hold for
-    /// this node.
     pub(crate) fn forget_network(&self) -> Result<()> {
         self.update(|state| {
             state.network = None;
             state.entries.clear();
             state.removed.clear();
-            // The name belongs to the network left: the next one has its own, or none.
             state.name = None;
             Ok(())
         })
     }
 
-    /// This node's network and the latest change to its name this node holds, or `None` in no
-    /// network.
     pub(crate) fn network_name(&self) -> Option<(NetworkId, Option<NameChange>)> {
         let state = self.lock();
         state.network.map(|network| (network, state.name.clone()))
     }
 
-    /// Set the network's name to `name`, or clear it with `None`, as a change this node makes
-    /// while its clock reads `now_ms`, stamped above the change it holds: see
-    /// [`next_stamp`](crate::network_name::next_stamp).
-    ///
-    /// Fails with [`Error::NotInNetwork`] in no network. Saved before it is held, like every
-    /// change to the record, so a change that can't be saved changes nothing.
     pub(crate) fn set_network_name(&self, name: Option<NetworkName>, now_ms: u64) -> Result<()> {
         let by = self.this_node;
         self.update(|state| {
@@ -938,12 +578,6 @@ impl NetworkStore {
         })
     }
 
-    /// Keep `change`, which `from` gave for `network`, when this node is in that network, `from` is
-    /// still a member by `join`, and `change` beats the one held. `true` when it was kept.
-    ///
-    /// The membership is checked under the record's lock, in the step that saves the change, so a
-    /// member removed, or that left and joined again, while the change was on its way can't have
-    /// it kept.
     pub(crate) fn take_network_name(
         &self,
         network: NetworkId,
@@ -962,33 +596,17 @@ impl NetworkStore {
         })
     }
 
-    /// Apply `change` to the record, save it, and report what `change` returned.
-    ///
-    /// This is the only way the record changes, so a change is never left in memory with
-    /// the file behind it: it is written first, and one that cannot be written is not
-    /// applied at all, leaving memory and file agreeing on the older state. A `change`
-    /// that refuses for a reason of its own is not applied either, so "this node is
-    /// already in another network" leaves the record exactly as it was.
     pub(crate) fn update<T>(
         &self,
         change: impl FnOnce(&mut NetworkState) -> Result<T>,
     ) -> Result<T> {
-        // Held for the whole change, write included, so one change cannot overwrite
-        // another's copy of the record. The write is a short local file write, and no
-        // `await` happens under this lock.
         let mut state = self.lock();
 
-        // A copy, which only becomes the record once it has been written: a change that
-        // refuses for a reason of its own, or whose write fails, is dropped with the copy,
-        // so memory and file both keep saying the older state and a node never claims a
-        // membership a restart would lose.
         let mut candidate = state.clone();
 
         let done = change(&mut candidate)?;
 
         candidate.entries.sort_by_key(|entry| entry.node);
-        // A change that changed nothing is not written: the file already says it, and a node
-        // that has never been in a network keeps having no file.
         if candidate != *state {
             write_record(&self.path, &candidate)?;
             *state = candidate;
@@ -1010,11 +628,6 @@ impl NetworkStore {
     }
 }
 
-/// Save `state` to `path`: a new private file, synced, renamed over the record, and the
-/// directory synced so the rename itself holds.
-///
-/// A leftover `temp_path` is cleared first: `create_private_file` refuses a name that is
-/// already taken, and a previous run killed part-way is exactly how it can be.
 fn write_record(path: &Path, state: &NetworkState) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(&to_stored(state)).map_err(|err| {
         Error::Io(std::io::Error::new(
@@ -1028,7 +641,6 @@ fn write_record(path: &Path, state: &NetworkState) -> Result<()> {
 
     let mut file = fs::create_private_file(&temp)?;
     file.write_all(&bytes)?;
-    // The contents are durable before the rename puts them where a reader looks.
     file.sync_all()?;
     drop(file);
 
@@ -1040,11 +652,6 @@ fn write_record(path: &Path, state: &NetworkState) -> Result<()> {
     Ok(())
 }
 
-/// Read the record at `path`. `Ok(None)` means the file is not there, which is the whole
-/// meaning of "this node has never been in a network".
-///
-/// A file that is there but is not a record this build understands is an error: starting
-/// over would quietly drop the members this node trusted.
 fn read_record(path: &Path) -> Result<Option<NetworkState>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -1052,9 +659,6 @@ fn read_record(path: &Path) -> Result<Option<NetworkState>> {
         Err(err) => return Err(Error::Io(err)),
     };
 
-    // The version comes off first, before the record is read as this build's shape: a
-    // newer shape may be missing fields this one needs, and "version 3 is not a shape
-    // this build reads" is the true report, not "missing field `nodes`".
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
         unreadable_record(format!("{} is not a network record: {err}", path.display()))
     })?;
@@ -1091,11 +695,6 @@ fn read_record(path: &Path) -> Result<Option<NetworkState>> {
     Ok(Some(from_stored(stored)?))
 }
 
-/// The file's contents as a record: the network ID parsed from hex, and the entries in
-/// the order the record is kept in.
-///
-/// The counter is moved past every stamp the file holds, so a file edited by hand cannot
-/// make this node give a change a stamp it has already seen.
 fn from_stored(stored: StoredRecord) -> Result<NetworkState> {
     let network = match stored.network {
         Some(text) => Some(text.parse::<NetworkId>()?),
@@ -1122,8 +721,6 @@ fn from_stored(stored: StoredRecord) -> Result<NetworkState> {
         })
         .collect();
 
-    // A name that isn't one is a change to forget: the next exchange brings the network's back.
-    // One held with no network is dropped too, as no record of this build saves one.
     let name = stored
         .network_name
         .filter(|_| network.is_some())
@@ -1146,13 +743,11 @@ fn from_stored(stored: StoredRecord) -> Result<NetworkState> {
         removed: stored.removed.into_iter().map(NodeId::from).collect(),
         name,
     };
-    // Through the merge, which sorts the entries, keeps one per node, and moves the counter.
     state.absorb(&entries);
 
     Ok(state)
 }
 
-/// The record as the file holds it.
 fn to_stored(state: &NetworkState) -> StoredRecord {
     StoredRecord {
         version: RECORD_VERSION,
@@ -1186,7 +781,6 @@ fn to_stored(state: &NetworkState) -> StoredRecord {
     }
 }
 
-/// A record on disk that this build cannot use.
 fn unreadable_record(message: String) -> Error {
     Error::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
@@ -1194,7 +788,6 @@ fn unreadable_record(message: String) -> Error {
     ))
 }
 
-/// The file a half-finished write leaves behind.
 fn temp_path(path: &Path) -> PathBuf {
     path.with_extension("json.tmp")
 }
@@ -1212,17 +805,14 @@ mod tests {
 
     use super::*;
 
-    /// A node ID that is a real ed25519 key, so it behaves like a member's.
     fn node(seed: u8) -> NodeId {
         NodeId::from(SecretKey::from_bytes(&[seed; 32]).public())
     }
 
-    /// The node the store under test belongs to.
     fn me() -> NodeId {
         node(200)
     }
 
-    /// A member's address on its own, which is what an announcement carries.
     fn addr(node: NodeId, port: u16) -> EndpointAddr {
         EndpointAddr::from_parts(
             node.into(),
@@ -1233,8 +823,6 @@ mod tests {
         )
     }
 
-    /// An entry for `node` with `status` at `stamp`, recorded by [`me`], on `port` learned
-    /// at the same stamp.
     fn entry(node: NodeId, port: u16, status: Status, stamp: Stamp) -> Entry {
         Entry {
             node,
@@ -1250,17 +838,14 @@ mod tests {
         }
     }
 
-    /// A member: `node` joined at `stamp`, dialable on `port`.
     fn joined(node: NodeId, port: u16, stamp: Stamp) -> Entry {
         entry(node, port, Status::Joined, stamp)
     }
 
-    /// A network ID, so tests do not depend on [`NetworkId::generate`].
     fn network_id(seed: u8) -> NetworkId {
         NetworkId::from_bytes([seed; NetworkId::LEN])
     }
 
-    /// A record path in a fresh temp directory, which the store must not assume exists.
     struct Dir(TempDir);
 
     impl Dir {
@@ -1286,7 +871,6 @@ mod tests {
         }
     }
 
-    /// Put a network with two members in the record.
     fn fill(store: &NetworkStore) {
         store
             .update(|state| {
@@ -1297,7 +881,6 @@ mod tests {
             .expect("save a network record");
     }
 
-    /// The name `store` holds for its network, as text, or `None` for none.
     fn held_name(store: &NetworkStore) -> Option<String> {
         store
             .network_name()
@@ -1310,7 +893,6 @@ mod tests {
         text.parse().expect("a valid name")
     }
 
-    /// The change `by` makes, with `stamp`, setting `text`.
     fn name_change(text: &str, stamp: u64, by: NodeId) -> NameChange {
         NameChange {
             name: Some(named(text)),
@@ -1319,12 +901,10 @@ mod tests {
         }
     }
 
-    /// The join a member of `store` is one by.
     fn join_of(store: &NetworkStore, member: NodeId) -> Change {
         store.membership(member).expect("a member")
     }
 
-    /// The network's name is kept in the record, across a restart, and a clear too.
     #[test]
     fn the_network_name_is_kept_in_the_record() {
         let dir = Dir::new();
@@ -1345,8 +925,6 @@ mod tests {
         );
     }
 
-    /// A record with no change to the name has no `network_name`, so an older build reads it as
-    /// before, and a node in no network can't name one.
     #[test]
     fn a_record_without_a_name_has_none_and_no_network_has_no_name() {
         let dir = Dir::new();
@@ -1361,8 +939,6 @@ mod tests {
         assert!(!dir.text().contains("network_name"), "{}", dir.text());
     }
 
-    /// A change this node makes is stamped with its clock, or above the change it holds when that
-    /// is ahead of the clock, so it wins over the change it replaces.
     #[test]
     fn a_change_made_after_learning_one_from_a_fast_clock_still_wins() {
         let dir = Dir::new();
@@ -1385,8 +961,6 @@ mod tests {
         assert_eq!(held.stamp, 9001);
     }
 
-    /// A member's change is kept only when it beats the one held, for this node's network, from a
-    /// node that is still a member by the join it gave it by.
     #[test]
     fn a_change_is_taken_only_from_a_member_for_this_network_when_newer() {
         let dir = Dir::new();
@@ -1437,7 +1011,6 @@ mod tests {
         assert_eq!(held_name(&store).as_deref(), Some("reno"));
     }
 
-    /// Leaving forgets the name in the same write that forgets the network.
     #[test]
     fn forgetting_the_network_forgets_its_name() {
         let dir = Dir::new();
@@ -1597,8 +1170,6 @@ mod tests {
 
         let err = NetworkStore::open(dir.path(), me()).expect_err("this build cannot read v3");
 
-        // Not an empty network: a node that started over would quietly stop trusting
-        // its members.
         assert!(
             matches!(err, Error::Io(_)),
             "expected a report about the record, got {err:?}"
@@ -1609,8 +1180,6 @@ mod tests {
         );
     }
 
-    /// Version 1 had no stamps and no removal markers. Nobody runs it yet, so it is
-    /// refused rather than upgraded.
     #[test]
     fn a_version_1_record_is_refused() {
         let dir = Dir::new();
@@ -1633,8 +1202,6 @@ mod tests {
         );
     }
 
-    /// Version first, so a shape this build does not know is named as one even when it is
-    /// missing fields this build would need.
     #[test]
     fn a_record_with_no_version_is_refused() {
         let dir = Dir::new();
@@ -1660,8 +1227,6 @@ mod tests {
         assert!(matches!(err, Error::Io(_)), "{err:?}");
     }
 
-    /// A run killed between writing the temp file and renaming it leaves the temp file
-    /// behind. The record it was replacing is still the record.
     #[test]
     fn an_interrupted_write_leaves_the_old_record_in_place() {
         let dir = Dir::new();
@@ -1686,9 +1251,6 @@ mod tests {
         );
     }
 
-    /// A change whose write fails is not applied: memory never claims more than the file.
-    ///
-    /// Unix only, because a mode is how this makes the write fail.
     #[cfg(unix)]
     #[test]
     fn a_change_that_cannot_be_saved_is_not_applied() {
@@ -1699,13 +1261,11 @@ mod tests {
         fill(&first);
         let before = first.lock().clone();
 
-        // A directory this node may not write to, which is how the write really fails.
         std::fs::set_permissions(dir.0.path(), std::fs::Permissions::from_mode(0o500))
             .expect("make the directory unwritable");
 
         let result = first.merge(&[joined(node(3), 44302, 3)]);
 
-        // Writable again before anything else, including the temp dir being removed.
         std::fs::set_permissions(dir.0.path(), std::fs::Permissions::from_mode(0o700))
             .expect("make it writable again");
 
@@ -1743,7 +1303,6 @@ mod tests {
         let dir = Dir::new();
         let store = dir.open();
 
-        // Pushed in the opposite order to the one they sort to.
         store
             .update(|state| {
                 state.entries.push(joined(node(9), 44300, 1));
@@ -1765,8 +1324,6 @@ mod tests {
         );
     }
 
-    /// Whether a node may be answered at all is what the record says, not whether
-    /// anything is dialable right now.
     #[test]
     fn a_record_says_who_is_a_member() {
         let dir = Dir::new();
@@ -1781,8 +1338,6 @@ mod tests {
         );
     }
 
-    /// A node that left stays in the record as a removal marker, and is not a member by
-    /// any of the ways the store answers that.
     #[test]
     fn a_removal_marker_is_kept_and_is_not_a_member() {
         let dir = Dir::new();
@@ -1813,7 +1368,6 @@ mod tests {
         }
     }
 
-    /// A joiner is not told about nodes that left, and they are not announced to.
     #[test]
     fn a_node_that_left_is_not_named_to_a_joiner() {
         let dir = Dir::new();
@@ -1845,7 +1399,6 @@ mod tests {
         );
     }
 
-    /// Every join this node admits is stamped with the next value of its counter.
     #[test]
     fn each_join_gets_the_next_stamp() {
         let dir = Dir::new();
@@ -1900,8 +1453,6 @@ mod tests {
         );
     }
 
-    /// A file whose counter is behind its own stamps, which only a hand edit makes, is
-    /// read with the counter moved past them.
     #[test]
     fn loading_moves_the_counter_past_the_stamps_in_the_file() {
         let dir = Dir::new();
@@ -1918,7 +1469,6 @@ mod tests {
         assert_eq!(dir.open().lock().counter, 8);
     }
 
-    /// A node that left keeps its counter, so a later join is stamped above its own leave.
     #[test]
     fn the_counter_survives_having_no_network() {
         let dir = Dir::new();
@@ -1965,7 +1515,6 @@ mod tests {
         );
     }
 
-    /// What an announcement does to the record.
     #[test]
     fn an_announcement_adds_a_member_and_is_kept() {
         let dir = Dir::new();
@@ -1995,7 +1544,6 @@ mod tests {
         );
     }
 
-    /// What a join does to the node that admits it.
     #[test]
     fn accepting_a_join_starts_a_network_when_there_is_none() {
         let dir = Dir::new();
@@ -2023,7 +1571,6 @@ mod tests {
         );
     }
 
-    /// A joiner is told the members it has never met, and not itself.
     #[test]
     fn accepting_a_join_answers_with_the_other_members_only() {
         let dir = Dir::new();
@@ -2052,7 +1599,6 @@ mod tests {
         );
     }
 
-    /// The lost-answer case, in the record: joining twice lists the node once.
     #[test]
     fn accepting_a_join_twice_for_the_same_node_lists_it_once() {
         let dir = Dir::new();
@@ -2077,7 +1623,6 @@ mod tests {
             store.network()
         );
 
-        // The second join's address won, because it is the one that just worked.
         assert_eq!(
             store.member_addr(node(1)),
             Some(addr(node(1), 45000)),
@@ -2089,8 +1634,6 @@ mod tests {
         );
     }
 
-    /// A node that left can be invited again: the inviter stamps the join above the leave
-    /// it holds.
     #[test]
     fn accepting_a_join_from_a_node_that_left_makes_it_a_member_again() {
         let dir = Dir::new();
@@ -2117,9 +1660,6 @@ mod tests {
         assert_eq!(entry.change.stamp, 51, "above the leave: {entry:?}");
     }
 
-    /// The joiner's counter is at least the stamp of any leave it made, so a join stamped
-    /// above it beats that leave everywhere, including at members that heard of the leave
-    /// when this node did not.
     #[test]
     fn accepting_a_join_stamps_it_above_the_joiners_counter() {
         let dir = Dir::new();
@@ -2135,7 +1675,6 @@ mod tests {
         assert_eq!(admitted.joined.change.by, me(), "recorded by this node");
         assert_eq!(admitted.counter, 11, "and this node's counter is there now");
 
-        // At a member that holds the joiner's leave at 10, the join wins.
         let elsewhere = membership::merge(
             &[entry(node(3), 44302, Status::Left, 10)],
             std::slice::from_ref(&admitted.joined),
@@ -2143,7 +1682,6 @@ mod tests {
         assert!(elsewhere[0].is_member(), "{elsewhere:?}");
     }
 
-    /// A joiner whose counter is behind this node's does not pull the stamp back.
     #[test]
     fn accepting_a_join_stamps_it_above_this_nodes_counter() {
         let dir = Dir::new();
@@ -2157,7 +1695,6 @@ mod tests {
         assert_eq!(admitted.joined.change.stamp, 3, "{admitted:?}");
     }
 
-    /// The joiner is handed the whole record, its own new entry included.
     #[test]
     fn accepting_a_join_hands_over_the_whole_record() {
         let dir = Dir::new();
@@ -2170,8 +1707,6 @@ mod tests {
         assert!(admitted.entries.contains(&admitted.joined), "{admitted:?}");
     }
 
-    /// A join announced late, after this node heard a newer leave for the same node, loses
-    /// to the leave: the announcement keeps the stamp it was given.
     #[test]
     fn a_late_older_announcement_does_not_re_add_a_node_that_left() {
         let dir = Dir::new();
@@ -2189,7 +1724,6 @@ mod tests {
         assert_eq!(store.lock().counter, 5, "nothing above 5 was heard");
     }
 
-    /// An announcement is merged with the stamp it came with, not one of this node's.
     #[test]
     fn an_announcement_keeps_its_stamp_and_moves_the_counter_past_it() {
         let dir = Dir::new();
@@ -2207,8 +1741,6 @@ mod tests {
         assert_eq!(state.counter, 9, "{state:?}");
     }
 
-    /// An entry about this node is not kept, because a record holds the other nodes, but
-    /// its stamp was still heard.
     #[test]
     fn an_entry_about_this_node_is_dropped_but_its_stamp_counts() {
         let dir = Dir::new();
@@ -2227,7 +1759,6 @@ mod tests {
         assert_eq!(state.counter, 12, "{state:?}");
     }
 
-    /// What a join does to the node that made it.
     #[test]
     fn recording_a_join_keeps_every_member_it_was_told_with_its_address() {
         let dir = Dir::new();
@@ -2257,8 +1788,6 @@ mod tests {
         assert_eq!(dir.open().network(), network);
     }
 
-    /// The joiner keeps removal markers, drops its own entry, and moves its counter past
-    /// every stamp it was told and past its inviter's counter.
     #[test]
     fn recording_a_join_merges_the_inviters_state() {
         let dir = Dir::new();
@@ -2290,7 +1819,6 @@ mod tests {
         );
     }
 
-    /// A node is in one network: the record refuses to merge another one into it.
     #[test]
     fn recording_a_join_into_another_network_is_refused_and_changes_nothing() {
         let dir = Dir::new();
@@ -2313,7 +1841,6 @@ mod tests {
         );
     }
 
-    /// Announcing a member again says where it is now, rather than listing it twice.
     #[test]
     fn an_announcement_moves_a_member_rather_than_duplicating_it() {
         let dir = Dir::new();
@@ -2332,8 +1859,6 @@ mod tests {
         );
     }
 
-    /// A hello for this node's network from a member is welcomed with the network and the
-    /// counter, and changes nothing.
     #[test]
     fn a_members_hello_for_this_network_is_welcomed() {
         let dir = Dir::new();
@@ -2359,7 +1884,6 @@ mod tests {
         );
     }
 
-    /// A hello for this node's network from a node it does not list is refused.
     #[test]
     fn a_strangers_hello_for_this_network_is_refused() {
         let dir = Dir::new();
@@ -2373,10 +1897,6 @@ mod tests {
         assert_eq!(greeting, Greeting::NotMember);
     }
 
-    /// A hello for a network this node is not in is answered with a counter above the
-    /// dialler's and this node's, which this node keeps: the dialler records this node's
-    /// leave at it, so it has to beat every join the dialler holds for this node, and this
-    /// node's own later stamps have to beat it.
     #[test]
     fn a_hello_for_another_network_is_answered_with_a_new_stamp() {
         let dir = Dir::new();
@@ -2396,7 +1916,6 @@ mod tests {
         assert_eq!(dir.open().lock().counter, 11, "and kept");
     }
 
-    /// The same for a node in no network at all.
     #[test]
     fn a_node_in_no_network_answers_every_hello_with_a_new_stamp() {
         let dir = Dir::new();
@@ -2409,7 +1928,6 @@ mod tests {
         assert_eq!(store.network_id(), None, "still in no network");
     }
 
-    /// A counter at the very top does not overflow: it stays there.
     #[test]
     fn a_counter_at_the_top_stays_there() {
         let dir = Dir::new();
@@ -2425,8 +1943,6 @@ mod tests {
         );
     }
 
-    /// A sync for this node's network merges the other side's state and answers with this
-    /// node's, merged.
     #[test]
     fn a_sync_merges_and_answers_with_the_merged_state() {
         let dir = Dir::new();
@@ -2449,7 +1965,6 @@ mod tests {
         assert_eq!(dir.open().lock().counter, 8, "written down");
     }
 
-    /// A sync for any other network is not merged.
     #[test]
     fn a_sync_for_another_network_is_not_merged() {
         let dir = Dir::new();
@@ -2471,7 +1986,6 @@ mod tests {
         assert_eq!(*store.lock(), before, "counter included");
     }
 
-    /// What this node sends first in a sync: its network, counter and entries.
     #[test]
     fn the_state_to_sync_is_the_whole_record() {
         let dir = Dir::new();
@@ -2490,8 +2004,6 @@ mod tests {
         );
     }
 
-    /// A member that says it is not in this node's network is recorded as having left, at
-    /// the stamp it gave and by itself, keeping the address this node had for it.
     #[test]
     fn a_member_that_says_it_left_is_recorded_as_left() {
         let dir = Dir::new();
@@ -2519,8 +2031,6 @@ mod tests {
         assert_eq!(state.counter, 30, "past the stamp it was given");
     }
 
-    /// Leaving starts with a stamp: the next counter value, kept before anyone is told, on
-    /// a leave recorded by this node. It comes with who to tell, and changes nothing else.
     #[test]
     fn a_leave_is_stamped_with_the_next_counter_value() {
         let dir = Dir::new();
@@ -2552,7 +2062,6 @@ mod tests {
         );
     }
 
-    /// Only members are told: a node that already left is not one to tell.
     #[test]
     fn a_leave_is_told_to_members_only() {
         let dir = Dir::new();
@@ -2565,7 +2074,6 @@ mod tests {
         assert_eq!(members, [addr(node(2), 44301)]);
     }
 
-    /// In no network there is nothing to leave, and nothing is stamped.
     #[test]
     fn a_node_in_no_network_stamps_no_leave() {
         let dir = Dir::new();
@@ -2576,8 +2084,6 @@ mod tests {
         assert!(!dir.path().exists(), "nothing written");
     }
 
-    /// Forgetting the network drops the network ID and every entry, removal markers
-    /// included, and keeps the counter, on disk too.
     #[test]
     fn forgetting_the_network_keeps_only_the_counter() {
         let dir = Dir::new();
@@ -2593,7 +2099,6 @@ mod tests {
         assert_eq!(state.counter, 3);
     }
 
-    /// The entry for `node`, members and removal markers alike.
     fn entry_for(store: &NetworkStore, node: NodeId) -> Option<Entry> {
         store
             .lock()
@@ -2603,8 +2108,6 @@ mod tests {
             .cloned()
     }
 
-    /// A sync carries the sender's own address, stamped with the sync's counter, and it
-    /// replaces an older one this node had: the sender is the one that knows where it is.
     #[test]
     fn a_senders_own_address_replaces_an_older_one() {
         let dir = Dir::new();
@@ -2628,7 +2131,6 @@ mod tests {
         assert_eq!(after.change, before.change, "membership is not an address");
     }
 
-    /// An address is merged like any other: one older than what this node holds loses.
     #[test]
     fn a_senders_address_does_not_replace_a_newer_one() {
         let dir = Dir::new();
@@ -2649,7 +2151,6 @@ mod tests {
         );
     }
 
-    /// Only the sender's own address is taken: one naming another node moves nobody.
     #[test]
     fn an_address_naming_another_node_is_ignored() {
         let dir = Dir::new();
@@ -2665,8 +2166,6 @@ mod tests {
         assert_eq!(store.lock().entries, before);
     }
 
-    /// An address with nothing in it to dial is no update: taking it would leave the member
-    /// unreachable on the strength of an address that says nothing.
     #[test]
     fn an_address_with_nothing_to_dial_is_ignored() {
         let dir = Dir::new();
@@ -2688,7 +2187,6 @@ mod tests {
         assert_eq!(store.lock().entries, before);
     }
 
-    /// An address only updates an entry this node has: it never adds a node.
     #[test]
     fn an_address_for_a_node_with_no_entry_adds_nothing() {
         let dir = Dir::new();
@@ -2703,10 +2201,6 @@ mod tests {
         assert_eq!(entry_for(&store, node(3)), None);
     }
 
-    /// Advertising an address this node has not advertised before moves its counter, so the
-    /// address is stamped above every address it advertised earlier: a node that restarted
-    /// on a new port with the same counter would otherwise tie with its old address.
-    /// Advertising the same address again does not.
     #[test]
     fn advertising_a_new_address_moves_the_counter() {
         let dir = Dir::new();
@@ -2727,8 +2221,6 @@ mod tests {
         assert_eq!(store.counter(), 4, "a new one");
     }
 
-    /// Who a node dials as it starts: every member, on the address it has for it. Nobody
-    /// when it is in no network, whatever its record holds, and never a node that left.
     #[test]
     fn the_members_to_sync_with_are_the_members_of_this_network() {
         let dir = Dir::new();
@@ -2751,8 +2243,6 @@ mod tests {
         );
     }
 
-    /// Removing a member keeps its entry and stops it being a member by every way the store
-    /// answers that, on disk too.
     #[test]
     fn a_removed_member_is_not_a_member() {
         let dir = Dir::new();
@@ -2779,7 +2269,6 @@ mod tests {
         }
     }
 
-    /// A removed node's hello is refused like a stranger's.
     #[test]
     fn a_removed_members_hello_is_refused() {
         let dir = Dir::new();
@@ -2793,7 +2282,6 @@ mod tests {
         );
     }
 
-    /// What `remove` refuses, in order, changing nothing.
     #[test]
     fn remove_refuses_no_network_itself_and_non_members() {
         let dir = Dir::new();
@@ -2818,7 +2306,6 @@ mod tests {
         assert_eq!(store.remove(node(1)).expect("nothing"), Removal::NotMember);
     }
 
-    /// A removed node is not admitted again, whatever code it holds, and nothing changes.
     #[test]
     fn a_removed_node_is_not_admitted() {
         let dir = Dir::new();
@@ -2838,8 +2325,6 @@ mod tests {
         assert_eq!(*store.lock(), before);
     }
 
-    /// A join stamped above everything, from a member that admitted the node before it heard of
-    /// the removal, doesn't make it a member again.
     #[test]
     fn a_later_join_does_not_undo_a_removal() {
         let dir = Dir::new();
@@ -2854,7 +2339,6 @@ mod tests {
         assert!(!store.is_member(node(1)), "{:?}", store.network());
     }
 
-    /// Removals are taken from members only, kept once learned, and reported as what was new.
     #[test]
     fn removals_are_learned_from_members_only() {
         let dir = Dir::new();
@@ -2895,7 +2379,6 @@ mod tests {
             "nothing new",
         );
 
-        // A member removed here gives nothing any more.
         assert_eq!(
             store
                 .learn_removals(network_id(7), node(2), &[node(1)])
@@ -2906,8 +2389,6 @@ mod tests {
         assert_eq!(dir.open().removals(), store.removals(), "kept on disk");
     }
 
-    /// The record names removals only when there are some, as hex node IDs, and is still
-    /// version 2.
     #[test]
     fn the_record_lists_removals_only_when_there_are_some() {
         let dir = Dir::new();
@@ -2926,7 +2407,6 @@ mod tests {
         );
     }
 
-    /// Leaving forgets the removals with the rest of the network.
     #[test]
     fn forgetting_the_network_forgets_its_removals() {
         let dir = Dir::new();

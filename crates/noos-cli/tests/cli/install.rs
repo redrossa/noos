@@ -1,41 +1,12 @@
-//! The README's install commands, and the installers they run: `install.sh` on Linux and macOS,
-//! in [`unix`], and `install.ps1` on Windows.
-//!
-//! `install.ps1`, the Windows installer, is run the way the README tells a node owner to:
-//! `irm https://raw.githubusercontent.com/redrossa/noos/main/install.ps1 | iex`.
-//!
-//! On Windows, each case runs the script in Windows PowerShell 5.1 (`powershell.exe`), which
-//! every Windows PC has, and in PowerShell 7 (`pwsh.exe`), and some in 32-bit Windows
-//! PowerShell too. Most run it as `| iex` does, in a session that first shadows the cmdlets the
-//! installer reaches outside the PC with: `Invoke-RestMethod` and `Invoke-WebRequest` answer from
-//! a table of fake GitHub replies, and `Get-Item`, `New-Item` and `Set-ItemProperty` move the
-//! user's and the machine's `Environment` keys to a registry key of the test's own. So no case
-//! touches the network or the real PATH. The cases that run it with `-File` can't shadow
-//! anything, so they stop before the network and the PATH: a dry run of a local archive, or a
-//! failure.
-//!
-//! No release has the Windows zip yet, so the zips here are made by the tests, with
-//! `NOOS_TEST_ARCHIVE` or as fake downloads. They hold either the noos.exe cargo built, for the
-//! cases that run a real node, or a stub noos.exe: a small console program, also built by cargo,
-//! from `tests/stub`, that prints its version, keeps its node's state in a file, logs every run,
-//! and fails the commands it is told to. The stub is how a case gets a noos whose `stop` or
-//! `start` fails, or an old and a new noos with different versions. The cases write no program
-//! but copies of those cargo built: antivirus may remove a new program that isn't signed.
-//!
-//! Elsewhere, the script refuses to run, which a case checks with PowerShell 7 where it is
-//! installed, as it is on CI's Linux and macOS runners.
-
 use std::{
     fs,
     path::PathBuf,
     process::{Command, Output},
 };
 
-/// The release asset the installer downloads, on x64 and ARM64 alike.
 #[cfg_attr(not(windows), allow(dead_code))]
 const ZIP: &str = "noos-cli-x86_64-pc-windows-msvc.zip";
 
-/// The repo root, where install.ps1 and the README are.
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -44,13 +15,10 @@ fn install_ps1() -> PathBuf {
     repo().join("install.ps1")
 }
 
-/// `text` as a PowerShell string literal.
 fn ps_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-/// The README's install commands, one for Linux and macOS and one for Windows, which stay as they
-/// are wherever the README puts them.
 const README_INSTALL: [&str; 2] = [
     "\
 On Linux and macOS:
@@ -69,7 +37,6 @@ irm https://raw.githubusercontent.com/redrossa/noos/main/install.ps1 | iex
 ];
 
 fn readme() -> String {
-    // A Windows checkout may have the README with CRLF line endings.
     fs::read_to_string(repo().join("README.md"))
         .expect("read README.md")
         .replace("\r\n", "\n")
@@ -96,15 +63,12 @@ fn readme_links_to_contributing_and_the_license() {
 
 #[test]
 fn install_ps1_is_plain_ascii() {
-    // Windows PowerShell 5.1 reads a script file with no byte order mark in the PC's ANSI code
-    // page, so anything but ASCII could read differently from one PC to the next.
     let script = fs::read(install_ps1()).expect("read install.ps1");
     assert!(script.is_ascii(), "install.ps1 is ASCII");
 }
 
 #[cfg(not(windows))]
 mod elsewhere {
-    //! install.ps1 in PowerShell 7 on Linux or macOS.
 
     use std::{
         path::PathBuf,
@@ -113,8 +77,6 @@ mod elsewhere {
 
     use super::{install_ps1, ps_quote};
 
-    /// PowerShell 7 from the PATH, or `None` after saying on stderr why the case checks nothing.
-    /// CI's Linux and macOS runners have it, so there a missing pwsh fails the case instead.
     fn pwsh() -> Option<PathBuf> {
         let found = std::env::var_os("PATH").and_then(|path| {
             std::env::split_paths(&path)
@@ -133,7 +95,6 @@ mod elsewhere {
         Command::new(pwsh)
             .args(["-NoLogo", "-NoProfile", "-NonInteractive"])
             .args(args)
-            // Every other check would fail too: the platform is the first.
             .env("NOOS_VERSION", "latest")
             .env("NOOS_DRY_RUN", "yes")
             .env("NOOS_TEST_ARCHIVE", "noos.zip")
@@ -176,11 +137,6 @@ mod elsewhere {
     }
 }
 
-// --- The stub noos the Windows cases install ------------------------------------------------------
-
-/// A stub noos the Windows cases install, `noos-test-stub-old` or `noos-test-stub-new`. Cargo
-/// builds them, as it builds noos, so the cases write no program of their own while they run,
-/// which antivirus may remove. They are plain Rust, so they are checked on every platform.
 fn stub(name: &str) -> PathBuf {
     let built = match name {
         "noos-test-stub-old" => option_env!("CARGO_BIN_EXE_noos-test-stub-old"),
@@ -190,7 +146,6 @@ fn stub(name: &str) -> PathBuf {
     PathBuf::from(built.unwrap_or_else(|| panic!("cargo built no {name} for the tests")))
 }
 
-/// Runs a stub with one argument and `envs`.
 fn run_stub(name: &str, arg: &str, envs: &[(&str, &std::path::Path)]) -> Output {
     let exe = stub(name);
     assert!(exe.is_file(), "cargo built {}", exe.display());
@@ -292,7 +247,6 @@ fn installer_stub_keeps_its_state_logs_and_fails_as_told() {
     );
 }
 
-// The fake registry keys the Windows cases run with, planned and checked on every platform.
 mod registry;
 
 #[cfg(unix)]

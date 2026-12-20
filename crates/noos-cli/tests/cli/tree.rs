@@ -1,10 +1,3 @@
-//! The 9P file tree a node serves on Linux and macOS, `noos.9p` in its data folder: what each
-//! file reads, the errors a client gets, and who can reach it. Windows serves none.
-//!
-//! The files say what `noos net`, `noos resources`, `noos ping` and `noos exposed` print, so most
-//! tests read a file and run the command, and compare. A node's usage changes every 10 seconds,
-//! so what depends on it is compared until the two agree, rather than once.
-
 #[cfg(unix)]
 use std::{
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -27,18 +20,15 @@ use crate::{
     },
 };
 
-/// The names at the root, in the order a directory lists them: by name.
 #[cfg(unix)]
 const ROOT: [&str; 6] = ["network", "nodes", "resources", "run", "self", "version"];
 
-/// A client of the tree the node in `config` serves.
 #[cfg(unix)]
 fn tree(config: &Config) -> Client {
     Client::connect(&config.tree_path())
         .unwrap_or_else(|err| panic!("no tree served on {}: {err}", config.tree_path().display()))
 }
 
-/// Run `noos <args>` and expect it to exit 0 and say nothing on stderr. Returns its stdout.
 fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
     let output = noos
         .reset_args()
@@ -56,14 +46,12 @@ fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
-/// A started node in `dir`, the way `noos start` starts one.
 fn started(dir: &tempfile::TempDir) -> Noos {
     let mut noos = Noos::in_dir(dir);
     stdout_of(&mut noos, &["start"]);
     noos
 }
 
-/// `request` failed with `errno`.
 #[cfg(unix)]
 #[track_caller]
 fn assert_errno<T: std::fmt::Debug>(request: Result<T, Error>, errno: u32, what: &str) {
@@ -73,7 +61,6 @@ fn assert_errno<T: std::fmt::Debug>(request: Result<T, Error>, errno: u32, what:
     }
 }
 
-/// The blocks `noos resources` printed, each as its node ID and the lines after its first.
 #[cfg(unix)]
 fn blocks(resources: &str) -> Vec<(String, Vec<String>)> {
     resources
@@ -87,8 +74,6 @@ fn blocks(resources: &str) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-/// The network ID `noos net` prints, without the network's name after it, or `None` when it prints
-/// that the node is in none.
 #[cfg(unix)]
 fn net_network(noos: &mut Noos) -> Option<String> {
     stdout_of(noos, &["net"])
@@ -98,14 +83,11 @@ fn net_network(noos: &mut Noos) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The ID of the user this test runs as, which is the user its nodes run as.
 #[cfg(unix)]
 fn this_user(dir: &tempfile::TempDir) -> u32 {
     std::fs::metadata(dir.path()).expect("the temp dir").uid()
 }
 
-/// While the node runs, it serves 9P2000.L on `noos.9p` in its data folder, and `version` reads
-/// `noos-9p-v0`; once it stops, the socket is gone.
 #[cfg(unix)]
 #[test]
 fn a_running_node_serves_its_tree_on_noos_9p() {
@@ -127,7 +109,6 @@ fn a_running_node_serves_its_tree_on_noos_9p() {
     );
 }
 
-/// A client that offers a version other than 9P2000.L is told `unknown`.
 #[cfg(unix)]
 #[test]
 fn a_client_offering_another_version_is_told_unknown() {
@@ -138,8 +119,6 @@ fn a_client_offering_another_version_is_told_unknown() {
     assert_eq!(client.version(), "unknown");
 }
 
-/// A socket, or any file, left at `noos.9p` by a node that was killed is replaced when the next
-/// node starts, as `noos.sock` is.
 #[cfg(unix)]
 #[test]
 fn a_leftover_file_at_noos_9p_is_replaced() {
@@ -159,7 +138,6 @@ fn a_leftover_file_at_noos_9p_is_replaced() {
     stdout_of(&mut noos, &["stop"]);
 }
 
-/// On Windows, a node serves no tree: there is no `noos.9p` in its data folder.
 #[cfg(windows)]
 #[test]
 fn a_node_on_windows_serves_no_tree() {
@@ -176,8 +154,6 @@ fn a_node_on_windows_serves_no_tree() {
     );
 }
 
-/// A node in no network: the root lists its six names, `self` is its ID, `network` is empty,
-/// and `nodes/` has this node alone.
 #[cfg(unix)]
 #[test]
 fn the_root_of_a_node_in_no_network() {
@@ -193,8 +169,6 @@ fn the_root_of_a_node_in_no_network() {
     assert_eq!(client.list("nodes").unwrap(), [this.to_string()]);
 }
 
-/// A node in a network: `network` is the ID `noos net` prints, and `nodes/` has a directory for
-/// each node `noos resources` lists, by node ID.
 #[cfg(unix)]
 #[test]
 fn the_root_of_a_node_in_a_network() {
@@ -219,7 +193,6 @@ fn the_root_of_a_node_in_a_network() {
     assert_eq!(listed, expected);
 }
 
-/// The root's `resources` is what `noos resources` prints.
 #[cfg(unix)]
 #[test]
 fn the_root_resources_is_what_noos_resources_prints() {
@@ -239,8 +212,6 @@ fn the_root_resources_is_what_noos_resources_prints() {
     assert!(last.0.contains(&inviter.id().to_string()), "{}", last.0);
 }
 
-/// Each `nodes/<NODE_ID>/resources` is that node's block in `noos resources`, after its first
-/// line, without the two spaces each line is indented by.
 #[cfg(unix)]
 #[test]
 fn each_node_resources_is_its_block_without_its_first_line() {
@@ -265,8 +236,6 @@ fn each_node_resources_is_its_block_without_its_first_line() {
     });
 }
 
-/// A member whose hardware this node hasn't received, as one on noos 0.1.0 never gives it, reads
-/// `unknown`.
 #[cfg(unix)]
 #[test]
 fn a_member_with_no_hardware_reads_unknown() {
@@ -280,8 +249,6 @@ fn a_member_with_no_hardware_reads_unknown() {
     assert_eq!(read, "unknown\n");
 }
 
-/// Reading a member's `ping` pings it, and gives the line `noos ping` prints: then `noos net`
-/// shows the link that ping made.
 #[cfg(unix)]
 #[test]
 fn reading_a_member_ping_pings_it() {
@@ -301,7 +268,6 @@ fn reading_a_member_ping_pings_it() {
     assert!(net.contains(&format!("{member}  direct")), "{net}");
 }
 
-/// `line` is what `noos ping` prints for a pong from `member` that travelled `after`.
 #[cfg(unix)]
 #[track_caller]
 fn assert_ping_line(line: &str, member: NodeId, after: &str) {
@@ -319,8 +285,6 @@ fn assert_ping_line(line: &str, member: NodeId, after: &str) {
     assert_eq!(route, format!("{after}\n"), "{line:?}");
 }
 
-/// This node's directory has `exposed`, what `noos exposed` prints, and `resources`, and no
-/// `ping`.
 #[cfg(unix)]
 #[test]
 fn this_node_has_exposed_and_no_ping() {
@@ -352,7 +316,6 @@ fn this_node_has_exposed_and_no_ping() {
     );
 }
 
-/// A member's directory has `ping`, `resources` and `run`, and no `exposed`.
 #[cfg(unix)]
 #[test]
 fn a_member_has_ping_and_no_exposed() {
@@ -370,8 +333,6 @@ fn a_member_has_ping_and_no_exposed() {
     );
 }
 
-/// A file's contents are what they were when it was opened: a name exposed after `exposed` was
-/// opened is not in what that open reads, and is in the next.
 #[cfg(unix)]
 #[test]
 fn contents_are_computed_when_a_file_is_opened() {
@@ -393,8 +354,6 @@ fn contents_are_computed_when_a_file_is_opened() {
     );
 }
 
-/// Every write outside `run/` fails with `EACCES`: opening a file to write, writing to one opened
-/// to read, truncating, creating, making a directory, removing and renaming. Nothing changes.
 #[cfg(unix)]
 #[test]
 fn every_write_fails_with_eacces() {
@@ -462,8 +421,6 @@ fn every_write_fails_with_eacces() {
     assert_eq!(client.read_text("version").unwrap(), "noos-9p-v0\n");
 }
 
-/// Names change nothing in the tree: `nodes/` is still named by node ID, `self` still reads this
-/// node's ID, and a node's name is no path in it.
 #[cfg(unix)]
 #[test]
 fn nodes_are_still_named_by_node_id_when_they_have_names() {
@@ -489,7 +446,6 @@ fn nodes_are_still_named_by_node_id_when_they_have_names() {
     }
 }
 
-/// A path that doesn't exist fails with `ENOENT`, wherever it stops existing.
 #[cfg(unix)]
 #[test]
 fn a_path_that_does_not_exist_fails_with_enoent() {
@@ -511,8 +467,6 @@ fn a_path_that_does_not_exist_fails_with_enoent() {
         assert_errno(client.walk(&path), ENOENT, &path);
     }
 
-    // Walking several names at once stops at the first that isn't there: the names before it
-    // are walked, and the new fid isn't made.
     let walked = client
         .walk_names(0, 100, &["nodes", &this.to_string(), "nope"])
         .unwrap();
@@ -520,8 +474,6 @@ fn a_path_that_does_not_exist_fails_with_enoent() {
     assert_errno(client.getattr_fid(100), EBADF, "a fid a walk didn't make");
 }
 
-/// A member that can't be reached fails the read of its `ping` with `EHOSTUNREACH`: the open
-/// works, and the read says what the ping found.
 #[cfg(unix)]
 #[test]
 fn a_ping_to_a_member_that_cannot_be_reached_fails_with_ehostunreach() {
@@ -536,8 +488,6 @@ fn a_ping_to_a_member_that_cannot_be_reached_fails_with_ehostunreach() {
     assert_errno(client.read_fid(fid), EHOSTUNREACH, "the ping");
 }
 
-/// A member that refuses the ping, as one that doesn't list this node does, fails the read with
-/// `EIO`.
 #[cfg(unix)]
 #[test]
 fn a_ping_the_member_refuses_fails_with_eio() {
@@ -553,7 +503,6 @@ fn a_ping_the_member_refuses_fails_with_eio() {
     assert_errno(read, EIO, "the refused ping");
 }
 
-/// A member that takes the ping and answers nothing fails the read with `EIO`.
 #[cfg(unix)]
 #[test]
 fn a_ping_nothing_answers_fails_with_eio() {
@@ -566,8 +515,6 @@ fn a_ping_nothing_answers_fails_with_eio() {
     assert_errno(read, EIO, "the unanswered ping");
 }
 
-/// Directories are `0555` and files `0444`, owned by the node's user, and a file's size is the
-/// length of what it reads.
 #[cfg(unix)]
 #[test]
 fn files_are_read_only_and_sized_by_their_contents() {
@@ -606,8 +553,6 @@ fn files_are_read_only_and_sized_by_their_contents() {
     assert_eq!(client.getattr("version").unwrap().size, 11);
 }
 
-/// The socket is reachable only by the user the node runs as: it is that user's, with mode
-/// `0600`, in a data folder with mode `0700`.
 #[cfg(unix)]
 #[test]
 fn the_socket_is_reachable_only_by_the_nodes_user() {
@@ -625,7 +570,6 @@ fn the_socket_is_reachable_only_by_the_nodes_user() {
     assert_eq!(folder.permissions().mode() & 0o777, 0o700);
 }
 
-/// What `noos ping <member>` printed, which must have worked.
 #[cfg(unix)]
 fn ping_output(noos: &mut Noos, member: NodeId) -> Output {
     let output = noos
@@ -641,20 +585,12 @@ fn ping_output(noos: &mut Noos, member: NodeId) -> Output {
     output
 }
 
-/// A release a node stands in for: its version, the change to a config that makes a node on this
-/// version behave as it does, and what `noos ping` prints after the time for it.
 #[cfg(unix)]
 type Release = (&'static str, fn(&mut Config), &'static str);
 
-/// Members on releases before this feature, 0.1.19, 0.1.15 and 0.1.12, and members on this version
-/// still join, list and ping each other as before, either side inviting; and this version's tree
-/// pings them.
 #[cfg(unix)]
 #[test]
 fn members_on_older_releases_still_join_net_and_ping() {
-    // 0.1.19, the release before this feature, differs from this version only in serving no
-    // tree, which no member sees. 0.1.15 has neither the services nor the run protocol; 0.1.12
-    // has no forward protocol either, and agrees its keys with X25519 alone.
     let releases: [Release; 3] = [
         ("0.1.19", |_| {}, "direct, post-quantum"),
         (
@@ -677,13 +613,11 @@ fn members_on_older_releases_still_join_net_and_ping() {
     ];
 
     for (release, change, after) in releases {
-        // The old release invites, and this version joins.
         let old = Inviter::spawn_with(change);
         let home = tempfile::tempdir().expect("temp NOOS_HOME");
         let mut noos = joined_node(&home, &old);
         let this = node_id(noos.config());
 
-        // The old release joins with a code this version printed.
         let code: noos_node::Invite = stdout_of(&mut noos, &["invite"])
             .trim_end()
             .parse()
@@ -718,7 +652,6 @@ fn members_on_older_releases_still_join_net_and_ping() {
             assert_ping_line(&read, member, after);
         }
 
-        // The old nodes list and ping this one.
         for other in [old.node(), &third] {
             wait_until(&format!("{release} to list this node"), || {
                 crate::common::listed(&crate::common::network(other.config())).contains(&this)

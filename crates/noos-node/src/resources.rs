@@ -1,59 +1,3 @@
-//! How members give each other their hardware, and what a node keeps of it.
-//!
-//! # The problem
-//!
-//! `noos resources` on one node lists every member's hardware, but a node can only read its
-//! own machine. So each member has to hand its hardware to the others, and a node has to keep
-//! what it was handed: a member that is offline is still listed, with what it last gave.
-//!
-//! # Who gives what to whom
-//!
-//! A member's hardware comes only from that member, on a connection iroh authenticated as it,
-//! and the message carries no node ID: there is nothing in it that could name another node.
-//! So a member cannot pass on what a third one gave it, and a stranger cannot pretend to be a
-//! member. A node gives its hardware only to a node its record lists as a member, on a
-//! connection that claims its own network.
-//!
-//! # The protocol
-//!
-//! `noos/resources/1`, apart from the member protocol so that a node on noos 0.1.0, which does
-//! not speak it, simply refuses the dial and nothing else changes for it:
-//!
-//! ```text
-//! dialler                                answerer
-//! Ask { network }                  ->
-//!                                  <-    Hardware { hardware }     the dialler is a member
-//! Hardware { hardware }            ->    stores it, then
-//!                                  <-    Ack
-//! ```
-//!
-//! The answerer gives first, and only once it has checked the dialler against its record; the
-//! dialler gives second, once the answerer has shown it is in the same network. Either side
-//! that is not a member, or not in that network, is closed on with a reason instead.
-//!
-//! # When it happens
-//!
-//! Nothing tells a node that a member has come back, moved, or restarted on different
-//! hardware, so a node keeps trying until it has exchanged hardware with each member: every
-//! [`TICK`], it dials each member it has not exchanged with yet in this run, under that
-//! member's current join. One exchange covers both directions, so whichever of two members
-//! dials first, both are done.
-//!
-//! - A node that starts has exchanged with nobody, so it dials every member, and they see its
-//!   hardware as it is now.
-//! - A member that joins again has a new join, so everyone dials it again, and it, having
-//!   left, has exchanged with nobody.
-//! - A member that is not there is tried again every [`RETRY`], so two members that become
-//!   able to reach each other exchange within a few seconds.
-//!
-//! # What is kept
-//!
-//! Each member's hardware is kept under the join it was received in, in memory and in
-//! [`Config::resources_path`](crate::Config::resources_path), so it survives a restart. It is
-//! shown only while that member is still a member by that same join: a member that leaves is
-//! forgotten, and one that joins again is unknown until it gives its hardware again. Leaving
-//! forgets every member's.
-
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Write,
@@ -81,64 +25,39 @@ use crate::{
     network_store::NetworkStore,
 };
 
-/// The ALPN members give each other their hardware on.
-///
-/// Its own protocol rather than a message on the member protocol, because a node on noos
-/// 0.1.0 cannot read a message it has never heard of, and refusing a dial is something every
-/// node already does.
 pub(crate) const RESOURCES_ALPN: &[u8] = b"noos/resources/1";
 
-/// How often a node looks for members it has not exchanged hardware with yet.
 const TICK: Duration = Duration::from_secs(1);
 
-/// How long a node waits before dialling again a member it could not exchange with.
 const RETRY: Duration = Duration::from_secs(2);
 
-/// How long one exchange may take, the dial included.
-///
-/// A member that is not there costs this, and then [`RETRY`]: well inside the 10 seconds two
-/// members have to see each other in once they can.
 const EXCHANGE_LIMIT: Duration = Duration::from_secs(4);
 
-/// Why a node closed a resources connection: the dialler is not a member of its network.
 const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
 
-/// The reason sent with [`CLOSE_NOT_MEMBER`].
 const NOT_MEMBER_REASON: &[u8] = b"not a member of this node's network";
 
-/// Why a node hung up on an exchange: it is over.
 const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 
-/// The shape of [`Config::resources_path`](crate::Config::resources_path).
 const FILE_VERSION: u32 = 1;
 
-/// A message on `noos/resources/1`.
 #[derive(Debug, Serialize, Deserialize)]
 enum ResourcesMessage {
-    /// What the dialler sends first: the network it claims to be a member of.
     Ask { network: [u8; NetworkId::LEN] },
-    /// The sender's own hardware, as it read it when it started.
     Hardware { hardware: Hardware },
-    /// "I stored it."
     Ack,
 }
 
-/// This node's hardware, and what each member last gave it.
 #[derive(Debug)]
 pub(crate) struct HardwareStore {
-    /// `<data_dir>/resources.json`.
     path: PathBuf,
-    /// This node's own, read when it started: `None` until that reading is done.
     own: watch::Sender<Option<Hardware>>,
     kept: Mutex<Kept>,
 }
 
 #[derive(Debug, Default)]
 struct Kept {
-    /// What each member gave, under the join it was a member by then.
     received: BTreeMap<NodeId, Received>,
-    /// The members this node has exchanged with in this run, each under the join it was a
-    /// member by. Not saved: a node that starts again has exchanged with nobody.
     exchanged: HashSet<(NodeId, Change)>,
 }
 
@@ -148,18 +67,15 @@ struct Received {
     hardware: Hardware,
 }
 
-/// The file.
 #[derive(Serialize, Deserialize)]
 struct StoredFile {
     version: u32,
     members: Vec<StoredMember>,
 }
 
-/// One member's hardware as the file holds it.
 #[derive(Serialize, Deserialize)]
 struct StoredMember {
     id: EndpointId,
-    /// The join it was received under.
     join: StoredJoin,
     hardware: Hardware,
 }
@@ -171,12 +87,6 @@ struct StoredJoin {
 }
 
 impl HardwareStore {
-    /// What [`path`](crate::Config::resources_path) kept of this node's members' hardware,
-    /// with this node's own still to come, from [`set_own`](Self::set_own).
-    ///
-    /// A file this build cannot read is a node that has kept nothing: unlike the network
-    /// record, it says nothing about whom to trust, and every member gives its hardware again
-    /// the next time the two meet.
     pub(crate) fn open(path: PathBuf) -> HardwareStore {
         let _ = fs::remove_if_present(&temp_path(&path));
         let received = read_file(&path).unwrap_or_default();
@@ -191,12 +101,10 @@ impl HardwareStore {
         }
     }
 
-    /// Keep `hardware` as this node's own, once it has read its machine.
     pub(crate) fn set_own(&self, hardware: Hardware) {
         self.own.send_replace(Some(hardware));
     }
 
-    /// This node's own hardware, waiting for the node to finish reading its machine.
     pub(crate) async fn own(&self) -> Hardware {
         let mut read = self.own.subscribe();
         let own = read
@@ -206,8 +114,6 @@ impl HardwareStore {
         own.clone().expect("waited until it was read")
     }
 
-    /// Every member in `network`, by node ID, with the hardware it gave by its current join,
-    /// if any.
     pub(crate) fn report(&self, network: &NetworkStore) -> Vec<(NodeId, Option<Hardware>)> {
         let kept = self.lock();
         let mut members: Vec<(NodeId, Option<Hardware>)> = network
@@ -227,7 +133,6 @@ impl HardwareStore {
         members
     }
 
-    /// Keep `hardware`, which `node` gave while a member by `join`.
     pub(crate) fn receive(&self, node: NodeId, join: Change, hardware: Hardware) {
         let mut kept = self.lock();
         let received = Received { join, hardware };
@@ -238,7 +143,6 @@ impl HardwareStore {
         self.save(&kept);
     }
 
-    /// Whether this node has exchanged hardware with `node`, a member by `join`, in this run.
     fn exchanged(&self, node: NodeId, join: Change) -> bool {
         self.lock().exchanged.contains(&(node, join))
     }
@@ -247,8 +151,6 @@ impl HardwareStore {
         self.lock().exchanged.insert((node, join));
     }
 
-    /// Forget everything kept for a node that is not one of `members` by the join it is kept
-    /// under: a member that left, or left and joined again.
     fn prune(&self, members: &HashMap<NodeId, Change>) {
         let mut kept = self.lock();
         let before = kept.received.len();
@@ -261,7 +163,6 @@ impl HardwareStore {
         }
     }
 
-    /// Forget everything `node` gave: what a node does once `node` is removed from its network.
     pub(crate) fn forget(&self, node: NodeId) {
         let mut kept = self.lock();
         kept.exchanged.retain(|(member, _)| *member != node);
@@ -270,13 +171,11 @@ impl HardwareStore {
         }
     }
 
-    /// The members whose hardware is kept, in node ID order.
     #[cfg(test)]
     pub(crate) fn kept(&self) -> Vec<NodeId> {
         self.lock().received.keys().copied().collect()
     }
 
-    /// Forget every member's hardware, and every exchange: what leaving does.
     pub(crate) fn forget_all(&self) {
         let mut kept = self.lock();
         kept.exchanged.clear();
@@ -287,8 +186,6 @@ impl HardwareStore {
         self.save(&kept);
     }
 
-    /// Write what is kept, best effort: a node that cannot write it keeps it in memory, and
-    /// only a restart loses it.
     fn save(&self, kept: &Kept) {
         let _ = write_file(&self.path, &kept.received);
     }
@@ -298,14 +195,11 @@ impl HardwareStore {
     }
 }
 
-/// `noos/resources/1`, both ways: it answers members that dial this node, and it is what
-/// dials the members this node has not exchanged with.
 #[derive(Debug, Clone)]
 pub(crate) struct ResourcesHandler {
     network: Arc<NetworkStore>,
     hardware: Arc<HardwareStore>,
     endpoint: Endpoint,
-    /// The members `endpoint` has dialled: see [`key_exchange::connect`].
     dialled: Dialled,
 }
 
@@ -324,10 +218,7 @@ impl ResourcesHandler {
         }
     }
 
-    /// Exchange hardware with every member, for as long as this node runs: see [when it
-    /// happens](self#when-it-happens).
     pub(crate) async fn share(self) {
-        // Nothing to give before this node has read its machine.
         self.hardware.own().await;
 
         let mut attempts: JoinSet<(NodeId, bool)> = JoinSet::new();
@@ -378,8 +269,6 @@ impl ResourcesHandler {
         }
     }
 
-    /// Dial `member`, a member by `join`, and exchange hardware with it. `None` when that
-    /// did not finish.
     async fn exchange(&self, member: EndpointAddr, join: Change) -> Option<()> {
         let node = NodeId::from(member.id);
         let network = self.network.network_id()?;
@@ -394,7 +283,6 @@ impl ResourcesHandler {
         done
     }
 
-    /// The dialler's half of [the protocol](self#the-protocol).
     async fn ask(
         &self,
         connection: &Connection,
@@ -413,8 +301,6 @@ impl ResourcesHandler {
             return None;
         };
 
-        // Still a member, by the same join, now that it has answered: what it gave is kept
-        // under that join, and this node's own goes only to a member.
         if self.network.membership(node) != Some(join) {
             return None;
         }
@@ -434,8 +320,6 @@ impl ResourcesHandler {
         Some(())
     }
 
-    /// The answerer's half of [the protocol](self#the-protocol). `Ok(false)` when the
-    /// exchange did not finish.
     async fn answer(&self, connection: &Connection) -> Result<bool, AcceptError> {
         let remote = NodeId::from(connection.remote_id());
 
@@ -457,8 +341,6 @@ impl ResourcesHandler {
             return Ok(false);
         };
 
-        // Within the exchange's limit: a dialler that asks before this node has read its
-        // machine gives up, and tries again later.
         let own = ResourcesMessage::Hardware {
             hardware: self.hardware.own().await,
         };
@@ -495,15 +377,12 @@ impl ProtocolHandler for ResourcesHandler {
             return Err(err);
         }
 
-        // Held until the dialler hangs up, which it does once it has the answer: closing
-        // first is how an answer that was sent turns into one that never arrived.
         let _ = timeout(EXCHANGE_LIMIT, connection.closed()).await;
 
         Ok(())
     }
 }
 
-/// What the file at `path` keeps, or `None` when there is no file or it cannot be read.
 fn read_file(path: &Path) -> Option<BTreeMap<NodeId, Received>> {
     let text = std::fs::read_to_string(path).ok()?;
     let stored: StoredFile = serde_json::from_str(&text).ok()?;
@@ -533,8 +412,6 @@ fn read_file(path: &Path) -> Option<BTreeMap<NodeId, Received>> {
     )
 }
 
-/// Save `received` to `path` the way the network record is saved: a private temp file,
-/// synced, renamed over the old one. Nothing kept is no file at all.
 fn write_file(path: &Path, received: &BTreeMap<NodeId, Received>) -> Result<()> {
     if received.is_empty() {
         return fs::remove_if_present(path);
@@ -576,7 +453,6 @@ fn write_file(path: &Path, received: &BTreeMap<NodeId, Received>) -> Result<()> 
     Ok(())
 }
 
-/// The file a half-finished write leaves behind.
 fn temp_path(path: &Path) -> PathBuf {
     path.with_extension("json.tmp")
 }
@@ -587,7 +463,6 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// A machine that could say only its operating system.
     pub(crate) fn bare_hardware() -> Hardware {
         Hardware {
             os: "linux".to_owned(),
@@ -611,8 +486,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Forgetting a member drops its hardware from memory and from the file, and keeps every
-    /// other member's.
     #[test]
     fn forgetting_a_member_drops_its_hardware_from_the_file() {
         let dir = TempDir::new().expect("a temp dir");

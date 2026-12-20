@@ -1,14 +1,3 @@
-//! A small 9P2000.L client, blocking, over a Unix socket or a TCP address: what the tests read a
-//! node's file tree with, and what `noos-test-9p` is built from.
-//!
-//! 9P is a request and reply protocol for files. Each message is its size in 4 bytes, its type in
-//! one, a tag that pairs a reply with its request in two, then its fields, all little-endian. A
-//! client names a file by a fid, a number it picks: `attach` gives the root a fid, `walk` gives a
-//! path below a fid a new one, `lopen` opens it, `read` and `readdir` read it, and `clunk` lets
-//! the fid go. A failure is an `Rlerror` carrying a Linux errno, whatever system the server is on.
-//!
-//! One request is in flight at a time, so every tag is the same.
-
 #![allow(dead_code)]
 
 use std::{
@@ -19,7 +8,6 @@ use std::{
 #[cfg(unix)]
 use std::{os::unix::net::UnixStream, path::Path};
 
-/// The errnos a 9P2000.L server answers with: Linux's numbers, on every platform.
 pub const ENOENT: u32 = 2;
 pub const EIO: u32 = 5;
 pub const EBADF: u32 = 9;
@@ -31,18 +19,14 @@ pub const ENOSPC: u32 = 28;
 pub const EPIPE: u32 = 32;
 pub const EHOSTUNREACH: u32 = 113;
 
-/// `lopen`'s and `lcreate`'s flags, as 9P2000.L gives them.
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
 pub const O_TRUNC: u32 = 0o1000;
 
-/// What a request failed with.
 #[derive(Debug)]
 pub enum Error {
-    /// The server answered `Rlerror` with this errno.
     Errno(u32),
-    /// The connection failed, or the server answered something that isn't 9P2000.L.
     Io(io::Error),
 }
 
@@ -63,12 +47,9 @@ impl std::fmt::Display for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// What `getattr` says about a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attr {
-    /// The qid's type: `0x80` for a directory, `0` for a file.
     pub qid_type: u8,
-    /// The mode, file type included.
     pub mode: u32,
     pub uid: u32,
     pub size: u64,
@@ -101,18 +82,14 @@ const TREAD: u8 = 116;
 const TWRITE: u8 = 118;
 const TCLUNK: u8 = 120;
 
-/// The fid the root is attached as.
 const ROOT: u32 = 0;
 
-/// How long a reply may take before the client gives up.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What a client talks over: a Unix socket or a TCP connection.
 trait Stream: Read + Write + Send {}
 
 impl<T: Read + Write + Send> Stream for T {}
 
-/// A connection to a 9P2000.L server.
 pub struct Client {
     stream: Box<dyn Stream>,
     msize: u32,
@@ -121,14 +98,11 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connect to the server on `socket`, agree on 9P2000.L, and attach to its root.
     #[cfg(unix)]
     pub fn connect(socket: &Path) -> Result<Client> {
         Self::connect_as(socket, "9P2000.L")
     }
 
-    /// Connect, and offer `version` rather than 9P2000.L. A server that doesn't speak it answers
-    /// `unknown`, and nothing is attached then.
     #[cfg(unix)]
     pub fn connect_as(socket: &Path, version: &str) -> Result<Client> {
         let stream = UnixStream::connect(socket)?;
@@ -140,16 +114,12 @@ impl Client {
         Ok(client)
     }
 
-    /// Connect to the server on the TCP address `address`, agree on 9P2000.L, and attach to its
-    /// root with the attach name `aname`.
     pub fn connect_tcp(address: SocketAddr, aname: &str) -> Result<Client> {
         let mut client = Self::open_tcp(address)?;
         client.attach(aname)?;
         Ok(client)
     }
 
-    /// Connect to the server on the TCP address `address` and agree on 9P2000.L, attaching
-    /// nothing yet.
     pub fn open_tcp(address: SocketAddr) -> Result<Client> {
         let stream = TcpStream::connect_timeout(&address, REPLY_TIMEOUT)?;
         stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
@@ -157,7 +127,6 @@ impl Client {
         Self::versioned(Box::new(stream), "9P2000.L")
     }
 
-    /// A client on `stream`, once it offered `version` and read what the server agreed on.
     fn versioned(stream: Box<dyn Stream>, version: &str) -> Result<Client> {
         let mut client = Client {
             stream,
@@ -175,7 +144,6 @@ impl Client {
         Ok(client)
     }
 
-    /// Attach the root as its fid, with the attach name `aname`.
     pub fn attach(&mut self, aname: &str) -> Result<()> {
         let mut body = Vec::new();
         put_u32(&mut body, ROOT);
@@ -186,7 +154,6 @@ impl Client {
         self.request(TATTACH, &body).map(drop)
     }
 
-    /// What `statfs` says about the file system `fid` is in: its type, v9fs's magic number.
     pub fn statfs_fid(&mut self, fid: u32) -> Result<u32> {
         let mut body = Vec::new();
         put_u32(&mut body, fid);
@@ -194,18 +161,14 @@ impl Client {
         reply.u32()
     }
 
-    /// The fid the root is attached as.
     pub fn root() -> u32 {
         ROOT
     }
 
-    /// The version the server agreed on.
     pub fn version(&self) -> &str {
         &self.version
     }
 
-    /// Walk from the root to `path`, `a/b/c` or empty for the root, as a new fid: a name at a
-    /// time, as Linux walks, so a name that isn't there is the server's own `Rlerror`.
     pub fn walk(&mut self, path: &str) -> Result<u32> {
         let fid = self.next_fid;
         self.next_fid += 1;
@@ -220,8 +183,6 @@ impl Client {
         Ok(fid)
     }
 
-    /// Walk `names` from `fid` as `newfid`. Part of the way is no walk at all here: the server
-    /// answers that with fewer qids, and an error only when the first name isn't there.
     pub fn walk_names(&mut self, fid: u32, newfid: u32, names: &[&str]) -> Result<u16> {
         let mut body = Vec::new();
         put_u32(&mut body, fid);
@@ -237,7 +198,6 @@ impl Client {
         reply.u16()
     }
 
-    /// Open `fid` with `flags`.
     pub fn lopen(&mut self, fid: u32, flags: u32) -> Result<()> {
         let mut body = Vec::new();
         put_u32(&mut body, fid);
@@ -245,7 +205,6 @@ impl Client {
         self.request(TLOPEN, &body).map(drop)
     }
 
-    /// Walk to `path` and open it with `flags`, as a new fid; nothing is left on a failure.
     pub fn open(&mut self, path: &str, flags: u32) -> Result<u32> {
         let fid = self.walk(path)?;
         if let Err(err) = self.lopen(fid, flags) {
@@ -255,7 +214,6 @@ impl Client {
         Ok(fid)
     }
 
-    /// One read of the open `fid`: at most `count` bytes from `offset`, as one `Tread` gives them.
     pub fn read_at(&mut self, fid: u32, offset: u64, count: u32) -> Result<Vec<u8>> {
         let mut body = Vec::new();
         put_u32(&mut body, fid);
@@ -266,7 +224,6 @@ impl Client {
         Ok(reply.bytes(count)?.to_vec())
     }
 
-    /// Read all of the open `fid`, from the start, a message at a time.
     pub fn read_fid(&mut self, fid: u32) -> Result<Vec<u8>> {
         let mut contents = Vec::new();
         loop {
@@ -283,7 +240,6 @@ impl Client {
         }
     }
 
-    /// The names in the open directory `fid`, in the order the server gives them.
     pub fn readdir_fid(&mut self, fid: u32) -> Result<Vec<String>> {
         let mut names = Vec::new();
         let mut offset = 0;
@@ -307,7 +263,6 @@ impl Client {
         }
     }
 
-    /// Write `bytes` at the start of the open `fid`, and the count the server took.
     pub fn write_fid(&mut self, fid: u32, bytes: &[u8]) -> Result<u32> {
         let mut body = Vec::new();
         put_u32(&mut body, fid);
@@ -321,7 +276,6 @@ impl Client {
         reply.u32()
     }
 
-    /// What `getattr` says about `fid`.
     pub fn getattr_fid(&mut self, fid: u32) -> Result<Attr> {
         let mut body = Vec::new();
         put_u32(&mut body, fid);
@@ -344,14 +298,12 @@ impl Client {
         })
     }
 
-    /// Let `fid` go.
     pub fn clunk(&mut self, fid: u32) -> Result<()> {
         let mut body = Vec::new();
         put_u32(&mut body, fid);
         self.request(TCLUNK, &body).map(drop)
     }
 
-    /// The contents of the file at `path`: walked to, opened to read, read, and let go.
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>> {
         let fid = self.walk(path)?;
         let read = self.lopen(fid, O_RDONLY).and_then(|()| self.read_fid(fid));
@@ -359,14 +311,12 @@ impl Client {
         read
     }
 
-    /// [`read`](Self::read), as text.
     pub fn read_text(&mut self, path: &str) -> Result<String> {
         let bytes = self.read(path)?;
         String::from_utf8(bytes)
             .map_err(|err| Error::Io(io::Error::new(io::ErrorKind::InvalidData, err)))
     }
 
-    /// The names in the directory at `path`, in the order the server gives them.
     pub fn list(&mut self, path: &str) -> Result<Vec<String>> {
         let fid = self.walk(path)?;
         let listed = self
@@ -376,7 +326,6 @@ impl Client {
         listed
     }
 
-    /// What `getattr` says about `path`.
     pub fn getattr(&mut self, path: &str) -> Result<Attr> {
         let fid = self.walk(path)?;
         let attr = self.getattr_fid(fid);
@@ -384,7 +333,6 @@ impl Client {
         attr
     }
 
-    /// Create `name` in the directory `dir`, as `lcreate` asks.
     pub fn lcreate(&mut self, dir: &str, name: &str) -> Result<()> {
         let fid = self.walk(dir)?;
         let mut body = Vec::new();
@@ -398,7 +346,6 @@ impl Client {
         created
     }
 
-    /// Make the directory `name` in `dir`, as `mkdir` asks.
     pub fn mkdir(&mut self, dir: &str, name: &str) -> Result<()> {
         let fid = self.walk(dir)?;
         let mut body = Vec::new();
@@ -411,7 +358,6 @@ impl Client {
         made
     }
 
-    /// Remove `name` from `dir`, as `unlinkat` asks.
     pub fn unlinkat(&mut self, dir: &str, name: &str) -> Result<()> {
         let fid = self.walk(dir)?;
         let mut body = Vec::new();
@@ -423,7 +369,6 @@ impl Client {
         removed
     }
 
-    /// Rename `name` in `dir` to `to` in the same directory, as `renameat` asks.
     pub fn renameat(&mut self, dir: &str, name: &str, to: &str) -> Result<()> {
         let fid = self.walk(dir)?;
         let mut body = Vec::new();
@@ -436,12 +381,10 @@ impl Client {
         renamed
     }
 
-    /// Truncate `path` to `size`, as `setattr` asks.
     pub fn truncate(&mut self, path: &str, size: u64) -> Result<()> {
         let fid = self.walk(path)?;
         let mut body = Vec::new();
         put_u32(&mut body, fid);
-        // Size only.
         put_u32(&mut body, 0x8);
         put_u32(&mut body, 0);
         put_u32(&mut body, 0);
@@ -459,8 +402,6 @@ impl Client {
         self.request_tagged(kind, TAG, body)
     }
 
-    /// Send a `kind` message with `tag` and `body`, and read its reply: its body, or the errno of
-    /// an `Rlerror`.
     fn request_tagged(&mut self, kind: u8, tag: u16, body: &[u8]) -> Result<Reader> {
         let mut message = Vec::with_capacity(7 + body.len());
         put_u32(
@@ -504,7 +445,6 @@ fn invalid(what: &str) -> Error {
     ))
 }
 
-/// A message's fields, read in order.
 struct Reader(Vec<u8>, usize);
 
 impl Reader {

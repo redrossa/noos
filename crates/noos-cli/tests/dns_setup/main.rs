@@ -1,49 +1,3 @@
-//! `noos dns setup` and `noos dns remove` on macOS: the Mac set up to reach the network's
-//! services by name, at any port, in any program, and set back.
-//!
-//! These tests change the Mac: they write `/etc/resolver/noos`, add the loopback addresses
-//! `127.77.0.1` to `127.77.0.254`, add a launchd job and firewall rules, and remove them all again.
-//! So they need `sudo` without a password, as CI's macOS runners have. Without it they say so on
-//! stderr and check nothing, except on CI (`CI` set, as GitHub Actions sets it), where they fail
-//! instead. A Mac that has anything `noos dns setup` sets up already, such as a person's own
-//! setup, a `/etc/resolver/noos` or a `127.77.x.x` address, is refused the same way: the tests
-//! never take away what they didn't make. What they make, they take away again: only that.
-//!
-//! They are a test binary of their own, rather than part of `tests/cli`, because what they change
-//! is the whole Mac's: cargo runs one test binary at a time, so the `noos dns` tests there, which
-//! listen on `127.77.x.x` addresses, never see a Mac half set up. Here, each test holds
-//! [`Machine`] for as long as it runs, so they run one at a time too, and each one puts the Mac
-//! back as it found it when it ends, whether it passed or not.
-//!
-//! Every node is the `noos` binary's, in a data directory of its own, in local network mode, and
-//! answers DNS queries on `127.0.0.1` at a port of its own, `NOOS_DNS_ADDRESS`. Lookups are made
-//! as programs make them: by `curl`, by `dscacheutil`, which asks the system's resolver, and by
-//! the system's own `scutil --dns`, which lists where the system sends them.
-//!
-//! The servers behind the names ([`Http`]) are HTTP servers on `127.0.0.1` that answer every
-//! request with their label.
-//!
-//! Choices the issue leaves open, made here:
-//!
-//! - `noos dns setup` starts the node when none is running, as `noos dns on` does;
-//! - while the node can't answer on its DNS address, such as when the port is in use, `noos dns
-//!   setup` succeeds all the same and points lookups there, as `noos dns on` succeeds then, and
-//!   lookups work once the node answers;
-//! - a connection to a port on one of the addresses that no name has reaches nothing: the node
-//!   listens only on the addresses of its names, so no program takes it;
-//! - the launchd job's plist is in `/Library/LaunchDaemons`, which is where launchd finds the jobs
-//!   it starts at every boot, with `RunAtLoad`; the tests run the job again as a boot would, by
-//!   `launchctl kickstart`, after taking the loopback addresses away;
-//! - the firewall rules that were there stay there, in their order, in the main ruleset and in
-//!   every anchor that had rules: rules may be added, in an anchor or around them, and `noos dns
-//!   remove` takes them away again, back to the rules there were before, and pf on or off as it
-//!   was;
-//! - `sudo` is the one first on `PATH`, so the tests of a refused `sudo` put a stub there;
-//! - on a Mac that isn't set up, `noos dns remove` does nothing at all: it asks for no rights and
-//!   starts no node;
-//! - a step of the machine work that fails fails the command with its own error, which says what
-//!   is left and to run `noos dns remove`; `NOOS_TEST_DNS_SETUP_FAIL` makes a step fail.
-
 #![cfg(target_os = "macos")]
 
 use std::{
@@ -64,48 +18,35 @@ use std::{
 
 use tempfile::TempDir;
 
-/// The launchd job that sets up the loopback addresses and the rule for their ports at boot.
 const LABEL: &str = "com.github.redrossa.noos.loopback";
 
-/// Where `noos dns setup` sends the lookups of names ending in `.noos`.
 const RESOLVER: &str = "/etc/resolver/noos";
 
-/// The folder launchd starts the system's jobs from at every boot.
 const LAUNCH_DAEMONS: &str = "/Library/LaunchDaemons/";
 
-/// The copy of noos the launchd job runs, owned by root.
 const HELPER: &str = "/Library/PrivilegedHelperTools/com.github.redrossa.noos.loopback";
 
-/// Where the setup keeps what undoes it.
 const STATE_DIR: &str = "/Library/Application Support/noos";
 
-/// The pf anchor the setup's rules are in.
 const ANCHOR: &str = "com.apple/noos";
 
-/// How long a test waits for something to happen after the command that causes it, and for bytes
-/// to arrive.
 const WAIT: Duration = Duration::from_secs(10);
 
-/// How long one attempt to reach something waits, so a test tries again within [`WAIT`].
 const ATTEMPT: Duration = Duration::from_secs(2);
 
-/// The first and the last loopback address `noos dns setup` adds.
 const FIRST: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 1);
 const LAST: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 254);
 
-/// The message of a refused `sudo`, for `noos dns <action>`.
 fn needs_rights(action: &str) -> String {
     format!("noos: noos dns {action} needs administrator rights\n")
 }
 
-/// The loopback addresses `noos dns setup` adds: `127.77.0.1` to `127.77.0.254`.
 fn added() -> BTreeSet<Ipv4Addr> {
     (u32::from(FIRST)..=u32::from(LAST))
         .map(Ipv4Addr::from)
         .collect()
 }
 
-/// Whether `address` is in `127.77.0.0/16`, the addresses `noos dns` gives names.
 fn is_noos(address: Ipv4Addr) -> bool {
     address.octets()[..2] == [127, 77]
 }
@@ -114,10 +55,6 @@ fn on_ci() -> bool {
     std::env::var_os("CI").is_some_and(|value| !value.is_empty())
 }
 
-// --- Commands on the Mac --------------------------------------------------------------------
-
-/// Run `program` with `args`, and return whether it exited 0 and its stdout. Its stderr, such as
-/// pfctl's notes about ALTQ, is left out.
 fn run(program: &str, args: &[&str]) -> (bool, String) {
     let output = Command::new(program)
         .args(args)
@@ -131,14 +68,12 @@ fn run(program: &str, args: &[&str]) -> (bool, String) {
     )
 }
 
-/// `run`, as root, through `sudo -n`: never asking for a password.
 fn sudo(args: &[&str]) -> (bool, String) {
     let mut all = vec!["-n"];
     all.extend_from_slice(args);
     run("sudo", &all)
 }
 
-/// The IPv4 addresses `lo0` has, from `ifconfig lo0`.
 fn loopback() -> BTreeSet<Ipv4Addr> {
     run("ifconfig", &["lo0"])
         .1
@@ -148,7 +83,6 @@ fn loopback() -> BTreeSet<Ipv4Addr> {
         .collect()
 }
 
-/// Whether `launchctl print` shows that the job has run at least once and isn't running now.
 fn job_settled(shown: &str) -> bool {
     let field = |name: &str| {
         shown
@@ -160,21 +94,17 @@ fn job_settled(shown: &str) -> bool {
         && field("runs").and_then(|runs| runs.parse::<u32>().ok()) >= Some(1)
 }
 
-/// What `launchctl print` shows for the job, or `None` when launchd has no such job.
 fn job() -> Option<String> {
     let (ok, shown) = sudo(&["launchctl", "print", &format!("system/{LABEL}")]);
     ok.then_some(shown)
 }
 
-/// The plist launchd loaded the job from, from the `path = ` line `launchctl print` shows.
 fn job_path() -> Option<PathBuf> {
     job()?
         .lines()
         .find_map(|line| line.trim().strip_prefix("path = ").map(PathBuf::from))
 }
 
-/// The settings `scutil --dns` shows for the resolver of the domain `noos`, as `(key, value)`:
-/// `nameserver[0]`, `port`, and so on. `None` when the system has no resolver for it.
 fn noos_resolver() -> Option<BTreeMap<String, String>> {
     let shown = run("scutil", &["--dns"]).1;
     let mut blocks: Vec<BTreeMap<String, String>> = Vec::new();
@@ -192,7 +122,6 @@ fn noos_resolver() -> Option<BTreeMap<String, String>> {
         .find(|block| block.get("domain").map(String::as_str) == Some("noos"))
 }
 
-/// The IPv4 addresses the system's resolver gives `name`, as `dscacheutil -q host` shows them.
 fn looked_up(name: &str) -> Vec<String> {
     run("dscacheutil", &["-q", "host", "-a", "name", name])
         .1
@@ -202,7 +131,6 @@ fn looked_up(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Wait up to 10 seconds for the system's resolver to give `name` exactly `address`.
 #[track_caller]
 fn until_looked_up(name: &str, address: Ipv4Addr) {
     let expected = vec![address.to_string()];
@@ -220,7 +148,6 @@ fn until_looked_up(name: &str, address: Ipv4Addr) {
     }
 }
 
-/// What `curl` printed for `url`, or `None` when it failed, within [`ATTEMPT`].
 fn curl(url: &str) -> Option<String> {
     let output = Command::new("curl")
         .args(["-sS", "--max-time", "2", url])
@@ -233,7 +160,6 @@ fn curl(url: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Wait up to 10 seconds for `curl <url>` to print `label`, what the server behind it says.
 #[track_caller]
 fn until_curl(url: &str, label: &str) {
     let deadline = Instant::now() + WAIT;
@@ -250,7 +176,6 @@ fn until_curl(url: &str, label: &str) {
     }
 }
 
-/// Wait up to 10 seconds for an HTTP request to `addr` itself to be answered with `label`.
 #[track_caller]
 fn until_answered(addr: SocketAddr, label: &str) {
     let deadline = Instant::now() + WAIT;
@@ -267,7 +192,6 @@ fn until_answered(addr: SocketAddr, label: &str) {
     }
 }
 
-/// The body of the answer to an HTTP request to `addr`, or what went wrong.
 fn get(addr: SocketAddr) -> Result<String, String> {
     let mut stream = TcpStream::connect_timeout(&addr, ATTEMPT).map_err(|err| err.to_string())?;
     stream
@@ -287,7 +211,6 @@ fn get(addr: SocketAddr) -> Result<String, String> {
     }
 }
 
-/// Expect a connection to `addr` to be made, and then closed without any bytes.
 #[track_caller]
 fn closed_without_any_bytes(addr: SocketAddr) {
     let mut stream = TcpStream::connect_timeout(&addr, WAIT)
@@ -303,7 +226,6 @@ fn closed_without_any_bytes(addr: SocketAddr) {
     );
 }
 
-/// Expect no connection to `addr` to be made: refused, or never answered.
 #[track_caller]
 fn unreachable(addr: SocketAddr) {
     assert!(
@@ -312,9 +234,6 @@ fn unreachable(addr: SocketAddr) {
     );
 }
 
-/// Expect a connection to `addr` not to reach the server that answers with `label`: refused,
-/// never answered, or taken by another program, such as one listening on every address at
-/// that port, as `sshd` does at 22.
 #[track_caller]
 fn not_reached(addr: SocketAddr, label: &str) {
     assert_ne!(
@@ -324,21 +243,14 @@ fn not_reached(addr: SocketAddr, label: &str) {
     );
 }
 
-// --- The Mac, one test at a time --------------------------------------------------------------
-
-/// Held by each test for as long as it runs: see the module's documentation.
 static MACHINE: Mutex<()> = Mutex::new(());
 
-/// The Mac, held by one test, and as it was when that test took it. Dropping it puts back what
-/// was left: see [`clean`].
 struct Machine {
     before: Snapshot,
     _held: MutexGuard<'static, ()>,
 }
 
 impl Machine {
-    /// The Mac, once no other test holds it, or `None` when this test can't change it: see the
-    /// module's documentation.
     fn take() -> Option<Self> {
         let held = MACHINE.lock().unwrap_or_else(PoisonError::into_inner);
 
@@ -376,7 +288,6 @@ impl Drop for Machine {
     }
 }
 
-/// Whether anything `noos dns setup` sets up is there.
 fn is_set_up() -> bool {
     Path::new(RESOLVER).exists()
         || job().is_some()
@@ -384,8 +295,6 @@ fn is_set_up() -> bool {
         || !noos_files().is_empty()
 }
 
-/// The files `noos dns setup` makes that are there: the job's plist and program, and what the
-/// setup keeps.
 fn noos_files() -> BTreeSet<PathBuf> {
     [
         PathBuf::from(format!("{LAUNCH_DAEMONS}{LABEL}.plist")),
@@ -406,7 +315,6 @@ fn noos_files() -> BTreeSet<PathBuf> {
     .collect()
 }
 
-/// Whether pf is on, from `pfctl -s info`: `Enabled`, `Disabled`, or `unknown`.
 fn pf_status() -> String {
     sudo(&["pfctl", "-s", "info"])
         .1
@@ -417,14 +325,6 @@ fn pf_status() -> String {
         .to_owned()
 }
 
-/// Take away what the test made that is left on the Mac, and nothing `before` had: the launchd
-/// job and the files of the setup, the resolver, the `127.77.x.x` loopback addresses, and the rules
-/// on `127.77.x.x` addresses in any pf anchor that had no rules; then empty the system's DNS
-/// cache, so no test sees another's answers.
-///
-/// The setup's own undo runs first, as root, when the test left its state: it releases the pf
-/// enable reference the setup holds and puts back the main ruleset and the resolver it found,
-/// which no one else knows. What is left after it, as after a failed test, goes by hand.
 fn clean(before: &Snapshot) {
     let state = Path::new(STATE_DIR).join("dns-setup.state");
     if state.exists() && !before.noos_files.contains(&state) {
@@ -463,7 +363,6 @@ fn clean(before: &Snapshot) {
     sudo(&["killall", "-HUP", "mDNSResponder"]);
 }
 
-/// Every pf anchor, as its path, with `""` for the main ruleset first.
 fn pf_anchors() -> Vec<String> {
     let mut anchors = vec![String::new()];
     anchors.extend(
@@ -477,8 +376,6 @@ fn pf_anchors() -> Vec<String> {
     anchors
 }
 
-/// The translation rules, then the filter rules, of `anchor`, or of the main ruleset for `""`,
-/// one line each, as `pfctl -s nat` and `pfctl -s rules` show them.
 fn pf_rules(anchor: &str) -> Vec<String> {
     let mut rules = Vec::new();
     for kind in ["nat", "rules"] {
@@ -498,26 +395,16 @@ fn pf_rules(anchor: &str) -> Vec<String> {
     rules
 }
 
-/// What the tests check is kept, or put back, on the Mac.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Snapshot {
-    /// `/etc/pf.conf`, the firewall's settings at boot.
     pf_conf: String,
-    /// Whether pf is on, from `pfctl -s info`.
     pf_status: String,
-    /// The rules of the main ruleset, `""`, and of every anchor that has any.
     rules: BTreeMap<String, Vec<String>>,
-    /// The application firewall's settings.
     app_firewall: Vec<String>,
-    /// The files in `/etc/resolver`.
     resolvers: BTreeSet<String>,
-    /// The IPv4 addresses of `lo0`.
     loopback: BTreeSet<Ipv4Addr>,
-    /// What the launchd job is, if there is one.
     job: Option<PathBuf>,
-    /// The files `noos dns setup` makes that are there.
     noos_files: BTreeSet<PathBuf>,
-    /// The addresses `localhost`, a name that doesn't end in `.noos`, has.
     localhost: String,
 }
 
@@ -556,9 +443,6 @@ impl Snapshot {
         }
     }
 
-    /// Expect `self`, taken after `noos dns setup`, to have kept everything `before` had: the
-    /// firewall's settings and every rule there was, in its order, with the resolver for `.noos`,
-    /// the loopback addresses and the job added.
     #[track_caller]
     fn kept(&self, before: &Snapshot) {
         assert_eq!(self.pf_conf, before.pf_conf, "/etc/pf.conf is as it was");
@@ -590,10 +474,6 @@ impl Snapshot {
     }
 }
 
-// --- Nodes and servers ------------------------------------------------------------------------
-
-/// A port nothing listens on on `127.0.0.1`, over TCP and UDP, from 20000-31999, out of the range
-/// the system gives port-0 sockets. Each call takes the next one.
 fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     const FIRST: u16 = 20_000;
@@ -610,21 +490,15 @@ fn free_port() -> u16 {
     }
 }
 
-/// A node, the `noos` binary's, in a data directory of its own and local network mode. Dropping
-/// it stops it.
 struct Node {
     home: TempDir,
     envs: Vec<(String, String)>,
-    /// The noos binary its commands run: the build's, unless a test gives it another.
     exe: PathBuf,
-    /// The most files each of its commands, and the node they start, may have open.
     files: Option<u32>,
-    /// The umask its commands, and the node they start, run with, and `sudo` passes on.
     umask: Option<u32>,
 }
 
 impl Node {
-    /// A node, not started, answering DNS queries on `127.0.0.1` at a port of its own.
     fn new() -> Self {
         let mut node = Self {
             home: tempfile::tempdir().expect("a NOOS_HOME"),
@@ -637,18 +511,15 @@ impl Node {
         node
     }
 
-    /// Have the node answer DNS queries on `127.0.0.1:<port>` from when it next starts.
     fn answer_on(&mut self, port: u16) {
         self.env("NOOS_DNS_ADDRESS", &format!("127.0.0.1:{port}"));
     }
 
-    /// Set a variable for every command, and for the node they start.
     fn env(&mut self, key: &str, value: &str) {
         self.envs.retain(|(set, _)| set != key);
         self.envs.push((key.to_owned(), value.to_owned()));
     }
 
-    /// The address it answers DNS queries on, as `noos dns` shows it.
     fn server(&self) -> String {
         self.envs
             .iter()
@@ -657,7 +528,6 @@ impl Node {
             .expect("a NOOS_DNS_ADDRESS")
     }
 
-    /// The port it answers DNS queries on.
     fn dns_port(&self) -> String {
         self.server()
             .rsplit_once(':')
@@ -665,7 +535,6 @@ impl Node {
             .expect("a port")
     }
 
-    /// `noos <args>` for this node.
     fn command(&self, args: &[&str]) -> Command {
         let mut limits = Vec::new();
         if let Some(files) = self.files {
@@ -697,7 +566,6 @@ impl Node {
         command
     }
 
-    /// Its `NOOS_HOME`, which nothing creates until a node starts.
     fn noos_home(&self) -> PathBuf {
         self.home.path().join("noos")
     }
@@ -706,7 +574,6 @@ impl Node {
         self.command(args).output().expect("run the noos binary")
     }
 
-    /// Run `noos <args>` and expect it to exit 0 and say nothing on stderr. Returns its stdout.
     #[track_caller]
     fn stdout_of(&self, args: &[&str]) -> String {
         let output = self.output(args);
@@ -720,7 +587,6 @@ impl Node {
         String::from_utf8(output.stdout).expect("UTF-8 output")
     }
 
-    /// Run `noos <args>` and expect it to exit 0 and print nothing anywhere.
     #[track_caller]
     fn quiet(&self, args: &[&str]) {
         assert_eq!(
@@ -731,7 +597,6 @@ impl Node {
         );
     }
 
-    /// Run `noos <args>` and expect it to exit 1, print nothing, and say exactly `stderr`.
     #[track_caller]
     fn fails(&self, args: &[&str], stderr: &str) {
         let output = self.output(args);
@@ -755,12 +620,10 @@ impl Node {
         );
     }
 
-    /// What `noos dns` prints.
     fn dns(&self) -> String {
         self.stdout_of(&["dns"])
     }
 
-    /// Wait up to 10 seconds for `noos dns` to print `expected`.
     #[track_caller]
     fn until_dns(&self, expected: &str) {
         let deadline = Instant::now() + WAIT;
@@ -777,7 +640,6 @@ impl Node {
         }
     }
 
-    /// Wait up to 10 seconds for the first line of `noos dns` to be `expected`.
     #[track_caller]
     fn until_dns_first_line(&self, expected: &str) {
         let deadline = Instant::now() + WAIT;
@@ -794,19 +656,16 @@ impl Node {
         }
     }
 
-    /// Have `member` join this node's network.
     fn invite(&self, member: &Node) {
         let code = self.stdout_of(&["invite"]);
         member.quiet(&["join", code.trim()]);
     }
 
-    /// `noos dns setup`, which works and prints nothing.
     #[track_caller]
     fn setup(&self) {
         self.quiet(&["dns", "setup"]);
     }
 
-    /// Stop the node, if one runs.
     fn stop(&self) {
         let _ = self.output(&["stop"]);
     }
@@ -818,8 +677,6 @@ impl Drop for Node {
     }
 }
 
-/// `noos dns`'s output while on and answering on `server`, with one line per `(name, address,
-/// port, listening)`, in the order given and padded as `noos dns` pads them.
 fn listing(server: &str, lines: &[(&str, Ipv4Addr, u16, bool)]) -> String {
     use std::fmt::Write as _;
     let width = lines.iter().map(|(name, ..)| name.len()).max().unwrap_or(0) + 2;
@@ -840,8 +697,6 @@ fn listing(server: &str, lines: &[(&str, Ipv4Addr, u16, bool)]) -> String {
     text
 }
 
-/// This node, which the tests set up, in a network named `reno` with a member. Its fields go in
-/// the order they stop.
 struct Network {
     this: Node,
     member: Node,
@@ -852,7 +707,6 @@ impl Network {
         Self::start_with(|_| ())
     }
 
-    /// The network, with `change` made to this node before it starts.
     fn start_with(change: impl FnOnce(&mut Node)) -> Self {
         let mut this = Node::new();
         change(&mut this);
@@ -863,8 +717,6 @@ impl Network {
     }
 }
 
-/// An HTTP server on `127.0.0.1` at a port of its own, that answers every request with its label.
-/// Dropping it stops it.
 struct Http {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -876,7 +728,6 @@ impl Http {
         Self::serve_on(free_port(), label)
     }
 
-    /// The same, at `port`, which nothing else may listen on.
     fn serve_on(port: u16, label: &'static str) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .unwrap_or_else(|err| panic!("bind 127.0.0.1:{port}: {err}"));
@@ -905,13 +756,11 @@ impl Http {
         }
     }
 
-    /// `tcp:127.0.0.1:<port>`, the address its name is exposed at.
     fn tcp(&self) -> String {
         format!("tcp:127.0.0.1:{}", self.port)
     }
 }
 
-/// Read a request's head from `stream`, and answer it with `label`.
 fn answer(mut stream: TcpStream, label: &str) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(WAIT));
@@ -939,21 +788,14 @@ impl Drop for Http {
     }
 }
 
-/// A `sudo` first on `PATH` that records each run and refuses, as `sudo` does when the password is
-/// wrong, or when it is cancelled, saying on stderr what `sudo` says then.
 struct SudoStub {
     dir: TempDir,
 }
 
-/// How a [`SudoStub`] refuses.
 #[derive(Debug, Clone, Copy)]
 enum Refusal {
-    /// It exits 1, as after three wrong passwords.
     WrongPassword,
-    /// It is ended by SIGINT, as by Ctrl+C at its prompt.
     Cancelled,
-    /// It waits at its prompt until it is interrupted, and then exits 1, as `sudo` does when
-    /// Ctrl+C interrupts the terminal's foreground group.
     AtThePrompt,
 }
 
@@ -979,7 +821,6 @@ impl SudoStub {
         Self { dir }
     }
 
-    /// Give `node`'s commands a `PATH` with this stub first.
     fn put_on(&self, node: &mut Node) {
         let path = std::env::join_paths(std::iter::once(self.dir.path().to_path_buf()).chain(
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
@@ -988,28 +829,19 @@ impl SudoStub {
         node.env("PATH", &path.to_string_lossy());
     }
 
-    /// Whether anything ran it.
     fn ran(&self) -> bool {
         self.dir.path().join("runs").exists()
     }
 }
 
-/// `addr` at `port`.
 fn at(address: Ipv4Addr, port: u16) -> SocketAddr {
     SocketAddr::from((address, port))
 }
 
-/// Ports to try besides a service's own: the one `curl` uses with none, and others from all over.
 fn other_ports() -> Vec<u16> {
     vec![80, 1, 22, 443, 8080, 65535, free_port()]
 }
 
-// --- The tests --------------------------------------------------------------------------------
-
-/// After `noos dns setup`, which prints nothing, a service exposed on this node is reached by
-/// name with `curl`, at no port, at its own port, and at any other port; the system's resolver
-/// gives its name the address `noos dns` lists for it; and `noos dns` is on, the service listening
-/// at that address.
 #[test]
 fn setup_reaches_a_service_on_this_node_by_name_at_any_port() {
     let Some(_machine) = Machine::take() else {
@@ -1039,8 +871,6 @@ fn setup_reaches_a_service_on_this_node_by_name_at_any_port() {
     }
 }
 
-/// The same for a service exposed on a member, and the address the resolver gives its name is the
-/// one `noos dns` lists for it.
 #[test]
 fn setup_reaches_a_service_on_a_member_by_name_at_any_port() {
     let Some(_machine) = Machine::take() else {
@@ -1067,7 +897,6 @@ fn setup_reaches_a_service_on_a_member_by_name_at_any_port() {
     }
 }
 
-/// Each service's address goes to that service, at any port, whichever node exposes it.
 #[test]
 fn each_address_goes_to_its_own_service_at_any_port() {
     let Some(_machine) = Machine::take() else {
@@ -1075,8 +904,6 @@ fn each_address_goes_to_its_own_service_at_any_port() {
     };
     let net = Network::start();
     let (a, b) = (Http::serve("a on this node"), Http::serve("b on a member"));
-    // This node learns `a` as it exposes it, and `b` only after `a` has the first address: a
-    // node gives the names it learns in one round addresses in an order of its own.
     net.this.quiet(&["expose", "a", &a.tcp()]);
     net.this.quiet(&["dns", "on"]);
     net.this
@@ -1095,10 +922,6 @@ fn each_address_goes_to_its_own_service_at_any_port() {
     }
 }
 
-/// A connection to any port of a service's address goes to the service as a connection to its own
-/// port does: when no node accepts it, as nothing listens where the service is exposed, it is
-/// closed without any bytes. One to an address no name has reaches nothing: no program listens
-/// there.
 #[test]
 fn a_connection_no_node_accepts_is_closed_without_any_bytes_at_any_port() {
     let Some(_machine) = Machine::take() else {
@@ -1118,9 +941,6 @@ fn a_connection_no_node_accepts_is_closed_without_any_bytes_at_any_port() {
     }
 }
 
-/// `noos dns setup` returns once the launchd job has run the work it runs at load and ended, so
-/// nothing of the setup changes the Mac after it: a run left over would add back an address taken
-/// away after the setup, as a boot's would.
 #[test]
 fn setup_returns_once_its_job_ran() {
     let Some(_machine) = Machine::take() else {
@@ -1137,7 +957,6 @@ fn setup_returns_once_its_job_ran() {
     );
 }
 
-/// The value at `key` in the plist at `path`, as `plutil -extract <KEY> raw` prints it.
 fn plist_value(path: &Path, key: &str) -> String {
     sudo(&[
         "plutil",
@@ -1153,17 +972,11 @@ fn plist_value(path: &Path, key: &str) -> String {
     .to_owned()
 }
 
-/// What `noos dns setup` sets up is the Mac's: the lookups of `.noos` names go to the node's DNS
-/// address, set in `/etc/resolver/noos`; `lo0` has `127.77.0.1` to `127.77.0.254` and no other
-/// `127.77.x.x` address; and launchd has the job `com.github.redrossa.noos.loopback`, from a plist
-/// it starts at every boot, which sets the addresses up again when it runs.
 #[test]
 fn setup_is_kept_by_macos() {
     let Some(_machine) = Machine::take() else {
         return;
     };
-    // This node's commands, and the node itself, run a copy of noos, which goes away after the
-    // setup, as when the CLI is moved or uninstalled: what runs at boot is the Mac's own copy.
     let copy = tempfile::tempdir().expect("a folder for a copy of noos");
     let exe = copy.path().join("noos");
     std::fs::copy(env!("CARGO_BIN_EXE_noos"), &exe).expect("copy noos");
@@ -1204,7 +1017,6 @@ fn setup_is_kept_by_macos() {
         "launchd runs the job at every boot"
     );
 
-    // What the job runs is a copy of noos only root can change, not the one the user ran.
     assert_eq!(
         plist_value(&plist, "ProgramArguments.0"),
         HELPER,
@@ -1222,7 +1034,6 @@ fn setup_is_kept_by_macos() {
         "only root can write to {HELPER}"
     );
 
-    // As at boot, the addresses and the rules for their ports aren't there until the job runs.
     for address in added() {
         sudo(&["ifconfig", "lo0", "-alias", &address.to_string()]);
     }
@@ -1263,9 +1074,6 @@ fn setup_is_kept_by_macos() {
     }
 }
 
-/// Firewall rules and settings that were on the Mac before stay as they were, names that don't
-/// end in `.noos` resolve as before, and connections to other loopback addresses, and to
-/// `127.0.0.1` at a service's own port, go where they went before.
 #[test]
 fn setup_leaves_the_firewall_and_other_loopback_connections_alone() {
     let Some(machine) = Machine::take() else {
@@ -1289,7 +1097,6 @@ fn setup_leaves_the_firewall_and_other_loopback_connections_alone() {
     assert_eq!(get(localhost).as_deref(), Ok("the server itself"));
     let elsewhere = SocketAddr::from((Ipv4Addr::LOCALHOST, other.port));
     assert_eq!(get(elsewhere).as_deref(), Ok("another server"));
-    // The test's own listener at a port of its own gets the connection itself.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a listener");
     let addr = listener.local_addr().expect("its address");
     let _client = TcpStream::connect_timeout(&addr, WAIT).expect("connect to the listener");
@@ -1298,8 +1105,6 @@ fn setup_leaves_the_firewall_and_other_loopback_connections_alone() {
         .expect("the listener takes the connection");
 }
 
-/// Running `noos dns setup` again succeeds, and points lookups at the address the node answers on
-/// now: here, after the node restarted on another DNS port, started by `noos dns setup` itself.
 #[test]
 fn setup_again_points_lookups_where_the_node_answers_now() {
     let Some(machine) = Machine::take() else {
@@ -1337,8 +1142,6 @@ fn setup_again_points_lookups_where_the_node_answers_now() {
     Snapshot::take().kept(&machine.before);
 }
 
-/// While the node can't answer on its DNS address, as something else holds the port, `noos dns
-/// setup` succeeds all the same and points lookups there, and they work once the node answers.
 #[test]
 fn setup_while_the_node_cannot_answer_points_lookups_there_all_the_same() {
     let Some(_machine) = Machine::take() else {
@@ -1348,7 +1151,6 @@ fn setup_while_the_node_cannot_answer_points_lookups_there_all_the_same() {
     let held = net.this.dns_port().parse::<u16>().expect("a port");
     let busy = Http::serve("answered while held");
     net.this.quiet(&["expose", "held", &busy.tcp()]);
-    // DNS is off, so the node doesn't listen there yet, and something else takes the port first.
     let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, held)).expect("hold the DNS port, TCP");
     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, held)).expect("hold the DNS port, UDP");
 
@@ -1372,8 +1174,6 @@ fn setup_while_the_node_cannot_answer_points_lookups_there_all_the_same() {
     until_curl("http://held.reno.noos/", "answered while held");
 }
 
-/// `noos dns remove` prints nothing, undoes everything `noos dns setup` did, the loopback
-/// addresses included, and turns `noos dns` off.
 #[test]
 fn remove_undoes_everything_setup_did() {
     let Some(machine) = Machine::take() else {
@@ -1403,7 +1203,6 @@ fn remove_undoes_everything_setup_did() {
     }
 }
 
-/// On a Mac that isn't set up, `noos dns remove` changes nothing, prints nothing and succeeds.
 #[test]
 fn remove_on_a_mac_that_is_not_set_up_changes_nothing() {
     let Some(machine) = Machine::take() else {
@@ -1417,8 +1216,6 @@ fn remove_on_a_mac_that_is_not_set_up_changes_nothing() {
     assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
 }
 
-/// When `sudo` refuses, as when the password is wrong or it is cancelled, `noos dns setup` asks it,
-/// fails with `noos dns setup needs administrator rights`, exit 1, and changes nothing.
 #[test]
 fn setup_without_administrator_rights_changes_nothing() {
     let Some(machine) = Machine::take() else {
@@ -1443,8 +1240,6 @@ fn setup_without_administrator_rights_changes_nothing() {
     }
 }
 
-/// When `sudo` refuses, `noos dns remove` asks it, fails with `noos dns remove needs administrator
-/// rights`, exit 1, and changes nothing: the Mac stays set up, and `noos dns` on.
 #[test]
 fn remove_without_administrator_rights_changes_nothing() {
     let Some(machine) = Machine::take() else {
@@ -1473,20 +1268,15 @@ fn remove_without_administrator_rights_changes_nothing() {
         );
         until_curl("http://kept.reno.noos:8080/", "still set up");
 
-        // The next round starts from a Mac that isn't set up.
         clean(&machine.before);
     }
 }
 
-/// On a Mac, a name whose address is above `127.77.0.254` shows `not listening`, and no port of
-/// that address reaches it, while the name at `127.77.0.254` is reached at any port.
 #[test]
 fn an_address_above_127_77_0_254_is_not_listening_on_a_mac() {
     let Some(_machine) = Machine::take() else {
         return;
     };
-    // `lo0` has the address above the last for some other reason: the node listens on it no
-    // more than on one `lo0` doesn't have.
     let beyond = Ipv4Addr::new(127, 77, 0, 255);
     assert!(
         sudo(&["ifconfig", "lo0", "alias", &beyond.to_string()]).0,
@@ -1510,17 +1300,12 @@ fn an_address_above_127_77_0_254_is_not_listening_on_a_mac() {
     for port in [last.port].into_iter().chain(other_ports()) {
         until_answered(at(LAST, port), "the last address");
     }
-    // `lo0` has the address, so a program listening on every address at a port, such as `sshd`
-    // at 22, takes a connection to it there; none reaches the name's server.
     for port in [above.port].into_iter().chain(other_ports()) {
         not_reached(at(beyond, port), "above it");
     }
     assert_eq!(net.this.dns(), expected);
 }
 
-/// On a Mac with no node and no files of noos's, a refused `sudo` leaves it so: `noos dns setup`
-/// asks for administrator rights before it starts a node, says nothing of what `sudo` said, and
-/// fails with `noos dns setup needs administrator rights`.
 #[test]
 fn setup_refused_on_a_fresh_mac_starts_no_node() {
     let Some(machine) = Machine::take() else {
@@ -1546,8 +1331,6 @@ fn setup_refused_on_a_fresh_mac_starts_no_node() {
     }
 }
 
-/// On a Mac that isn't set up, `noos dns remove` does nothing at all: it asks for no rights,
-/// starts no node, and leaves `noos dns` on when `noos dns on` turned it on.
 #[test]
 fn remove_on_a_mac_that_is_not_set_up_does_nothing_at_all() {
     let Some(machine) = Machine::take() else {
@@ -1575,8 +1358,6 @@ fn remove_on_a_mac_that_is_not_set_up_does_nothing_at_all() {
     assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
 }
 
-/// A `/etc/resolver/noos` and setup addresses `lo0` had before `noos dns setup` are there again,
-/// as they were, after `noos dns remove`.
 #[test]
 fn setup_and_remove_keep_a_resolver_and_addresses_that_were_there() {
     let Some(_machine) = Machine::take() else {
@@ -1613,9 +1394,6 @@ fn setup_and_remove_keep_a_resolver_and_addresses_that_were_there() {
     assert_eq!(Snapshot::take(), before, "the Mac is as it was");
 }
 
-/// pf held on by another program stays on through `noos dns setup`, again, and `noos dns remove`,
-/// and goes back to how it was once that program lets go: the setup holds and releases only its
-/// own reference.
 #[test]
 fn setup_and_remove_leave_pf_on_for_another_program() {
     let Some(machine) = Machine::take() else {
@@ -1654,8 +1432,6 @@ fn setup_and_remove_leave_pf_on_for_another_program() {
     assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
 }
 
-/// `/etc/resolver/noos` has the numeric address the node answers on: `127.0.0.1` for
-/// `localhost`, and `::1` for `[::1]`, after the node restarts there; and lookups go there.
 #[test]
 fn setup_points_lookups_at_the_numeric_address_of_the_host() {
     let Some(_machine) = Machine::take() else {
@@ -1701,8 +1477,6 @@ fn setup_points_lookups_at_the_numeric_address_of_the_host() {
     until_curl("http://next.reno.noos/", "by number");
 }
 
-/// Other programs' listeners on `127.0.0.1`, at any port, get none of the connections to a
-/// service's address, before and after the node restarts.
 #[test]
 fn listeners_of_other_programs_on_localhost_get_none_of_the_connections() {
     let Some(_machine) = Machine::take() else {
@@ -1742,8 +1516,6 @@ fn listeners_of_other_programs_on_localhost_get_none_of_the_connections() {
     }
 }
 
-/// A node that may have only 256 files open serves its names with `noos dns on`, holding no ports
-/// of `127.0.0.1` for them, and after `noos dns setup`, at any port.
 #[test]
 fn a_node_with_256_files_serves_with_dns_on_and_after_setup() {
     let Some(_machine) = Machine::take() else {
@@ -1752,8 +1524,6 @@ fn a_node_with_256_files_serves_with_dns_on_and_after_setup() {
     let net = Network::start_with(|node| node.files = Some(256));
     let server = Http::serve("few files");
     net.this.quiet(&["expose", "next", &server.tcp()]);
-    // The ports of 127.0.0.1 the node took for setup connections before: those free now stay
-    // free.
     let free: Vec<u16> = (40_000..=40_254)
         .filter(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok())
         .collect();
@@ -1778,9 +1548,6 @@ fn a_node_with_256_files_serves_with_dns_on_and_after_setup() {
     }
 }
 
-/// A step of the machine work that fails is the error, on one line, with what it left and what
-/// to run, rather than a refusal of administrator rights; `noos dns` stays off, and `noos dns
-/// remove` undoes what was done.
 #[test]
 fn a_failing_step_says_what_is_left_and_remove_undoes_it() {
     let Some(machine) = Machine::take() else {
@@ -1803,9 +1570,6 @@ fn a_failing_step_says_what_is_left_and_remove_undoes_it() {
     assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
 }
 
-/// Run `noos <args>` for `node` in a process group of its own, as a terminal's foreground group,
-/// wait for it to run `sudo`, then interrupt the whole group, as Ctrl+C at `sudo`'s prompt does;
-/// expect it to exit 1, print nothing, and say exactly `stderr`.
 #[track_caller]
 fn interrupted_at_the_prompt(node: &Node, sudo: &SudoStub, args: &[&str], stderr: &str) {
     let mut command = node.command(args);
@@ -1849,9 +1613,6 @@ fn interrupted_at_the_prompt(node: &Node, sudo: &SudoStub, args: &[&str], stderr
     );
 }
 
-/// Ctrl+C at `sudo`'s prompt, which interrupts the terminal's whole foreground group, noos with
-/// `sudo`, is a refusal: `noos dns setup` and `noos dns remove` each fail with their own
-/// `needs administrator rights`, exit 1, and change nothing.
 #[test]
 fn ctrl_c_at_the_prompt_is_a_refusal() {
     let Some(machine) = Machine::take() else {
@@ -1893,8 +1654,6 @@ fn ctrl_c_at_the_prompt_is_a_refusal() {
     assert_eq!(Snapshot::take(), before, "the Mac is still set up");
 }
 
-/// Changing the time zone, which a laptop does as it travels, doesn't keep `noos dns remove`
-/// from releasing the pf enable reference the setup holds: pf goes back to how it was.
 #[test]
 fn remove_releases_pf_after_the_time_zone_changes() {
     let Some(machine) = Machine::take() else {
@@ -1914,7 +1673,6 @@ fn remove_releases_pf_after_the_time_zone_changes() {
     assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
 }
 
-/// The Mac's time zone, `/etc/localtime`, as it was when taken, put back when dropped.
 struct TimeZone {
     before: PathBuf,
 }
@@ -1926,7 +1684,6 @@ impl TimeZone {
         }
     }
 
-    /// Change it to a zone other than the one it was.
     fn change(&self) {
         let zone = if self.before.to_string_lossy().contains("Tokyo") {
             "/usr/share/zoneinfo/America/New_York"
@@ -1951,8 +1708,6 @@ impl Drop for TimeZone {
     }
 }
 
-/// Make the node of `node` fail to start, as a broken network record does, and return what puts
-/// it back.
 fn break_the_node(node: &Node) -> impl FnOnce() {
     let record = node.noos_home().join("network.json");
     let saved = std::fs::read(&record).expect("read the network record");
@@ -1960,8 +1715,6 @@ fn break_the_node(node: &Node) -> impl FnOnce() {
     move || std::fs::write(&record, saved).expect("put the network record back")
 }
 
-/// Expect `noos <args>` for `node` to exit 1 and print nothing, and its error to be that the node
-/// failed to start, followed by `then`.
 #[track_caller]
 fn fails_to_start_the_node(node: &Node, args: &[&str], then: &str) {
     let output = node.output(args);
@@ -1975,8 +1728,6 @@ fn fails_to_start_the_node(node: &Node, args: &[&str], then: &str) {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "");
 }
 
-/// When the node can't start after `noos dns setup` set the Mac up, it says the Mac is set up but
-/// DNS isn't on, and what to run; once the node can start, `noos dns setup` again turns it on.
 #[test]
 fn setup_whose_node_cannot_start_says_so_and_runs_again() {
     let Some(_machine) = Machine::take() else {
@@ -2005,8 +1756,6 @@ fn setup_whose_node_cannot_start_says_so_and_runs_again() {
     until_curl("http://next.reno.noos/", "after a retry");
 }
 
-/// When the node can't start after `noos dns remove` undid the Mac's setup, it says DNS may still
-/// be on, and what to run; once the node can start, `noos dns remove` again turns DNS off.
 #[test]
 fn remove_whose_node_cannot_start_says_so_and_runs_again() {
     let Some(machine) = Machine::take() else {
@@ -2034,8 +1783,6 @@ fn remove_whose_node_cannot_start_says_so_and_runs_again() {
     assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
 }
 
-/// A removal that fails after it put a `/etc/resolver/noos` that was there before back leaves it
-/// there, and so does the removal run again, which finishes.
 #[test]
 fn remove_run_again_after_a_failure_keeps_the_resolver_that_was_there() {
     let Some(_machine) = Machine::take() else {
@@ -2081,9 +1828,6 @@ fn remove_run_again_after_a_failure_keeps_the_resolver_that_was_there() {
     assert_eq!(Snapshot::take(), before, "the Mac is as it was");
 }
 
-/// A listener of root's on every address, at `port`, as a system service's would be, which keeps
-/// the user's programs from listening on any one address at that port. It writes what it is sent
-/// to a file. Dropping it stops it.
 struct RootListener {
     dir: TempDir,
     pid: String,
@@ -2118,7 +1862,6 @@ impl RootListener {
         Self { dir, pid, sudo }
     }
 
-    /// What it was sent.
     fn got(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("got")).unwrap_or_default()
     }
@@ -2131,9 +1874,6 @@ impl Drop for RootListener {
     }
 }
 
-/// While a program of root's listens on every address at 40000, the first port the setup would
-/// send the connections to, the setup sends them to another port, one nothing listens on: they
-/// reach the service, at any port, and that program is sent nothing.
 #[test]
 fn setup_sends_the_ports_where_no_other_program_listens() {
     let Some(_machine) = Machine::take() else {
@@ -2156,8 +1896,6 @@ fn setup_sends_the_ports_where_no_other_program_listens() {
     assert_eq!(theirs.got(), "", "root's listener was sent nothing");
 }
 
-/// A removal that can't read the firewall's rules fails, saying what is left and what to run,
-/// and keeps what it needs to finish: run again, it does, and the Mac is as it was.
 #[test]
 fn remove_that_cannot_read_the_firewall_can_run_again() {
     let Some(machine) = Machine::take() else {
@@ -2194,9 +1932,6 @@ fn remove_that_cannot_read_the_firewall_can_run_again() {
     assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
 }
 
-/// A removal that can't keep the note that it has DNS left to turn off, as on a full disk, fails
-/// before it changes anything: the Mac stays set up and `noos dns` on. Run again once it can, it
-/// undoes the setup and turns `noos dns` off.
 #[test]
 fn remove_that_cannot_keep_its_note_changes_nothing_and_runs_again() {
     let Some(machine) = Machine::take() else {
@@ -2209,7 +1944,6 @@ fn remove_that_cannot_keep_its_note_changes_nothing_and_runs_again() {
     let expected = listing(&net.this.server(), &[("next", FIRST, server.port, true)]);
     net.this.until_dns(&expected);
     let set_up = Snapshot::take();
-    // A folder where the note goes keeps it from being written.
     let note = net.this.noos_home().join("dns-remove-pending");
     std::fs::create_dir_all(note.join("in the way")).expect("put a folder where the note goes");
 
@@ -2225,9 +1959,6 @@ fn remove_that_cannot_keep_its_note_changes_nothing_and_runs_again() {
     assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
 }
 
-/// `noos dns remove` refused by `sudo` leaves a node's data directory as it was: one that isn't
-/// there, as for a Mac set up by another account or with another `NOOS_HOME`, isn't made, nor
-/// any folder above it; and a note a removal left there before is kept, as it was.
 #[test]
 fn remove_refused_leaves_the_data_directory_as_it_was() {
     let Some(_machine) = Machine::take() else {
@@ -2289,20 +2020,13 @@ fn remove_refused_leaves_the_data_directory_as_it_was() {
     assert_eq!(net.this.dns(), expected, "`noos dns` is still on");
 }
 
-/// Makes the machine work take this for the boot it runs in, rather than what `sysctl
-/// kern.bootsessionuuid` shows, so a test can act as if the Mac had restarted.
 const TEST_BOOT: &str = "NOOS_TEST_DNS_SETUP_BOOT";
 
-/// Whether this Mac may have its firewall's main ruleset emptied and loaded again, which can
-/// lose rules a system service added to it while the test runs: only a runner thrown away after
-/// its job, GitHub's own (`RUNNER_ENVIRONMENT=github-hosted`), or one a person marks so with
-/// `NOOS_TEST_DISPOSABLE_MAC=1`.
 fn is_disposable() -> bool {
     std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
         || std::env::var("NOOS_TEST_DISPOSABLE_MAC").as_deref() == Ok("1")
 }
 
-/// The pf enable reference the setup holds, from what it keeps to undo itself.
 fn setup_token() -> String {
     let state = Path::new(STATE_DIR).join("dns-setup.state");
     sudo(&["cat", &state.to_string_lossy()])
@@ -2313,8 +2037,6 @@ fn setup_token() -> String {
         .expect("the setup keeps its pf enable reference")
 }
 
-/// Wait up to 10 seconds for the launchd job to have run to its end, with exit code 0, since it
-/// was last loaded, as loading it runs it.
 #[track_caller]
 fn until_job_ran() {
     let deadline = Instant::now() + WAIT;
@@ -2332,8 +2054,6 @@ fn until_job_ran() {
     }
 }
 
-/// The firewall's main ruleset, emptied as on a Mac where nothing loaded `/etc/pf.conf`, and put
-/// back when dropped as the rules it had, as `pfctl -s` showed them.
 struct EmptyMainRules {
     rules: String,
 }
@@ -2364,14 +2084,6 @@ impl Drop for EmptyMainRules {
     }
 }
 
-/// The main ruleset the setup loaded from `/etc/pf.conf`, when it had none, is the setup's only
-/// in the boot it loaded it in. After a restart, macOS loads the same rules itself, and `noos dns
-/// remove`, run before the job at boot does, keeps them. Whether a setup or the job after a
-/// restart lets go of the rules of the boot before is the unit tests' of `State`, which need no
-/// Mac.
-///
-/// It empties the main ruleset for a while, so it runs only on a Mac that is thrown away after
-/// it: see [`is_disposable`].
 #[test]
 fn remove_after_a_restart_keeps_the_main_rules_macos_loaded() {
     let Some(machine) = Machine::take() else {
@@ -2388,16 +2100,12 @@ fn remove_after_a_restart_keeps_the_main_rules_macos_loaded() {
     let mut net = Network::start();
     let server = Http::serve("across a restart");
     net.this.quiet(&["expose", "next", &server.tcp()]);
-    // The setup, in this boot, and the job that loading it runs, which acts in this boot too and
-    // holds the setup's pf enable reference once it's done.
     net.this.setup();
     until_job_ran();
     until_curl("http://next.reno.noos/", "across a restart");
     let loaded = pf_rules("");
     assert!(!loaded.is_empty(), "the setup loaded {}", "/etc/pf.conf");
 
-    // The restart: the setup's reference goes with the boot before, and macOS loads
-    // `/etc/pf.conf` itself, the same rules the setup loaded.
     assert!(sudo(&["pfctl", "-X", &setup_token()]).0);
     assert!(sudo(&["pfctl", "-f", "/etc/pf.conf"]).0);
     assert_eq!(pf_rules(""), loaded, "macOS loaded the same rules");
@@ -2411,15 +2119,11 @@ fn remove_after_a_restart_keeps_the_main_rules_macos_loaded() {
     assert_eq!(Snapshot::take(), machine.before, "the Mac is as it was");
 }
 
-/// With a restrictive umask, which `sudo` passes on to the machine work, `noos dns setup` on a
-/// fresh Mac still lets the node read the port the rules send the connections to: `curl` reaches
-/// the service by name at any port.
 #[test]
 fn setup_with_a_restrictive_umask_reaches_a_service_at_any_port() {
     let Some(_machine) = Machine::take() else {
         return;
     };
-    // A fresh Mac has no such folder; one an earlier test left empty goes.
     sudo(&["rmdir", STATE_DIR]);
     assert!(
         !Path::new(STATE_DIR).exists(),
@@ -2443,9 +2147,6 @@ fn setup_with_a_restrictive_umask_reaches_a_service_at_any_port() {
     }
 }
 
-/// With a service `next` exposed at `tcp:127.0.0.1:3000` on a member, after `noos dns setup`,
-/// `curl` reaches it at `http://next.reno.noos/`, at `http://next.reno.noos:3000/` and at any
-/// other port, and `dscacheutil` gives `next.reno.noos` the address `noos dns` lists for it.
 #[test]
 fn setup_reaches_next_exposed_at_3000_by_name_at_any_port() {
     let Some(_machine) = Machine::take() else {
@@ -2468,13 +2169,8 @@ fn setup_reaches_next_exposed_at_3000_by_name_at_any_port() {
     drop(server);
 }
 
-/// A DNS server on `127.0.0.1` at a port of its own, which the system sends the lookups of names
-/// ending in `.<domain>` to through `/etc/resolver/<domain>`, and which gives every name `address`,
-/// for no time, so nothing keeps its answer. It counts the lookups it answers. Dropping it stops it
-/// and takes its resolver away.
 struct DnsServer {
     domain: String,
-    /// Its resolver, `/etc/resolver/<domain>`, which this made, and the file it made there.
     resolver: PathBuf,
     made: Option<u64>,
     asked: Arc<AtomicUsize>,
@@ -2483,9 +2179,6 @@ struct DnsServer {
 }
 
 impl DnsServer {
-    /// Serve a domain of its own, which ends in `noos` but not in `.noos`, and which no resolver
-    /// of the Mac has: its resolver is made only where nothing is, not even a link, so the test
-    /// never changes, nor takes away, a resolver that was there.
     fn serve(address: Ipv4Addr) -> Self {
         static SERVED: AtomicUsize = AtomicUsize::new(0);
         let domain = format!(
@@ -2532,7 +2225,6 @@ impl DnsServer {
             thread: Some(thread),
         };
         assert!(sudo(&["mkdir", "-p", "/etc/resolver"]).0);
-        // `set -C` makes the shell create the file only where nothing is, links included.
         let path = server.resolver.to_string_lossy().into_owned();
         assert!(
             sudo(&[
@@ -2552,7 +2244,6 @@ impl DnsServer {
         server
     }
 
-    /// How many lookups it answered.
     fn asked(&self) -> usize {
         self.asked.load(Ordering::SeqCst)
     }
@@ -2560,7 +2251,6 @@ impl DnsServer {
 
 impl Drop for DnsServer {
     fn drop(&mut self) {
-        // Only the file it made goes, and only while it is still that file.
         if let Some(made) = self.made
             && std::fs::symlink_metadata(&self.resolver).is_ok_and(|there| {
                 there.is_file() && std::os::unix::fs::MetadataExt::ino(&there) == made
@@ -2575,8 +2265,6 @@ impl Drop for DnsServer {
     }
 }
 
-/// The answer to the DNS query `query`: `address` for a query of type A, and no address for any
-/// other, or `None` when it isn't a query of one question.
 fn dns_reply(query: &[u8], address: Ipv4Addr) -> Option<Vec<u8>> {
     if query.len() < 12 || query[4..6] != [0, 1] {
         return None;
@@ -2602,14 +2290,11 @@ fn dns_reply(query: &[u8], address: Ipv4Addr) -> Option<Vec<u8>> {
     Some(reply)
 }
 
-/// Empty the system's DNS cache, so the next lookup is asked again.
 fn flush_dns_cache() {
     sudo(&["dscacheutil", "-flushcache"]);
     sudo(&["killall", "-HUP", "mDNSResponder"]);
 }
 
-/// Wait up to 10 seconds for a lookup of `name`, made afresh, to be answered by `server` with
-/// exactly `address`.
 #[track_caller]
 fn until_looked_up_afresh(name: &str, server: &DnsServer, address: Ipv4Addr) {
     let expected = vec![address.to_string()];
@@ -2630,8 +2315,6 @@ fn until_looked_up_afresh(name: &str, server: &DnsServer, address: Ipv4Addr) {
     }
 }
 
-/// A name that doesn't end in `.noos`, even one that ends in `noos`, is looked up as before
-/// `noos dns setup`: by the resolver the system has for it, asked afresh.
 #[test]
 fn names_not_ending_in_noos_resolve_as_before() {
     let Some(_machine) = Machine::take() else {
@@ -2651,15 +2334,10 @@ fn names_not_ending_in_noos_resolve_as_before() {
     until_looked_up_afresh(&name, &theirs, address);
 }
 
-// --- Rules of other programs in the setup's anchor ----------------------------------------------
-
-/// A rule another program loaded into [`ANCHOR`], which the setup's rules go in.
 const THEIR_RULE: &str =
     "rdr pass on lo0 inet proto tcp from any to 127.78.0.1 port 9 -> 127.0.0.1 port 9\n";
 
-/// Rules another program loaded into [`ANCHOR`], taken away again when dropped.
 struct TheirRules {
-    /// The anchor's rules once they were loaded, as [`pf_rules`] shows them.
     shown: Vec<String>,
 }
 
@@ -2694,9 +2372,6 @@ impl Drop for TheirRules {
     }
 }
 
-/// When the anchor the setup's rules go in has rules another program loaded, `noos dns setup`
-/// fails, saying so, and changes nothing: their rules stay, and the Mac isn't set up. `noos dns
-/// remove` then changes nothing either.
 #[test]
 fn setup_refuses_an_anchor_with_rules_it_did_not_load() {
     let Some(_machine) = Machine::take() else {
@@ -2731,8 +2406,6 @@ fn setup_refuses_an_anchor_with_rules_it_did_not_load() {
     assert_eq!(Snapshot::take(), before, "the Mac is as it was");
 }
 
-/// A setup that failed before it loaded any rules owns none: when another program then loads
-/// rules into the anchor, `noos dns remove` undoes the setup and leaves them as they are.
 #[test]
 fn remove_after_an_early_failure_keeps_rules_another_program_loaded() {
     let Some(_machine) = Machine::take() else {
@@ -2758,11 +2431,6 @@ fn remove_after_an_early_failure_keeps_rules_another_program_loaded() {
     assert!(!is_set_up(), "the setup is undone");
 }
 
-// --- Other connections while the setup checks its port -----------------------------------------
-
-/// Clients of another program that connect, again and again, to the ports the setup may pick, on
-/// `127.0.0.1` and on the last setup address, and to a port of that address the rules send on,
-/// and send bytes without end on every connection they get, until dropped.
 struct Flood {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -2824,8 +2492,6 @@ impl Drop for Flood {
     }
 }
 
-/// Run `noos dns setup` for `node` while [`Flood`] sends to the ports the setup may pick, and
-/// return its output, or fail the test when it doesn't end within 90 seconds.
 fn setup_while_flooded(node: &Node) -> Output {
     let flood = Flood::start();
     let mut child = node
@@ -2847,9 +2513,6 @@ fn setup_while_flooded(node: &Node) -> Output {
     child.wait_with_output().expect("noos dns setup's output")
 }
 
-/// While another program connects, again and again, to the ports the setup may pick and sends
-/// without end, `noos dns setup` still ends in time and sets the Mac up: a service is reached by
-/// name at any port.
 #[test]
 fn setup_ends_while_another_program_sends_to_its_port() {
     let Some(_machine) = Machine::take() else {
@@ -2871,10 +2534,6 @@ fn setup_ends_while_another_program_sends_to_its_port() {
     }
 }
 
-/// The setup's check of its rules takes only its own connection: when the rules don't send the
-/// ports where they should, as `NOOS_TEST_DNS_SETUP_FAIL=redirect` makes them, the setup fails
-/// with the check's error, in time, however many connections another program makes to the ports
-/// the setup may pick.
 #[test]
 fn setup_with_a_broken_redirect_fails_whatever_other_programs_send() {
     let Some(_machine) = Machine::take() else {

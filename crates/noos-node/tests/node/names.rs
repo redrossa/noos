@@ -1,16 +1,9 @@
-//! Names: what a node's name may be, the name a node takes from its hostname, the name its owner
-//! sets or clears and keeps across restarts, and how members learn each other's.
-//!
-//! Every node here has the hostname the test gives it, [`Config::test_hostname`], so the name it
-//! has until its owner sets or clears one is known.
-
 use std::time::Duration;
 
 use noos_node::{Client, Config, Error, NamedNode, NodeId, NodeName};
 
 use crate::common::{SETTLE_TIMEOUT, TestNode, bounded, issue, spawn_changing_config};
 
-/// What a node says a name that isn't valid is.
 fn not_valid(input: &str) -> String {
     format!(
         "'{input}' is not a valid name; it takes 1 to 32 lowercase letters, digits and -, not \
@@ -22,7 +15,6 @@ fn name(text: &str) -> NodeName {
     text.parse().expect("a valid name")
 }
 
-/// A node with the hostname `hostname`, and the rest of its config changed by `change`.
 async fn named_by_host(hostname: &str, change: impl FnOnce(&mut Config)) -> TestNode {
     let hostname = hostname.to_owned();
     spawn_changing_config(|config| {
@@ -32,7 +24,6 @@ async fn named_by_host(hostname: &str, change: impl FnOnce(&mut Config)) -> Test
     .await
 }
 
-/// `node`'s name, as `noos name` asks for it.
 async fn name_of(node: &TestNode) -> Option<NodeName> {
     node.client()
         .await
@@ -41,7 +32,6 @@ async fn name_of(node: &TestNode) -> Option<NodeName> {
         .expect("the node says its name")
 }
 
-/// Give `node` the name `text`, or clear its name, as `noos name` asks.
 async fn set_name(node: &TestNode, text: Option<&str>) {
     let name = text.map(name);
     node.client()
@@ -51,7 +41,6 @@ async fn set_name(node: &TestNode, text: Option<&str>) {
         .expect("the node takes its name");
 }
 
-/// The names `node` knows, as `(node, name)`.
 async fn names(client: &mut Client) -> Vec<(NodeId, String)> {
     client
         .names()
@@ -62,7 +51,6 @@ async fn names(client: &mut Client) -> Vec<(NodeId, String)> {
         .collect()
 }
 
-/// `entries`, ordered by node ID, as [`Client::names`] orders them.
 fn by_id(entries: &[(NodeId, &str)]) -> Vec<(NodeId, String)> {
     let mut entries: Vec<(NodeId, String)> = entries
         .iter()
@@ -72,8 +60,6 @@ fn by_id(entries: &[(NodeId, &str)]) -> Vec<(NodeId, String)> {
     entries
 }
 
-/// Ask `client`'s node for the names it knows until they are `expected`, for up to
-/// [`SETTLE_TIMEOUT`], 10 seconds, the time a member has to learn a name.
 async fn until_names(client: &mut Client, what: &str, expected: &[(NodeId, String)]) {
     let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
     loop {
@@ -89,7 +75,6 @@ async fn until_names(client: &mut Client, what: &str, expected: &[(NodeId, Strin
     }
 }
 
-/// `joiner` joins `inviter`'s network with one of its codes.
 async fn join(joiner: &TestNode, inviter: &TestNode) {
     let invite = issue(inviter).await;
     joiner
@@ -100,8 +85,6 @@ async fn join(joiner: &TestNode, inviter: &TestNode) {
         .expect("join the inviter");
 }
 
-/// A name is 1 to 32 lowercase ASCII letters, digits and `-`, not starting or ending with `-`, and
-/// it reads back as it was given.
 #[test]
 fn a_name_is_1_to_32_lowercase_letters_digits_and_dashes() {
     for text in [
@@ -112,7 +95,6 @@ fn a_name_is_1_to_32_lowercase_letters_digits_and_dashes() {
         "a-b-c",
         "a--b",
         "123",
-        // 32 characters, the most a name may have.
         "abcdefghijklmnopqrstuvwxyz012345",
     ] {
         let parsed: NodeName = text
@@ -124,12 +106,10 @@ fn a_name_is_1_to_32_lowercase_letters_digits_and_dashes() {
     assert_eq!(NodeName::MAX_LEN, 32);
 }
 
-/// Anything else is not a name, and the error says what a name takes.
 #[test]
 fn anything_else_is_not_a_valid_name() {
     for text in [
         "",
-        // 33 characters.
         "abcdefghijklmnopqrstuvwxyz0123456",
         "-forge",
         "forge-",
@@ -144,7 +124,6 @@ fn anything_else_is_not_a_valid_name() {
         "forge\n",
         "café",
         "forge:web",
-        // A full node ID is 64 characters, too long for a name.
         "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6",
     ] {
         let err = text
@@ -158,8 +137,6 @@ fn anything_else_is_not_a_valid_name() {
     }
 }
 
-/// A hostname is made a name by lowercasing it, replacing every character that isn't a letter,
-/// digit or `-` with one `-`, cutting it to 32 characters, and removing leading and trailing `-`.
 #[test]
 fn a_hostname_becomes_a_name() {
     let thirty_one = "a".repeat(31);
@@ -180,13 +157,9 @@ fn a_hostname_becomes_a_name() {
     .into_iter()
     .map(|(hostname, name)| (hostname.to_owned(), name.to_owned()))
     .chain([
-        // Cut to 32 characters.
         ("a".repeat(40), "a".repeat(32)),
-        // Cut first, then the `-` the cut left at the end removed.
         (format!("{thirty_one}-bbbb"), thirty_one.clone()),
-        // The leading `-` counts towards the 32 before it is removed.
         (format!("-{}", "a".repeat(40)), thirty_one.clone()),
-        // Each character is replaced by one `-`, whatever its length in bytes.
         (format!("{}abc", "é".repeat(20)), "abc".to_owned()),
     ])
     .collect();
@@ -200,7 +173,6 @@ fn a_hostname_becomes_a_name() {
     }
 }
 
-/// A hostname that leaves nothing gives no name.
 #[test]
 fn a_hostname_that_leaves_nothing_gives_no_name() {
     for hostname in ["", "-", "...", "___", "   ", "ÄÖÜ", "-.-"] {
@@ -208,8 +180,6 @@ fn a_hostname_that_leaves_nothing_gives_no_name() {
     }
 }
 
-/// Until its owner sets or clears one, a node's name is its hostname made a name; a hostname that
-/// leaves nothing gives it none.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_is_named_after_its_hostname() {
     bounded(async {
@@ -222,7 +192,6 @@ async fn a_node_is_named_after_its_hostname() {
     .await;
 }
 
-/// The owner sets a name, sets another, and clears it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_sets_and_clears_the_name() {
     bounded(async {
@@ -240,7 +209,6 @@ async fn the_owner_sets_and_clears_the_name() {
     .await;
 }
 
-/// A name the owner set stays across restarts, whatever the hostname is then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_name_that_was_set_is_kept_across_restarts() {
     bounded(async {
@@ -256,7 +224,6 @@ async fn a_name_that_was_set_is_kept_across_restarts() {
     .await;
 }
 
-/// A name the owner cleared stays cleared across restarts: the hostname doesn't come back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_name_that_was_cleared_stays_cleared_across_restarts() {
     bounded(async {
@@ -275,8 +242,6 @@ async fn a_name_that_was_cleared_stays_cleared_across_restarts() {
     .await;
 }
 
-/// A node whose owner never set or cleared its name takes it from its hostname as it is each time
-/// the node starts.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unset_name_follows_the_hostname_at_each_start() {
     bounded(async {
@@ -292,7 +257,6 @@ async fn an_unset_name_follows_the_hostname_at_each_start() {
     .await;
 }
 
-/// A node in no network knows its own name alone, or none.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_in_no_network_knows_its_own_name() {
     bounded(async {
@@ -306,8 +270,6 @@ async fn a_node_in_no_network_knows_its_own_name() {
     .await;
 }
 
-/// Two nodes that join learn each other's names within 10 seconds, and a change to a name, or its
-/// clearing, within 10 seconds of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn members_learn_a_name_and_its_changes_within_10_seconds() {
     bounded(async {
@@ -342,8 +304,6 @@ async fn members_learn_a_name_and_its_changes_within_10_seconds() {
     .await;
 }
 
-/// Every member learns a name, not only the node that invited it: the third node of a network
-/// learns the names of both others, and they learn its.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_member_learns_every_name() {
     bounded(async {
@@ -365,8 +325,6 @@ async fn every_member_learns_every_name() {
     .await;
 }
 
-/// A member that was offline while a node's name changed learns it when it next reaches that node:
-/// here, as it starts again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_was_offline_learns_a_name_when_it_next_reaches_the_node() {
     bounded(async {
@@ -394,7 +352,6 @@ async fn a_member_that_was_offline_learns_a_name_when_it_next_reaches_the_node()
     .await;
 }
 
-/// A member that leaves the network is no longer named, so its name names no node.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_leaves_is_no_longer_named() {
     bounded(async {
@@ -421,8 +378,6 @@ async fn a_member_that_leaves_is_no_longer_named() {
     .await;
 }
 
-/// A member on noos 0.1.33, which has no names, still joins, and is never named, whatever its
-/// hostname. The members on this release still learn each other's names.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_on_the_previous_release_has_no_name() {
     bounded(async {

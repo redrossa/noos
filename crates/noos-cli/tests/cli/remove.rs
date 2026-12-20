@@ -1,11 +1,3 @@
-//! `noos remove`, end to end: what it exits with and prints, what its node holds afterwards, what
-//! the other members learn, and what the node it removed can still do.
-//!
-//! The node that runs `noos remove` is either a node a `noos join` started, the way a person's node
-//! would be, or a node inside the test ([`LocalNode`], [`Inviter`]) when the test needs to ask it
-//! things a `noos` command cannot. The node removed is the other way round wherever the test needs
-//! to look at the removed node through `noos`.
-
 use noos_node::{Client, Config, Error as NodeError, NodeId};
 use predicates::prelude::*;
 use predicates::str::contains;
@@ -15,16 +7,12 @@ use crate::common::{
     node_id, node_running, noos, wait_until,
 };
 
-/// What `noos remove` says on a node that is in no network.
 const NOT_IN_A_NETWORK: &str = "noos: this node is not in a network\n";
 
-/// What `noos remove` says when it is given this node's own ID.
 const REMOVE_SELF: &str = "noos: this node can't remove itself; run noos leave\n";
 
-/// What `noos join` says on a node that was removed from the network the invite is for.
 const REMOVED: &str = "noos: this node was removed from that network\n";
 
-/// Ask the node in `config` to remove `node`, the way `noos remove` asks it.
 fn remove_from(config: &Config, node: NodeId) -> Result<(), NodeError> {
     block_on(async {
         let mut client = Client::connect(config).await?;
@@ -32,7 +20,6 @@ fn remove_from(config: &Config, node: NodeId) -> Result<(), NodeError> {
     })
 }
 
-/// Ask the node in `config` to ping `node`, the way `noos ping` asks it.
 fn ping_from(config: &Config, node: NodeId) -> Result<(), NodeError> {
     block_on(async {
         let mut client = Client::connect(config).await?;
@@ -40,8 +27,6 @@ fn ping_from(config: &Config, node: NodeId) -> Result<(), NodeError> {
     })
 }
 
-/// Run `noos <args>` and return its stdout, failing the test if it did not exit 0 silently on
-/// stderr.
 fn stdout_of(run: &mut Noos, args: &[&str]) -> String {
     let output = run
         .reset_args()
@@ -63,9 +48,6 @@ fn stdout_of(run: &mut Noos, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
-/// `noos remove <member>` prints nothing and exits 0. Right after it, this node's `noos net` and
-/// `noos resources` no longer list the member, and this node refuses the member's ping as it
-/// refuses a node that was never a member.
 #[test]
 fn removing_a_member_prints_nothing_and_stops_listing_it() {
     let inviter = Inviter::spawn();
@@ -74,9 +56,6 @@ fn removing_a_member_prints_nothing_and_stops_listing_it() {
     let this_node = node_id(run.config());
     let member = inviter.id();
 
-    // The member holds a connection to this node, and this node has the member's hardware, so
-    // what removing forgets is there to forget. Only on Linux is a machine read fast enough to
-    // wait for: elsewhere a node may take longer to read its own than this test waits.
     ping_from(inviter.config(), this_node).expect("the member reaches this node");
     if cfg!(target_os = "linux") {
         wait_until("this node to have the member's hardware", || {
@@ -120,8 +99,6 @@ fn removing_a_member_prints_nothing_and_stops_listing_it() {
     }
 }
 
-/// The other members learn of a removal from the node that made it: within 10 seconds, a member
-/// that was in the network with both stops listing the removed node and refuses it.
 #[test]
 fn the_other_members_learn_of_a_removal_within_10_seconds() {
     let inviter = Inviter::spawn();
@@ -156,9 +133,6 @@ fn the_other_members_learn_of_a_removal_within_10_seconds() {
     }
 }
 
-/// The removed node isn't told. It keeps listing the members it knew in `noos net` and `noos
-/// resources`, and a member that knows of the removal refuses its ping, which `noos ping` reports
-/// as it does for a member that doesn't list this node.
 #[test]
 fn a_removed_node_still_lists_its_members_and_its_pings_are_refused() {
     let inviter = Inviter::spawn();
@@ -167,8 +141,6 @@ fn a_removed_node_still_lists_its_members_and_its_pings_are_refused() {
     let this_node = node_id(run.config());
     let member = inviter.id();
 
-    // A connection the removed node holds to the member from before the removal does not carry
-    // its pings past it.
     stdout_of(&mut run, &["ping", &member.to_string()]);
 
     remove_from(inviter.config(), this_node).expect("the member removes this node");
@@ -192,9 +164,6 @@ fn a_removed_node_still_lists_its_members_and_its_pings_are_refused() {
     );
 }
 
-/// A removed node never joins that network again: after `noos leave`, which works as before, a
-/// join with an invite from a member that knows of the removal fails, says why, and changes
-/// nothing. That holds for an invite made before the removal and for one made after it.
 #[test]
 fn a_removed_node_cannot_join_the_network_again() {
     let inviter = Inviter::spawn();
@@ -205,7 +174,6 @@ fn a_removed_node_cannot_join_the_network_again() {
     let before = inviter.invite();
     remove_from(inviter.config(), this_node).expect("the member removes this node");
 
-    // It still counts itself in the network, so it leaves first, as on `main`.
     run.reset_args()
         .args(["join", &before.to_string()])
         .assert()
@@ -219,8 +187,6 @@ fn a_removed_node_cannot_join_the_network_again() {
         .stdout("")
         .stderr("");
 
-    // The invite made before the removal is still the one the member holds, until the next one
-    // replaces it.
     for when in ["before", "after"] {
         let code = match when {
             "before" => before.clone(),
@@ -246,7 +212,6 @@ fn a_removed_node_cannot_join_the_network_again() {
     }
 }
 
-/// A node in no network has no member to remove: exit 1, one line on stderr, and nothing changes.
 #[test]
 fn removing_with_no_network_says_so() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -265,7 +230,6 @@ fn removing_with_no_network_says_so() {
     );
 }
 
-/// A node ID this node does not list is not a member to remove, and the message names it in full.
 #[test]
 fn removing_a_node_that_is_not_a_member_says_so() {
     let inviter = Inviter::spawn();
@@ -287,8 +251,6 @@ fn removing_a_node_that_is_not_a_member_says_so() {
     );
 }
 
-/// A member removed once is not a member any more, so removing it again is the same failure as
-/// removing a stranger.
 #[test]
 fn removing_a_member_twice_says_it_is_not_a_member() {
     let inviter = Inviter::spawn();
@@ -309,7 +271,6 @@ fn removing_a_member_twice_says_it_is_not_a_member() {
         .stderr(format!("noos: {member} is not a member of this network\n"));
 }
 
-/// A node can't remove itself, and is told what does what it asked: `noos leave`. Nothing changes.
 #[test]
 fn removing_this_node_says_to_run_leave() {
     let inviter = Inviter::spawn();
@@ -336,8 +297,6 @@ fn removing_this_node_says_to_run_leave() {
     );
 }
 
-/// This node's own ID on a node in no network: the first failure in the issue's order is that
-/// there is no network.
 #[test]
 fn removing_this_node_with_no_network_says_it_is_in_no_network() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -352,8 +311,6 @@ fn removing_this_node_with_no_network_says_it_is_in_no_network() {
         .stderr(NOT_IN_A_NETWORK);
 }
 
-/// An argument that is neither a full node ID nor a node's name never reaches a node: it is clap's
-/// usage error, exit 2, and no node is started for it.
 #[test]
 fn a_value_that_is_not_a_node_id_is_a_usage_error() {
     let upper = STRANGER_HEX[..10].to_uppercase();
@@ -389,8 +346,6 @@ fn a_value_that_is_not_a_node_id_is_a_usage_error() {
     }
 }
 
-/// `noos remove` starts its node when none is running, like `noos invite`, and says nothing about
-/// that: what it says is that the node it started is in no network.
 #[test]
 fn removing_with_no_node_running_starts_one() {
     let mut run = noos();
@@ -408,8 +363,6 @@ fn removing_with_no_node_running_starts_one() {
     );
 }
 
-/// `noos --help` lists `remove` with its one line, aligned with the other commands, between `ping`
-/// and `resources`.
 #[test]
 fn help_lists_remove_in_alphabetical_order() {
     let output = noos().arg("--help").output().expect("run the noos binary");
