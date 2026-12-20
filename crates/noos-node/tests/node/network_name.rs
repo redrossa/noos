@@ -1,11 +1,12 @@
 use std::time::{Duration, Instant};
 
-use noos_node::{Client, Config, Error, NetworkName};
+use noos_node::{Client, Error, NetworkName};
 
 use crate::common::{
-    SETTLE_TIMEOUT, TRIO_ANNOUNCE_LIMIT, TestNode, bounded, join, spawn_changing_config,
-    until_network,
+    SETTLE_TIMEOUT, TestNode, a_reaches_the_old_member, bounded, join, network_name_of,
+    set_network_name, until_network, until_network_named_by,
 };
+use crate::kinds::{FIXED, Kind, NEW, OLD, spawn_kind, spawn_kinds, three};
 
 const QUIET: Duration = Duration::from_secs(3);
 
@@ -20,50 +21,38 @@ fn name(text: &str) -> NetworkName {
     text.parse().expect("a valid network name")
 }
 
-fn free_port() -> u16 {
-    std::net::UdpSocket::bind(("0.0.0.0", 0))
-        .and_then(|socket| socket.local_addr())
-        .expect("bind a UDP socket to find a free port")
-        .port()
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Kind {
-    fixed_port: bool,
-    old: bool,
-}
-
-const NEW: Kind = Kind {
-    fixed_port: false,
-    old: false,
-};
-const FIXED: Kind = Kind {
-    fixed_port: true,
-    old: false,
-};
-const OLD: Kind = Kind {
-    fixed_port: false,
-    old: true,
-};
-
 async fn spawn(kind: Kind) -> TestNode {
-    spawn_changing_config(|config: &mut Config| {
-        config.announce_timeout = TRIO_ANNOUNCE_LIMIT;
-        if kind.fixed_port {
-            config.bind_port = Some(free_port());
-        }
-        if kind.old {
-            config.withhold(noos_node::Shared::NetworkName);
-        }
-    })
-    .await
+    spawn_kind(kind, noos_node::Shared::NetworkName).await
+}
+
+async fn reno_pair() -> (TestNode, TestNode) {
+    let a = spawn(NEW).await;
+    let b = spawn(NEW).await;
+    join(&b, &a).await;
+    set(&a, Some("reno")).await;
+    (a, b)
+}
+
+async fn reno_network() -> Vec<TestNode> {
+    let nodes = network_of(&[NEW, NEW]).await;
+    set(&nodes[0], Some("reno")).await;
+    until_named(&nodes[1], "B learns the name", Some("reno")).await;
+    nodes
+}
+
+async fn set_apart(early: TestNode, late: TestNode, last: Option<&str>) -> (TestNode, TestNode) {
+    let late_offline = late.stop().await;
+    set(&early, Some("early")).await;
+    let early_offline = early.stop().await;
+
+    let late = late_offline.start_on_its_port().await;
+    set(&late, last).await;
+    let early = early_offline.start_on_its_port().await;
+    (early, late)
 }
 
 async fn network_of(kinds: &[Kind]) -> Vec<TestNode> {
-    let mut nodes = Vec::new();
-    for kind in kinds {
-        nodes.push(spawn(*kind).await);
-    }
+    let nodes = spawn_kinds(kinds, noos_node::Shared::NetworkName).await;
     for (at, joiner) in nodes.iter().enumerate().skip(1) {
         join(joiner, &nodes[0]).await;
         let mut on_joiner = joiner.client().await;
@@ -88,49 +77,15 @@ async fn network_of(kinds: &[Kind]) -> Vec<TestNode> {
 }
 
 async fn name_of(node: &TestNode) -> Option<String> {
-    node.client()
-        .await
-        .network_name()
-        .await
-        .expect("the node says its network's name")
-        .map(|name| name.as_str().to_owned())
+    network_name_of(node).await
 }
 
 async fn set(node: &TestNode, text: Option<&str>) {
-    let name = text.map(name);
-    node.client()
-        .await
-        .set_network_name(name.as_ref())
-        .await
-        .expect("the node takes its network's name");
+    set_network_name(node, text).await;
 }
 
 async fn until_named(node: &TestNode, what: &str, expected: Option<&str>) {
-    until_named_by(node, what, expected, Instant::now() + SETTLE_TIMEOUT).await;
-}
-
-async fn until_named_by(node: &TestNode, what: &str, expected: Option<&str>, deadline: Instant) {
-    let mut client = node.client().await;
-    loop {
-        let known = client
-            .network_name()
-            .await
-            .expect("the node says its network's name")
-            .map(|name| name.as_str().to_owned());
-        let late = Instant::now() > deadline;
-        if known.as_deref() == expected {
-            assert!(
-                !late,
-                "{what}: the node learned {expected:?} past the deadline"
-            );
-            return;
-        }
-        assert!(
-            !late,
-            "{what}: by the deadline the node has {known:?}, not {expected:?}",
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until_network_named_by(node, what, expected, Instant::now() + SETTLE_TIMEOUT).await;
 }
 
 async fn expect_not_in_network(client: &mut Client) {
@@ -246,7 +201,7 @@ async fn any_member_sets_or_clears_the_name_and_every_member_learns_it() {
             set(by, expected).await;
             assert_eq!(name_of(by).await.as_deref(), expected, "{what}, at once");
             for node in [a, b, c] {
-                until_named_by(node, what, expected, deadline).await;
+                until_network_named_by(node, what, expected, deadline).await;
             }
         }
     })
@@ -269,10 +224,7 @@ async fn clearing_a_network_with_no_name_is_no_failure() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_joins_learns_the_name() {
     bounded(async {
-        let a = spawn(NEW).await;
-        let b = spawn(NEW).await;
-        join(&b, &a).await;
-        set(&a, Some("reno")).await;
+        let (_a, b) = reno_pair().await;
         until_named(&b, "B learns the name", Some("reno")).await;
 
         let c = spawn(NEW).await;
@@ -285,10 +237,7 @@ async fn a_node_that_joins_learns_the_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_was_offline_learns_the_name_from_any_member_that_has_it() {
     bounded(async {
-        let mut nodes = network_of(&[NEW, NEW, NEW]).await;
-        let c = nodes.pop().expect("C");
-        let b = nodes.pop().expect("B");
-        let a = nodes.pop().expect("A");
+        let (a, b, c) = three(network_of(&[NEW, NEW, NEW]).await);
 
         let c_offline = c.stop().await;
         set(&a, Some("reno")).await;
@@ -316,13 +265,7 @@ async fn of_names_set_apart_every_member_ends_with_the_one_set_last() {
     bounded(async {
         let (early, late) = greater_first(network_of(&[FIXED, FIXED]).await);
 
-        let late_offline = late.stop().await;
-        set(&early, Some("early")).await;
-        let early_offline = early.stop().await;
-
-        let late = late_offline.start_on_its_port().await;
-        set(&late, Some("late")).await;
-        let early = early_offline.start_on_its_port().await;
+        let (early, late) = set_apart(early, late, Some("late")).await;
 
         until_named(&early, "the member that set it first", Some("late")).await;
         until_named(&late, "the member that set it last", Some("late")).await;
@@ -340,13 +283,7 @@ async fn a_clear_made_last_wins_over_a_name_set_apart_before_it() {
         set(&late, Some("reno")).await;
         until_named(&early, "both have the first name", Some("reno")).await;
 
-        let late_offline = late.stop().await;
-        set(&early, Some("early")).await;
-        let early_offline = early.stop().await;
-
-        let late = late_offline.start_on_its_port().await;
-        set(&late, None).await;
-        let early = early_offline.start_on_its_port().await;
+        let (early, late) = set_apart(early, late, None).await;
 
         until_named(&early, "the member that renamed it first", None).await;
         until_named(&late, "the member that cleared it last", None).await;
@@ -385,12 +322,10 @@ async fn the_name_is_kept_across_restarts() {
 #[tokio::test(flavor = "multi_thread")]
 async fn leaving_forgets_the_name() {
     bounded(async {
-        let nodes = network_of(&[NEW, NEW]).await;
-        let [a, b] = nodes.as_slice() else {
+        let nodes = reno_network().await;
+        let [_a, b] = nodes.as_slice() else {
             unreachable!("two nodes")
         };
-        set(a, Some("reno")).await;
-        until_named(b, "B learns the name", Some("reno")).await;
 
         let mut on_b = b.client().await;
         on_b.leave().await.expect("B leaves");
@@ -418,12 +353,10 @@ async fn leaving_forgets_the_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_joins_another_network_takes_its_name() {
     bounded(async {
-        let nodes = network_of(&[NEW, NEW]).await;
+        let nodes = reno_network().await;
         let [a, b] = nodes.as_slice() else {
             unreachable!("two nodes")
         };
-        set(a, Some("reno")).await;
-        until_named(b, "B learns the name", Some("reno")).await;
 
         let others = network_of(&[NEW, NEW]).await;
         set(&others[0], Some("home")).await;
@@ -445,10 +378,7 @@ async fn a_node_that_joins_another_network_takes_its_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
     bounded(async {
-        let a = spawn(NEW).await;
-        let b = spawn(NEW).await;
-        join(&b, &a).await;
-        set(&a, Some("reno")).await;
+        let (a, b) = reno_pair().await;
 
         let old = spawn(OLD).await;
         join(&old, &a).await;
@@ -463,9 +393,7 @@ async fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
         on_old.ping(a.id()).await.expect("the old member pings A");
 
         let mut on_a = a.client().await;
-        let network = on_a.network().await.expect("A's network");
-        assert!(network.is_member(old.id()), "{network:?}");
-        on_a.ping(old.id()).await.expect("A pings the old member");
+        a_reaches_the_old_member(&mut on_a, &old).await;
         b.client()
             .await
             .ping(old.id())

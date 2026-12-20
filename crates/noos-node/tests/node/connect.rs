@@ -86,6 +86,25 @@ async fn connect_without_a_node_reports_node_not_running() {
 }
 
 #[cfg(unix)]
+async fn assert_no_node_behind(config: &noos_node::Config) {
+    let err = Client::connect(config)
+        .await
+        .expect_err("what is at the socket path has no node behind it");
+
+    assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
+}
+
+#[cfg(unix)]
+async fn assert_answers_on_its_own_socket(config: &noos_node::Config, node: Node) {
+    let client = Client::connect(config)
+        .await
+        .expect("the new node answers on a socket it bound itself");
+    assert_eq!(client.node_id(), node.id());
+
+    node.shutdown().await.expect("shut node down");
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_to_a_stale_socket_reports_node_not_running() {
     bounded(async {
@@ -93,11 +112,7 @@ async fn connect_to_a_stale_socket_reports_node_not_running() {
         make_data_dir(&config);
         std::fs::write(&config.socket_path, b"stale").expect("write a stale socket file");
 
-        let err = Client::connect(&config)
-            .await
-            .expect_err("the stale socket has no node behind it");
-
-        assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
+        assert_no_node_behind(&config).await;
     })
     .await;
 }
@@ -110,11 +125,7 @@ async fn connect_to_a_directory_at_the_socket_path_reports_node_not_running() {
         make_data_dir(&config);
         std::fs::create_dir(&config.socket_path).expect("leave a directory behind");
 
-        let err = Client::connect(&config)
-            .await
-            .expect_err("a directory has no node behind it");
-
-        assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
+        assert_no_node_behind(&config).await;
     })
     .await;
 }
@@ -131,12 +142,7 @@ async fn spawn_replaces_an_empty_directory_at_the_socket_path() {
             .await
             .expect("an empty directory is a leftover this node clears");
 
-        let client = Client::connect(&config)
-            .await
-            .expect("the new node answers on a socket it bound itself");
-        assert_eq!(client.node_id(), node.id());
-
-        node.shutdown().await.expect("shut node down");
+        assert_answers_on_its_own_socket(&config, node).await;
     })
     .await;
 }
@@ -177,12 +183,7 @@ async fn connect_replaces_a_socket_left_by_an_unclean_exit() {
             .await
             .expect("a free lock means this node may start");
 
-        let client = Client::connect(&config)
-            .await
-            .expect("the new node answers on a socket it bound itself");
-        assert_eq!(client.node_id(), node.id());
-
-        node.shutdown().await.expect("shut node down");
+        assert_answers_on_its_own_socket(&config, node).await;
     })
     .await;
 }

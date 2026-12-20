@@ -4,14 +4,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use noos_node::{Config, NetworkName};
+use noos_node::Config;
 use tokio::{
     sync::{Barrier, Semaphore},
     task::JoinSet,
 };
 
 use crate::common::{
-    SETTLE_TIMEOUT, TRIO_ANNOUNCE_LIMIT, TestNode, bounded, issue, spawn_changing_config,
+    SETTLE_TIMEOUT, TRIO_ANNOUNCE_LIMIT, TestNode, bounded, join, network_name_of,
+    set_network_name, spawn_changing_config, until_network_named_by,
 };
 
 pub(crate) const COPIES: usize = 32;
@@ -70,16 +71,6 @@ async fn spawn() -> TestNode {
     .await
 }
 
-async fn join(joiner: &TestNode, inviter: &TestNode) {
-    let invite = issue(inviter).await;
-    joiner
-        .client()
-        .await
-        .join(&invite)
-        .await
-        .expect("join the inviter's network");
-}
-
 async fn pair() -> [TestNode; 2] {
     let first = spawn().await;
     let second = spawn().await;
@@ -94,46 +85,15 @@ async fn pair() -> [TestNode; 2] {
 }
 
 async fn name_of(node: &TestNode) -> Option<String> {
-    node.client()
-        .await
-        .network_name()
-        .await
-        .expect("the node says its network's name")
-        .map(|name| name.as_str().to_owned())
+    network_name_of(node).await
 }
 
 async fn set(node: &TestNode, text: &str) {
-    let name: NetworkName = text.parse().expect("a valid network name");
-    node.client()
-        .await
-        .set_network_name(Some(&name))
-        .await
-        .expect("the node takes its network's name");
+    set_network_name(node, Some(text)).await;
 }
 
 async fn until_named(node: &TestNode, what: &str, expected: &str) {
-    let deadline = Instant::now() + SETTLE_TIMEOUT;
-    let mut client = node.client().await;
-    loop {
-        let known = client
-            .network_name()
-            .await
-            .expect("the node says its network's name")
-            .map(|name| name.as_str().to_owned());
-        let late = Instant::now() > deadline;
-        if known.as_deref() == Some(expected) {
-            assert!(
-                !late,
-                "{what}: the node learned {expected:?} past the deadline"
-            );
-            return;
-        }
-        assert!(
-            !late,
-            "{what}: by the deadline the node has {known:?}, not {expected:?}",
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until_network_named_by(node, what, Some(expected), Instant::now() + SETTLE_TIMEOUT).await;
 }
 
 #[test]

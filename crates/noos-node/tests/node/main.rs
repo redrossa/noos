@@ -7,6 +7,7 @@ mod ids;
 mod invite;
 mod join;
 mod key_exchange;
+mod kinds;
 mod lifecycle;
 #[cfg(unix)]
 mod machine;

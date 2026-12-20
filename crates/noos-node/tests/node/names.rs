@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use noos_node::{Client, Config, Error, NamedNode, NodeId, NodeName};
 
-use crate::common::{SETTLE_TIMEOUT, TestNode, bounded, join, spawn_changing_config};
+use crate::common::{
+    SETTLE_TIMEOUT, TestNode, a_reaches_the_old_member, bounded, join, spawn_changing_config,
+};
 
 fn not_valid(input: &str) -> String {
     format!(
@@ -73,6 +75,19 @@ async fn until_names(client: &mut Client, what: &str, expected: &[(NodeId, Strin
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+async fn restarted_on_beta(node: TestNode) -> TestNode {
+    let mut stopped = node.stop().await;
+    stopped.config.test_hostname = Some("beta".to_owned());
+    stopped.start().await
+}
+
+async fn alpha_and_beta() -> (TestNode, TestNode) {
+    let a = named_by_host("alpha", |_| ()).await;
+    let b = named_by_host("beta", |_| ()).await;
+    join(&b, &a).await;
+    (a, b)
 }
 
 #[test]
@@ -205,9 +220,7 @@ async fn a_name_that_was_set_is_kept_across_restarts() {
         let node = named_by_host("alpha", |_| ()).await;
         set_name(&node, Some("studio")).await;
 
-        let mut stopped = node.stop().await;
-        stopped.config.test_hostname = Some("beta".to_owned());
-        let node = stopped.start().await;
+        let node = restarted_on_beta(node).await;
 
         assert_eq!(name_of(&node).await, Some(name("studio")));
     })
@@ -224,9 +237,7 @@ async fn a_name_that_was_cleared_stays_cleared_across_restarts() {
         let node = stopped.start().await;
         assert_eq!(name_of(&node).await, None, "the same hostname");
 
-        let mut stopped = node.stop().await;
-        stopped.config.test_hostname = Some("beta".to_owned());
-        let node = stopped.start().await;
+        let node = restarted_on_beta(node).await;
         assert_eq!(name_of(&node).await, None, "another hostname");
     })
     .await;
@@ -263,9 +274,7 @@ async fn a_node_in_no_network_knows_its_own_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn members_learn_a_name_and_its_changes_within_10_seconds() {
     bounded(async {
-        let a = named_by_host("alpha", |_| ()).await;
-        let b = named_by_host("beta", |_| ()).await;
-        join(&b, &a).await;
+        let (a, b) = alpha_and_beta().await;
         let mut on_a = a.client().await;
         let mut on_b = b.client().await;
 
@@ -318,9 +327,7 @@ async fn every_member_learns_every_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_was_offline_learns_a_name_when_it_next_reaches_the_node() {
     bounded(async {
-        let a = named_by_host("alpha", |_| ()).await;
-        let b = named_by_host("beta", |_| ()).await;
-        join(&b, &a).await;
+        let (a, b) = alpha_and_beta().await;
         until_names(
             &mut b.client().await,
             "B learns A's name",
@@ -345,9 +352,7 @@ async fn a_member_that_was_offline_learns_a_name_when_it_next_reaches_the_node()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_leaves_is_no_longer_named() {
     bounded(async {
-        let a = named_by_host("alpha", |_| ()).await;
-        let b = named_by_host("beta", |_| ()).await;
-        join(&b, &a).await;
+        let (a, b) = alpha_and_beta().await;
         let mut on_a = a.client().await;
         until_names(
             &mut on_a,
@@ -386,9 +391,7 @@ async fn a_member_on_the_previous_release_has_no_name() {
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(names(&mut on_a).await, current, "the old member has none");
 
-        let network = on_a.network().await.expect("A's network");
-        assert!(network.is_member(old.id()), "{network:?}");
-        on_a.ping(old.id()).await.expect("A pings the old member");
+        a_reaches_the_old_member(&mut on_a, &old).await;
         old.client()
             .await
             .ping(a.id())

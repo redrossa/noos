@@ -63,12 +63,53 @@ async fn three_joined() -> ([Machine; 3], TestNode, TestNode, TestNode) {
         Machine::new("CPU B"),
         Machine::new("CPU C"),
     ];
+    let (a, b, c) = three_joined_on(&machines).await;
+    (machines, a, b, c)
+}
+
+async fn three_joined_on(machines: &[Machine]) -> (TestNode, TestNode, TestNode) {
     let a = node_on(&machines[0]).await;
     let b = node_on(&machines[1]).await;
     let c = node_on(&machines[2]).await;
     join(&b, &a).await;
     join(&c, &a).await;
-    (machines, a, b, c)
+    (a, b, c)
+}
+
+async fn two_joined(model_a: &str, model_b: &str) -> (Machine, Machine, TestNode, TestNode) {
+    let (machine_a, machine_b) = (Machine::new(model_a), Machine::new(model_b));
+    let a = node_on(&machine_a).await;
+    let b = node_on(&machine_b).await;
+    join(&b, &a).await;
+    (machine_a, machine_b, a, b)
+}
+
+async fn a_shows_b() -> ((Machine, Machine), TestNode, TestNode) {
+    let (machine_a, machine_b, a, b) = two_joined("CPU A", "CPU B").await;
+    until_shows(&mut a.client().await, b.id(), "CPU B").await;
+    ((machine_a, machine_b), a, b)
+}
+
+async fn ask_for_hardware(
+    dialler: &Peer,
+    node: &TestNode,
+    network: noos_node::NetworkId,
+) -> (
+    iroh::endpoint::Connection,
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+) {
+    let connection = dialler.open(node, RESOURCES_ALPN).await;
+    let (mut send, recv) = connection.open_bi().await.expect("open a stream");
+    write_frame(
+        &mut send,
+        &ResourcesWire::Ask {
+            network: *network.as_bytes(),
+        },
+    )
+    .await
+    .expect("ask for hardware");
+    (connection, send, recv)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -117,13 +158,7 @@ async fn a_slow_tool_does_not_hold_up_a_node_starting() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_joiner_and_its_inviter_see_each_other_within_10_seconds() {
     bounded(async {
-        let (machine_a, machine_b) = (Machine::new("CPU A"), Machine::new("CPU B"));
-        let a = node_on(&machine_a).await;
-        let b = node_on(&machine_b).await;
-
-        join(&b, &a).await;
-
-        until_shows(&mut a.client().await, b.id(), "CPU B").await;
+        let (_machines, a, b) = a_shows_b().await;
         let shown = until_shows(&mut b.client().await, a.id(), "CPU A").await;
         assert_eq!(model(Some(&shown.hardware)).as_deref(), Some("CPU B"));
     })
@@ -164,10 +199,7 @@ async fn members_are_reported_in_node_id_order() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_restarted_with_new_hardware_is_seen_within_10_seconds() {
     bounded(async {
-        let (machine_a, machine_b) = (Machine::new("CPU A"), Machine::new("Old CPU"));
-        let a = node_on(&machine_a).await;
-        let b = node_on(&machine_b).await;
-        join(&b, &a).await;
+        let (_machine_a, machine_b, a, b) = two_joined("CPU A", "Old CPU").await;
         let mut client_a = a.client().await;
         until_shows(&mut client_a, b.id(), "Old CPU").await;
 
@@ -186,10 +218,7 @@ async fn a_member_restarted_with_new_hardware_is_seen_within_10_seconds() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_node_is_given_its_members_hardware_again_within_10_seconds() {
     bounded(async {
-        let (machine_a, machine_b) = (Machine::new("Old A"), Machine::new("CPU B"));
-        let a = node_on(&machine_a).await;
-        let b = node_on(&machine_b).await;
-        join(&b, &a).await;
+        let (machine_a, _machine_b, a, b) = two_joined("Old A", "CPU B").await;
         let mut client_b = b.client().await;
         until_shows(&mut client_b, a.id(), "Old A").await;
 
@@ -207,11 +236,7 @@ async fn a_restarted_node_is_given_its_members_hardware_again_within_10_seconds(
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreachable_member_shows_what_it_last_gave_across_restarts() {
     bounded(async {
-        let (machine_a, machine_b) = (Machine::new("CPU A"), Machine::new("CPU B"));
-        let a = node_on(&machine_a).await;
-        let b = node_on(&machine_b).await;
-        join(&b, &a).await;
-        until_shows(&mut a.client().await, b.id(), "CPU B").await;
+        let (_machines, a, b) = a_shows_b().await;
 
         let b_id = b.id();
         let _b = b.stop().await;
@@ -242,11 +267,7 @@ async fn a_members_hardware_is_never_passed_on_by_another_member() {
             Machine::new("CPU C"),
             Machine::new("CPU D"),
         ];
-        let a = node_on(&machines[0]).await;
-        let b = node_on(&machines[1]).await;
-        let c = node_on(&machines[2]).await;
-        join(&b, &a).await;
-        join(&c, &a).await;
+        let (a, b, c) = three_joined_on(&machines).await;
         until_shows(&mut a.client().await, c.id(), "CPU C").await;
         until_shows(&mut b.client().await, c.id(), "CPU C").await;
 
@@ -414,16 +435,7 @@ async fn a_stranger_is_given_no_hardware_and_is_never_listed() {
         let (member, a, network) = member_node_on(&machine).await;
         let stranger = Peer::bind().await;
 
-        let connection = stranger.open(&a, RESOURCES_ALPN).await;
-        let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
-        write_frame(
-            &mut send,
-            &ResourcesWire::Ask {
-                network: *network.as_bytes(),
-            },
-        )
-        .await
-        .expect("ask for hardware");
+        let (connection, _send, mut recv) = ask_for_hardware(&stranger, &a, network).await;
 
         assert_refused_before_anything_was_sent(&connection, &mut recv).await;
 
@@ -449,16 +461,7 @@ async fn a_node_that_left_is_given_no_hardware() {
         let (config, network, dir) = config_with_a_left_node(&machine, &left, &member);
         let a = TestNode::spawn_in(config, dir).await;
 
-        let connection = left.open(&a, RESOURCES_ALPN).await;
-        let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
-        write_frame(
-            &mut send,
-            &ResourcesWire::Ask {
-                network: *network.as_bytes(),
-            },
-        )
-        .await
-        .expect("ask for hardware");
+        let (connection, _send, _recv) = ask_for_hardware(&left, &a, network).await;
 
         let reason = refusal(&connection).await;
         assert!(reason.contains("not a member"), "refused: {reason:?}");
@@ -475,16 +478,7 @@ async fn a_member_that_asks_is_given_hardware_and_gives_its_own() {
         let machine = Machine::new("CPU A");
         let (member, a, network) = member_node_on(&machine).await;
 
-        let connection = member.open(&a, RESOURCES_ALPN).await;
-        let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
-        write_frame(
-            &mut send,
-            &ResourcesWire::Ask {
-                network: *network.as_bytes(),
-            },
-        )
-        .await
-        .expect("ask for hardware");
+        let (connection, mut send, mut recv) = ask_for_hardware(&member, &a, network).await;
 
         let ResourcesWire::Hardware { hardware } = read_frame(&mut recv).await else {
             panic!("a member's ask is answered with hardware");

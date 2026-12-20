@@ -7,6 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::common::{
     SETTLE_TIMEOUT, TestNode, bounded, join, seeded_node_with, spawn_changing_config,
 };
+use crate::kinds::free_port;
 use crate::protocols::{
     Peer, assert_refused_before_anything_was_sent, member_node, read_frame, write_frame,
 };
@@ -446,13 +447,6 @@ async fn a_member_that_was_offline_gives_up_a_name_taken_while_it_was_away() {
         until_exposing(&a, "web", &[b.id()], "A lists B's web").await;
     })
     .await;
-}
-
-fn free_port() -> u16 {
-    std::net::UdpSocket::bind(("0.0.0.0", 0))
-        .and_then(|socket| socket.local_addr())
-        .expect("bind a UDP socket to find a free port")
-        .port()
 }
 
 async fn exposed_apart(a_clock: u64, b_clock: u64) -> (TestNode, TestNode) {

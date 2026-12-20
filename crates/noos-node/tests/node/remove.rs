@@ -1,68 +1,27 @@
 use std::time::Duration;
 
-use noos_node::{Config, Error, NodeId};
+use noos_node::{Error, NodeId};
 
-use crate::common::{
-    TRIO_ANNOUNCE_LIMIT, TestNode, bounded, issue, join, joined_trio, spawn_changing_config,
-    stranger, until_network,
-};
+use crate::common::{TestNode, bounded, issue, join, joined_trio, stranger, until_network};
+use crate::kinds::{FIXED, Kind, NEW, OLD, spawn_kind, spawn_kinds, three};
 
 const QUIET: Duration = Duration::from_secs(3);
 
-fn free_port() -> u16 {
-    std::net::UdpSocket::bind(("0.0.0.0", 0))
-        .and_then(|socket| socket.local_addr())
-        .expect("bind a UDP socket to find a free port")
-        .port()
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Kind {
-    fixed_port: bool,
-    old: bool,
-    patient: bool,
-}
-
-const NEW: Kind = Kind {
-    fixed_port: false,
-    old: false,
-    patient: false,
-};
-const FIXED: Kind = Kind {
-    fixed_port: true,
-    old: false,
-    patient: false,
-};
-const OLD: Kind = Kind {
-    fixed_port: false,
-    old: true,
-    patient: false,
-};
-
 async fn spawn(kind: Kind) -> TestNode {
-    spawn_changing_config(|config: &mut Config| {
-        if !kind.patient {
-            config.announce_timeout = TRIO_ANNOUNCE_LIMIT;
-        }
-        if kind.fixed_port {
-            config.bind_port = Some(free_port());
-        }
-        if kind.old {
-            config.withhold(noos_node::Shared::Removals);
-        }
-    })
-    .await
+    spawn_kind(kind, noos_node::Shared::Removals).await
 }
 
 async fn network_of(kinds: &[Kind]) -> Vec<TestNode> {
-    let mut nodes = Vec::new();
-    for kind in kinds {
-        nodes.push(spawn(*kind).await);
-    }
+    let nodes = spawn_kinds(kinds, noos_node::Shared::Removals).await;
     for joiner in &nodes[1..] {
         join(joiner, &nodes[0]).await;
     }
     nodes
+}
+
+async fn fixed_and_two_new() -> (TestNode, TestNode, TestNode) {
+    let (a, b, c) = three(network_of(&[FIXED, NEW, NEW]).await);
+    (a, b, c)
 }
 
 async fn remove(node: &TestNode, member: NodeId) {
@@ -127,10 +86,7 @@ async fn a_removed_member_is_not_listed_and_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removal_survives_a_restart() {
     bounded(async {
-        let mut nodes = network_of(&[FIXED, NEW, NEW]).await;
-        let c = nodes.pop().expect("C");
-        let b = nodes.pop().expect("B");
-        let a = nodes.pop().expect("A");
+        let (a, b, c) = fixed_and_two_new().await;
         remove_and_tell(&a, b.id(), &[&c]).await;
 
         let a = a.stop().await.start_on_its_port().await;
@@ -143,14 +99,11 @@ async fn a_removal_survives_a_restart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removal_waited_for_has_reached_the_members_told() {
     bounded(async {
-        let mut nodes = network_of(&[FIXED, NEW, NEW]).await;
-        let c = nodes.pop().expect("C");
-        let b = nodes.pop().expect("B");
-        let a = nodes.pop().expect("A");
+        let (a, b, c) = fixed_and_two_new().await;
 
         remove_and_tell(&a, b.id(), &[&c]).await;
 
-        let network_c = c.client().await.network().await.expect("C's network");
+        let network_c = c.network().await;
         assert!(!network_c.is_member(b.id()), "{network_c:?}");
         assert!(network_c.is_member(a.id()), "{network_c:?}");
     })
@@ -380,7 +333,7 @@ async fn a_member_on_0_1_9_keeps_a_removed_node() {
         until_lists(&d, "D learns of the removal", &[a.id()], &[b.id()]).await;
         tokio::time::sleep(QUIET).await;
 
-        let network = old.client().await.network().await.expect("its network");
+        let network = old.network().await;
         assert!(network.is_member(b.id()), "{network:?}");
         assert!(network.is_member(a.id()), "{network:?}");
     })

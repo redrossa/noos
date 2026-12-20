@@ -50,6 +50,13 @@ pub async fn until_network(
     }
 }
 
+pub fn assert_not_member(err: &noos_node::Error, expected: NodeId) {
+    match err {
+        noos_node::Error::NotMember { node } => assert_eq!(*node, expected),
+        other => panic!("expected NotMember for {expected}, got {other:?}"),
+    }
+}
+
 pub fn member_ids(network: &Network) -> Vec<NodeId> {
     network.members.iter().map(|member| member.node).collect()
 }
@@ -296,26 +303,103 @@ pub async fn join(joiner: &TestNode, inviter: &TestNode) {
         .expect("join the inviter's network");
 }
 
-pub async fn joined_trio() -> (TestNode, TestNode, TestNode, Client, Client, Client) {
-    let short = |config: &mut Config| config.announce_timeout = TRIO_ANNOUNCE_LIMIT;
-    let a = spawn_changing_config(short).await;
-    let b = spawn_changing_config(short).await;
-    let c = spawn_changing_config(short).await;
+pub async fn join_with(invite: &Invite) -> (TestNode, Client) {
+    let node = TestNode::spawn().await;
+    let mut client = node.client().await;
+    client.join(invite).await.expect("join on the invite");
+    (node, client)
+}
 
-    let invite_b = issue(&a).await;
+pub async fn pair_joined() -> (TestNode, TestNode, Client, Client) {
+    pair_joined_with(|_| {}).await
+}
+
+pub async fn pair_joined_with(
+    change: impl FnOnce(&mut Config),
+) -> (TestNode, TestNode, Client, Client) {
+    let a = spawn_changing_config(change).await;
+    let b = TestNode::spawn().await;
+
+    let invite = issue(&a).await;
     let mut client_b = b.client().await;
-    client_b.join(&invite_b).await.expect("B joins");
-
-    let invite_c = issue(&a).await;
-    let mut client_c = c.client().await;
-    client_c.join(&invite_c).await.expect("C joins");
+    client_b.join(&invite).await.expect("B joins A");
 
     let client_a = a.client().await;
+    (a, b, client_a, client_b)
+}
 
-    (a, b, c, client_a, client_b, client_c)
+pub fn entry_for(record: &serde_json::Value, node: NodeId) -> &serde_json::Value {
+    record["nodes"]
+        .as_array()
+        .expect("a node list")
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(node.to_string().as_str()))
+        .unwrap_or_else(|| panic!("no entry for {node}: {record}"))
+}
+
+pub async fn a_reaches_the_old_member(on_a: &mut Client, old: &TestNode) {
+    let network = on_a.network().await.expect("A's network");
+    assert!(network.is_member(old.id()), "{network:?}");
+    on_a.ping(old.id()).await.expect("A pings the old member");
+}
+
+pub async fn network_name_of(node: &TestNode) -> Option<String> {
+    node.client()
+        .await
+        .network_name()
+        .await
+        .expect("the node says its network's name")
+        .map(|name| name.as_str().to_owned())
+}
+
+pub async fn set_network_name(node: &TestNode, text: Option<&str>) {
+    let name: Option<noos_node::NetworkName> =
+        text.map(|text| text.parse().expect("a valid network name"));
+    node.client()
+        .await
+        .set_network_name(name.as_ref())
+        .await
+        .expect("the node takes its network's name");
+}
+
+pub async fn until_network_named_by(
+    node: &TestNode,
+    what: &str,
+    expected: Option<&str>,
+    deadline: std::time::Instant,
+) {
+    let mut client = node.client().await;
+    loop {
+        let known = client
+            .network_name()
+            .await
+            .expect("the node says its network's name")
+            .map(|name| name.as_str().to_owned());
+        let late = std::time::Instant::now() > deadline;
+        if known.as_deref() == expected {
+            assert!(
+                !late,
+                "{what}: the node learned {expected:?} past the deadline"
+            );
+            return;
+        }
+        assert!(
+            !late,
+            "{what}: by the deadline the node has {known:?}, not {expected:?}",
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+pub async fn joined_trio() -> (TestNode, TestNode, TestNode, Client, Client, Client) {
+    trio(false).await
 }
 
 pub async fn connected_trio() -> (TestNode, TestNode, TestNode, Client, Client, Client) {
+    trio(true).await
+}
+
+async fn trio(connect: bool) -> (TestNode, TestNode, TestNode, Client, Client, Client) {
     let short = |config: &mut Config| config.announce_timeout = TRIO_ANNOUNCE_LIMIT;
     let a = spawn_changing_config(short).await;
     let b = spawn_changing_config(short).await;
@@ -324,13 +408,17 @@ pub async fn connected_trio() -> (TestNode, TestNode, TestNode, Client, Client, 
     let invite_b = issue(&a).await;
     let mut client_b = b.client().await;
     client_b.join(&invite_b).await.expect("B joins");
-    client_b.ping(a.id()).await.expect("B reaches A");
+    if connect {
+        client_b.ping(a.id()).await.expect("B reaches A");
+    }
 
     let invite_c = issue(&a).await;
     let mut client_c = c.client().await;
     client_c.join(&invite_c).await.expect("C joins");
-    for member in [a.id(), b.id()] {
-        client_c.ping(member).await.expect("C reaches a member");
+    if connect {
+        for member in [a.id(), b.id()] {
+            client_c.ping(member).await.expect("C reaches a member");
+        }
     }
 
     let client_a = a.client().await;

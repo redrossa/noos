@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::common::{
-    Status, TestNode, bounded, issue, member_ids, read_record, record_entry, seeded_config,
-    seeded_node, seeded_node_with, spawn_changing_config, temp_config, until_held, write_record,
+    Status, TestNode, bounded, entry_for, issue, member_ids, pair_joined_with, read_record,
+    record_entry, seeded_config, seeded_node, seeded_node_with, spawn_changing_config, temp_config,
+    until_held, write_record,
 };
 
 const JOIN_ALPN: &[u8] = b"noos/join/2";
@@ -582,7 +583,7 @@ async fn a_late_older_announcement_does_not_re_add_a_node_that_left() {
         );
 
         let record = read_record(&node.config);
-        let entry = entry_of(&record, NodeId::from(gone.id));
+        let entry = entry_for(&record, NodeId::from(gone.id));
         assert_eq!(
             change_of(entry),
             (
@@ -607,7 +608,7 @@ async fn a_member_that_says_it_is_leaving_is_recorded_as_left() {
         let reply = leaving(&connection, 9, member.id(), StatusWire::Left).await;
         assert!(matches!(reply, Some(MemberWire::Ack)), "{reply:?}");
 
-        let network = node.client().await.network().await.expect("network");
+        let network = node.network().await;
         assert!(!network.is_member(member.id()), "{network:?}");
 
         let record = read_record(&node.config);
@@ -660,7 +661,7 @@ async fn an_announcement_keeps_its_stamp_and_moves_the_counter_past_it() {
         let (member, node, _network_id, joiner, _connection) = announce_new_member(9).await;
 
         let record = read_record(&node.config);
-        let entry = entry_of(&record, joiner.id());
+        let entry = entry_for(&record, joiner.id());
         assert_eq!(
             change_of(entry),
             (
@@ -989,12 +990,8 @@ async fn a_node_does_not_answer_a_protocol_it_did_not_register() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_never_answers_costs_only_the_announcement_limit() {
     bounded(async {
-        let a = spawn_changing_config(|config| config.announce_timeout = ANNOUNCE_LIMIT).await;
-        let b = TestNode::spawn().await;
-
-        let invite_b = issue(&a).await;
-        let mut client_b = b.client().await;
-        client_b.join(&invite_b).await.expect("B joins A");
+        let (a, b, _, mut client_b) =
+            pair_joined_with(|config| config.announce_timeout = ANNOUNCE_LIMIT).await;
 
         let silent = Peer::bind_member(SilentMemberHandler).await;
         let invite_s = issue(&a).await;
@@ -1052,7 +1049,7 @@ async fn a_node_holds_a_connection_to_a_member_it_reached() {
         b.client().await.join(&invite_b).await.expect("B joins A");
         reach(&a, b.id()).await;
 
-        let network_a = a.client().await.network().await.expect("network on A");
+        let network_a = a.network().await;
         assert_eq!(
             network_a
                 .member(b.id())
@@ -1482,16 +1479,6 @@ async fn announce_new_member(stamp: u64) -> (Peer, TestNode, NetworkId, Peer, Co
     announce(&connection, joined(&joiner.addr(), stamp, member.id())).await;
 
     (member, node, network_id, joiner, connection)
-}
-
-fn entry_of(record: &serde_json::Value, node: NodeId) -> &serde_json::Value {
-    let id = node.to_string();
-    record["nodes"]
-        .as_array()
-        .expect("a node list")
-        .iter()
-        .find(|entry| entry["id"].as_str() == Some(id.as_str()))
-        .unwrap_or_else(|| panic!("{node} is listed: {record}"))
 }
 
 fn change_of(entry: &serde_json::Value) -> (Option<&str>, Option<u64>, Option<&str>) {

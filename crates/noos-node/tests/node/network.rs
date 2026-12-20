@@ -4,9 +4,9 @@ use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use noos_node::{DEFAULT_ANNOUNCE_TIMEOUT, Error, Member, Network, NetworkId, NodeId, Route};
 
 use crate::common::{
-    Status, TRIO_ANNOUNCE_LIMIT, TestNode, bounded, connected_trio, issue, joined_trio,
-    keyed_config, read_record, record_entry, seeded_config, seeded_node, spawn_changing_config,
-    stranger, until_network, write_record,
+    Status, TRIO_ANNOUNCE_LIMIT, TestNode, assert_not_member, bounded, connected_trio, entry_for,
+    issue, join_with, joined_trio, keyed_config, pair_joined, pair_joined_with, read_record,
+    record_entry, seeded_config, seeded_node, stranger, until_network, write_record,
 };
 use crate::protocols::{CountingMember, Peer, SilentMemberHandler};
 
@@ -125,15 +125,7 @@ async fn a_node_refuses_to_start_over_a_record_it_cannot_read() {
 #[tokio::test(flavor = "multi_thread")]
 async fn invite_and_join_makes_one_network_with_both_members() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-
-        let invite = issue(&a).await;
-
-        let mut client_b = b.client().await;
-        client_b.join(&invite).await.expect("B joins A's network");
-
-        let mut client_a = a.client().await;
+        let (a, b, mut client_a, mut client_b) = pair_joined().await;
 
         let network_a = client_a.network().await.expect("network on A");
         let network_b = client_b.network().await.expect("network on B");
@@ -187,10 +179,7 @@ async fn any_member_can_invite() {
     bounded(async {
         let (a, b, _c, mut client_a, _client_b, _client_c) = joined_trio().await;
 
-        let invite = issue(&b).await;
-        let d = TestNode::spawn().await;
-        let mut client_d = d.client().await;
-        client_d.join(&invite).await.expect("D joins on B's invite");
+        let (d, mut client_d) = join_with(&issue(&b).await).await;
 
         let network_a = client_a.network().await.expect("network on A");
         let network_d = client_d.network().await.expect("network on D");
@@ -226,12 +215,8 @@ async fn a_join_is_not_held_up_by_a_member_that_is_not_running() {
     const POLL: Duration = Duration::from_millis(10);
 
     bounded(async {
-        let a = spawn_changing_config(|config| config.announce_timeout = ANNOUNCE_LIMIT).await;
-        let b = TestNode::spawn().await;
-
-        let invite_b = issue(&a).await;
-        let mut client_b = b.client().await;
-        client_b.join(&invite_b).await.expect("B joins A");
+        let (a, b, _, _client_b) =
+            pair_joined_with(|config| config.announce_timeout = ANNOUNCE_LIMIT).await;
         let b_id = b.id();
 
         let _b_offline = b.stop().await;
@@ -346,15 +331,8 @@ async fn join_while_in_a_network_is_refused_locally() {
 async fn invite_is_single_use() {
     bounded(async {
         let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-
         let invite = issue(&a).await;
-
-        let mut client_b = b.client().await;
-        client_b
-            .join(&invite)
-            .await
-            .expect("first join uses the invite");
+        let (_b, _client_b) = join_with(&invite).await;
 
         let c = TestNode::spawn().await;
         let mut client_c = c.client().await;
@@ -381,14 +359,7 @@ async fn invite_is_single_use() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_offline_member_stays_a_member() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-
-        let invite = issue(&a).await;
-        let mut client_b = b.client().await;
-        client_b.join(&invite).await.expect("B joins A");
-
-        let mut client_a = a.client().await;
+        let (_a, b, mut client_a, _client_b) = pair_joined().await;
 
         let b_id = b.id();
         let b_offline = b.stop().await;
@@ -414,14 +385,7 @@ async fn an_offline_member_stays_a_member() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ping_shows_the_link_as_direct() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-
-        let invite = issue(&a).await;
-        let mut client_b = b.client().await;
-        client_b.join(&invite).await.expect("B joins A");
-
-        let mut client_a = a.client().await;
+        let (_a, b, mut client_a, _client_b) = pair_joined().await;
 
         client_a.ping(b.id()).await.expect("A dials B to ping it");
 
@@ -439,14 +403,8 @@ async fn a_ping_shows_the_link_as_direct() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_that_stops_answering_is_not_reported() {
     bounded(async {
-        let a = spawn_changing_config(|config| config.ping_limit = PING_LIMIT).await;
-        let b = TestNode::spawn().await;
-
-        let invite = issue(&a).await;
-        let mut client_b = b.client().await;
-        client_b.join(&invite).await.expect("B joins A");
-
-        let mut client_a = a.client().await;
+        let (_a, b, mut client_a, _client_b) =
+            pair_joined_with(|config| config.ping_limit = PING_LIMIT).await;
         let b_id = b.id();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -492,14 +450,8 @@ async fn a_link_that_stops_answering_is_not_reported() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_node_learns_a_join_it_missed_without_a_command() {
     bounded(async {
-        let a = spawn_changing_config(|config| config.announce_timeout = ANNOUNCE_LIMIT).await;
-        let b = TestNode::spawn().await;
-
-        let invite = issue(&a).await;
-        let mut client_b = b.client().await;
-        client_b.join(&invite).await.expect("B joins A");
-
-        let mut client_a = a.client().await;
+        let (a, b, mut client_a, _client_b) =
+            pair_joined_with(|config| config.announce_timeout = ANNOUNCE_LIMIT).await;
 
         let b_offline = b.stop().await;
 
@@ -611,10 +563,7 @@ async fn leave_removes_the_node_everywhere() {
             .ping(c.id())
             .await
             .expect_err("C is no longer a member of A's network");
-        match err {
-            Error::NotMember { node } => assert_eq!(node, c.id()),
-            other => panic!("expected NotMember for C, got {other:?}"),
-        }
+        assert_not_member(&err, c.id());
     })
     .await;
 }
@@ -676,10 +625,7 @@ async fn a_stale_member_list_does_not_re_add_a_member_that_left() {
             .ping(c.id())
             .await
             .expect_err("C left, so B must not dial it");
-        match err {
-            Error::NotMember { node } => assert_eq!(node, c.id()),
-            other => panic!("expected NotMember for C, got {other:?}"),
-        }
+        assert_not_member(&err, c.id());
     })
     .await;
 }
@@ -765,7 +711,7 @@ async fn a_ping_returns_once_both_sides_have_synced() {
             "A merged B's state before its ping returned: {network_a:?}",
         );
 
-        let network_b = b.client().await.network().await.expect("network on B");
+        let network_b = b.network().await;
         assert!(
             network_b.is_member(NodeId::from(y.id)),
             "and B merged A's before answering it: {network_b:?}",
@@ -890,7 +836,7 @@ async fn leaving_with_every_member_offline_succeeds() {
         assert!(network_a.is_member(b_id), "and nothing else: {network_a:?}");
 
         let record = read_record(&a.config);
-        let entry = node_entry(&record, c.id());
+        let entry = entry_for(&record, c.id());
         assert_eq!(entry["change"]["status"].as_str(), Some("left"), "{record}");
         assert_eq!(
             entry["change"]["by"].as_str(),
@@ -913,7 +859,7 @@ async fn the_counter_survives_a_leave_and_a_restart() {
         drop(client_c);
 
         let a_record = read_record(&a.config);
-        let left = node_entry(&a_record, c.id())["change"]["stamp"]
+        let left = entry_for(&a_record, c.id())["change"]["stamp"]
             .as_u64()
             .expect("A holds C's leave");
         assert!(left > before, "the leave took a new stamp: {a_record}");
@@ -927,7 +873,7 @@ async fn the_counter_survives_a_leave_and_a_restart() {
         let c = c.restart().await;
         let record = read_record(&c.config);
         assert_eq!(record["counter"].as_u64(), Some(after), "{record}");
-        let network_c = c.client().await.network().await.expect("network on C");
+        let network_c = c.network().await;
         assert_eq!(network_c, Network::default(), "{network_c:?}");
     })
     .await;
@@ -1026,7 +972,7 @@ async fn a_member_whose_address_changed_is_updated_after_a_sync() {
         let deadline = Instant::now() + crate::common::SETTLE_TIMEOUT;
         let entry = loop {
             let record = read_record(&a.config);
-            let entry = node_entry(&record, b.id()).clone();
+            let entry = entry_for(&record, b.id()).clone();
             if entry["addr"]["addrs"] == b_addrs {
                 break entry;
             }
@@ -1140,7 +1086,7 @@ async fn starting_does_not_wait_for_the_sync_it_starts() {
 
         let started = Instant::now();
         let a = TestNode::spawn_in(config, dir).await;
-        let network = a.client().await.network().await.expect("network on A");
+        let network = a.network().await;
         let took = started.elapsed();
 
         assert!(network.is_member(silent.id()), "{network:?}");
@@ -1153,13 +1099,4 @@ async fn starting_does_not_wait_for_the_sync_it_starts() {
         silent.close().await;
     })
     .await;
-}
-
-fn node_entry(record: &serde_json::Value, node: NodeId) -> &serde_json::Value {
-    record["nodes"]
-        .as_array()
-        .expect("a node list")
-        .iter()
-        .find(|entry| entry["id"].as_str() == Some(node.to_string().as_str()))
-        .unwrap_or_else(|| panic!("no entry for {node}: {record}"))
 }
