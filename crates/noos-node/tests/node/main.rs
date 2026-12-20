@@ -18,6 +18,8 @@ mod machine;
 mod names;
 mod network;
 mod network_name;
+#[path = "../support/peer.rs"]
+mod peer;
 mod ping;
 mod protocols;
 mod remove;

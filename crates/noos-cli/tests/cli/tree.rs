@@ -11,8 +11,8 @@ use crate::common::{Noos, stdout_of};
 #[cfg(unix)]
 use crate::{
     common::{
-        Inviter, LocalNode, STRANGER_HEX, SilentMember, assert_errno, joined_node, node_id,
-        seed_network, seed_network_in, tree, wait_until,
+        Inviter, LocalNode, STRANGER_HEX, SilentMember, TREE_ROOT, assert_errno, assert_tree_root,
+        joined_node, node_id, seed_network, seed_network_in, tree, wait_until,
     },
     ninep::{
         Client, EACCES, EBADF, EHOSTUNREACH, EIO, ENOENT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
@@ -20,7 +20,22 @@ use crate::{
 };
 
 #[cfg(unix)]
-const ROOT: [&str; 6] = ["network", "nodes", "resources", "run", "self", "version"];
+fn started_tree() -> (tempfile::TempDir, Noos, NodeId, Client) {
+    let home = tempfile::tempdir().expect("temp NOOS_HOME");
+    let noos = started(&home);
+    let this = node_id(noos.config());
+    let client = tree(noos.config());
+    (home, noos, this, client)
+}
+
+#[cfg(unix)]
+fn joined_tree() -> (Inviter, tempfile::TempDir, Noos, Client) {
+    let inviter = Inviter::spawn();
+    let home = tempfile::tempdir().expect("temp NOOS_HOME");
+    let noos = joined_node(&home, &inviter);
+    let client = tree(noos.config());
+    (inviter, home, noos, client)
+}
 
 fn started(dir: &tempfile::TempDir) -> Noos {
     let mut noos = Noos::in_dir(dir);
@@ -124,14 +139,9 @@ fn a_node_on_windows_serves_no_tree() {
 #[cfg(unix)]
 #[test]
 fn the_root_of_a_node_in_no_network() {
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    let noos = started(&home);
-    let this = node_id(noos.config());
-    let mut client = tree(noos.config());
+    let (_home, _noos, this, mut client) = started_tree();
 
-    assert_eq!(client.list("").unwrap(), ROOT);
-    assert_eq!(client.read_text("version").unwrap(), "noos-9p-v0\n");
-    assert_eq!(client.read_text("self").unwrap(), format!("{this}\n"));
+    assert_tree_root(&mut client, this);
     assert_eq!(client.read_text("network").unwrap(), "");
     assert_eq!(client.list("nodes").unwrap(), [this.to_string()]);
 }
@@ -163,10 +173,7 @@ fn the_root_of_a_node_in_a_network() {
 #[cfg(unix)]
 #[test]
 fn the_root_resources_is_what_noos_resources_prints() {
-    let inviter = Inviter::spawn();
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut noos = joined_node(&home, &inviter);
-    let mut client = tree(noos.config());
+    let (inviter, _home, mut noos, mut client) = joined_tree();
 
     let mut last = (String::new(), String::new());
     wait_until("the tree's resources to match noos resources", || {
@@ -183,10 +190,7 @@ fn the_root_resources_is_what_noos_resources_prints() {
 #[test]
 fn each_node_resources_is_its_block_without_its_first_line() {
     use std::fmt::Write as _;
-    let inviter = Inviter::spawn();
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut noos = joined_node(&home, &inviter);
-    let mut client = tree(noos.config());
+    let (_inviter, _home, mut noos, mut client) = joined_tree();
 
     wait_until("each node's resources to match its block", || {
         let printed = stdout_of(&mut noos, &["resources"]);
@@ -255,10 +259,7 @@ fn assert_ping_line(line: &str, member: NodeId, after: &str) {
 #[cfg(unix)]
 #[test]
 fn this_node_has_exposed_and_no_ping() {
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut noos = started(&home);
-    let this = node_id(noos.config());
-    let mut client = tree(noos.config());
+    let (_home, mut noos, this, mut client) = started_tree();
     let dir = format!("nodes/{this}");
 
     assert_eq!(client.list(&dir).unwrap(), ["exposed", "resources"]);
@@ -303,10 +304,7 @@ fn a_member_has_ping_and_no_exposed() {
 #[cfg(unix)]
 #[test]
 fn contents_are_computed_when_a_file_is_opened() {
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut noos = started(&home);
-    let this = node_id(noos.config());
-    let mut client = tree(noos.config());
+    let (_home, mut noos, this, mut client) = started_tree();
     let path = format!("nodes/{this}/exposed");
 
     let fid = client.walk(&path).unwrap();
@@ -324,10 +322,7 @@ fn contents_are_computed_when_a_file_is_opened() {
 #[cfg(unix)]
 #[test]
 fn every_write_fails_with_eacces() {
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    let noos = started(&home);
-    let this = node_id(noos.config());
-    let mut client = tree(noos.config());
+    let (_home, _noos, this, mut client) = started_tree();
     let files = [
         "version".to_owned(),
         "self".to_owned(),
@@ -384,7 +379,7 @@ fn every_write_fails_with_eacces() {
         "rename version",
     );
 
-    assert_eq!(client.list("").unwrap(), ROOT);
+    assert_eq!(client.list("").unwrap(), TREE_ROOT);
     assert_eq!(client.read_text("version").unwrap(), "noos-9p-v0\n");
 }
 
@@ -403,7 +398,7 @@ fn nodes_are_still_named_by_node_id_when_they_have_names() {
     });
 
     let mut client = tree(noos.config());
-    assert_eq!(client.list("").unwrap(), ROOT);
+    assert_eq!(client.list("").unwrap(), TREE_ROOT);
     assert_eq!(client.read_text("self").unwrap(), format!("{this}\n"));
     let mut nodes = vec![this.to_string(), inviter.id().to_string()];
     nodes.sort();
@@ -416,10 +411,7 @@ fn nodes_are_still_named_by_node_id_when_they_have_names() {
 #[cfg(unix)]
 #[test]
 fn a_path_that_does_not_exist_fails_with_enoent() {
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    let noos = started(&home);
-    let this = node_id(noos.config());
-    let mut client = tree(noos.config());
+    let (_home, _noos, this, mut client) = started_tree();
 
     for path in [
         "nope".to_owned(),

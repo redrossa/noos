@@ -2,15 +2,15 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 
 use noos_node::{Config, ENV_9P_ADDRESS};
 
-use crate::common::{assert_errno, refuses_to_start, run, run_to_exit, stdout_of};
+use crate::common::{
+    assert_errno, assert_tree_root, refuses_to_start, run, run_to_exit, stdout_of,
+};
 use crate::tcp::loopback_hosts;
 use crate::{
     common::{Inviter, Noos, joined_node, node_id, node_running},
     ninep::{Client, EACCES, EBADF, ENOENT, O_RDWR, O_WRONLY},
     tcp::{free_port, v4},
 };
-
-const ROOT: [&str; 6] = ["network", "nodes", "resources", "run", "self", "version"];
 
 fn invalid(value: &str) -> String {
     format!(
@@ -387,9 +387,7 @@ fn the_tree_with_the_token_is_the_same_tree() {
     let member = inviter.id();
     let mut client = tree(noos.config(), v4(port));
 
-    assert_eq!(client.list("").unwrap(), ROOT);
-    assert_eq!(client.read_text("version").unwrap(), "noos-9p-v0\n");
-    assert_eq!(client.read_text("self").unwrap(), format!("{this}\n"));
+    assert_tree_root(&mut client, this);
     let network = stdout_of(&mut noos, &["net"])
         .lines()
         .find_map(|line| line.strip_prefix("network  "))

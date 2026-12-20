@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, SecretKey,
-    endpoint::{ConnectError, Connection, ConnectionError, PortmapperConfig, presets},
-    protocol::{AcceptError, ProtocolHandler, Router},
+    EndpointAddr, EndpointId, SecretKey,
+    endpoint::{Connection, ConnectionError},
+    protocol::{AcceptError, ProtocolHandler},
 };
 use noos_node::{Error, NetworkId, NodeId, Route};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -18,8 +18,6 @@ use crate::common::{
 };
 
 const JOIN_ALPN: &[u8] = b"noos/join/2";
-
-const MEMBER_ALPN: &[u8] = b"noos/member/2";
 
 const UNKNOWN_ALPN: &[u8] = b"noos/nope/1";
 
@@ -1069,68 +1067,15 @@ async fn reach(node: &TestNode, member: NodeId) {
         .expect("the node reaches its member");
 }
 
-#[derive(Debug)]
-pub struct Peer {
-    endpoint: Endpoint,
-    router: Option<Router>,
-}
+use crate::peer::MEMBER_ALPN;
+pub(crate) use crate::peer::Peer;
 
 impl Peer {
-    pub async fn bind() -> Peer {
-        Peer {
-            endpoint: bind_endpoint().await,
-            router: None,
-        }
-    }
-
-    pub async fn bind_member(handler: impl ProtocolHandler) -> Peer {
-        Peer::bind_with(MEMBER_ALPN, handler).await
-    }
-
-    pub async fn bind_with(alpn: &[u8], handler: impl ProtocolHandler) -> Peer {
-        let endpoint = bind_endpoint().await;
-        let router = Router::builder(endpoint.clone())
-            .accept(alpn, handler)
-            .spawn();
-
-        Peer {
-            endpoint,
-            router: Some(router),
-        }
-    }
-
-    pub fn id(&self) -> NodeId {
-        self.endpoint.id().into()
-    }
-
-    pub fn addr(&self) -> EndpointAddr {
-        self.endpoint.addr()
-    }
-
-    pub async fn dial(&self, node: EndpointAddr, alpn: &[u8]) -> Result<Connection, ConnectError> {
-        self.endpoint.connect(node, alpn).await
-    }
-
     pub async fn open(&self, node: &TestNode, alpn: &[u8]) -> Connection {
         self.dial(node.addr(), alpn)
             .await
             .expect("a node offers its protocols to anyone who asks")
     }
-
-    pub async fn close(self) {
-        if let Some(router) = self.router {
-            let _ = router.shutdown().await;
-        }
-        self.endpoint.close().await;
-    }
-}
-
-async fn bind_endpoint() -> Endpoint {
-    Endpoint::builder(presets::Minimal)
-        .portmapper_config(PortmapperConfig::Disabled)
-        .bind()
-        .await
-        .expect("bind a test peer")
 }
 
 #[derive(Debug, Clone)]
@@ -1736,12 +1681,7 @@ fn some_command() -> Vec<Vec<u8>> {
     vec![b"noos-no-such-program".to_vec(), b"an argument".to_vec()]
 }
 
-fn runs_log(config: &noos_node::Config) -> Vec<String> {
-    match std::fs::read_to_string(config.runs_log_path()) {
-        Ok(text) => text.lines().map(str::to_owned).collect(),
-        Err(_) => Vec::new(),
-    }
-}
+use crate::peer::runs_log;
 
 async fn start_run(
     connection: &Connection,

@@ -107,10 +107,7 @@ impl Pair {
 }
 
 pub(crate) fn log_lines(config: &noos_node::Config) -> Vec<String> {
-    match std::fs::read_to_string(config.runs_log_path()) {
-        Ok(text) => text.lines().map(str::to_owned).collect(),
-        Err(_) => Vec::new(),
-    }
+    crate::peer::runs_log(config)
 }
 
 pub(crate) fn assert_run_failure(output: &Output, error: &str) {

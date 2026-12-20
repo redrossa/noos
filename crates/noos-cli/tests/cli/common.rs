@@ -13,9 +13,9 @@ use std::{
 use assert_cmd::{Command, assert::Assert};
 use clap::CommandFactory;
 use iroh::{
-    Endpoint, EndpointAddr,
-    endpoint::{Connection, PortmapperConfig, presets},
-    protocol::{AcceptError, ProtocolHandler, Router},
+    EndpointAddr,
+    endpoint::Connection,
+    protocol::{AcceptError, ProtocolHandler},
 };
 use noos_cli::Cli;
 use noos_node::{
@@ -1110,6 +1110,15 @@ pub fn tree(config: &noos_node::Config) -> crate::ninep::Client {
         .unwrap_or_else(|err| panic!("no tree served on {}: {err}", config.tree_path().display()))
 }
 
+pub const TREE_ROOT: [&str; 6] = ["network", "nodes", "resources", "run", "self", "version"];
+
+pub fn assert_tree_root(client: &mut crate::ninep::Client, this: NodeId) {
+    assert_eq!(client.list("").unwrap(), TREE_ROOT);
+    assert_eq!(client.read_text("version").unwrap(), "noos-9p-v0\n");
+    assert_eq!(client.read_text("self").unwrap(), format!("{this}\n"));
+}
+
+#[cfg(unix)]
 pub fn seeded_with_a_stranger() -> (NodeId, TempDir) {
     let stranger: NodeId = STRANGER_HEX.parse().expect("a valid node id");
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -1164,7 +1173,11 @@ pub fn refuses_to_start(
 #[track_caller]
 pub fn refused_before_starting(run: &mut Noos, args: &[&str], code: i32, stderr: &str) {
     fails_with_code(run, args, code, stderr);
+    assert_started_nothing(run, args);
+}
 
+#[track_caller]
+pub fn assert_started_nothing(run: &Noos, args: &[&str]) {
     assert!(
         !node_running(run.config()),
         "`noos {}` started a node",
@@ -1591,8 +1604,7 @@ pub fn seed_network_in(dir: &TempDir, network: NetworkId, members: &[EndpointAdd
 #[derive(Debug)]
 pub struct SilentMember {
     runtime: tokio::runtime::Runtime,
-    endpoint: Endpoint,
-    router: Option<Router>,
+    peer: Option<crate::peer::Peer>,
 }
 
 impl SilentMember {
@@ -1601,50 +1613,34 @@ impl SilentMember {
             .enable_all()
             .build()
             .expect("start a runtime for a silent member");
-        let endpoint = runtime.block_on(async {
-            let endpoint = Endpoint::builder(presets::Minimal)
-                .portmapper_config(PortmapperConfig::Disabled)
-                .bind()
-                .await
-                .expect("bind a silent member");
-            let router = Router::builder(endpoint.clone())
-                .accept(MEMBER_ALPN, AnswersNothing)
-                .spawn();
-
-            (endpoint, router)
-        });
-        let (endpoint, router) = endpoint;
+        let peer = runtime.block_on(crate::peer::Peer::bind_member(AnswersNothing));
 
         Self {
             runtime,
-            endpoint,
-            router: Some(router),
+            peer: Some(peer),
         }
     }
 
+    fn peer(&self) -> &crate::peer::Peer {
+        self.peer.as_ref().expect("a member until it is dropped")
+    }
+
     pub fn id(&self) -> NodeId {
-        self.endpoint.id().into()
+        self.peer().id()
     }
 
     pub fn addr(&self) -> EndpointAddr {
-        self.endpoint.addr()
+        self.peer().addr()
     }
 }
 
 impl Drop for SilentMember {
     fn drop(&mut self) {
-        let router = self.router.take();
-
-        self.runtime.block_on(async {
-            if let Some(router) = router {
-                let _ = router.shutdown().await;
-            }
-            self.endpoint.close().await;
-        });
+        if let Some(peer) = self.peer.take() {
+            self.runtime.block_on(peer.close());
+        }
     }
 }
-
-const MEMBER_ALPN: &[u8] = b"noos/member/2";
 
 #[derive(Debug, Clone)]
 struct AnswersNothing;

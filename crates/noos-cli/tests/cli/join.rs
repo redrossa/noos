@@ -4,7 +4,8 @@ use predicates::prelude::*;
 use predicates::str::contains;
 
 use crate::common::{
-    Inviter, Noos, STRANGER_HEX, listed, network, node_id, node_running, noos, test_secret,
+    Inviter, Noos, STRANGER_HEX, assert_started_nothing, listed, network, node_id, noos,
+    test_secret,
 };
 
 fn strangers_code(addr: EndpointAddr) -> String {
@@ -120,17 +121,7 @@ fn a_code_that_is_not_a_code_is_a_usage_error() {
             .stderr(contains("error:").and(contains("invalid value")))
             .stderr(contains("For more information, try '--help'."));
 
-        assert!(
-            !node_running(run.config()),
-            "`noos {}` started a node",
-            args.join(" "),
-        );
-        assert!(
-            !run.config().data_dir.exists(),
-            "`noos {}` created {:?}",
-            args.join(" "),
-            run.config().data_dir,
-        );
+        assert_started_nothing(&run, &args);
     }
 }
 

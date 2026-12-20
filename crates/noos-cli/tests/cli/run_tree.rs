@@ -7,7 +7,7 @@ use std::{
 use noos_node::Config;
 use tempfile::TempDir;
 
-use crate::common::{assert_errno, same_dir, tree};
+use crate::common::{TREE_ROOT, assert_errno, same_dir, tree};
 use crate::{
     common::{LocalNode, Noos, node_id, test_run_program, wait_until},
     ninep::{
@@ -16,8 +16,6 @@ use crate::{
     },
     run::{MEMBER_VALUE, MEMBER_VAR, Pair},
 };
-
-const ROOT: [&str; 6] = ["network", "nodes", "resources", "run", "self", "version"];
 
 const RUN_FILES: [&str; 5] = ["node", "status", "stderr", "stdin", "stdout"];
 
@@ -116,7 +114,7 @@ fn the_root_and_each_member_have_a_run_directory() {
     let (here, there) = (pair.here_id, pair.there_id);
     let mut client = tree(pair.here.config());
 
-    assert_eq!(client.list("").unwrap(), ROOT);
+    assert_eq!(client.list("").unwrap(), TREE_ROOT);
     assert_eq!(client.list("run").unwrap(), ["new"]);
     assert_eq!(
         client.list(&format!("nodes/{there}")).unwrap(),

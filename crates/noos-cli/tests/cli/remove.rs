@@ -3,8 +3,9 @@ use predicates::prelude::*;
 use predicates::str::contains;
 
 use crate::common::{
-    LocalNode, Noos, STRANGER_HEX, TwoNodes, assert_listed_between, block_on, command_names,
-    listed, network, node_id, node_running, noos, stdout_of, top_level_help, wait_until,
+    LocalNode, Noos, STRANGER_HEX, TwoNodes, assert_listed_between, assert_started_nothing,
+    block_on, command_names, listed, network, node_id, node_running, noos, stdout_of,
+    top_level_help, wait_until,
 };
 
 const NOT_IN_A_NETWORK: &str = "noos: this node is not in a network\n";
@@ -325,17 +326,7 @@ fn a_value_that_is_not_a_node_id_is_a_usage_error() {
             .stderr(contains("'<NODE_ID>'"))
             .stderr(contains("For more information, try '--help'."));
 
-        assert!(
-            !node_running(run.config()),
-            "`noos {}` started a node",
-            args.join(" "),
-        );
-        assert!(
-            !run.config().data_dir.exists(),
-            "`noos {}` created {:?}",
-            args.join(" "),
-            run.config().data_dir,
-        );
+        assert_started_nothing(&run, &args);
     }
 }
 

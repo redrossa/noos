@@ -41,6 +41,9 @@ mod ninep;
 mod node_log;
 #[cfg(unix)]
 mod outdated;
+#[path = "../../../noos-node/tests/support/peer.rs"]
+#[allow(dead_code)]
+mod peer;
 mod ping;
 mod post_quantum;
 mod readme;
