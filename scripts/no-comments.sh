@@ -60,13 +60,31 @@ function skip_body(pos) {
     return pos + 2
 }
 
-# report: a comment starts on the line being scanned; print the line without its leading
-# whitespace.
-function report(    text) {
-    text = line
+# report: a comment starts on line number at, whose text is text; print that text without its
+# leading whitespace.
+function report(at, text) {
     sub(/^[ \t]+/, "", text)
-    printf "%s:%d: %s\n", FILENAME, lineno, text
+    printf "%s:%d: %s\n", FILENAME, at, text
     found = 1
+}
+
+# token: the next token outside comments, as a step towards a `#[doc =` or `#![doc =`, which
+# may have whitespace and line breaks between its tokens. t is `#`, `!`, `[`, `=`, `doc`, or
+# `x` for any other token. The attribute starts on the line of its `#`, and once its `=` comes,
+# it is reported, and the scan is inside it until its `]`.
+function token(t) {
+    if (attr == 1 && t == "!") { attr = 2; return }
+    if ((attr == 1 || attr == 2) && t == "[") { attr = 3; return }
+    if (attr == 3 && t == "doc") { attr = 4; return }
+    if (attr == 4 && t == "=") {
+        report(attr_at, attr_line)
+        attr = 0
+        mode = 1
+        depth = 1
+        return
+    }
+    attr = 0
+    if (t == "#") { attr = 1; attr_at = lineno; attr_line = line }
 }
 
 {
@@ -106,6 +124,8 @@ function report(    text) {
         # A character literal or a byte character literal, and a lifetime, which is no literal:
         # a quote followed by one character and another quote is a literal, and anything else
         # after a quote is a lifetime, which runs to its next `:` at most.
+        if (c == " " || c == "\t") { i++; continue }
+        if (mode == 0 && c !~ /[A-Za-z_]/ && two != "//" && two != "/*") token(c == "#" || c == "!" || c == "[" || c == "=" ? c : "x")
         if (c == sq) {
             j = i + 1
             if (substr(line, j, 1) == "\\") { i = skip_escape(j); continue }
@@ -116,35 +136,32 @@ function report(    text) {
             if (substr(line, i, 1) == ":") i++
             continue
         }
-        # A byte string, a raw byte string, a byte character literal, or an identifier that only
-        # looks like the start of one.
-        if (c == "b") {
-            nx = substr(line, i + 1, 1)
-            if (nx == "\"") { instr = "s"; i += 2; continue }
-            if (nx == sq) { i = skip_body(i + 2); continue }
-            if (nx == "r") {
-                nx = substr(line, i + 2, 1)
-                if (nx == "\"" || nx == "#") {
-                    k = 0
-                    while (substr(line, i + 2 + k, 1) == "#") k++
-                    instr = "raw"; hashes = k; i += k + 3
+        # An identifier, a raw identifier such as `r#type`, or the prefix of a literal: `b` or
+        # `c` before a string, `b` before a character, and `r`, `br` or `cr` before any number of
+        # `#` and a quote, which opens a raw string. `doc` is a step towards a doc attribute.
+        if (c ~ /[A-Za-z_]/) {
+            j = i
+            while (j <= n && substr(line, j, 1) ~ /[A-Za-z0-9_]/) j++
+            w = substr(line, i, j - i)
+            nx = substr(line, j, 1)
+            if (w == "r" || w == "br" || w == "cr") {
+                k = 0
+                while (substr(line, j + k, 1) == "#") k++
+                if (substr(line, j + k, 1) == "\"") {
+                    if (mode == 0) token("x")
+                    instr = "raw"; hashes = k; i = j + k + 1
                     continue
                 }
+                if (w == "r" && k == 1 && substr(line, j + 1, 1) ~ /[A-Za-z_]/) {
+                    j += 1
+                    while (j <= n && substr(line, j, 1) ~ /[A-Za-z0-9_]/) j++
+                    w = "x"
+                }
             }
-            i++
-            continue
-        }
-        # A raw string, `r"..."` with any number of `#` between the `r` and the quote, or an
-        # identifier that ends in `r`.
-        if (c == "r") {
-            nx = substr(line, i + 1, 1)
-            if (nx == "\"" || nx == "#") {
-                k = 0
-                while (substr(line, i + 1 + k, 1) == "#") k++
-                instr = "raw"; hashes = k; i += k + 2
-                continue
-            }
-            i++
+            if (mode == 0) token(w == "doc" ? "doc" : "x")
+            if ((w == "b" || w == "c") && nx == "\"") { instr = "s"; i = j + 1; continue }
+            if (w == "b" && nx == sq) { i = skip_body(j + 1); continue }
+            i = j
             continue
         }
         # A string literal, which may run over the end of the line.
@@ -152,37 +169,15 @@ function report(    text) {
         if (two == "//") {
             if (mode == 0) {
                 rest = substr(line, i + 2)
-                if (rest !~ /^ SAFETY:/) report()
+                if (rest !~ /^ SAFETY:/) report(lineno, line)
             }
             i = n + 1
             continue
         }
         if (two == "/*") {
-            if (mode == 0) report()
+            if (mode == 0) report(lineno, line)
             blk = 1
             i += 2
-            continue
-        }
-        # A `#[doc = ...]` or `#![doc = ...]` attribute, which starts on its `#` and runs to the
-        # `]` that closes it, however many lines that takes. `#[doc(...)]` is no comment.
-        if (mode == 0 && c == "#") {
-            j = i + 1
-            if (substr(line, j, 1) == "!") j++
-            if (substr(line, j, 1) == "[") {
-                j++
-                if (substr(line, j, 3) == "doc") {
-                    j += 3
-                    while (substr(line, j, 1) == " " || substr(line, j, 1) == "\t") j++
-                    if (substr(line, j, 1) == "=") {
-                        report()
-                        mode = 1
-                        depth = 1
-                        i = j + 1
-                        continue
-                    }
-                }
-            }
-            i++
             continue
         }
         # Inside a doc attribute: strings, comments and literals are no parts of it to report,
