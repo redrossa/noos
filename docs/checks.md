@@ -7,6 +7,7 @@ These must pass before a PR merges. CI runs them on every PR, through
 cargo fmt --check				# checks Rust formatting
 cargo clippy --all-targets --locked -- -D warnings	# lints Rust
 sh scripts/no-clippy-allow.sh			# fails on code that silences a clippy lint
+sh scripts/no-comments-in-crates.sh		# fails on a comment in the crates
 cargo deny check				# checks dependencies' advisories, licenses and sources
 cargo machete crates				# checks for unused dependencies
 rumdl check .					# lints Markdown
@@ -18,6 +19,7 @@ sh scripts/test-checks.sh			# tests checks.sh against stubs
 sh scripts/test-gate-inputs.sh		# tests the Gate workflow's inputs
 sh scripts/test-flaky.sh			# tests the Flaky workflow's scripts
 sh scripts/test-no-clippy-allow.sh		# tests no-clippy-allow.sh
+sh scripts/test-rust-files.sh		# tests rust-files.sh and no-comments-in-crates.sh
 ```
 
 `cargo deny check` fails on a dependency with a security advisory, a yanked
@@ -108,7 +110,7 @@ CONTRIBUTING.md's [code rules](../CONTRIBUTING.md#code) each have a check:
 ```sh
 cargo clippy --all-targets --locked -- -D warnings	# pedantic lints
 sh scripts/no-clippy-allow.sh			# no clippy lint silenced
-sh scripts/no-comments.sh $(git ls-files 'crates/*.rs')	# no comments
+sh scripts/no-comments-in-crates.sh		# no comments
 jscpd						# no duplicated code, as .jscpd.json says
 git diff origin/main... > change.diff	# your change, then:
 cargo mutants --in-diff change.diff	# mutants caught
@@ -118,9 +120,10 @@ The pedantic lints are in the workspace's lints and `noos-sys`'s, with
 `missing_errors_doc` and `missing_panics_doc` left out, so the usual clippy
 check holds every crate to them, and `scripts/no-clippy-allow.sh` fails on any
 `#[allow]` or `#[expect]` that would switch one off. Both are in
-`scripts/checks.sh`. The existing code doesn't meet the comment and
-duplication rules yet: #221 and #222 bring it up to them, and each check then
-joins `scripts/checks.sh`.
+`scripts/checks.sh`. `scripts/no-comments-in-crates.sh` holds every crate to
+the comment rule, and is in `scripts/checks.sh` too. The existing code doesn't
+meet the duplication rule yet: #222 brings it up to it, and `jscpd` then joins
+`scripts/checks.sh`.
 
 `cargo mutants --in-diff` mutates only the code a change touches, and runs the
 tests of each mutated crate for every mutant, so it takes minutes to an hour.
