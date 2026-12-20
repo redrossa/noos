@@ -607,7 +607,7 @@ fn setup_again_succeeds_and_changes_nothing() {
     let Some(machine) = Snapshot::machine() else {
         return;
     };
-    let (net, expected, set_up) = set_up_basalt(&machine);
+    let (net, _basalt, expected, set_up) = set_up_basalt(&machine);
 
     net.this.setup();
 
@@ -779,7 +779,7 @@ fn remove_without_administrator_rights_leaves_the_setup() {
     let Some(machine) = Snapshot::machine() else {
         return;
     };
-    let (net, expected, set_up) = set_up_basalt(&machine);
+    let (net, _basalt, expected, set_up) = set_up_basalt(&machine);
     let user = StandardUser::create();
 
     user.needs_rights(&["dns", "remove"], &[]);
@@ -864,13 +864,13 @@ fn basalt_is_set_up() -> (Network, Http) {
     (net, basalt)
 }
 
-fn set_up_basalt(machine: &Machine<Snapshot>) -> (Network, String, Snapshot) {
-    let (net, _basalt) = basalt_is_set_up();
+fn set_up_basalt(machine: &Machine<Snapshot>) -> (Network, Http, String, Snapshot) {
+    let (net, basalt) = basalt_is_set_up();
     let expected = listing(SERVER, &[("basalt", FIRST, 8080, true)]);
     net.this.until_dns(&expected);
     let set_up = Snapshot::take();
     set_up.added_the_rule_to(&machine.before);
-    (net, expected, set_up)
+    (net, basalt, expected, set_up)
 }
 
 #[track_caller]
