@@ -4,7 +4,7 @@
 #   sh scripts/test-checks.sh
 #
 # checks.sh runs in a scratch copy of the repo, where scripts/test-install.sh is a stub, with
-# stub cargo, rumdl, shellcheck and dist first on PATH. Each stub logs its call and exits
+# stub cargo, rumdl, shellcheck, dist and jscpd first on PATH. Each stub logs its call and exits
 # with the code the case asks for. The list of checks must also match docs/checks.md's.
 
 set -u
@@ -33,11 +33,12 @@ expected=$(sed -n '/^# Checks$/,/^## /p' "$root/docs/checks.md" |
 # fails when its whole command line is in $work/fail.
 mkdir -p "$work/repo/scripts" "$work/bin"
 cp "$root/scripts/checks.sh" "$work/repo/scripts/"
-for tool in cargo rumdl shellcheck dist; do
+for tool in cargo rumdl shellcheck dist jscpd; do
     cat >"$work/bin/$tool" <<STUB
 #!/bin/sh
-printf '%s\n' "$tool \$*" >>"$work/calls"
-grep -qxF "$tool \$*" "$work/fail" 2>/dev/null && exit 1
+call="$tool\${*:+ \$*}"
+printf '%s\n' "\$call" >>"$work/calls"
+grep -qxF "\$call" "$work/fail" 2>/dev/null && exit 1
 exit 0
 STUB
     chmod +x "$work/bin/$tool"

@@ -8,6 +8,7 @@ cargo fmt --check				# checks Rust formatting
 cargo clippy --all-targets --locked -- -D warnings	# lints Rust
 sh scripts/no-clippy-allow.sh			# fails on code that silences a clippy lint
 sh scripts/no-comments-in-crates.sh		# fails on a comment in the crates
+jscpd					# fails on duplicated code, as .jscpd.json says
 cargo deny check				# checks dependencies' advisories, licenses and sources
 cargo machete crates				# checks for unused dependencies
 rumdl check .					# lints Markdown
@@ -111,19 +112,16 @@ CONTRIBUTING.md's [code rules](../CONTRIBUTING.md#code) each have a check:
 cargo clippy --all-targets --locked -- -D warnings	# pedantic lints
 sh scripts/no-clippy-allow.sh			# no clippy lint silenced
 sh scripts/no-comments-in-crates.sh		# no comments
-jscpd						# no duplicated code, as .jscpd.json says
+jscpd						# no duplicated code
 git diff origin/main... > change.diff	# your change, then:
 cargo mutants --in-diff change.diff	# mutants caught
 ```
 
-The pedantic lints are in the workspace's lints and `noos-sys`'s, with
-`missing_errors_doc` and `missing_panics_doc` left out, so the usual clippy
-check holds every crate to them, and `scripts/no-clippy-allow.sh` fails on any
-`#[allow]` or `#[expect]` that would switch one off. Both are in
-`scripts/checks.sh`. `scripts/no-comments-in-crates.sh` holds every crate to
-the comment rule, and is in `scripts/checks.sh` too. The existing code doesn't
-meet the duplication rule yet: #222 brings it up to it, and `jscpd` then joins
-`scripts/checks.sh`.
+Every rule's check but the last is in `scripts/checks.sh`, so every PR's CI
+holds every crate to it. The pedantic lints are in the workspace's lints and
+`noos-sys`'s, with `missing_errors_doc` and `missing_panics_doc` left out, so
+the usual clippy check holds them, and `scripts/no-clippy-allow.sh` fails on any
+`#[allow]` or `#[expect]` that would switch one off.
 
 `cargo mutants --in-diff` mutates only the code a change touches, and runs the
 tests of each mutated crate for every mutant, so it takes minutes to an hour.

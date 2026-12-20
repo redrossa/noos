@@ -133,6 +133,9 @@ fn jscpd_exits_1_on_duplicated_rust_code_under_crates() {
             "crates/noos-cli/src/deep/er/b.rs",
         ),
         ("crates/noos-new/src/a.rs", "crates/noos-new/tests/b.rs"),
+        ("crates/noos-sys/src/a.rs", "crates/noos-sys/tests/b.rs"),
+        ("crates/noos-sys/src/a.rs", "crates/noos-cli/src/b.rs"),
+        ("crates/noos-node/src/a.rs", "crates/noos-sys/src/b.rs"),
     ] {
         let output = pair(first, second, &clone);
         assert_exits(&output, 1, &format!("a clone in {first} and {second}"));
@@ -160,9 +163,6 @@ fn jscpd_exits_0_on_duplicates_outside_its_scope() {
     }
     let clone = min_size();
     for (first, second) in [
-        ("crates/noos-sys/src/a.rs", "crates/noos-sys/tests/b.rs"),
-        ("crates/noos-sys/src/a.rs", "crates/noos-cli/src/b.rs"),
-        ("crates/noos-node/src/a.rs", "crates/noos-sys/src/b.rs"),
         ("vendor/netwatch/src/a.rs", "vendor/netwatch/src/b.rs"),
         ("scripts/a.rs", "src/b.rs"),
         (
@@ -223,7 +223,7 @@ fn jscpd_finds_no_duplicated_code_in_the_repository() {
 }
 
 #[test]
-fn jscpd_json_looks_for_rust_under_crates_outside_noos_sys_and_exits_1() {
+fn jscpd_json_looks_for_rust_in_every_crate_and_exits_1() {
     let path = repo().join(".jscpd.json");
     let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let config: serde_json::Value = serde_json::from_str(&text).expect(".jscpd.json is JSON");
@@ -232,10 +232,9 @@ fn jscpd_json_looks_for_rust_under_crates_outside_noos_sys_and_exits_1() {
         serde_json::json!({
             "path": ["crates"],
             "format": ["rust"],
-            "ignore": ["crates/noos-sys/**"],
             "exitCode": 1,
         }),
-        ".jscpd.json looks for Rust under crates/ outside noos-sys, with jscpd's default \
+        ".jscpd.json looks for Rust in every crate under crates/, with jscpd's default \
          minimum size, and exits 1 on a clone"
     );
 }
