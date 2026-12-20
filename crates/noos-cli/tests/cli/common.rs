@@ -33,6 +33,20 @@ const POLL: Duration = Duration::from_millis(50);
 
 const LINE_TIMEOUT: Duration = Duration::from_secs(10);
 
+const PLAIN: Spec = Spec {
+    name: "",
+    about: "",
+    long_about: "",
+    positionals: &[],
+    options: &[],
+    sample_args: &[],
+    needs: &[],
+    unix_only: false,
+    exits: true,
+    usage: None,
+    subcommands: &[],
+};
+
 pub struct Spec {
     pub name: &'static str,
     pub about: &'static str,
@@ -76,12 +90,6 @@ pub const SPECS: &[Spec] = &[
         long_about: "With no command, prints the members allowed to, one per line. No member may \
                      run commands on this node until it is added, and a member that leaves or is \
                      removed from the network is dropped.",
-        positionals: &[],
-        options: &[],
-        sample_args: &[],
-        needs: &[],
-        unix_only: false,
-        exits: true,
         usage: Some("Usage: noos accept-runs [COMMAND]"),
         subcommands: &[
             ("add", "Allow a member to run commands on this node"),
@@ -90,6 +98,7 @@ pub const SPECS: &[Spec] = &[
                 "Stop allowing a member to run commands on this node",
             ),
         ],
+        ..PLAIN
     },
     Spec {
         name: "connect",
@@ -103,13 +112,9 @@ pub const SPECS: &[Spec] = &[
             "Full ID of the member, as `noos net` prints it, and the name it exposes. The ID may be \
              left out to use any node that exposes the name",
         )],
-        options: &[],
         sample_args: &["ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6:web"],
-        needs: &[],
-        unix_only: false,
         exits: false,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "dns",
@@ -120,12 +125,6 @@ pub const SPECS: &[Spec] = &[
                      serves it on and whether it listens there. Each connection there goes to \
                      the node that exposes the service. It is off until turned on, and stays \
                      on or off across restarts.",
-        positionals: &[],
-        options: &[],
-        sample_args: &[],
-        needs: &[],
-        unix_only: false,
-        exits: true,
         usage: Some("Usage: noos dns [COMMAND]"),
         subcommands: &[
             (
@@ -139,6 +138,7 @@ pub const SPECS: &[Spec] = &[
                 "Set up this device to reach the network's services by name",
             ),
         ],
+        ..PLAIN
     },
     Spec {
         name: "expose",
@@ -156,26 +156,14 @@ pub const SPECS: &[Spec] = &[
                 "Path of the Unix socket to offer, or tcp:<HOST>:<PORT>",
             ),
         ],
-        options: &[],
         sample_args: &["web", "web.sock"],
-        needs: &[],
         unix_only: true,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "exposed",
         about: "List the sockets this node offers",
-        long_about: "",
-        positionals: &[],
-        options: &[],
-        sample_args: &[],
-        needs: &[],
-        unix_only: false,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "forward",
@@ -195,30 +183,20 @@ pub const SPECS: &[Spec] = &[
                 "Path to create the local socket at, or tcp:<HOST>:<PORT> to listen on",
             ),
         ],
-        options: &[],
         sample_args: &[
             "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6:web",
             "web.sock",
         ],
-        needs: &[],
         unix_only: true,
         exits: false,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "invite",
         about: "Print a one-time code another node can use to join this node's network",
         long_about: "The code is valid for 10 minutes and works once. Running `noos invite` \
                      again replaces it, and restarting the node invalidates it.",
-        positionals: &[],
-        options: &[],
-        sample_args: &[],
-        needs: &[],
-        unix_only: false,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "join",
@@ -229,13 +207,9 @@ pub const SPECS: &[Spec] = &[
             "<INVITE>",
             "Invite code printed by `noos invite` on the inviting node",
         )],
-        options: &[],
         sample_args: &[SAMPLE_INVITE],
         needs: &[Need::Invite],
-        unix_only: false,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "leave",
@@ -243,14 +217,8 @@ pub const SPECS: &[Spec] = &[
         long_about: "A node is in at most one network, so this is what frees it to join \
                      another one. Nothing is printed when it works, even if no other member \
                      could be told: they learn it the next time they reach this node.",
-        positionals: &[],
-        options: &[],
-        sample_args: &[],
         needs: &[Need::Network],
-        unix_only: false,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "name",
@@ -264,24 +232,15 @@ pub const SPECS: &[Spec] = &[
         )],
         options: &[("--clear", "Remove this node's name")],
         sample_args: &["forge"],
-        needs: &[],
-        unix_only: false,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "net",
         about: "Show this node's network and the members in it",
-        long_about: "",
-        positionals: &[],
-        options: &[],
-        sample_args: &[],
         needs: &[Need::Node],
-        unix_only: false,
-        exits: true,
         usage: Some("Usage: noos net [COMMAND]"),
         subcommands: &[("name", "Show or set this network's name")],
+        ..PLAIN
     },
     Spec {
         name: "ping",
@@ -293,13 +252,9 @@ pub const SPECS: &[Spec] = &[
             "<NODE_ID>",
             "Full ID or name of the node to ping, as `noos net` prints them",
         )],
-        options: &[],
         sample_args: &[STRANGER_HEX],
         needs: &[Need::Node, Need::Member],
-        unix_only: false,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "remove",
@@ -310,13 +265,9 @@ pub const SPECS: &[Spec] = &[
             "<NODE_ID>",
             "Full ID or name of the member to remove, as `noos net` prints them",
         )],
-        options: &[],
         sample_args: &[STRANGER_HEX],
         needs: &[Need::Network, Need::Member],
-        unix_only: false,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "resources",
@@ -324,14 +275,8 @@ pub const SPECS: &[Spec] = &[
         long_about: "Lists this node and every member, each with its system, CPU, memory, disks \
                      and GPUs. A member whose hardware this node hasn't received shows unknown. \
                      It never starts a node.",
-        positionals: &[],
-        options: &[],
-        sample_args: &[],
         needs: &[Need::Node],
-        unix_only: false,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "run",
@@ -365,10 +310,8 @@ pub const SPECS: &[Spec] = &[
         ],
         sample_args: &[STRANGER_HEX, "--", "noos-test-run"],
         needs: &[Need::Runs],
-        unix_only: false,
-        exits: true,
         usage: Some("Usage: noos run [OPTIONS] [NODE_ID] -- <COMMAND>..."),
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "services",
@@ -376,71 +319,41 @@ pub const SPECS: &[Spec] = &[
         long_about: "Prints each name exposed anywhere in the network, this node's included, with \
                      the IDs of the nodes that expose it. A member that can't be reached is listed \
                      with the names it last gave.",
-        positionals: &[],
-        options: &[],
-        sample_args: &[],
-        needs: &[],
-        unix_only: false,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "start",
         about: "Start this node in the background",
         long_about: "Nothing happens if it is already running. With `--foreground` it runs in \
                      this terminal instead, until Ctrl+C, SIGTERM, or `noos stop` stops it.",
-        positionals: &[],
         options: &[(
             "--foreground",
             "Run the node in this terminal instead of the background",
         )],
-        sample_args: &[],
-        needs: &[],
-        unix_only: false,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "status",
         about: "Show whether this node is running",
         long_about: "Prints `running` or `not running` and exits 0 either way. It never \
                      starts a node, so a script can ask before it decides to.",
-        positionals: &[],
-        options: &[],
-        sample_args: &[],
-        needs: &[],
-        unix_only: false,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "stop",
         about: "Stop this node",
         long_about: "Waits until the node has exited. Nothing happens if it is not running.",
-        positionals: &[],
-        options: &[],
-        sample_args: &[],
         needs: &[Need::Node],
-        unix_only: false,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
     Spec {
         name: "unexpose",
         about: "Stop offering a socket",
         long_about: "Connections already open through it stay open.",
         positionals: &[("<NAME>", "Name of the socket to stop offering")],
-        options: &[],
         sample_args: &["web"],
         needs: &[Need::Exposed],
-        unix_only: false,
-        exits: true,
-        usage: None,
-        subcommands: &[],
+        ..PLAIN
     },
 ];
 
@@ -1043,16 +956,17 @@ fn session_of(pid: u32) -> Option<u32> {
     u32::try_from(session.as_raw_nonzero().get()).ok()
 }
 
+pub fn section_lines<'a>(help: &'a str, header: &str) -> impl Iterator<Item = &'a str> {
+    help.lines()
+        .skip_while(move |line| *line != header)
+        .skip(1)
+        .take_while(|line| line.trim().is_empty() || line.starts_with(' '))
+}
+
 pub fn help_section(help: &str, header: &str) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
 
-    for line in help
-        .lines()
-        .skip_while(|line| *line != header)
-        .skip(1)
-        .take_while(|line| line.trim().is_empty() || line.starts_with(' '))
-        .filter(|line| !line.trim().is_empty())
-    {
+    for line in section_lines(help, header).filter(|line| !line.trim().is_empty()) {
         let starts_a_row = line.starts_with("  ") && !line.starts_with("    ");
 
         if starts_a_row {
@@ -1256,10 +1170,7 @@ impl LocalNode {
     pub fn join(&self, inviter: &Inviter) {
         let invite = inviter.invite();
 
-        self.block_on(async {
-            let mut client = Client::connect(&self.config)
-                .await
-                .expect("connect to the joining node");
+        self.with_client(async |client: &mut Client| {
             client.join(&invite).await.expect("join the inviter");
         });
     }
@@ -1268,10 +1179,7 @@ impl LocalNode {
     pub fn expose(&self, name: &str, path: &Path) {
         let name: noos_node::SocketName = name.parse().expect("a valid name");
 
-        self.block_on(async {
-            let mut client = Client::connect(&self.config)
-                .await
-                .expect("connect to the node");
+        self.with_client(async |client: &mut Client| {
             client.expose(&name, path).await.expect("expose a socket");
         });
     }
@@ -1280,10 +1188,7 @@ impl LocalNode {
         let name: noos_node::SocketName = name.parse().expect("a valid name");
         let address: noos_node::TcpAddress = address.parse().expect("a TCP address");
 
-        self.block_on(async {
-            let mut client = Client::connect(&self.config)
-                .await
-                .expect("connect to the node");
+        self.with_client(async |client: &mut Client| {
             client
                 .expose_tcp(&name, &address)
                 .await
@@ -1294,19 +1199,13 @@ impl LocalNode {
     pub fn unexpose(&self, name: &str) {
         let name: noos_node::SocketName = name.parse().expect("a valid name");
 
-        self.block_on(async {
-            let mut client = Client::connect(&self.config)
-                .await
-                .expect("connect to the node");
+        self.with_client(async |client: &mut Client| {
             client.unexpose(&name).await.expect("unexpose a socket");
         });
     }
 
     pub fn accept_runs(&self, node: NodeId) {
-        self.block_on(async {
-            let mut client = Client::connect(&self.config)
-                .await
-                .expect("connect to the node");
+        self.with_client(async |client: &mut Client| {
             client
                 .accept_runs_add(node)
                 .await
@@ -1315,10 +1214,7 @@ impl LocalNode {
     }
 
     pub fn services(&self) -> Vec<noos_node::Service> {
-        self.block_on(async {
-            let mut client = Client::connect(&self.config)
-                .await
-                .expect("connect to the node");
+        self.with_client(async |client: &mut Client| {
             client.services().await.expect("list the services")
         })
     }
@@ -1327,10 +1223,7 @@ impl LocalNode {
         let name: Option<noos_node::NodeName> =
             name.map(|name| name.parse().expect("a valid name"));
 
-        self.block_on(async {
-            let mut client = Client::connect(&self.config)
-                .await
-                .expect("connect to the node");
+        self.with_client(async |client: &mut Client| {
             client
                 .set_name(name.as_ref())
                 .await
@@ -1339,10 +1232,7 @@ impl LocalNode {
     }
 
     pub fn names(&self) -> Vec<(NodeId, String)> {
-        self.block_on(async {
-            let mut client = Client::connect(&self.config)
-                .await
-                .expect("connect to the node");
+        self.with_client(async |client: &mut Client| {
             client
                 .names()
                 .await
@@ -1357,10 +1247,7 @@ impl LocalNode {
         let name: Option<noos_node::NetworkName> =
             name.map(|name| name.parse().expect("a valid network name"));
 
-        self.block_on(async {
-            let mut client = Client::connect(&self.config)
-                .await
-                .expect("connect to the node");
+        self.with_client(async |client: &mut Client| {
             client
                 .set_network_name(name.as_ref())
                 .await
@@ -1369,10 +1256,7 @@ impl LocalNode {
     }
 
     pub fn network_name(&self) -> Option<String> {
-        self.block_on(async {
-            let mut client = Client::connect(&self.config)
-                .await
-                .expect("connect to the node");
+        self.with_client(async |client: &mut Client| {
             client
                 .network_name()
                 .await
@@ -1382,10 +1266,7 @@ impl LocalNode {
     }
 
     pub fn leave(&self) {
-        self.block_on(async {
-            let mut client = Client::connect(&self.config)
-                .await
-                .expect("connect to the node");
+        self.with_client(async |client: &mut Client| {
             client.leave().await.expect("leave the network");
         });
     }
@@ -1409,6 +1290,15 @@ impl LocalNode {
 
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
+    }
+
+    pub fn with_client<T>(&self, ask: impl AsyncFnOnce(&mut Client) -> T) -> T {
+        self.block_on(async {
+            let mut client = Client::connect(&self.config)
+                .await
+                .expect("connect to the node");
+            ask(&mut client).await
+        })
     }
 
     pub fn config(&self) -> &Config {
@@ -1795,56 +1685,95 @@ fn dns_probe(
 ) -> Result<DnsAnswer, String> {
     let bytes = dns_query(name, qtype, id);
     let answer = match transport {
-        DnsTransport::Udp => {
-            let socket = UdpSocket::bind(v4(0)).map_err(|err| format!("bind: {err}"))?;
-            socket
-                .connect(server)
-                .map_err(|err| format!("connect to {server}: {err}"))?;
-            socket
-                .set_read_timeout(Some(timeout))
-                .expect("a read timeout");
-            socket
-                .set_write_timeout(Some(timeout))
-                .expect("a write timeout");
-            socket
-                .send(&bytes)
-                .map_err(|err| format!("send to {server}: {err}"))?;
-            let mut buffer = vec![0; 65_535];
-            let len = socket
-                .recv(&mut buffer)
-                .map_err(|err| format!("no answer from {server} over UDP: {err}"))?;
-            buffer.truncate(len);
-            buffer
-        }
-        DnsTransport::Tcp => {
-            let mut stream = TcpStream::connect_timeout(&server, timeout)
-                .map_err(|err| format!("connect to {server}: {err}"))?;
-            stream
-                .set_read_timeout(Some(timeout))
-                .expect("a read timeout");
-            stream
-                .set_write_timeout(Some(timeout))
-                .expect("a write timeout");
-            let mut framed = u16::try_from(bytes.len())
-                .expect("a length that fits")
-                .to_be_bytes()
-                .to_vec();
-            framed.extend_from_slice(&bytes);
-            stream
-                .write_all(&framed)
-                .map_err(|err| format!("send to {server}: {err}"))?;
-            let mut len = [0; 2];
-            stream
-                .read_exact(&mut len)
-                .map_err(|err| format!("no answer from {server} over TCP: {err}"))?;
-            let mut buffer = vec![0; u16::from_be_bytes(len) as usize];
-            stream
-                .read_exact(&mut buffer)
-                .map_err(|err| format!("a short answer from {server} over TCP: {err}"))?;
-            buffer
-        }
+        DnsTransport::Udp => udp_exchange(server, &bytes, timeout)?,
+        DnsTransport::Tcp => tcp_exchange(server, &bytes, timeout)?,
     };
     dns_decode(&answer).map_err(|err| format!("an answer that isn't a DNS message: {err}"))
+}
+
+pub fn udp_exchange(
+    server: SocketAddr,
+    bytes: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let local: SocketAddr = if server.is_ipv4() {
+        SocketAddr::from(([127, 0, 0, 1], 0))
+    } else {
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))
+    };
+    let socket = UdpSocket::bind(local).map_err(|err| format!("bind {local}: {err}"))?;
+    socket
+        .connect(server)
+        .map_err(|err| format!("connect to {server}: {err}"))?;
+    socket
+        .set_read_timeout(Some(timeout))
+        .expect("a read timeout");
+    socket
+        .set_write_timeout(Some(timeout))
+        .expect("a write timeout");
+    socket
+        .send(bytes)
+        .map_err(|err| format!("send to {server}: {err}"))?;
+    let mut buffer = vec![0; 65_535];
+    let len = socket
+        .recv(&mut buffer)
+        .map_err(|err| format!("no answer from {server} over UDP: {err}"))?;
+    buffer.truncate(len);
+    Ok(buffer)
+}
+
+pub fn tcp_exchange(
+    server: SocketAddr,
+    bytes: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let mut stream = TcpStream::connect_timeout(&server, timeout)
+        .map_err(|err| format!("connect to {server}: {err}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .expect("a read timeout");
+    stream
+        .set_write_timeout(Some(timeout))
+        .expect("a write timeout");
+    let mut framed = u16::try_from(bytes.len())
+        .expect("a length that fits")
+        .to_be_bytes()
+        .to_vec();
+    framed.extend_from_slice(bytes);
+    stream
+        .write_all(&framed)
+        .map_err(|err| format!("send to {server}: {err}"))?;
+    let mut len = [0; 2];
+    stream
+        .read_exact(&mut len)
+        .map_err(|err| format!("no answer from {server} over TCP: {err}"))?;
+    let mut buffer = vec![0; u16::from_be_bytes(len) as usize];
+    stream
+        .read_exact(&mut buffer)
+        .map_err(|err| format!("a short answer from {server} over TCP: {err}"))?;
+    Ok(buffer)
+}
+
+#[track_caller]
+fn assert_refused_on(stream: &mut TcpStream, id: u16, what: &str) {
+    let query = dns_query("example.com", DNS_A, id);
+    let mut framed = u16::try_from(query.len())
+        .expect("a length that fits")
+        .to_be_bytes()
+        .to_vec();
+    framed.extend_from_slice(&query);
+    stream
+        .write_all(&framed)
+        .expect("the query goes on the connection");
+    let mut len = [0; 2];
+    stream.read_exact(&mut len).expect("an answer to the query");
+    let mut buffer = vec![0; u16::from_be_bytes(len) as usize];
+    stream.read_exact(&mut buffer).expect("a whole answer");
+    assert_eq!(
+        dns_decode(&buffer).expect("an answer").rcode,
+        DNS_REFUSED,
+        "{what}"
+    );
 }
 
 #[track_caller]
@@ -1960,47 +1889,14 @@ fn dns_off_stops_a_working_connection_at_once() {
         .set_read_timeout(Some(DNS_WAIT))
         .expect("a read timeout");
     for id in [0x1234, 0x4321] {
-        let mut framed = u16::try_from(dns_query("example.com", DNS_A, id).len())
-            .expect("a length that fits")
-            .to_be_bytes()
-            .to_vec();
-        framed.extend_from_slice(&dns_query("example.com", DNS_A, id));
-        stream
-            .write_all(&framed)
-            .expect("the query goes on the connection");
-        let mut len = [0; 2];
-        stream
-            .read_exact(&mut len)
-            .expect("an answer to the first queries");
-        let mut buffer = vec![0; u16::from_be_bytes(len) as usize];
-        stream.read_exact(&mut buffer).expect("a whole answer");
-        assert_eq!(
-            dns_decode(&buffer).expect("an answer").rcode,
-            DNS_REFUSED,
-            "example.com is refused while DNS is on"
-        );
+        assert_refused_on(&mut stream, id, "example.com is refused while DNS is on");
     }
 
     dns_command(&mut run, &["dns", "on"]);
-    let query = dns_query("example.com", DNS_A, 0x9abc);
-    let mut framed = u16::try_from(query.len())
-        .expect("a length that fits")
-        .to_be_bytes()
-        .to_vec();
-    framed.extend_from_slice(&query);
-    stream
-        .write_all(&framed)
-        .expect("the query goes on the connection");
-    let mut len = [0; 2];
-    stream
-        .read_exact(&mut len)
-        .expect("an answer after the repeated `dns on`");
-    let mut buffer = vec![0; u16::from_be_bytes(len) as usize];
-    stream.read_exact(&mut buffer).expect("a whole answer");
-    assert_eq!(
-        dns_decode(&buffer).expect("an answer").rcode,
-        DNS_REFUSED,
-        "example.com is still refused while DNS is on"
+    assert_refused_on(
+        &mut stream,
+        0x9abc,
+        "example.com is still refused while DNS is on",
     );
 
     dns_command(&mut run, &["dns", "off"]);

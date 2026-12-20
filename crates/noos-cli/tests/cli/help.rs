@@ -1,4 +1,4 @@
-use crate::common::{SPECS, help_section, noos};
+use crate::common::{SPECS, help_section, noos, section_lines};
 
 fn stdout_of(args: &[&str]) -> String {
     let output = noos().args(args).output().expect("noos should run");
@@ -6,15 +6,10 @@ fn stdout_of(args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("help should be UTF-8")
 }
 
-fn option_rows(help: &str) -> Vec<(String, String)> {
+pub(crate) fn option_rows(help: &str) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
 
-    for line in help
-        .lines()
-        .skip_while(|line| *line != "Options:")
-        .skip(1)
-        .take_while(|line| line.is_empty() || line.starts_with(' '))
-    {
+    for line in section_lines(help, "Options:") {
         let line = line.trim();
         if line.starts_with('-') {
             let (flag, description) = line.split_once("  ").unwrap_or((line, ""));

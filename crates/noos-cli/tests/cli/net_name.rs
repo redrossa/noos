@@ -6,6 +6,7 @@ use crate::common::{
     Inviter, LocalNode, Noos, fails_with_code, help_section, listed, network, node_id,
     node_running, run, stdout_of, wait_until,
 };
+use crate::help::option_rows;
 
 const QUIET: Duration = Duration::from_secs(3);
 
@@ -87,32 +88,6 @@ impl Named {
             _home: home,
         }
     }
-}
-
-fn option_rows(help: &str) -> Vec<(String, String)> {
-    let mut rows: Vec<(String, String)> = Vec::new();
-
-    for line in help
-        .lines()
-        .skip_while(|line| *line != "Options:")
-        .skip(1)
-        .take_while(|line| line.is_empty() || line.starts_with(' '))
-    {
-        let line = line.trim();
-        if line.starts_with('-') {
-            let (flag, description) = line.split_once("  ").unwrap_or((line, ""));
-            rows.push((flag.to_owned(), description.trim().to_owned()));
-        } else if let Some((_, description)) = rows.last_mut()
-            && !line.is_empty()
-        {
-            if !description.is_empty() {
-                description.push(' ');
-            }
-            description.push_str(line);
-        }
-    }
-
-    rows
 }
 
 #[test]

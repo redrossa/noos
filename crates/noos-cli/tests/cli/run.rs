@@ -5,11 +5,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use noos_node::{Invite, NetworkId, NodeId};
+use noos_node::{Invite, NodeId};
 use tempfile::TempDir;
 
 use crate::common::{
-    Inviter, LocalNode, Noos, Running, STRANGER_HEX, listed, network, node_id, seed_network_in,
+    Inviter, LocalNode, Noos, NotListed, Running, STRANGER_HEX, listed, network, node_id,
     test_run_program, wait_until,
 };
 
@@ -392,15 +392,11 @@ fn a_member_on_an_older_release_does_not_accept_runs() {
 
 #[test]
 fn a_member_that_does_not_list_this_node_refuses() {
-    let network = NetworkId::generate();
-    let member_home = tempfile::tempdir().expect("the member's NOOS_HOME");
-    seed_network_in(&member_home, network, &[]);
-    let member = LocalNode::in_dir(&member_home);
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    seed_network_in(&home, network, &[member.addr()]);
-    let _node = LocalNode::in_dir(&home);
+    let mut not_listed = NotListed::exposing(|_| ());
+    let member = &not_listed.member;
 
-    let output = Noos::in_dir(&home)
+    let output = not_listed
+        .run
         .args(["run", &member.id().to_string(), "--"])
         .arg(test_run_program())
         .output()

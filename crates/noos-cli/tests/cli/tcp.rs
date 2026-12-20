@@ -144,7 +144,7 @@ pub(crate) fn forward(
     (running, first_connection(addr, TcpStream::connect))
 }
 
-pub(crate) fn echoes(stream: &mut TcpStream, bytes: &[u8]) {
+pub(crate) fn echoes(stream: &mut (impl Read + Write), bytes: &[u8]) {
     stream.write_all(bytes).expect("write to the forward");
     let mut back = vec![0; bytes.len()];
     stream
@@ -153,7 +153,20 @@ pub(crate) fn echoes(stream: &mut TcpStream, bytes: &[u8]) {
     assert_eq!(back, bytes, "the bytes came back unchanged");
 }
 
-pub(crate) fn read_to_close(stream: &mut TcpStream) -> Vec<u8> {
+pub(crate) fn round_trips_a_megabyte(
+    stream: &mut impl Read,
+    mut writer: impl Write + Send + 'static,
+) {
+    let big: Vec<u8> = (0..1 << 20).map(|i: u32| (i % 251) as u8).collect();
+    let sent = big.clone();
+    let writing = thread::spawn(move || writer.write_all(&sent).expect("write a megabyte"));
+    let mut back = vec![0; big.len()];
+    stream.read_exact(&mut back).expect("read a megabyte back");
+    writing.join().expect("the writer finished");
+    assert!(back == big, "a megabyte came back in order and unchanged");
+}
+
+pub(crate) fn read_to_close(stream: &mut impl Read) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut chunk = [0; 4096];
     loop {
@@ -175,7 +188,7 @@ pub(crate) fn read_to_close(stream: &mut TcpStream) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn stop(mut running: Running, signal: &str) {
+pub(crate) fn stop(mut running: Running, signal: &str) {
     running.signal(signal);
     let status = running.wait();
     assert!(status.success(), "`noos forward` exited with {status}");
@@ -308,14 +321,8 @@ fn a_members_tcp_address_is_forwarded_to_a_tcp_address() {
     );
     echoes(&mut stream, b"hello");
 
-    let big: Vec<u8> = (0..1 << 20).map(|i: u32| (i % 251) as u8).collect();
-    let mut writer = stream.try_clone().expect("clone the stream");
-    let sent = big.clone();
-    let writing = thread::spawn(move || writer.write_all(&sent).expect("write a megabyte"));
-    let mut back = vec![0; big.len()];
-    stream.read_exact(&mut back).expect("read a megabyte back");
-    writing.join().expect("the writer finished");
-    assert!(back == big, "a megabyte came back in order and unchanged");
+    let writer = stream.try_clone().expect("clone the stream");
+    round_trips_a_megabyte(&mut stream, writer);
 
     let mut second = connect(v4(local));
     echoes(&mut second, b"second");

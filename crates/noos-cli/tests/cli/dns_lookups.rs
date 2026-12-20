@@ -1,5 +1,4 @@
 use std::{
-    io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     sync::atomic::{AtomicU16, Ordering},
     thread,
@@ -9,7 +8,7 @@ use std::{
 use noos_node::ENV_DNS_ADDRESS;
 use tempfile::TempDir;
 
-use crate::common::{Inviter, Noos, node_running, quiet, stdout_of};
+use crate::common::{Inviter, Noos, node_running, quiet, stdout_of, tcp_exchange, udp_exchange};
 use crate::services::{Member, services};
 use crate::tcp::{free_port, has_ipv6, v4, v6};
 
@@ -292,49 +291,8 @@ fn exchange(
 ) -> Result<Message, String> {
     let bytes = encode(message);
     let answer = match transport {
-        Transport::Udp => {
-            let local: SocketAddr = if server.is_ipv4() { v4(0) } else { v6(0) };
-            let socket = UdpSocket::bind(local).map_err(|err| format!("bind {local}: {err}"))?;
-            socket
-                .connect(server)
-                .map_err(|err| format!("connect to {server}: {err}"))?;
-            socket
-                .set_read_timeout(Some(timeout))
-                .expect("a read timeout");
-            socket
-                .send(&bytes)
-                .map_err(|err| format!("send to {server}: {err}"))?;
-            let mut buffer = vec![0; 65_535];
-            let len = socket
-                .recv(&mut buffer)
-                .map_err(|err| format!("no answer from {server} over UDP: {err}"))?;
-            buffer.truncate(len);
-            buffer
-        }
-        Transport::Tcp => {
-            let mut stream = TcpStream::connect_timeout(&server, timeout)
-                .map_err(|err| format!("connect to {server}: {err}"))?;
-            stream
-                .set_read_timeout(Some(timeout))
-                .expect("a read timeout");
-            let mut framed = u16::try_from(bytes.len())
-                .expect("a length that fits")
-                .to_be_bytes()
-                .to_vec();
-            framed.extend_from_slice(&bytes);
-            stream
-                .write_all(&framed)
-                .map_err(|err| format!("send to {server}: {err}"))?;
-            let mut len = [0; 2];
-            stream
-                .read_exact(&mut len)
-                .map_err(|err| format!("no answer from {server} over TCP: {err}"))?;
-            let mut buffer = vec![0; u16::from_be_bytes(len) as usize];
-            stream
-                .read_exact(&mut buffer)
-                .map_err(|err| format!("a short answer from {server} over TCP: {err}"))?;
-            buffer
-        }
+        Transport::Udp => udp_exchange(server, &bytes, timeout)?,
+        Transport::Tcp => tcp_exchange(server, &bytes, timeout)?,
     };
     decode(&answer).map_err(|err| format!("{answer:?} is not a DNS message: {err}"))
 }

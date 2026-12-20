@@ -20,7 +20,9 @@ use tempfile::TempDir;
 pub mod support;
 
 use support::outputs::{assert_failed, quiet_success};
-pub(crate) use support::serving::{Background, Serving};
+#[cfg(unix)]
+pub(crate) use support::serving::Background;
+pub(crate) use support::serving::Serving;
 
 pub const WAIT: Duration = Duration::from_secs(10);
 
