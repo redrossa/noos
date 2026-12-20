@@ -286,7 +286,7 @@ fn clippy_fails_on_pedantic_lints_in_tests() {
     );
 }
 
-fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
+pub(crate) fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
         let path = entry.expect("read a folder entry").path();
         if path.is_dir() {

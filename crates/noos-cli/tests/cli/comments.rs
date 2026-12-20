@@ -1,10 +1,9 @@
 use std::{
-    fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Output},
 };
 
-use crate::release::repo;
+use crate::{lints::rust_files, release::repo};
 
 fn sh(script: &str, args: &[PathBuf]) -> Output {
     Command::new("sh")
@@ -13,19 +12,6 @@ fn sh(script: &str, args: &[PathBuf]) -> Output {
         .current_dir(repo())
         .output()
         .unwrap_or_else(|e| panic!("run sh scripts/{script}: {e}"))
-}
-
-fn rust_files_under(dir: &Path, files: &mut Vec<PathBuf>) {
-    for entry in
-        fs::read_dir(repo().join(dir)).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-    {
-        let path = dir.join(entry.expect("read a folder entry").file_name());
-        if repo().join(&path).is_dir() {
-            rust_files_under(&path, files);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            files.push(path);
-        }
-    }
 }
 
 fn shown(output: &Output) -> String {
@@ -50,9 +36,11 @@ fn no_comments_sh_passes_test_no_comments_sh() {
 #[test]
 fn no_rust_file_under_crates_has_a_comment() {
     let mut files = Vec::new();
-    rust_files_under(Path::new("crates"), &mut files);
+    rust_files(&repo().join("crates"), &mut files);
     assert!(
-        files.iter().any(|file| file.starts_with("crates/noos-sys")),
+        files
+            .iter()
+            .any(|file| file.starts_with(repo().join("crates/noos-sys"))),
         "the files include noos-sys's: {files:?}"
     );
     let output = sh("no-comments.sh", &files);
