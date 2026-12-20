@@ -421,7 +421,7 @@ fn plist_value(path: &Path, key: &str) -> String {
 
 #[test]
 fn setup_is_kept_by_macos() {
-    let Some((net, server, _machine)) = shared::kept_running::<Snapshot>("kept by macos") else {
+    let Some((_machine, net, server)) = shared::kept_running::<Snapshot>("kept by macos") else {
         return;
     };
     assert!(Path::new(RESOLVER).is_file(), "{RESOLVER} is there");
@@ -527,7 +527,7 @@ fn setup_leaves_the_firewall_and_other_loopback_connections_alone() {
 
 #[test]
 fn setup_again_points_lookups_where_the_node_answers_now() {
-    let Some((mut net, first, machine)) = shared::first_is_served_twice::<Snapshot>() else {
+    let Some((machine, mut net, first)) = shared::first_is_served_twice::<Snapshot>() else {
         return;
     };
     until_curl("http://first.reno.noos/", "before the restart");
@@ -571,7 +571,7 @@ fn setup_while_the_node_cannot_answer_points_lookups_there_all_the_same() {
 
 #[test]
 fn remove_undoes_everything_setup_did() {
-    let Some((net, gone, machine)) = shared::gone_exposed::<Snapshot>() else {
+    let Some((machine, net, gone)) = shared::gone_exposed::<Snapshot>() else {
         return;
     };
     net.this.setup();
@@ -1213,7 +1213,7 @@ fn setup_with_a_restrictive_umask_reaches_a_service_at_any_port() {
 
 #[test]
 fn setup_reaches_next_exposed_at_3000_by_name_at_any_port() {
-    let Some((net, server, _machine)) = shared::next_at_3000::<Snapshot>() else {
+    let Some((_machine, net, server)) = shared::next_at_3000::<Snapshot>() else {
         return;
     };
     shared::next_at_3000_is_listed(&net.this);

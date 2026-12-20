@@ -839,16 +839,16 @@ pub fn alone_is_set_up() -> (Network, Http, Http) {
 }
 
 #[cfg(unix)]
-pub fn gone_exposed<D: Device>() -> Option<(Network, Http, Machine<D>)> {
+pub fn gone_exposed<D: Device>() -> Option<(Machine<D>, Network, Http)> {
     let machine = D::machine()?;
     let net = Network::start();
     let gone = Http::serve("before the remove");
     net.this.quiet(&["expose", "gone", &gone.tcp()]);
-    Some((net, gone, machine))
+    Some((machine, net, gone))
 }
 
 #[cfg(unix)]
-pub fn kept_running<D: Device>(label: &'static str) -> Option<(Network, Http, Machine<D>)> {
+pub fn kept_running<D: Device>(label: &'static str) -> Option<(Machine<D>, Network, Http)> {
     let machine = D::machine()?;
     let copy = tempfile::tempdir().expect("a folder for a copy of noos");
     let exe = copy.path().join("noos");
@@ -861,10 +861,10 @@ pub fn kept_running<D: Device>(label: &'static str) -> Option<(Network, Http, Ma
 
     std::fs::remove_file(&exe).expect("remove the copy of noos");
     net.this.exe = PathBuf::from(env!("CARGO_BIN_EXE_noos"));
-    Some((net, server, machine))
+    Some((machine, net, server))
 }
 
-pub fn next_at_3000<D: Device>() -> Option<(Network, Http, Machine<D>)> {
+pub fn next_at_3000<D: Device>() -> Option<(Machine<D>, Network, Http)> {
     let machine = D::machine()?;
     let net = Network::start();
     let server = Http::serve_on(3000, "next at 3000");
@@ -872,7 +872,7 @@ pub fn next_at_3000<D: Device>() -> Option<(Network, Http, Machine<D>)> {
 
     net.this.setup();
 
-    Some((net, server, machine))
+    Some((machine, net, server))
 }
 
 #[cfg(unix)]
@@ -1049,14 +1049,14 @@ pub fn listeners_reach_only_their_own_services() -> Network {
 }
 
 #[cfg(unix)]
-pub fn first_is_served_twice<D: Device>() -> Option<(Network, Http, Machine<D>)> {
+pub fn first_is_served_twice<D: Device>() -> Option<(Machine<D>, Network, Http)> {
     let machine = D::machine()?;
     let net = Network::start();
     let first = Http::serve("before the restart");
     net.this.quiet(&["expose", "first", &first.tcp()]);
     net.this.setup();
     net.this.setup();
-    Some((net, first, machine))
+    Some((machine, net, first))
 }
 
 #[cfg(unix)]

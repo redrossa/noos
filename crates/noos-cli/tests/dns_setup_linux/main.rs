@@ -503,7 +503,7 @@ fn setup_reaches_a_service_on_a_member_by_name_at_any_port() {
 
 #[test]
 fn setup_reaches_next_exposed_at_3000_by_name_and_resolvectl_shows_it() {
-    let Some((net, server, _machine)) = shared::next_at_3000::<Snapshot>() else {
+    let Some((_machine, net, server)) = shared::next_at_3000::<Snapshot>() else {
         return;
     };
     shared::next_at_3000_is_listed(&net.this);
@@ -660,7 +660,7 @@ fn a_connection_no_node_accepts_is_closed_without_any_bytes_at_any_port() {
 
 #[test]
 fn setup_is_kept_by_the_system() {
-    let Some((net, kept, _machine)) = shared::kept_running::<Snapshot>("kept by the system") else {
+    let Some((_machine, net, kept)) = shared::kept_running::<Snapshot>("kept by the system") else {
         return;
     };
     assert_eq!(
@@ -932,7 +932,7 @@ fn setup_sends_noos_names_to_the_node_past_a_global_dns_server() {
 
 #[test]
 fn setup_again_points_lookups_where_the_node_answers_now() {
-    let Some((mut net, first, machine)) = shared::first_is_served_twice::<Snapshot>() else {
+    let Some((machine, mut net, first)) = shared::first_is_served_twice::<Snapshot>() else {
         return;
     };
     until_looked_up("first.reno.noos", FIRST);
@@ -1083,7 +1083,7 @@ fn listeners_of_other_programs_on_localhost_get_none_of_the_connections() {
 
 #[test]
 fn remove_undoes_everything_setup_did() {
-    let Some((net, gone, machine)) = shared::gone_exposed::<Snapshot>() else {
+    let Some((machine, net, gone)) = shared::gone_exposed::<Snapshot>() else {
         return;
     };
     let ports: Vec<u16> = [gone.port].into_iter().chain(other_ports()).collect();

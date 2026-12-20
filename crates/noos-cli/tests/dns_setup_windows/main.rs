@@ -516,7 +516,7 @@ fn next_is_reached_only_at_the_port_it_was_exposed_at() {
     if port_80_taken {
         eprintln!("note: something outside noos listens on {}", at(FIRST, 80));
     }
-    let Some((net, server, _machine)) = shared::next_at_3000::<Snapshot>() else {
+    let Some((_machine, net, server)) = shared::next_at_3000::<Snapshot>() else {
         return;
     };
     net.this
