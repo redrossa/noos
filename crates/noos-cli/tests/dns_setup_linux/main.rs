@@ -1,59 +1,32 @@
 #![cfg(target_os = "linux")]
 
+#[path = "../dns_setup_shared/mod.rs"]
+mod shared;
+
+use shared::{
+    ATTEMPT, Device, FIRST, Http, Machine, Network, Node, Refusal, SudoStub, WAIT, answer_ssh, at,
+    break_the_node, closed_without_any_bytes, fails_to_start_the_node, free_port, get, listing,
+    machine_lock, needs_rights, on_ci, run, sudo, unreachable, until_answered, until_curl,
+};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::unix::fs::{MetadataExt, PermissionsExt},
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Stdio},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
-use tempfile::TempDir;
-
 const UNIT: &str = "noos-dns.service";
 
 const TABLE: &str = "table ip noos";
-
-const WAIT: Duration = Duration::from_secs(10);
-
-const ATTEMPT: Duration = Duration::from_secs(2);
-
-const FIRST: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 1);
-
-fn needs_rights(action: &str) -> String {
-    format!("noos: noos dns {action} needs administrator rights\n")
-}
-
-fn on_ci() -> bool {
-    std::env::var_os("CI").is_some_and(|value| !value.is_empty())
-}
-
-fn run(program: &str, args: &[&str]) -> (bool, String) {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .unwrap_or_else(|err| panic!("run {program}: {err}"));
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-    )
-}
-
-fn sudo(args: &[&str]) -> (bool, String) {
-    let mut all = vec!["-n"];
-    all.extend_from_slice(args);
-    run("sudo", &all)
-}
 
 fn restart_resolved() -> bool {
     sudo(&["systemctl", "reset-failed", "systemd-resolved.service"]);
@@ -156,7 +129,7 @@ fn looked_up(name: &str) -> Vec<Ipv4Addr> {
 }
 
 #[track_caller]
-fn until_looked_up(name: &str, address: Ipv4Addr) {
+pub(crate) fn until_looked_up(name: &str, address: Ipv4Addr) {
     let deadline = Instant::now() + WAIT;
     loop {
         let found = looked_up(name);
@@ -209,148 +182,8 @@ fn getent(name: &str) -> Vec<String> {
     found
 }
 
-fn curl(url: &str) -> Option<String> {
-    let output = Command::new("curl")
-        .args(["-sS", "--max-time", "2", url])
-        .stdin(Stdio::null())
-        .output()
-        .expect("run curl");
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-#[track_caller]
-fn until_curl(url: &str, label: &str) {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let got = curl(url);
-        if got.as_deref() == Some(label) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "`curl {url}` printed {got:?}, not {label:?}"
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
-#[track_caller]
-fn until_answered(addr: SocketAddr, label: &str) {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let got = get(addr);
-        if got.as_deref() == Ok(label) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "a request to {addr} got {got:?}, not {label:?}"
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn get(addr: SocketAddr) -> Result<String, String> {
-    let mut stream = TcpStream::connect_timeout(&addr, ATTEMPT).map_err(|err| err.to_string())?;
-    stream
-        .set_read_timeout(Some(ATTEMPT))
-        .map_err(|err| err.to_string())?;
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
-        .map_err(|err| err.to_string())?;
-    let mut answer = Vec::new();
-    stream
-        .read_to_end(&mut answer)
-        .map_err(|err| err.to_string())?;
-    let answer = String::from_utf8_lossy(&answer).into_owned();
-    match answer.split_once("\r\n\r\n") {
-        Some((_, body)) => Ok(body.to_owned()),
-        None => Err(format!("not an HTTP answer: {answer:?}")),
-    }
-}
-
-#[track_caller]
-fn closed_without_any_bytes(addr: SocketAddr) {
-    let mut stream = TcpStream::connect_timeout(&addr, WAIT)
-        .unwrap_or_else(|err| panic!("a connection to {addr} is made: {err}"));
-    stream.set_read_timeout(Some(WAIT)).expect("a read timeout");
-    let mut got = Vec::new();
-    stream
-        .read_to_end(&mut got)
-        .unwrap_or_else(|err| panic!("the connection to {addr} is closed: {err}"));
-    assert_eq!(
-        got, b"",
-        "the connection to {addr} is closed without any bytes"
-    );
-}
-
 fn reaches(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, ATTEMPT).is_ok()
-}
-
-#[track_caller]
-fn unreachable(addr: SocketAddr) {
-    assert!(
-        TcpStream::connect_timeout(&addr, ATTEMPT).is_err(),
-        "a connection to {addr} is made"
-    );
-}
-
-static MACHINE: Mutex<()> = Mutex::new(());
-
-struct Machine {
-    before: Snapshot,
-    _held: MutexGuard<'static, ()>,
-}
-
-impl Machine {
-    fn take() -> Option<Self> {
-        let held = MACHINE.lock().unwrap_or_else(PoisonError::into_inner);
-
-        let missing = if !sudo_works() {
-            Some("sudo without a password")
-        } else if !resolved_running() {
-            Some("systemd-resolved running")
-        } else if !has_nft() {
-            Some("nft installed")
-        } else {
-            None
-        };
-        if let Some(missing) = missing {
-            assert!(
-                !on_ci(),
-                "CI's Linux runners need {missing}, which these tests need"
-            );
-            eprintln!("skipped: these tests change the device, and need {missing}");
-            return None;
-        }
-        if is_set_up() {
-            assert!(
-                !on_ci(),
-                "this device has something `noos dns setup` sets up already, which these tests \
-                 would take away: they refuse to run on it"
-            );
-            eprintln!(
-                "skipped: this device has something `noos dns setup` sets up already, which \
-                 these tests would take away"
-            );
-            return None;
-        }
-
-        Some(Self {
-            before: Snapshot::take(),
-            _held: held,
-        })
-    }
-}
-
-impl Drop for Machine {
-    fn drop(&mut self) {
-        clean(&self.before);
-    }
 }
 
 fn is_set_up() -> bool {
@@ -466,37 +299,6 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn take() -> Self {
-        let mut files = BTreeMap::new();
-        for tree in TREES {
-            walk(Path::new(tree), &mut files);
-        }
-        Self {
-            ruleset: ruleset(),
-            resolved: (
-                run("resolvectl", &["dns"]).1,
-                run("resolvectl", &["domain"]).1,
-            ),
-            links: links(),
-            files,
-            folders: FOLDERS
-                .into_iter()
-                .map(|folder| (folder.to_owned(), names(folder)))
-                .collect(),
-            sysctls: SYSCTLS
-                .into_iter()
-                .map(|path| {
-                    (
-                        path.to_owned(),
-                        std::fs::read_to_string(path).unwrap_or_default(),
-                    )
-                })
-                .collect(),
-            unit: unit_property("LoadState"),
-            localhost: run("getent", &["ahosts", "localhost"]).1,
-        }
-    }
-
     fn had(&self, path: &Path) -> bool {
         if self.files.contains_key(path) {
             return true;
@@ -535,6 +337,85 @@ impl Snapshot {
             (true, "enabled\n".to_owned()),
             "`systemctl is-enabled {UNIT}`"
         );
+    }
+}
+
+impl Device for Snapshot {
+    fn take() -> Self {
+        let mut files = BTreeMap::new();
+        for tree in TREES {
+            walk(Path::new(tree), &mut files);
+        }
+        Self {
+            ruleset: ruleset(),
+            resolved: (
+                run("resolvectl", &["dns"]).1,
+                run("resolvectl", &["domain"]).1,
+            ),
+            links: links(),
+            files,
+            folders: FOLDERS
+                .into_iter()
+                .map(|folder| (folder.to_owned(), names(folder)))
+                .collect(),
+            sysctls: SYSCTLS
+                .into_iter()
+                .map(|path| {
+                    (
+                        path.to_owned(),
+                        std::fs::read_to_string(path).unwrap_or_default(),
+                    )
+                })
+                .collect(),
+            unit: unit_property("LoadState"),
+            localhost: run("getent", &["ahosts", "localhost"]).1,
+        }
+    }
+
+    fn restore(&self) {
+        clean(self);
+    }
+
+    fn machine() -> Option<Machine<Self>> {
+        let held = machine_lock();
+
+        let missing = if !sudo_works() {
+            Some("sudo without a password")
+        } else if !resolved_running() {
+            Some("systemd-resolved running")
+        } else if !has_nft() {
+            Some("nft installed")
+        } else {
+            None
+        };
+        if let Some(missing) = missing {
+            assert!(
+                !on_ci(),
+                "CI's Linux runners need {missing}, which these tests need"
+            );
+            eprintln!("skipped: these tests change the device, and need {missing}");
+            return None;
+        }
+        if is_set_up() {
+            assert!(
+                !on_ci(),
+                "this device has something `noos dns setup` sets up already, which these tests \
+                 would take away: they refuse to run on it"
+            );
+            eprintln!(
+                "skipped: this device has something `noos dns setup` sets up already, which \
+                 these tests would take away"
+            );
+            return None;
+        }
+
+        Some(Machine::keep(Snapshot::take(), held))
+    }
+}
+
+impl Machine<Snapshot> {
+    fn take() -> Option<Self> {
+        Snapshot::machine()
     }
 }
 
@@ -603,22 +484,6 @@ fn clean(before: &Snapshot) {
     }
 }
 
-fn free_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    const FIRST: u16 = 20_000;
-    const COUNT: u16 = 12_000;
-
-    let start = u16::try_from(std::process::id() & u32::from(u16::MAX)).expect("16 bits") % COUNT;
-    loop {
-        let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst) % COUNT) % COUNT;
-        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-            && UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-        {
-            return port;
-        }
-    }
-}
-
 fn free_low_port() -> u16 {
     (1..1024)
         .find(|port| {
@@ -628,434 +493,20 @@ fn free_low_port() -> u16 {
         .expect("a port below 1024 that nothing listens on")
 }
 
-struct Node {
-    home: TempDir,
-    envs: Vec<(String, String)>,
-    exe: PathBuf,
-    umask: Option<u32>,
-}
-
-impl Node {
-    fn new() -> Self {
-        let mut node = Self {
-            home: tempfile::tempdir().expect("a NOOS_HOME"),
-            envs: Vec::new(),
-            exe: PathBuf::from(env!("CARGO_BIN_EXE_noos")),
-            umask: None,
-        };
-        node.answer_on(free_port());
-        node
-    }
-
-    fn answer_on(&mut self, port: u16) {
-        self.env("NOOS_DNS_ADDRESS", &format!("127.0.0.1:{port}"));
-    }
-
-    fn env(&mut self, key: &str, value: &str) {
-        self.envs.retain(|(set, _)| set != key);
-        self.envs.push((key.to_owned(), value.to_owned()));
-    }
-
-    fn server(&self) -> String {
-        self.envs
-            .iter()
-            .find(|(key, _)| key == "NOOS_DNS_ADDRESS")
-            .map(|(_, value)| value.clone())
-            .expect("a NOOS_DNS_ADDRESS")
-    }
-
-    fn dns_port(&self) -> u16 {
-        self.server()
-            .rsplit_once(':')
-            .and_then(|(_, port)| port.parse().ok())
-            .expect("a port")
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = match self.umask {
-            None => Command::new(&self.exe),
-            Some(umask) => {
-                let mut command = Command::new("/bin/sh");
-                command
-                    .arg("-c")
-                    .arg(format!("umask {umask:03o} && exec \"$0\" \"$@\""))
-                    .arg(&self.exe);
-                command
-            }
-        };
-        command
-            .args(args)
-            .env("NOOS_HOME", self.noos_home())
-            .env("NOOS_NETWORK", "local")
-            .env_remove("NOOS_DNS_ADDRESS")
-            .env_remove("NOOS_TEST_DNS_ADDRESSES")
-            .env_remove("NOOS_TEST_DNS_SETUP_SYSTEM")
-            .env_remove("NOOS_TEST_DNS_SETUP_FAIL")
-            .stdin(Stdio::null());
-        for (key, value) in &self.envs {
-            command.env(key, value);
-        }
-        command
-    }
-
-    fn noos_home(&self) -> PathBuf {
-        self.envs
-            .iter()
-            .find(|(key, _)| key == "NOOS_HOME")
-            .map_or_else(
-                || self.home.path().join("noos"),
-                |(_, value)| PathBuf::from(value),
-            )
-    }
-
-    fn output(&self, args: &[&str]) -> Output {
-        self.command(args).output().expect("run the noos binary")
-    }
-
-    #[track_caller]
-    fn stdout_of(&self, args: &[&str]) -> String {
-        let output = self.output(args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success(),
-            "`noos {}` failed: {stderr}",
-            args.join(" ")
-        );
-        assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-        String::from_utf8(output.stdout).expect("UTF-8 output")
-    }
-
-    #[track_caller]
-    fn quiet(&self, args: &[&str]) {
-        assert_eq!(
-            self.stdout_of(args),
-            "",
-            "`noos {}` printed",
-            args.join(" ")
-        );
-    }
-
-    #[track_caller]
-    fn fails(&self, args: &[&str], stderr: &str) {
-        let output = self.output(args);
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            stderr,
-            "`noos {}` said",
-            args.join(" ")
-        );
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "`noos {}` exit code",
-            args.join(" ")
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "",
-            "`noos {}` printed",
-            args.join(" ")
-        );
-    }
-
-    fn dns(&self) -> String {
-        self.stdout_of(&["dns"])
-    }
-
-    #[track_caller]
-    fn until_dns(&self, expected: &str) {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let shown = self.dns();
-            if shown == expected {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "`noos dns` printed:\n{shown}\nexpected:\n{expected}"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    #[track_caller]
-    fn until_dns_first_line(&self, expected: &str) {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let shown = self.dns();
-            if shown.lines().next() == Some(expected) {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "`noos dns` printed:\n{shown}\nexpected it to start with {expected:?}"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    fn invite(&self, member: &Node) {
-        let code = self.stdout_of(&["invite"]);
-        member.quiet(&["join", code.trim()]);
-    }
-
-    #[track_caller]
-    fn setup(&self) {
-        self.quiet(&["dns", "setup"]);
-    }
-
-    fn stop(&self) {
-        let _ = self.output(&["stop"]);
-    }
-}
-
-impl Drop for Node {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn listing(server: &str, lines: &[(&str, Ipv4Addr, u16, bool)]) -> String {
-    use std::fmt::Write as _;
-    let width = lines.iter().map(|(name, ..)| name.len()).max().unwrap_or(0) + 2;
-    let addresses: Vec<String> = lines
-        .iter()
-        .map(|(_, address, port, _)| format!("{address}:{port}"))
-        .collect();
-    let address_width = addresses.iter().map(String::len).max().unwrap_or(0) + 2;
-    let mut text = format!("on, answering on {server}\n");
-    for ((name, _, _, listening), address) in lines.iter().zip(&addresses) {
-        let state = if *listening {
-            "listening"
-        } else {
-            "not listening"
-        };
-        let _ = writeln!(text, "{name:width$}{address:address_width$}{state}");
-    }
-    text
-}
-
-struct Network {
-    this: Node,
-    member: Node,
-}
-
-impl Network {
-    fn start() -> Self {
-        Self::start_with(|_| ())
-    }
-
-    fn start_with(change: impl FnOnce(&mut Node)) -> Self {
-        let mut this = Node::new();
-        change(&mut this);
-        let member = Node::new();
-        this.invite(&member);
-        this.quiet(&["net", "name", "reno"]);
-        Self { this, member }
-    }
-}
-
-struct Server {
-    port: u16,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Server {
-    fn serve_on(port: u16, answer: fn(TcpStream, &'static str), label: &'static str) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .unwrap_or_else(|err| panic!("bind 127.0.0.1:{port}: {err}"));
-        listener
-            .set_nonblocking(true)
-            .expect("a listener that can be stopped");
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        thread::spawn(move || answer(stream, label));
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            port,
-            stop,
-            thread: Some(thread),
-        }
-    }
-
-    fn tcp(&self) -> String {
-        format!("tcp:127.0.0.1:{}", self.port)
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-struct Http;
-
-impl Http {
-    fn serve(label: &'static str) -> Server {
-        Self::serve_on(free_port(), label)
-    }
-
-    fn serve_on(port: u16, label: &'static str) -> Server {
-        Server::serve_on(port, answer_http, label)
-    }
-}
-
-fn answer_http(mut stream: TcpStream, label: &str) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(WAIT));
-    let mut head = Vec::new();
-    let mut byte = [0];
-    while !head.ends_with(b"\r\n\r\n") {
-        match stream.read(&mut byte) {
-            Ok(1) => head.push(byte[0]),
-            _ => return,
-        }
-    }
-    let _ = write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{label}",
-        label.len()
-    );
-}
-
-fn answer_ssh(mut stream: TcpStream, label: &str) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(WAIT));
-    let _ = writeln!(stream, "SSH-2.0-{label}\r");
-    let mut line = Vec::new();
-    let mut byte = [0];
-    while !line.ends_with(b"\n") {
-        match stream.read(&mut byte) {
-            Ok(1) => line.push(byte[0]),
-            _ => return,
-        }
-    }
-}
-
-struct SudoStub {
-    dir: TempDir,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Refusal {
-    WrongPassword,
-    Cancelled,
-    AtThePrompt,
-}
-
-impl SudoStub {
-    fn new(refusal: Refusal) -> Self {
-        let dir = tempfile::tempdir().expect("a folder for the sudo stub");
-        let refuse = match refusal {
-            Refusal::WrongPassword => "exit 1",
-            Refusal::Cancelled => "kill -INT $$",
-            Refusal::AtThePrompt => "trap 'exit 1' INT\nwhile :; do sleep 0.1; done",
-        };
-        let script = dir.path().join("sudo");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\necho 'Sorry, try again.' >&2\necho 'sudo: 3 incorrect password attempts' >&2\n{refuse}\n",
-                dir.path().join("runs").display()
-            ),
-        )
-        .expect("write the sudo stub");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("make the sudo stub runnable");
-        Self { dir }
-    }
-
-    fn put_on(&self, node: &mut Node) {
-        let path = std::env::join_paths(std::iter::once(self.dir.path().to_path_buf()).chain(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-        ))
-        .expect("a PATH");
-        node.env("PATH", &path.to_string_lossy());
-    }
-
-    fn ran(&self) -> bool {
-        self.dir.path().join("runs").exists()
-    }
-}
-
-fn at(address: Ipv4Addr, port: u16) -> SocketAddr {
-    SocketAddr::from((address, port))
-}
-
-fn other_ports() -> Vec<u16> {
+pub(crate) fn other_ports() -> Vec<u16> {
     vec![80, 1, 22, 443, 8080, 40_000, 65535, free_port()]
 }
 
 #[test]
 fn setup_reaches_a_service_on_this_node_by_name_at_any_port() {
-    let Some(_machine) = Machine::take() else {
-        return;
-    };
-    let net = Network::start();
-    let server = Http::serve("next on this node");
-    net.this.quiet(&["expose", "next", &server.tcp()]);
-
-    net.this.setup();
-
-    net.this.until_dns(&listing(
-        &net.this.server(),
-        &[("next", FIRST, server.port, true)],
-    ));
-    until_looked_up("next.reno.noos", FIRST);
-    assert_eq!(getent("next.reno.noos"), [FIRST.to_string()]);
-    until_curl("http://next.reno.noos/", "next on this node");
-    until_curl(
-        &format!("http://next.reno.noos:{}/", server.port),
-        "next on this node",
-    );
-    for port in other_ports() {
-        until_curl(
-            &format!("http://next.reno.noos:{port}/"),
-            "next on this node",
-        );
-    }
+    shared::reaches_a_service_on_this_node::<Snapshot>(|| {
+        assert_eq!(getent("next.reno.noos"), [FIRST.to_string()]);
+    });
 }
 
 #[test]
 fn setup_reaches_a_service_on_a_member_by_name_at_any_port() {
-    let Some(_machine) = Machine::take() else {
-        return;
-    };
-    let net = Network::start();
-    let web = Http::serve("web on a member");
-    net.member.quiet(&["expose", "web", &web.tcp()]);
-
-    net.this.setup();
-
-    net.this.until_dns(&listing(
-        &net.this.server(),
-        &[("web", FIRST, web.port, true)],
-    ));
-    until_looked_up("web.reno.noos", FIRST);
-    until_curl("http://web.reno.noos/", "web on a member");
-    until_curl(
-        &format!("http://web.reno.noos:{}/", web.port),
-        "web on a member",
-    );
-    for port in other_ports() {
-        until_curl(&format!("http://web.reno.noos:{port}/"), "web on a member");
-    }
+    shared::reaches_a_service_on_a_member::<Snapshot>();
 }
 
 #[test]
@@ -1091,7 +542,7 @@ fn ssh_reaches_the_ssh_server_of_a_service_by_name() {
         return;
     };
     let net = Network::start();
-    let sshd = Server::serve_on(free_port(), answer_ssh, "noos_test_sshd");
+    let sshd = Http::serve_with(free_port(), answer_ssh, "noos_test_sshd");
     net.member.quiet(&["expose", "ssh", &sshd.tcp()]);
 
     net.this.setup();
@@ -1158,27 +609,7 @@ fn a_service_at_a_port_below_1024_is_listening_after_setup() {
 
 #[test]
 fn each_address_goes_to_its_own_service_at_any_port() {
-    let Some(_machine) = Machine::take() else {
-        return;
-    };
-    let net = Network::start();
-    let (a, b) = (Http::serve("a on this node"), Http::serve("b on a member"));
-    net.this.quiet(&["expose", "a", &a.tcp()]);
-    net.this.quiet(&["dns", "on"]);
-    net.this
-        .until_dns(&listing(&net.this.server(), &[("a", FIRST, a.port, true)]));
-    net.member.quiet(&["expose", "b", &b.tcp()]);
-    net.this.setup();
-    let second = Ipv4Addr::new(127, 77, 0, 2);
-    net.this.until_dns(&listing(
-        &net.this.server(),
-        &[("a", FIRST, a.port, true), ("b", second, b.port, true)],
-    ));
-
-    for port in [a.port, b.port].into_iter().chain(other_ports()) {
-        until_answered(at(FIRST, port), "a on this node");
-        until_answered(at(second, port), "b on a member");
-    }
+    shared::each_address_goes_to_its_own_service::<Snapshot>(true);
 }
 
 #[test]
@@ -1237,22 +668,9 @@ fn addresses_above_127_77_0_254_are_reached_at_any_port() {
 
 #[test]
 fn a_connection_no_node_accepts_is_closed_without_any_bytes_at_any_port() {
-    let Some(_machine) = Machine::take() else {
-        return;
-    };
-    let net = Network::start();
-    let port = free_port();
-    net.this
-        .quiet(&["expose", "down", &format!("tcp:127.0.0.1:{port}")]);
-    net.this.setup();
-    net.this
-        .until_dns(&listing(&net.this.server(), &[("down", FIRST, port, true)]));
-
-    for other in [port].into_iter().chain(other_ports()) {
-        closed_without_any_bytes(at(FIRST, other));
-        unreachable(at(Ipv4Addr::new(127, 77, 0, 200), other));
+    shared::a_connection_no_node_accepts_is_closed_without_any_bytes::<Snapshot>(|other| {
         unreachable(at(Ipv4Addr::new(127, 77, 3, 7), other));
-    }
+    });
 }
 
 #[test]
@@ -1603,27 +1021,7 @@ fn setup_again_points_lookups_where_the_node_answers_now() {
 
 #[test]
 fn setup_while_the_node_cannot_answer_points_lookups_there_all_the_same() {
-    let Some(_machine) = Machine::take() else {
-        return;
-    };
-    let net = Network::start();
-    let held = net.this.dns_port();
-    let busy = Http::serve("answered while held");
-    net.this.quiet(&["expose", "held", &busy.tcp()]);
-    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, held)).expect("hold the DNS port, TCP");
-    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, held)).expect("hold the DNS port, UDP");
-
-    net.this.setup();
-
-    net.this
-        .until_dns_first_line(&format!("on, not answering on {}", net.this.server()));
-    drop((tcp, udp));
-    net.this.until_dns(&listing(
-        &net.this.server(),
-        &[("held", FIRST, busy.port, true)],
-    ));
-    until_looked_up("held.reno.noos", FIRST);
-    until_curl("http://held.reno.noos/", "answered while held");
+    shared::while_the_node_cannot_answer_points_lookups_there_all_the_same::<Snapshot>(|_held| {});
 }
 
 #[test]
@@ -1658,25 +1056,7 @@ fn setup_points_lookups_at_the_numeric_address_of_the_host() {
 
 #[test]
 fn setup_with_a_restrictive_umask_reaches_a_service_at_any_port() {
-    let Some(_machine) = Machine::take() else {
-        return;
-    };
-    let net = Network::start_with(|node| node.umask = Some(0o077));
-    let server = Http::serve("private by default");
-    net.this.quiet(&["expose", "next", &server.tcp()]);
-
-    net.this.setup();
-
-    net.this.until_dns(&listing(
-        &net.this.server(),
-        &[("next", FIRST, server.port, true)],
-    ));
-    for port in [server.port].into_iter().chain(other_ports()) {
-        until_curl(
-            &format!("http://next.reno.noos:{port}/"),
-            "private by default",
-        );
-    }
+    shared::setup_with_a_restrictive_umask_reaches_a_service::<Snapshot>(|| {});
 }
 
 struct Sink {
@@ -1921,26 +1301,9 @@ fn remove_on_a_device_that_is_not_set_up_does_nothing_at_all() {
 
 #[test]
 fn setup_without_administrator_rights_changes_nothing() {
-    let Some(machine) = Machine::take() else {
-        return;
-    };
-    for refusal in [Refusal::WrongPassword, Refusal::Cancelled] {
-        let mut net = Network::start();
-        let refused = Http::serve("refused");
-        net.this.quiet(&["expose", "refused", &refused.tcp()]);
-        let sudo = SudoStub::new(refusal);
-        sudo.put_on(&mut net.this);
-
-        net.this.fails(&["dns", "setup"], &needs_rights("setup"));
-
-        assert!(sudo.ran(), "{refusal:?}: `noos dns setup` asked sudo");
-        assert_eq!(net.this.dns(), "off\n", "{refusal:?}");
-        assert_eq!(
-            Snapshot::take(),
-            machine.before,
-            "{refusal:?}: the device is as it was"
-        );
-    }
+    shared::setup_without_administrator_rights_changes_nothing::<Snapshot>(
+        "the device is as it was",
+    );
 }
 
 #[test]
@@ -1994,88 +1357,12 @@ fn remove_without_administrator_rights_changes_nothing() {
     }
 }
 
-#[track_caller]
-fn interrupted_at_the_prompt(node: &Node, sudo: &SudoStub, args: &[&str], stderr: &str) {
-    let mut command = node.command(args);
-    command
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child = command.spawn().expect("run the noos binary");
-    let deadline = Instant::now() + WAIT;
-    while !sudo.ran() {
-        assert!(
-            Instant::now() < deadline,
-            "`noos {}` ran sudo",
-            args.join(" ")
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
-    thread::sleep(Duration::from_millis(500));
-    assert!(
-        run("kill", &["-s", "INT", "--", &format!("-{}", child.id())]).0,
-        "interrupt the group"
-    );
-    let output = child.wait_with_output().expect("wait for noos");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        stderr,
-        "`noos {}` said",
-        args.join(" ")
-    );
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "`noos {}` exit code",
-        args.join(" ")
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "",
-        "`noos {}` printed",
-        args.join(" ")
-    );
-}
-
 #[test]
 fn ctrl_c_at_the_prompt_is_a_refusal() {
-    let Some(machine) = Machine::take() else {
-        return;
-    };
-    let mut net = Network::start();
-    let server = Http::serve("interrupted");
-    net.this.quiet(&["expose", "next", &server.tcp()]);
-    let refusing = SudoStub::new(Refusal::AtThePrompt);
-    refusing.put_on(&mut net.this);
-
-    interrupted_at_the_prompt(
-        &net.this,
-        &refusing,
-        &["dns", "setup"],
-        &needs_rights("setup"),
+    shared::ctrl_c_at_the_prompt_is_a_refusal::<Snapshot>(
+        "the device is as it was",
+        "the device is still set up",
     );
-    assert_eq!(net.this.dns(), "off\n");
-    assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
-
-    let set_up = Network::start();
-    let kept = Http::serve("still set up");
-    set_up.this.quiet(&["expose", "kept", &kept.tcp()]);
-    set_up.this.setup();
-    let expected = listing(&set_up.this.server(), &[("kept", FIRST, kept.port, true)]);
-    set_up.this.until_dns(&expected);
-    let before = Snapshot::take();
-    let mut this = set_up.this;
-    let refusing = SudoStub::new(Refusal::AtThePrompt);
-    refusing.put_on(&mut this);
-
-    interrupted_at_the_prompt(
-        &this,
-        &refusing,
-        &["dns", "remove"],
-        &needs_rights("remove"),
-    );
-    assert_eq!(this.dns(), expected);
-    assert_eq!(Snapshot::take(), before, "the device is still set up");
 }
 
 #[test]
@@ -2099,26 +1386,6 @@ fn a_failing_step_says_what_is_left_and_remove_undoes_it() {
     net.this.quiet(&["dns", "remove"]);
     assert_eq!(net.this.dns(), "off\n");
     assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
-}
-
-fn break_the_node(node: &Node) -> impl FnOnce() {
-    let record = node.noos_home().join("network.json");
-    let saved = std::fs::read(&record).expect("read the network record");
-    std::fs::write(&record, "not a record").expect("break the network record");
-    move || std::fs::write(&record, saved).expect("put the network record back")
-}
-
-#[track_caller]
-fn fails_to_start_the_node(node: &Node, args: &[&str], then: &str) {
-    let output = node.output(args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let expected = format!(
-        "noos: the node failed to start; see {}; {then}\n",
-        node.noos_home().join("node.log").display()
-    );
-    assert_eq!(stderr, expected, "`noos {}` said", args.join(" "));
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
 }
 
 #[test]

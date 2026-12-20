@@ -1,56 +1,33 @@
 #![cfg(windows)]
 
+#[path = "../dns_setup_shared/mod.rs"]
+mod shared;
+
+use shared::{
+    Device, FIRST, Http, Machine, Node, WAIT, at, free_port, listing, machine_lock, needs_rights,
+    on_ci, run,
+};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{ErrorKind, Read, Write},
+    io::ErrorKind,
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU16, Ordering},
-    },
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-use noos_node::{Client, Config};
 use noos_sys::testing::elevated;
-use tempfile::TempDir;
-
-const WAIT: Duration = Duration::from_secs(10);
 
 const AS_USER: Duration = Duration::from_secs(60);
-
-const FIRST: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 1);
 
 const SERVER: &str = "127.0.0.1:53";
 
 const NOOS_RULE: &str = ".noos -> 127.0.0.1";
 
-fn needs_rights(action: &str) -> String {
-    format!("noos: noos dns {action} needs administrator rights\n")
-}
-
 const NOT_PORT_53: &str =
     "noos: Windows sends lookups only to port 53; unset NOOS_DNS_ADDRESS or give it port 53\n";
-
-fn on_ci() -> bool {
-    std::env::var_os("CI").is_some_and(|value| !value.is_empty())
-}
-
-fn run(program: &str, args: &[&str]) -> (bool, String) {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .unwrap_or_else(|err| panic!("run {program}: {err}"));
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-    )
-}
 
 #[track_caller]
 fn run_ok(program: &str, args: &[&str]) -> String {
@@ -213,10 +190,6 @@ fn until_curl(url: &str, label: &str) {
     }
 }
 
-fn at(address: Ipv4Addr, port: u16) -> SocketAddr {
-    SocketAddr::from((address, port))
-}
-
 #[track_caller]
 fn refused(addr: SocketAddr) {
     match TcpStream::connect_timeout(&addr, WAIT) {
@@ -243,58 +216,6 @@ fn suffix() -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex.chars().rev().take(8).collect()
-}
-
-static MACHINE: Mutex<()> = Mutex::new(());
-
-struct Machine {
-    before: Snapshot,
-    _held: MutexGuard<'static, ()>,
-}
-
-impl Machine {
-    fn take() -> Option<Self> {
-        let held = MACHINE.lock().unwrap_or_else(PoisonError::into_inner);
-
-        let missing = if !elevated() {
-            Some("an administrator")
-        } else if !port_53_is_free() {
-            Some("127.0.0.1:53 free over UDP and TCP")
-        } else {
-            None
-        };
-        if let Some(missing) = missing {
-            assert!(
-                !on_ci(),
-                "CI's Windows runners need {missing}, which these tests need"
-            );
-            eprintln!("skipped: these tests change the device, and need {missing}");
-            return None;
-        }
-        if !noos_rules().is_empty() {
-            assert!(
-                !on_ci(),
-                "this device has an NRPT rule for noos's names already, which these tests would \
-                 take away: they refuse to run on it"
-            );
-            eprintln!(
-                "skipped: this device has an NRPT rule for noos's names already, which these \
-                 tests would take away"
-            );
-            return None;
-        }
-
-        Some(Self {
-            before: Snapshot::take(),
-            _held: held,
-        })
-    }
-}
-
-impl Drop for Machine {
-    fn drop(&mut self) {
-        clean(&self.before);
-    }
 }
 
 fn folders() -> Vec<PathBuf> {
@@ -325,19 +246,6 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn take() -> Self {
-        Self {
-            rules: nrpt_rules(),
-            folders: folders()
-                .into_iter()
-                .map(|folder| {
-                    let names = noos_names(&folder);
-                    (folder, names)
-                })
-                .collect(),
-        }
-    }
-
     #[track_caller]
     fn added_the_rule_to(&self, before: &Snapshot) {
         let gone: Vec<&NrptRule> = before.rules.difference(&self.rules).collect();
@@ -355,6 +263,65 @@ impl Snapshot {
             [NOOS_RULE],
             "`noos dns setup` added one NRPT rule, for `.noos` names"
         );
+    }
+}
+
+impl Device for Snapshot {
+    fn take() -> Self {
+        Self {
+            rules: nrpt_rules(),
+            folders: folders()
+                .into_iter()
+                .map(|folder| {
+                    let names = noos_names(&folder);
+                    (folder, names)
+                })
+                .collect(),
+        }
+    }
+
+    fn restore(&self) {
+        clean(self);
+    }
+
+    fn machine() -> Option<Machine<Self>> {
+        let held = machine_lock();
+
+        let missing = if !elevated() {
+            Some("an administrator")
+        } else if !port_53_is_free() {
+            Some("127.0.0.1:53 free over UDP and TCP")
+        } else {
+            None
+        };
+        if let Some(missing) = missing {
+            assert!(
+                !on_ci(),
+                "CI's Windows runners need {missing}, which these tests need"
+            );
+            eprintln!("skipped: these tests change the device, and need {missing}");
+            return None;
+        }
+        if !noos_rules().is_empty() {
+            assert!(
+                !on_ci(),
+                "this device has an NRPT rule for noos's names already, which these tests \
+                 would take away: they refuse to run on it"
+            );
+            eprintln!(
+                "skipped: this device has an NRPT rule for noos's names already, which these \
+                 tests would take away"
+            );
+            return None;
+        }
+
+        Some(Machine::keep(Snapshot::take(), held))
+    }
+}
+
+impl Machine<Snapshot> {
+    fn take() -> Option<Self> {
+        Snapshot::machine()
     }
 }
 
@@ -377,318 +344,6 @@ fn clean(before: &Snapshot) {
         }
     }
     clear_dns_cache();
-}
-
-fn free_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    const FIRST_PORT: u16 = 20_000;
-    const COUNT: u16 = 12_000;
-
-    let start = u16::try_from(std::process::id() & u32::from(u16::MAX)).expect("16 bits") % COUNT;
-    loop {
-        let port = FIRST_PORT + (start + NEXT.fetch_add(1, Ordering::SeqCst) % COUNT) % COUNT;
-        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-            && UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-        {
-            return port;
-        }
-    }
-}
-
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("a runtime")
-        .block_on(future)
-}
-
-struct Node {
-    home: TempDir,
-    envs: Vec<(String, String)>,
-}
-
-impl Node {
-    fn new() -> Self {
-        Self {
-            home: tempfile::tempdir().expect("a NOOS_HOME"),
-            envs: Vec::new(),
-        }
-    }
-
-    fn member() -> Self {
-        let mut node = Self::new();
-        node.answer_on(free_port());
-        node
-    }
-
-    fn answer_on(&mut self, port: u16) {
-        self.env("NOOS_DNS_ADDRESS", &format!("127.0.0.1:{port}"));
-    }
-
-    fn env(&mut self, key: &str, value: &str) {
-        self.unset(key);
-        self.envs.push((key.to_owned(), value.to_owned()));
-    }
-
-    fn unset(&mut self, key: &str) {
-        self.envs.retain(|(set, _)| set != key);
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_noos"));
-        command
-            .args(args)
-            .env("NOOS_HOME", self.noos_home())
-            .env("NOOS_NETWORK", "local")
-            .env_remove("NOOS_DNS_ADDRESS")
-            .env_remove("NOOS_TEST_DNS_ADDRESSES")
-            .stdin(Stdio::null());
-        for (key, value) in &self.envs {
-            command.env(key, value);
-        }
-        command
-    }
-
-    fn noos_home(&self) -> PathBuf {
-        self.home.path().join("noos")
-    }
-
-    fn config(&self) -> Config {
-        let home = self.noos_home().display().to_string();
-        Config::from_vars(|name| (name == "NOOS_HOME").then(|| home.clone()))
-            .expect("a config for the node")
-    }
-
-    fn running(&self) -> bool {
-        let config = self.config();
-        block_on(Client::connect(&config)).is_ok()
-    }
-
-    fn id(&self) -> String {
-        let config = self.config();
-        let deadline = Instant::now() + WAIT;
-        loop {
-            match block_on(Client::connect(&config)) {
-                Ok(client) => return client.node_id().to_string(),
-                Err(err) => assert!(Instant::now() < deadline, "no node answers: {err}"),
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    fn output(&self, args: &[&str]) -> Output {
-        self.command(args).output().expect("run the noos binary")
-    }
-
-    #[track_caller]
-    fn stdout_of(&self, args: &[&str]) -> String {
-        let output = self.output(args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success(),
-            "`noos {}` failed: {stderr}",
-            args.join(" ")
-        );
-        assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-        String::from_utf8(output.stdout).expect("UTF-8 output")
-    }
-
-    #[track_caller]
-    fn quiet(&self, args: &[&str]) {
-        assert_eq!(
-            self.stdout_of(args),
-            "",
-            "`noos {}` printed",
-            args.join(" ")
-        );
-    }
-
-    #[track_caller]
-    fn fails(&self, args: &[&str], stderr: &str) {
-        let output = self.output(args);
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            stderr,
-            "`noos {}` said",
-            args.join(" ")
-        );
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "`noos {}` exit code",
-            args.join(" ")
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "",
-            "`noos {}` printed",
-            args.join(" ")
-        );
-    }
-
-    fn dns(&self) -> String {
-        self.stdout_of(&["dns"])
-    }
-
-    #[track_caller]
-    fn until_dns(&self, expected: &str) {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let shown = self.dns();
-            if shown == expected {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "`noos dns` printed:\n{shown}\nexpected:\n{expected}"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    #[track_caller]
-    fn until_dns_first_line(&self, expected: &str) -> String {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let shown = self.dns();
-            if shown.lines().next() == Some(expected) {
-                return shown;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "`noos dns` printed:\n{shown}\nexpected it to start with {expected:?}"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    fn invite(&self, member: &Node) {
-        let code = self.stdout_of(&["invite"]);
-        member.quiet(&["join", code.trim()]);
-    }
-
-    #[track_caller]
-    fn setup(&self) {
-        self.quiet(&["dns", "setup"]);
-    }
-
-    #[track_caller]
-    fn remove(&self) {
-        self.quiet(&["dns", "remove"]);
-    }
-
-    fn stop(&self) {
-        let _ = self.output(&["stop"]);
-    }
-}
-
-impl Drop for Node {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn listing(lines: &[(&str, Ipv4Addr, u16, bool)]) -> String {
-    use std::fmt::Write as _;
-    let width = lines.iter().map(|(name, ..)| name.len()).max().unwrap_or(0) + 2;
-    let addresses: Vec<String> = lines
-        .iter()
-        .map(|(_, address, port, _)| format!("{address}:{port}"))
-        .collect();
-    let address_width = addresses.iter().map(String::len).max().unwrap_or(0) + 2;
-    let mut text = format!("on, answering on {SERVER}\n");
-    for ((name, _, _, listening), address) in lines.iter().zip(&addresses) {
-        let state = if *listening {
-            "listening"
-        } else {
-            "not listening"
-        };
-        let _ = writeln!(text, "{name:width$}{address:address_width$}{state}");
-    }
-    text
-}
-
-struct Network {
-    this: Node,
-    member: Node,
-}
-
-impl Network {
-    fn start() -> Self {
-        let this = Node::new();
-        let member = Node::member();
-        this.invite(&member);
-        this.quiet(&["net", "name", "reno"]);
-        Self { this, member }
-    }
-}
-
-struct Http {
-    port: u16,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Http {
-    fn serve_on(port: u16, label: &'static str) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .unwrap_or_else(|err| panic!("bind 127.0.0.1:{port}: {err}"));
-        listener
-            .set_nonblocking(true)
-            .expect("a listener that can be stopped");
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        thread::spawn(move || answer_http(stream, label));
-                    }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            port,
-            stop,
-            thread: Some(thread),
-        }
-    }
-
-    fn tcp(&self) -> String {
-        format!("tcp:127.0.0.1:{}", self.port)
-    }
-}
-
-impl Drop for Http {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn answer_http(mut stream: TcpStream, label: &str) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(WAIT));
-    let mut head = Vec::new();
-    let mut byte = [0];
-    while !head.ends_with(b"\r\n\r\n") {
-        match stream.read(&mut byte) {
-            Ok(1) => head.push(byte[0]),
-            _ => return,
-        }
-    }
-    let _ = write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{label}",
-        label.len()
-    );
 }
 
 #[derive(Debug)]
@@ -872,7 +527,7 @@ fn setup_reaches_basalt(place: Where) {
 
     Snapshot::take().added_the_rule_to(&machine.before);
     net.this
-        .until_dns(&listing(&[("basalt", FIRST, 8080, true)]));
+        .until_dns(&listing(SERVER, &[("basalt", FIRST, 8080, true)]));
     until_resolved("basalt.reno.noos", FIRST);
     until_curl("http://basalt.reno.noos:8080/", "basalt");
 }
@@ -902,7 +557,8 @@ fn next_is_reached_only_at_the_port_it_was_exposed_at() {
 
     net.this.setup();
 
-    net.this.until_dns(&listing(&[("next", FIRST, 3000, true)]));
+    net.this
+        .until_dns(&listing(SERVER, &[("next", FIRST, 3000, true)]));
     until_curl("http://next.reno.noos:3000/", "next at 3000");
     clear_dns_cache();
     let (code, printed) = curl("http://next.reno.noos/");
@@ -993,7 +649,7 @@ fn setup_again_succeeds_and_changes_nothing() {
     let basalt = Http::serve_on(8080, "basalt");
     net.member.quiet(&["expose", "basalt", &basalt.tcp()]);
     net.this.setup();
-    let expected = listing(&[("basalt", FIRST, 8080, true)]);
+    let expected = listing(SERVER, &[("basalt", FIRST, 8080, true)]);
     net.this.until_dns(&expected);
     let set_up = Snapshot::take();
     set_up.added_the_rule_to(&machine.before);
@@ -1130,7 +786,7 @@ fn remove_on_a_device_that_is_not_set_up_changes_nothing() {
     let basalt = Http::serve_on(8080, "basalt");
     net.member.quiet(&["expose", "basalt", &basalt.tcp()]);
     net.this.quiet(&["dns", "on"]);
-    let expected = listing(&[("basalt", FIRST, 8080, true)]);
+    let expected = listing(SERVER, &[("basalt", FIRST, 8080, true)]);
     net.this.until_dns(&expected);
 
     net.this.remove();
@@ -1175,7 +831,7 @@ fn remove_without_administrator_rights_leaves_the_setup() {
     let basalt = Http::serve_on(8080, "basalt");
     net.member.quiet(&["expose", "basalt", &basalt.tcp()]);
     net.this.setup();
-    let expected = listing(&[("basalt", FIRST, 8080, true)]);
+    let expected = listing(SERVER, &[("basalt", FIRST, 8080, true)]);
     net.this.until_dns(&expected);
     let set_up = Snapshot::take();
     set_up.added_the_rule_to(&machine.before);
