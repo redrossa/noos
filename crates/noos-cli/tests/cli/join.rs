@@ -205,7 +205,7 @@ fn a_code_with_nothing_to_dial_is_reported_as_unreachable() {
         .stderr("noos: could not reach the inviting node\n");
 
     let network = network(run.config());
-    assert!(network.network.is_none(), "nothing was joined: {network:?}",);
+    assert!(network.network.is_none(), "nothing was joined: {network:?}");
 }
 
 /// A code whose address answers and whose node ID does not: whoever is behind that address

@@ -283,8 +283,7 @@ fn panic_message(run: impl FnOnce() + std::panic::UnwindSafe) -> String {
         Ok(message) => *message,
         Err(payload) => payload
             .downcast::<&str>()
-            .map(|message| (*message).to_owned())
-            .unwrap_or_default(),
+            .map_or_default(|message| (*message).to_owned()),
     }
 }
 
@@ -474,7 +473,7 @@ fn an_attach_without_the_token_fails_with_eacces() {
             EACCES,
             &format!("attach as {aname:?}"),
         );
-        let root = client.root();
+        let root = Client::root();
         assert_errno(
             client.walk("version"),
             EBADF,
@@ -548,8 +547,8 @@ fn the_tree_with_the_token_is_the_same_tree() {
     );
 
     let attr = client.getattr("version").unwrap();
-    assert_eq!((attr.mode, attr.size), (0o100444, 11));
-    assert_eq!(client.getattr("nodes").unwrap().mode, 0o040555);
+    assert_eq!((attr.mode, attr.size), (0o100_444, 11));
+    assert_eq!(client.getattr("nodes").unwrap().mode, 0o040_555);
 
     for flags in [O_WRONLY, O_RDWR] {
         let fid = client.walk("version").unwrap();
@@ -577,7 +576,7 @@ fn the_tcp_tree_reads_what_noos_9p_reads() {
     let mut tcp = tree(noos.config(), v4(port));
     let mut unix = Client::connect(&noos.config().tree_path()).expect("the tree on noos.9p");
 
-    for dir in ["".to_owned(), "nodes".to_owned(), format!("nodes/{this}")] {
+    for dir in [String::new(), "nodes".to_owned(), format!("nodes/{this}")] {
         assert_eq!(tcp.list(&dir).unwrap(), unix.list(&dir).unwrap(), "{dir:?}");
     }
     for file in [
@@ -669,7 +668,7 @@ fn listening_ports(config: &Config) -> Vec<u16> {
             }
         }
     }
-    ports.sort();
+    ports.sort_unstable();
     ports.dedup();
     ports
 }

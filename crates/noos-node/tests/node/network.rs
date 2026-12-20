@@ -78,7 +78,7 @@ async fn a_node_in_no_network_reports_no_members() {
             a.config.network_path().display(),
         );
     })
-    .await
+    .await;
 }
 
 /// The record on disk is what a node reports, not something the run made up: one node
@@ -142,7 +142,7 @@ async fn a_record_on_disk_is_what_a_node_reports() {
             record.display(),
         );
     })
-    .await
+    .await;
 }
 
 /// A record this node cannot read stops it from starting, rather than being quietly
@@ -164,7 +164,7 @@ async fn a_node_refuses_to_start_over_a_record_it_cannot_read() {
             "and it says why: {err}",
         );
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -200,7 +200,7 @@ async fn invite_and_join_makes_one_network_with_both_members() {
         assert!(!network_a.is_member(a.id()), "A must not list itself");
         assert_eq!(network_a.members.len(), 1, "A lists only B: {network_a:?}");
     })
-    .await
+    .await;
 }
 
 /// Members learn about each other by being told, and it is the *inviter* that tells them:
@@ -239,7 +239,7 @@ async fn every_member_lists_every_other_member() {
         assert_eq!(network_b.members.len(), 2, "B: {network_b:?}");
         assert_eq!(network_c.members.len(), 2, "C: {network_c:?}");
     })
-    .await
+    .await;
 }
 
 /// A member that did not form the network may invite, and the node it invites joins the
@@ -287,7 +287,7 @@ async fn any_member_can_invite() {
             "D lists A, B and C: {network_d:?}"
         );
     })
-    .await
+    .await;
 }
 
 /// A member that is not running does not hold a join up, and costs it very little.
@@ -311,8 +311,7 @@ async fn any_member_can_invite() {
 async fn a_join_is_not_held_up_by_a_member_that_is_not_running() {
     /// How long A's wait for a member that is not running may hold C's join up: half the
     /// default announcement limit, well above [`ANNOUNCE_LIMIT`] and well below the default.
-    const NOT_HELD_UP: Duration =
-        Duration::from_millis(DEFAULT_ANNOUNCE_TIMEOUT.as_millis() as u64 / 2);
+    const NOT_HELD_UP: Duration = DEFAULT_ANNOUNCE_TIMEOUT.checked_div(2).expect("2 is not 0");
     /// How often A's network is read while C joins.
     const POLL: Duration = Duration::from_millis(10);
 
@@ -385,7 +384,7 @@ async fn a_join_is_not_held_up_by_a_member_that_is_not_running() {
         );
         assert_eq!(network_c.members.len(), 2, "C lists A and B: {network_c:?}");
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -441,7 +440,7 @@ async fn join_while_in_a_network_is_refused_locally() {
         );
         assert_eq!(network_b.members.len(), 1, "B lists only A: {network_b:?}");
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -479,7 +478,7 @@ async fn invite_is_single_use() {
             "C has no members: {network_c:?}"
         );
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -514,7 +513,7 @@ async fn an_offline_member_stays_a_member() {
             "A should still list B: {network_a:?}"
         );
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -541,7 +540,7 @@ async fn a_ping_shows_the_link_as_direct() {
             "link to B: {member:?}",
         );
     })
-    .await
+    .await;
 }
 
 /// A link is reported while a dial says it is there, not afterwards.
@@ -601,7 +600,7 @@ async fn a_link_that_stops_answering_is_not_reported() {
             "a dial that got no answer leaves no link to report: {member:?}",
         );
     })
-    .await
+    .await;
 }
 
 /// The member-list exchange a member that was offline needs, with no command to start it.
@@ -664,7 +663,7 @@ async fn a_restarted_node_learns_a_join_it_missed_without_a_command() {
             .expect("B can dial C on the addresses the sync carried");
         assert!(pong.rtt > Duration::ZERO, "{pong:?}");
     })
-    .await
+    .await;
 }
 
 /// [`connected_trio`] holds every connection C's join and C's leave are told over, with C a
@@ -705,7 +704,7 @@ async fn a_connected_trio_holds_the_connections_a_leave_is_told_over() {
             );
         }
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -749,7 +748,7 @@ async fn leave_removes_the_node_everywhere() {
             other => panic!("expected NotMember for C, got {other:?}"),
         }
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -774,7 +773,7 @@ async fn leave_without_a_network_is_refused() {
         assert_eq!(network_a, Network::default(), "{network_a:?}");
         let _invite = issue(&a).await;
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -819,7 +818,7 @@ async fn a_stale_member_list_does_not_re_add_a_member_that_left() {
             other => panic!("expected NotMember for C, got {other:?}"),
         }
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -865,7 +864,7 @@ async fn a_member_that_left_can_join_again() {
             .await
             .expect("C can reach B again after rejoining");
     })
-    .await
+    .await;
 }
 
 /// A ping returns only once both sides have synced: the dialler merged the answerer's state,
@@ -922,7 +921,7 @@ async fn a_ping_returns_once_both_sides_have_synced() {
             "and B merged A's before answering it: {network_b:?}",
         );
     })
-    .await
+    .await;
 }
 
 /// A member that answers "not in your network" is recorded as having left, at the stamp it
@@ -939,7 +938,7 @@ async fn a_member_in_no_network_is_recorded_as_left() {
 
         expect_recorded_as_left(b).await;
     })
-    .await
+    .await;
 }
 
 /// The same answer from a member that is in *another* network now: which one is not said,
@@ -971,7 +970,7 @@ async fn a_member_in_another_network_is_recorded_as_left() {
 
         expect_a_records_left(&a, &b).await;
     })
-    .await
+    .await;
 }
 
 /// Start A with `b` as its one member, and check what A makes of B's answer to the sync A
@@ -1066,7 +1065,7 @@ async fn leaving_with_every_member_offline_succeeds() {
             "recorded by C, from C's own answer: {record}",
         );
     })
-    .await
+    .await;
 }
 
 /// The counter is the one thing leaving keeps, and it survives a restart: a node's later
@@ -1102,7 +1101,7 @@ async fn the_counter_survives_a_leave_and_a_restart() {
         let network_c = c.client().await.network().await.expect("network on C");
         assert_eq!(network_c, Network::default(), "{network_c:?}");
     })
-    .await
+    .await;
 }
 
 /// Any member can invite a node that left, not only the one that first invited it. The new
@@ -1145,7 +1144,7 @@ async fn a_node_that_left_can_be_invited_again_by_any_member() {
         client_c.ping(a.id()).await.expect("C reaches A again");
         client_a.ping(c.id()).await.expect("and A reaches C");
     })
-    .await
+    .await;
 }
 
 /// A node that missed a leave stops listing the node that left soon after it starts, with no
@@ -1167,7 +1166,7 @@ async fn a_restarted_node_that_missed_a_leave_stops_listing_the_leaver() {
         .await;
         assert!(network_b.is_member(a.id()), "B keeps A: {network_b:?}");
     })
-    .await
+    .await;
 }
 
 /// A member's address is whatever it last said it is on: each side of a sync sends its own
@@ -1235,7 +1234,7 @@ async fn a_member_whose_address_changed_is_updated_after_a_sync() {
             .await
             .expect("A reaches B on the address B's sync carried");
     })
-    .await
+    .await;
 }
 
 /// Leaving retires the invite the node held: a code issued before `leave` would otherwise
@@ -1280,7 +1279,7 @@ async fn an_invite_issued_before_leaving_is_refused_after_it() {
             "and none on C: {network_c:?}"
         );
     })
-    .await
+    .await;
 }
 
 /// A node in no network dials nobody when it starts, even with nodes in its record: there is
@@ -1325,7 +1324,7 @@ async fn a_node_in_no_network_dials_nobody_when_it_starts() {
         s.close().await;
         t.close().await;
     })
-    .await
+    .await;
 }
 
 /// Starting does not wait for the sync it starts: a member that takes the dial and never
@@ -1353,7 +1352,7 @@ async fn starting_does_not_wait_for_the_sync_it_starts() {
         a.stop().await;
         silent.close().await;
     })
-    .await
+    .await;
 }
 
 /// The entry for `node` in a node's record.

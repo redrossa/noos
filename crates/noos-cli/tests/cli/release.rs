@@ -156,7 +156,7 @@ fn dist_builds_the_other_archives_as_before() {
 }
 
 /// The post-quantum key exchange's ML-KEM half is Rust alone, so every release target builds it
-/// with the toolchain it already has: no CMake, NASM or C library of its own, as aws-lc would
+/// with the toolchain it already has: no `CMake`, NASM or C library of its own, as aws-lc would
 /// need for the musl and Windows targets.
 #[test]
 fn every_release_target_builds_the_key_exchange_from_rust_alone() {
@@ -260,10 +260,13 @@ mod windows {
 
     fn sha256_hex(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
         Sha256::digest(bytes)
             .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+            .fold(String::new(), |mut text, byte| {
+                let _ = write!(text, "{byte:02x}");
+                text
+            })
     }
 
     /// The zip's line in a checksum file.

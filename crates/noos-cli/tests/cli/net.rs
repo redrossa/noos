@@ -42,9 +42,9 @@ impl Trio {
             .success();
 
         Self {
-            inviter,
             first,
             second,
+            inviter,
         }
     }
 }
@@ -104,10 +104,10 @@ fn members(output: &str) -> Vec<(String, String)> {
 fn link_to(rows: &[(String, String)], node: NodeId) -> String {
     let node = node.to_string();
 
-    rows.iter()
-        .find(|(listed, _)| *listed == node)
-        .map(|(_, link)| link.clone())
-        .unwrap_or_else(|| panic!("`noos net` does not list {node}: {rows:?}"))
+    rows.iter().find(|(listed, _)| *listed == node).map_or_else(
+        || panic!("`noos net` does not list {node}: {rows:?}"),
+        |(_, link)| link.clone(),
+    )
 }
 
 /// The column each row starts its values in, however long its label is.

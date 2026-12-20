@@ -57,10 +57,14 @@ const REACHES_WITHIN: Duration = Duration::from_secs(15);
 const KEPT_FOR: Duration = Duration::from_secs(30);
 
 /// Await `test`, failing it if it is still going after `limit`.
-async fn bounded_for<T>(limit: Duration, test: impl Future<Output = T>) -> T {
-    match tokio::time::timeout(limit, test).await {
-        Ok(done) => done,
-        Err(_) => panic!("hung: nothing happened in {limit:?}"),
+/// The body is boxed, as [`bounded`](crate::common::bounded) boxes it.
+fn bounded_for<T>(limit: Duration, test: impl Future<Output = T>) -> impl Future<Output = T> {
+    let test = Box::pin(test);
+    async move {
+        let Ok(done) = tokio::time::timeout(limit, test).await else {
+            panic!("hung: nothing happened in {limit:?}");
+        };
+        done
     }
 }
 
@@ -155,7 +159,7 @@ async fn node_on(machine: &Machine) -> TestNode {
 async fn old_node_on(machine: &Machine) -> TestNode {
     spawn_changing_config(|config| {
         machine.host(config);
-        config.share_usage = false;
+        config.withhold(noos_node::Shared::Usage);
     })
     .await
 }
@@ -271,7 +275,7 @@ async fn a_nodes_own_usage_is_unknown_until_its_first_measurement() {
             "measured {after:?} after it started"
         );
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -287,12 +291,12 @@ async fn a_node_measures_its_usage_every_10_seconds() {
 
         let apart = second - first;
         assert!(
-            apart >= EVERY - Duration::from_millis(1500)
+            apart >= EVERY.checked_sub(Duration::from_millis(1500)).unwrap()
                 && apart <= EVERY + Duration::from_millis(1500),
             "measured {apart:?} apart",
         );
     })
-    .await
+    .await;
 }
 
 /// A member's usage reaches another member within 15 seconds of the member measuring it,
@@ -326,7 +330,7 @@ async fn a_members_usage_reaches_another_member_within_15_seconds_of_being_measu
         // And the other way round.
         until_member_free(&mut client_b, REACHES_WITHIN, a.id(), 8 * GIB_KIB).await;
     })
-    .await
+    .await;
 }
 
 /// A member that stops is shown with the usage it last gave until 30 seconds after that,
@@ -371,7 +375,7 @@ async fn a_member_not_heard_from_in_30_seconds_shows_unknown_usage_and_keeps_its
             "{shown:?}"
         );
     })
-    .await
+    .await;
 }
 
 /// A member that never gave any usage, such as one that is never there, shows it unknown.
@@ -393,7 +397,7 @@ async fn a_member_never_heard_from_shows_unknown_usage() {
         let shown = resources(&mut client).await;
         assert_eq!(member_usage(&shown, member_id), Usage::default());
     })
-    .await
+    .await;
 }
 
 /// A usage protocol handler that keeps every message it is given, and acknowledges it.
@@ -462,7 +466,7 @@ async fn a_node_gives_its_usage_only_to_members_of_its_network() {
         member.close().await;
         left.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member that gives its usage is acknowledged, and shown with it.
@@ -504,7 +508,7 @@ async fn a_member_that_gives_its_usage_is_shown_with_it() {
 
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A stranger, or a member claiming another network, is refused, and what it gave is
@@ -557,7 +561,7 @@ async fn a_stranger_is_refused_and_its_usage_is_never_kept() {
         stranger.close().await;
         member.close().await;
     })
-    .await
+    .await;
 }
 
 /// A member on noos 0.1.11 or earlier gives no usage, so it shows its hardware with its
@@ -618,5 +622,5 @@ async fn members_on_noos_0_1_11_show_unknown_usage_and_still_join_net_and_ping()
             "{shown:?}"
         );
     })
-    .await
+    .await;
 }

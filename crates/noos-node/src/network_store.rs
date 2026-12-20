@@ -528,8 +528,8 @@ impl NetworkStore {
 
             state.counter = state.counter.max(joiner_counter);
             let stamp = state.tick();
-            let joined = Entry::joined(joiner, stamp, by);
-            state.absorb(std::slice::from_ref(&joined));
+            let entry = Entry::joined(joiner, stamp, by);
+            state.absorb(std::slice::from_ref(&entry));
 
             let others = state
                 .members()
@@ -539,7 +539,7 @@ impl NetworkStore {
 
             Ok(Admitted {
                 network,
-                joined,
+                joined: entry,
                 counter: state.counter,
                 entries: state.entries.clone(),
                 others,
@@ -781,11 +781,13 @@ impl NetworkStore {
                 .entries
                 .iter()
                 .find(|entry| entry.node == node)
-                .map(|entry| entry.addr.clone())
-                .unwrap_or_else(|| Addr {
-                    stamp: 0,
-                    addr: EndpointAddr::new(node.into()),
-                });
+                .map_or_else(
+                    || Addr {
+                        stamp: 0,
+                        addr: EndpointAddr::new(node.into()),
+                    },
+                    |entry| entry.addr.clone(),
+                );
             let left = Entry {
                 node,
                 addr,
@@ -1068,7 +1070,7 @@ fn read_record(path: &Path) -> Result<Option<NetworkState>> {
             ))
         })?;
 
-    if given != RECORD_VERSION as u64 {
+    if given != u64::from(RECORD_VERSION) {
         return Err(unreadable_record(format!(
             "{} says version {}, which this version of noos cannot read (it writes \
              version {}): remove the file to start over with no network",
@@ -1304,14 +1306,14 @@ mod tests {
             .map(|name| name.to_string())
     }
 
-    fn named(text: &str) -> Option<NetworkName> {
-        Some(text.parse().expect("a valid name"))
+    fn named(text: &str) -> NetworkName {
+        text.parse().expect("a valid name")
     }
 
     /// The change `by` makes, with `stamp`, setting `text`.
     fn name_change(text: &str, stamp: u64, by: NodeId) -> NameChange {
         NameChange {
-            name: named(text),
+            name: Some(named(text)),
             stamp,
             by,
         }
@@ -1329,7 +1331,7 @@ mod tests {
         let store = dir.open();
         fill(&store);
         store
-            .set_network_name(named("reno"), 1000)
+            .set_network_name(Some(named("reno")), 1000)
             .expect("name the network");
         assert!(dir.text().contains("\"network_name\""), "{}", dir.text());
         assert_eq!(held_name(&dir.open()).as_deref(), Some("reno"));
@@ -1351,7 +1353,7 @@ mod tests {
         let store = dir.open();
         assert!(store.network_name().is_none());
         assert!(matches!(
-            store.set_network_name(named("reno"), 1000),
+            store.set_network_name(Some(named("reno")), 1000),
             Err(Error::NotInNetwork)
         ));
         fill(&store);
@@ -1375,11 +1377,11 @@ mod tests {
         );
 
         store
-            .set_network_name(named("mine"), 5000)
+            .set_network_name(Some(named("mine")), 5000)
             .expect("rename it");
         let (_, held) = store.network_name().expect("in a network");
         let held = held.expect("a change");
-        assert_eq!(held.name, named("mine"));
+        assert_eq!(held.name, Some(named("mine")));
         assert_eq!(held.stamp, 9001);
     }
 
@@ -1442,7 +1444,7 @@ mod tests {
         let store = dir.open();
         fill(&store);
         store
-            .set_network_name(named("reno"), 1000)
+            .set_network_name(Some(named("reno")), 1000)
             .expect("name the network");
         store.forget_network().expect("leave");
         assert!(store.network_name().is_none());

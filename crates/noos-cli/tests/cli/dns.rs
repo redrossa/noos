@@ -262,6 +262,7 @@ fn served(name: &str, k: u32, port: u16) -> Line<'_> {
 /// length plus two, then `<ADDRESS>:<PORT>` padded to the longest of those plus two, then
 /// `listening` or `not listening`.
 fn listing(server: &str, lines: &[Line]) -> String {
+    use std::fmt::Write as _;
     let width = lines.iter().map(|(name, ..)| name.len()).max().unwrap_or(0) + 2;
     let addresses: Vec<String> = lines
         .iter()
@@ -276,7 +277,7 @@ fn listing(server: &str, lines: &[Line]) -> String {
         } else {
             "not listening"
         };
-        text.push_str(&format!("{name:width$}{address:address_width$}{state}\n"));
+        let _ = writeln!(text, "{name:width$}{address:address_width$}{state}");
     }
     text
 }
@@ -523,7 +524,7 @@ fn a_name_with_no_port_takes_an_address_and_has_no_line() {
     let mut nodes = TwoNodes::start();
     let server = dns_at(&nodes.run);
     let old = Member::join_with(&nodes.inviter, |config| {
-        config.share_exposure_times = false;
+        config.withhold(noos_node::Shared::ExposureTimes);
     });
     old.node.expose_tcp("old", &tcp(free_port()));
     until_services(

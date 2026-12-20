@@ -1,6 +1,6 @@
 //! The dependencies noos is built with, as `cargo deny check` sees them.
 //!
-//! `cargo deny check` fetches RustSec's advisories, which change without any change to noos,
+//! `cargo deny check` fetches `RustSec`'s advisories, which change without any change to noos,
 //! so the tests can't run it. Instead, for each advisory noos was fixed for, they check that
 //! `Cargo.lock` resolves the crate to a patched version, and that `deny.toml` doesn't ignore
 //! the advisory. Likewise, for each version yanked from crates.io that noos was locked at,
@@ -65,7 +65,7 @@ fn workspace_requirement(name: &str) -> String {
     requirement.trim_matches('"').to_owned()
 }
 
-/// RUSTSEC-2026-0649 and RUSTSEC-2026-0650, in serde_json up to 1.0.156.
+/// RUSTSEC-2026-0649 and RUSTSEC-2026-0650, in `serde_json` up to 1.0.156.
 const SERDE_JSON_ADVISORIES: [&str; 2] = ["RUSTSEC-2026-0649", "RUSTSEC-2026-0650"];
 const SERDE_JSON_PATCHED: (u64, u64, u64) = (1, 0, 157);
 

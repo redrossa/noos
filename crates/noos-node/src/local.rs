@@ -9,12 +9,21 @@
 
 use std::path::Path;
 
-use crate::Error;
+use crate::{Error, Result};
 
 #[cfg(unix)]
 pub(crate) use unix::*;
 #[cfg(windows)]
 pub(crate) use windows::*;
+
+/// Remove the socket file, once the node that served it has stopped. On Windows there is nothing
+/// to remove: a pipe goes away with the last handle to it.
+pub(crate) fn remove(socket: &Path) -> Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    crate::fs::remove_if_present(socket)
+}
 
 /// The error for a socket nothing answers on.
 fn not_running(socket: &Path) -> Error {
@@ -83,11 +92,6 @@ mod unix {
             self.0.accept().await.map(|(stream, _addr)| stream)
         }
     }
-
-    /// Remove the socket file, once the node that served it has stopped.
-    pub(crate) fn remove(socket: &Path) -> Result<()> {
-        fs::remove_if_present(socket)
-    }
 }
 
 #[cfg(windows)]
@@ -128,7 +132,7 @@ mod windows {
         let client = loop {
             match ClientOptions::new().open(socket) {
                 Ok(client) => break client,
-                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY.cast_signed()) => {
                     if Instant::now() >= deadline {
                         return Err(not_running(socket));
                     }
@@ -186,10 +190,5 @@ mod windows {
             let next = self.private.pipe_instance(&self.name, false)?;
             Ok(std::mem::replace(&mut self.next, next))
         }
-    }
-
-    /// Nothing to remove: a pipe goes away with the last handle to it.
-    pub(crate) fn remove(_socket: &Path) -> Result<()> {
-        Ok(())
     }
 }

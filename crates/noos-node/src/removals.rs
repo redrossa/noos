@@ -274,8 +274,8 @@ impl RemovalsHandler {
             }
 
             tokio::select! {
-                _ = tokio::time::sleep(TICK) => (),
-                _ = self.grown.notified() => (),
+                () = tokio::time::sleep(TICK) => (),
+                () = self.grown.notified() => (),
             }
         }
     }

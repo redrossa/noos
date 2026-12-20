@@ -74,33 +74,11 @@ pub struct Spec {
     pub options: &'static [(&'static str, &'static str)],
     /// Arguments for an invocation that should succeed.
     ///
-    /// They only have to be arguments clap accepts. `needs_invite` says when that is not
+    /// They only have to be arguments clap accepts. [`Need::Invite`] says when that is not
     /// enough to *run* the command, and [`live_args`] is what a test runs it with then.
     pub sample_args: &'static [&'static str],
-    /// Whether running this command well needs another node: `noos join` needs a code some
-    /// node will honour, and a sample code deliberately belongs to nobody.
-    pub needs_invite: bool,
-    /// Whether running this command well needs a node already running.
-    ///
-    /// `noos net` and `noos ping` never start one, so a test that wants them to work has to put
-    /// a node there first, which is what [`joined_node`] does. Every other command starts one
-    /// when it needs one, so its sample arguments are enough to run it.
-    pub needs_node: bool,
-    /// Whether running this command well needs a node that is in a network.
-    ///
-    /// `noos leave` starts its node like any command that changes one, but a node in no network
-    /// has nothing to leave and fails, so a test that wants it to work puts a node in a network
-    /// first, the same way [`joined_node`] does for `needs_node`.
-    pub needs_network: bool,
-    /// Whether the arguments have to name a member of that node's network.
-    ///
-    /// A node only pings members it lists, so `noos ping`'s sample ID — which only has to parse
-    /// — names a node no test runs, and [`live_args`] swaps in the inviter, which a node prepared
-    /// by [`joined_node`] does list.
-    pub needs_member: bool,
-    /// Whether the command needs a name exposed to work: `noos unexpose` stops offering one, and
-    /// fails for a name that isn't.
-    pub needs_exposed: bool,
+    /// What running this command well needs beyond its sample arguments: see [`Need`].
+    pub needs: &'static [Need],
     /// Whether the command's sample arguments only work on Unix: `noos expose` and `noos forward`
     /// take a Unix socket's path there, which they refuse on Windows, where they take only TCP
     /// addresses.
@@ -116,9 +94,44 @@ pub struct Spec {
     /// The commands this command takes, as `(name, description)`, as `noos <command> --help`
     /// lists them under `Commands:`.
     pub subcommands: &'static [(&'static str, &'static str)],
-    /// Whether running this command well needs a member that lets this node run commands on it:
-    /// `noos run`. [`live_args`] names the inviter, which the test lets this node run on.
-    pub needs_runs: bool,
+}
+
+/// What running a command well needs beyond its sample arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// Another node: `noos join` needs a code some node will honour, and a sample code
+    /// deliberately belongs to nobody.
+    Invite,
+    /// A node already running.
+    ///
+    /// `noos net` and `noos ping` never start one, so a test that wants them to work has to put
+    /// a node there first, which is what [`joined_node`] does. Every other command starts one
+    /// when it needs one, so its sample arguments are enough to run it.
+    Node,
+    /// A node that is in a network.
+    ///
+    /// `noos leave` starts its node like any command that changes one, but a node in no network
+    /// has nothing to leave and fails, so a test that wants it to work puts a node in a network
+    /// first, the same way [`joined_node`] does for [`Need::Node`].
+    Network,
+    /// Arguments that name a member of that node's network.
+    ///
+    /// A node only pings members it lists, so `noos ping`'s sample ID — which only has to parse
+    /// — names a node no test runs, and [`live_args`] swaps in the inviter, which a node prepared
+    /// by [`joined_node`] does list.
+    Member,
+    /// A name exposed: `noos unexpose` stops offering one, and fails for a name that isn't.
+    Exposed,
+    /// A member that lets this node run commands on it: `noos run`. [`live_args`] names the
+    /// inviter, which the test lets this node run on.
+    Runs,
+}
+
+impl Spec {
+    /// Whether running this command well needs `need`.
+    pub fn needs(&self, need: Need) -> bool {
+        self.needs.contains(&need)
+    }
 }
 
 /// A well-formed invite code, for the tests that need clap to *accept* one.
@@ -151,11 +164,7 @@ pub const SPECS: &[Spec] = &[
         options: &[],
         // The list, which is empty on a node nobody was added to.
         sample_args: &[],
-        needs_invite: false,
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[],
         unix_only: false,
         exits: true,
         usage: Some("Usage: noos accept-runs [COMMAND]"),
@@ -166,7 +175,6 @@ pub const SPECS: &[Spec] = &[
                 "Stop allowing a member to run commands on this node",
             ),
         ],
-        needs_runs: false,
     },
     Spec {
         name: "connect",
@@ -183,16 +191,11 @@ pub const SPECS: &[Spec] = &[
         options: &[],
         // [`STRANGER_HEX`] and a name: it only has to parse.
         sample_args: &["ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6:web"],
-        needs_invite: false,
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[],
         unix_only: false,
         exits: false,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "dns",
@@ -207,12 +210,8 @@ pub const SPECS: &[Spec] = &[
         options: &[],
         // What it shows, which is `off` on a node it was never turned on for.
         sample_args: &[],
-        needs_invite: false,
         // It starts a node, like `noos services`.
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[],
         unix_only: false,
         exits: true,
         usage: Some("Usage: noos dns [COMMAND]"),
@@ -229,7 +228,6 @@ pub const SPECS: &[Spec] = &[
                 "Set up this device to reach the network's services by name",
             ),
         ],
-        needs_runs: false,
     },
     Spec {
         name: "expose",
@@ -250,16 +248,11 @@ pub const SPECS: &[Spec] = &[
         options: &[],
         // A relative path, which need not exist: exposing only records it.
         sample_args: &["web", "web.sock"],
-        needs_invite: false,
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[],
         unix_only: true,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "exposed",
@@ -268,16 +261,11 @@ pub const SPECS: &[Spec] = &[
         positionals: &[],
         options: &[],
         sample_args: &[],
-        needs_invite: false,
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[],
         unix_only: false,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "forward",
@@ -303,16 +291,11 @@ pub const SPECS: &[Spec] = &[
             "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6:web",
             "web.sock",
         ],
-        needs_invite: false,
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[],
         unix_only: true,
         exits: false,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "invite",
@@ -322,16 +305,11 @@ pub const SPECS: &[Spec] = &[
         positionals: &[],
         options: &[],
         sample_args: &[],
-        needs_invite: false,
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[],
         unix_only: false,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "join",
@@ -344,16 +322,11 @@ pub const SPECS: &[Spec] = &[
         )],
         options: &[],
         sample_args: &[SAMPLE_INVITE],
-        needs_invite: true,
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[Need::Invite],
         unix_only: false,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "leave",
@@ -364,16 +337,11 @@ pub const SPECS: &[Spec] = &[
         positionals: &[],
         options: &[],
         sample_args: &[],
-        needs_invite: false,
-        needs_node: false,
-        needs_network: true,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[Need::Network],
         unix_only: false,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "name",
@@ -389,16 +357,11 @@ pub const SPECS: &[Spec] = &[
         // A name to set: `noos name` alone would read the extra argument the usage tests add as
         // the name.
         sample_args: &["forge"],
-        needs_invite: false,
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[],
         unix_only: false,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "net",
@@ -407,16 +370,11 @@ pub const SPECS: &[Spec] = &[
         positionals: &[],
         options: &[],
         sample_args: &[],
-        needs_invite: false,
-        needs_node: true,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[Need::Node],
         unix_only: false,
         exits: true,
         usage: Some("Usage: noos net [COMMAND]"),
         subcommands: &[("name", "Show or set this network's name")],
-        needs_runs: false,
     },
     Spec {
         name: "ping",
@@ -431,18 +389,13 @@ pub const SPECS: &[Spec] = &[
         options: &[],
         // A node ID parses and belongs to no node any test runs: `noos ping` refuses a value
         // that is not a node ID at all, and running it well needs a member, which is what
-        // `needs_member` and `live_args` are for.
+        // `Need::Member` and `live_args` are for.
         sample_args: &[STRANGER_HEX],
-        needs_invite: false,
-        needs_node: true,
-        needs_network: false,
-        needs_member: true,
-        needs_exposed: false,
+        needs: &[Need::Node, Need::Member],
         unix_only: false,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "remove",
@@ -455,18 +408,13 @@ pub const SPECS: &[Spec] = &[
         )],
         options: &[],
         // Like `noos ping`: the sample only has to parse, and running it well needs a member of
-        // a network this node is in, which `needs_network`, `needs_member` and `live_args` give it.
+        // a network this node is in, which `Need::Network`, `Need::Member` and `live_args` give it.
         sample_args: &[STRANGER_HEX],
-        needs_invite: false,
-        needs_node: false,
-        needs_network: true,
-        needs_member: true,
-        needs_exposed: false,
+        needs: &[Need::Network, Need::Member],
         unix_only: false,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "resources",
@@ -477,17 +425,12 @@ pub const SPECS: &[Spec] = &[
         positionals: &[],
         options: &[],
         sample_args: &[],
-        needs_invite: false,
         // It never starts a node, so a run that works needs one running.
-        needs_node: true,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[Need::Node],
         unix_only: false,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "run",
@@ -520,18 +463,13 @@ pub const SPECS: &[Spec] = &[
             ),
         ],
         // [`STRANGER_HEX`] and a command: they only have to parse. Running it well needs a member
-        // that lets this node run commands on it, which `needs_runs` and `live_args` give it.
+        // that lets this node run commands on it, which `Need::Runs` and `live_args` give it.
         sample_args: &[STRANGER_HEX, "--", "noos-test-run"],
-        needs_invite: false,
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[Need::Runs],
         unix_only: false,
         exits: true,
         usage: Some("Usage: noos run [OPTIONS] [NODE_ID] -- <COMMAND>..."),
         subcommands: &[],
-        needs_runs: true,
     },
     Spec {
         name: "services",
@@ -542,17 +480,12 @@ pub const SPECS: &[Spec] = &[
         positionals: &[],
         options: &[],
         sample_args: &[],
-        needs_invite: false,
         // It starts a node, like `noos exposed`.
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[],
         unix_only: false,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "start",
@@ -565,16 +498,11 @@ pub const SPECS: &[Spec] = &[
             "Run the node in this terminal instead of the background",
         )],
         sample_args: &[],
-        needs_invite: false,
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[],
         unix_only: false,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "status",
@@ -584,17 +512,12 @@ pub const SPECS: &[Spec] = &[
         positionals: &[],
         options: &[],
         sample_args: &[],
-        needs_invite: false,
         // Either answer is a success, so this runs without a node too.
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[],
         unix_only: false,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "stop",
@@ -603,18 +526,13 @@ pub const SPECS: &[Spec] = &[
         positionals: &[],
         options: &[],
         sample_args: &[],
-        needs_invite: false,
         // A node with nothing running is already stopped, so this works without one too; a
         // run that stops something is the one worth making.
-        needs_node: true,
-        needs_network: false,
-        needs_member: false,
-        needs_exposed: false,
+        needs: &[Need::Node],
         unix_only: false,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
     Spec {
         name: "unexpose",
@@ -623,17 +541,12 @@ pub const SPECS: &[Spec] = &[
         positionals: &[("<NAME>", "Name of the socket to stop offering")],
         options: &[],
         sample_args: &["web"],
-        needs_invite: false,
-        needs_node: false,
-        needs_network: false,
-        needs_member: false,
         // A name that isn't exposed is a failure, so a run that works exposes one first.
-        needs_exposed: true,
+        needs: &[Need::Exposed],
         unix_only: false,
         exits: true,
         usage: None,
         subcommands: &[],
-        needs_runs: false,
     },
 ];
 
@@ -1043,11 +956,10 @@ struct Lines {
 impl Lines {
     /// The next line, without its newline.
     fn next_line(&mut self) -> String {
-        let line = match self.lines.recv_timeout(LINE_TIMEOUT) {
-            Ok(Some(line)) => line,
-            Ok(None) => panic!("the command closed its output without printing a line"),
-            Err(_) => panic!("the command printed nothing within {LINE_TIMEOUT:?}"),
+        let Ok(line) = self.lines.recv_timeout(LINE_TIMEOUT) else {
+            panic!("the command printed nothing within {LINE_TIMEOUT:?}");
         };
+        let line = line.expect("the command closed its output without printing a line");
 
         // The reader keeps the newline; a test comparing a line wants the line.
         line.trim_end_matches(['\r', '\n']).to_owned()
@@ -1079,11 +991,10 @@ fn read_lines<S: Read + Send + 'static>(stream: S, inspect: fn(&[u8])) -> Lines 
         loop {
             line.clear();
             match reader.read_line(&mut line) {
-                // EOF: nothing more will come.
-                Ok(0) => break,
+                // EOF, after which nothing more will come, or the stream broke, which is as good
+                // an end as any.
+                Ok(0) | Err(_) => break,
                 Ok(_) => (),
-                // The stream broke, which is as good an end as any.
-                Err(_) => break,
             }
 
             inspect(line.as_bytes());
@@ -1258,7 +1169,10 @@ pub fn data_dir_is_taken(config: &Config) -> bool {
                 false
             }
             Err(NodeError::AlreadyRunning { .. }) => true,
-            Err(err) => panic!("spawning a node in {:?} failed: {err}", config.data_dir),
+            Err(err) => panic!(
+                "spawning a node in {} failed: {err}",
+                config.data_dir.display()
+            ),
         }
     })
 }
@@ -1471,11 +1385,11 @@ pub fn help_section(help: &str, header: &str) -> Vec<(String, String)> {
 /// A sample code is only required to parse, so running a command that redeems one needs the
 /// code of a node that is actually there.
 pub fn live_args(spec: &Spec, inviter: &Inviter) -> Vec<String> {
-    if spec.needs_invite {
+    if spec.needs(Need::Invite) {
         return vec![inviter.invite().to_string()];
     }
 
-    if spec.needs_runs {
+    if spec.needs(Need::Runs) {
         return vec![
             inviter.id().to_string(),
             "--".to_owned(),
@@ -1485,11 +1399,14 @@ pub fn live_args(spec: &Spec, inviter: &Inviter) -> Vec<String> {
         ];
     }
 
-    if spec.needs_member {
+    if spec.needs(Need::Member) {
         return vec![inviter.id().to_string()];
     }
 
-    spec.sample_args.iter().map(|arg| arg.to_string()).collect()
+    spec.sample_args
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect()
 }
 
 /// A `noos` run whose node is already running and already in `inviter`'s network.
@@ -1509,8 +1426,8 @@ pub fn joined_node(dir: &TempDir, inviter: &Inviter) -> Noos {
 
     assert!(
         node_running(noos.config()),
-        "`noos join` left no node running in {:?}",
-        noos.config().data_dir,
+        "`noos join` left no node running in {}",
+        noos.config().data_dir.display(),
     );
 
     noos
@@ -1873,7 +1790,7 @@ pub fn sample_code_with_addr(hex: &str, port: u16) -> String {
 /// Fixed, and the secret of no node any test runs, which is what makes an invite built here
 /// obviously not the code in anyone's slot. [`SAMPLE_INVITE`] is one of these.
 pub fn test_secret() -> [u8; Invite::SECRET_LEN] {
-    std::array::from_fn(|i| i as u8)
+    std::array::from_fn(|i| u8::try_from(i).expect("32 bytes"))
 }
 
 /// Write a network record naming `members` into `dir`, so the node started there lists them
@@ -2119,12 +2036,12 @@ struct DnsAnswer {
 }
 
 /// One A record with an address, and no error.
-fn is_a_record(answer: &DnsAnswer) -> bool {
+fn is_a_record(answer: DnsAnswer) -> bool {
     answer.rcode == DNS_NOERROR && answer.address.is_some()
 }
 
 /// NXDOMAIN, with no records.
-fn is_nx_domain(answer: &DnsAnswer) -> bool {
+fn is_nx_domain(answer: DnsAnswer) -> bool {
     answer.rcode == DNS_NXDOMAIN && answer.address.is_none()
 }
 
@@ -2148,7 +2065,7 @@ fn dns_query(name: &str, qtype: u16, id: u16) -> Vec<u8> {
         if label.is_empty() {
             continue;
         }
-        bytes.push(label.len() as u8);
+        bytes.push(u8::try_from(label.len()).expect("a length that fits"));
         bytes.extend_from_slice(label.as_bytes());
     }
     bytes.push(0);
@@ -2252,7 +2169,10 @@ fn dns_probe(
             stream
                 .set_write_timeout(Some(timeout))
                 .expect("a write timeout");
-            let mut framed = (bytes.len() as u16).to_be_bytes().to_vec();
+            let mut framed = u16::try_from(bytes.len())
+                .expect("a length that fits")
+                .to_be_bytes()
+                .to_vec();
             framed.extend_from_slice(&bytes);
             stream
                 .write_all(&framed)
@@ -2282,7 +2202,7 @@ fn dns_until(
     transports: &[DnsTransport],
     name: &str,
     qtype: u16,
-    want: impl Fn(&DnsAnswer) -> bool,
+    want: impl Fn(DnsAnswer) -> bool,
 ) -> Vec<DnsAnswer> {
     let mut last = String::from("no answer yet");
     loop {
@@ -2293,7 +2213,7 @@ fn dns_until(
         let mut satisfied = true;
         for &transport in transports {
             match dns_probe(transport, server, name, qtype, 0x1234, timeout) {
-                Ok(answer) if want(&answer) => answers.push(answer),
+                Ok(answer) if want(answer) => answers.push(answer),
                 Ok(answer) => {
                     satisfied = false;
                     last = format!("{transport:?} answered {answer:?}");
@@ -2389,19 +2309,18 @@ fn dns_off_stops_a_working_connection_at_once() {
     // connection gets one too.
     let deadline = Instant::now() + DNS_WAIT;
     let mut stream = loop {
-        match TcpStream::connect_timeout(&server, DNS_PROBE) {
-            Ok(stream) => break stream,
-            Err(_) => {
-                assert!(Instant::now() < deadline, "the node to listen on {server}");
-                thread::sleep(POLL);
-            }
+        if let Ok(stream) = TcpStream::connect_timeout(&server, DNS_PROBE) {
+            break stream;
         }
+        assert!(Instant::now() < deadline, "the node to listen on {server}");
+        thread::sleep(POLL);
     };
     stream
         .set_read_timeout(Some(DNS_WAIT))
         .expect("a read timeout");
     for id in [0x1234, 0x4321] {
-        let mut framed = (dns_query("example.com", DNS_A, id).len() as u16)
+        let mut framed = u16::try_from(dns_query("example.com", DNS_A, id).len())
+            .expect("a length that fits")
             .to_be_bytes()
             .to_vec();
         framed.extend_from_slice(&dns_query("example.com", DNS_A, id));
@@ -2425,7 +2344,10 @@ fn dns_off_stops_a_working_connection_at_once() {
     // goes on, and the next query on it is answered.
     dns_command(&mut run, &["dns", "on"]);
     let query = dns_query("example.com", DNS_A, 0x9abc);
-    let mut framed = (query.len() as u16).to_be_bytes().to_vec();
+    let mut framed = u16::try_from(query.len())
+        .expect("a length that fits")
+        .to_be_bytes()
+        .to_vec();
     framed.extend_from_slice(&query);
     stream
         .write_all(&framed)
@@ -2451,7 +2373,10 @@ fn dns_off_stops_a_working_connection_at_once() {
         .set_read_timeout(Some(Duration::from_secs(1)))
         .expect("a read timeout");
     let query = dns_query("example.com", DNS_A, 0x5678);
-    let mut framed = (query.len() as u16).to_be_bytes().to_vec();
+    let mut framed = u16::try_from(query.len())
+        .expect("a length that fits")
+        .to_be_bytes()
+        .to_vec();
     framed.extend_from_slice(&query);
     let _ = stream.write_all(&framed);
     let mut len = [0; 2];
@@ -2459,6 +2384,17 @@ fn dns_off_stops_a_working_connection_at_once() {
         Err(_) => {}
         Ok(()) => panic!("the connection answered after DNS went off"),
     }
+}
+
+/// [`dns_until`] for an A record of `name`, over UDP and TCP.
+fn dns_a_until(
+    what: &str,
+    deadline: Instant,
+    server: SocketAddr,
+    name: &str,
+    want: impl Fn(DnsAnswer) -> bool,
+) -> Vec<DnsAnswer> {
+    dns_until(what, deadline, server, &DNS_BOTH, name, DNS_A, want)
 }
 
 /// Within 10 seconds of a service appearing, the network's name, a service's port, or a service
@@ -2479,13 +2415,11 @@ fn dns_lookups_follow_changes_without_a_status_command() {
         &["expose", "web", &crate::services::tcp(free_port())],
     );
     let deadline = Instant::now() + DNS_WAIT;
-    let answers = dns_until(
+    let answers = dns_a_until(
         "web.reno.noos to resolve",
         deadline,
         nodes.server,
-        &DNS_BOTH,
         "web.reno.noos",
-        DNS_A,
         is_a_record,
     );
     let web = answers[0].address.expect("an A record");
@@ -2504,23 +2438,19 @@ fn dns_lookups_follow_changes_without_a_status_command() {
     // NXDOMAIN over UDP and TCP, within one deadline that covers the name's travel too.
     nodes.inviter.node().set_network_name(Some("granite"));
     let deadline = Instant::now() + DNS_WAIT;
-    let answers = dns_until(
+    let answers = dns_a_until(
         "web.granite.noos to resolve",
         deadline,
         nodes.server,
-        &DNS_BOTH,
         "web.granite.noos",
-        DNS_A,
         is_a_record,
     );
     assert_eq!(answers[0].address, Some(web), "the name keeps its address");
-    dns_until(
+    dns_a_until(
         "web.reno.noos to be NXDOMAIN",
         deadline,
         nodes.server,
-        &DNS_BOTH,
         "web.reno.noos",
-        DNS_A,
         is_nx_domain,
     );
     assert_eq!(
@@ -2537,13 +2467,11 @@ fn dns_lookups_follow_changes_without_a_status_command() {
         &["expose", "web", &crate::services::tcp(moved)],
     );
     let deadline = Instant::now() + DNS_WAIT;
-    let answers = dns_until(
+    let answers = dns_a_until(
         "web.granite.noos to resolve after the port change",
         deadline,
         nodes.server,
-        &DNS_BOTH,
         "web.granite.noos",
-        DNS_A,
         is_a_record,
     );
     assert_eq!(answers[0].address, Some(web), "the port leaves the address");
@@ -2556,13 +2484,11 @@ fn dns_lookups_follow_changes_without_a_status_command() {
     // A service going away: the lookup is NXDOMAIN over UDP and TCP within one deadline.
     dns_command(&mut nodes.run, &["unexpose", "web"]);
     let deadline = Instant::now() + DNS_WAIT;
-    dns_until(
+    dns_a_until(
         "web.granite.noos to be NXDOMAIN",
         deadline,
         nodes.server,
-        &DNS_BOTH,
         "web.granite.noos",
-        DNS_A,
         is_nx_domain,
     );
 
@@ -2574,13 +2500,11 @@ fn dns_lookups_follow_changes_without_a_status_command() {
         &["expose", "web", &crate::services::tcp(back)],
     );
     let deadline = Instant::now() + DNS_WAIT;
-    let answers = dns_until(
+    let answers = dns_a_until(
         "web.granite.noos to resolve again",
         deadline,
         nodes.server,
-        &DNS_BOTH,
         "web.granite.noos",
-        DNS_A,
         is_a_record,
     );
     assert_eq!(answers[0].address, Some(web), "the name keeps its address");

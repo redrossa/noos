@@ -40,7 +40,7 @@ fn main() -> ExitCode {
     };
     let errno = |path: &str, err: Error| match err {
         Error::Errno(errno) => failed(path, &errno_name(errno)),
-        err => failed(path, &err),
+        err @ Error::Io(_) => failed(path, &err),
     };
     let mut client = match client {
         Ok(client) => client,

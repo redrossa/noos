@@ -211,7 +211,7 @@ pub(crate) struct ServicesStore {
     /// This node.
     this: NodeId,
     /// Whether this node gives and takes [`Times`]: `false` only to stand in for a node on noos
-    /// 0.1.37 or earlier, as [`Config::share_exposure_times`](crate::Config) asks.
+    /// 0.1.37 or earlier, as [`Shared::ExposureTimes`](crate::Shared) asks.
     times: bool,
     kept: Mutex<Kept>,
     /// Woken when this node's names change, so they are given straight away.
@@ -463,7 +463,7 @@ impl ServicesStore {
     /// Keep `names`, which `node` gave while a member by `join`, and the events in `times` that
     /// are newer than the ones this node knows. Text that isn't a name is left out, and so are
     /// events about this node, which knows its own.
-    fn receive(&self, node: NodeId, join: Change, names: Vec<String>, times: Option<Times>) {
+    fn receive(&self, node: NodeId, join: Change, names: &[String], times: Option<Times>) {
         let times = times.filter(|_| self.times);
         let stamped = times.is_some();
         let names = names.iter().filter_map(|name| name.parse().ok()).collect();
@@ -475,7 +475,7 @@ impl ServicesStore {
 
         let mut kept = self.lock();
         let mut changed = false;
-        for event in times.map(|times| times.events).unwrap_or_default() {
+        for event in times.map_or_default(|times| times.events) {
             let (Ok(name), Ok(id)) = (event.name.parse(), EndpointId::from_bytes(&event.node))
             else {
                 continue;
@@ -680,7 +680,7 @@ impl ServicesHandler {
         if self.network.membership(node) != Some(join) {
             return None;
         }
-        self.services.receive(node, join, names, times);
+        self.services.receive(node, join, &names, times);
         self.services.mark_given(node, join, generation);
         self.services.settle(&self.network);
 
@@ -722,7 +722,7 @@ impl ServicesHandler {
             connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
             return Ok(());
         };
-        self.services.receive(remote, join, names, times);
+        self.services.receive(remote, join, &names, times);
         self.services.settle(&self.network);
 
         let (generation, names, times) = self.services.own(&self.network);
@@ -896,7 +896,7 @@ mod tests {
         store.receive(
             member,
             joined(this),
-            vec!["web".to_owned(), "Not A Name".to_owned(), "db".to_owned()],
+            &["web".to_owned(), "Not A Name".to_owned(), "db".to_owned()],
             Some(Times {
                 events: vec![
                     EventWire {

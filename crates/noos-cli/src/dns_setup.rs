@@ -173,7 +173,7 @@ pub fn remove(runtime: &Runtime) -> io::Result<()> {
 
 /// `noos dns setup --apply <NAMESERVER> <PORT>`: set the Mac up, as the module says.
 pub fn apply(nameserver: Option<&str>, port: Option<u16>) {
-    report(apply_work(nameserver, port), SETUP_LEFT);
+    report(&apply_work(nameserver, port), SETUP_LEFT);
 }
 
 fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure> {
@@ -202,13 +202,12 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
 
     // What undoes the setup is kept before anything changes, so `noos dns remove` can undo a
     // setup that fails halfway. A setup over a setup keeps what the first one kept.
-    let mut state = match kept {
-        Some(state) => state,
-        None => {
-            let state = State::now().at(false)?;
-            state.write().at(true)?;
-            state
-        }
+    let mut state = if let Some(state) = kept {
+        state
+    } else {
+        let state = State::now().at(false)?;
+        state.write().at(true)?;
+        state
     };
 
     // The port the rules send the connections to, held until the check, so nothing else takes it
@@ -273,7 +272,7 @@ pub fn boot() {
 /// before it. The state the setup kept goes last, once everything else is undone, so a removal
 /// that fails can be run again.
 pub fn undo() {
-    report(undo_work(), REMOVE_LEFT);
+    report(&undo_work(), REMOVE_LEFT);
 }
 
 fn undo_work() -> Result<(), Failure> {
@@ -294,8 +293,7 @@ fn undo_work() -> Result<(), Failure> {
     fail_point("addresses").at(true)?;
     let had = state
         .as_ref()
-        .map(|state| state.had_addresses.clone())
-        .unwrap_or_default();
+        .map_or_default(|state| state.had_addresses.clone());
     remove_addresses(&had).at(true)?;
     restore_firewall(state.as_ref()).at(true)?;
     flush();
@@ -361,7 +359,7 @@ impl State {
     fn now() -> io::Result<State> {
         let had_addresses = lo0_addresses()?
             .into_iter()
-            .filter(in_setup_range)
+            .filter(|address| in_setup_range(*address))
             .collect();
         make_state_dir()?;
         match std::fs::copy(RESOLVER, backup_path()) {
@@ -384,7 +382,7 @@ impl State {
     /// Keep that the setup loaded the main ruleset, which is `main` now, in `boot`.
     fn loaded_main_in(&mut self, boot: &str, main: String) {
         self.loaded_main = Some(main);
-        self.main_boot = boot.to_owned();
+        boot.clone_into(&mut self.main_boot);
     }
 
     /// Forget a main ruleset the setup loaded in a boot other than `boot`: it went with that
@@ -426,11 +424,11 @@ impl State {
                         state.had_addresses.insert(address);
                     }
                 }
-                "boot" => state.boot = value.to_owned(),
+                "boot" => value.clone_into(&mut state.boot),
                 "token" => state.token = Some(value.to_owned()),
                 "port" => state.port = value.parse().ok(),
                 "loaded-main" => state.loaded_main = Some(value.replace("\\n", "\n")),
-                "main-boot" => state.main_boot = value.to_owned(),
+                "main-boot" => value.clone_into(&mut state.main_boot),
                 "anchor" => state.owns_anchor = value == "owned",
                 _ => (),
             }
@@ -450,23 +448,24 @@ impl State {
 
     /// This state as the text it is kept as.
     fn to_text(&self) -> String {
+        use std::fmt::Write as _;
         let mut text = String::new();
         for address in &self.had_addresses {
-            text.push_str(&format!("address {address}\n"));
+            let _ = writeln!(text, "address {address}");
         }
-        text.push_str(&format!("boot {}\n", self.boot));
+        let _ = writeln!(text, "boot {}", self.boot);
         if let Some(token) = &self.token {
-            text.push_str(&format!("token {token}\n"));
+            let _ = writeln!(text, "token {token}");
         }
         if let Some(port) = self.port {
-            text.push_str(&format!("port {port}\n"));
+            let _ = writeln!(text, "port {port}");
         }
         if self.owns_anchor {
             text.push_str("anchor owned\n");
         }
         if let Some(main) = &self.loaded_main {
-            text.push_str(&format!("loaded-main {}\n", main.replace('\n', "\\n")));
-            text.push_str(&format!("main-boot {}\n", self.main_boot));
+            let _ = writeln!(text, "loaded-main {}", main.replace('\n', "\\n"));
+            let _ = writeln!(text, "main-boot {}", self.main_boot);
         }
         text
     }
@@ -545,7 +544,10 @@ fn add_addresses() -> io::Result<()> {
 /// Take the loopback addresses `noos dns setup` added away from `lo0`: those of its range `lo0`
 /// has, but for the ones in `had`, which it had before.
 fn remove_addresses(had: &BTreeSet<Ipv4Addr>) -> io::Result<()> {
-    for address in lo0_addresses()?.into_iter().filter(in_setup_range) {
+    for address in lo0_addresses()?
+        .into_iter()
+        .filter(|address| in_setup_range(*address))
+    {
         if !had.contains(&address) {
             checked(IFCONFIG, &["lo0", "-alias", &address.to_string()])?;
         }
@@ -559,8 +561,8 @@ fn setup_addresses() -> impl DoubleEndedIterator<Item = Ipv4Addr> {
 }
 
 /// Whether `address` is one `noos dns setup` adds: `127.77.0.1` to `127.77.0.254`.
-fn in_setup_range(address: &Ipv4Addr) -> bool {
-    (DNS_SETUP_FIRST_ADDRESS..=DNS_SETUP_LAST_ADDRESS).contains(address)
+fn in_setup_range(address: Ipv4Addr) -> bool {
+    (DNS_SETUP_FIRST_ADDRESS..=DNS_SETUP_LAST_ADDRESS).contains(&address)
 }
 
 /// The IPv4 addresses `lo0` has, from `ifconfig lo0`.
@@ -582,6 +584,7 @@ fn lo0_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
 /// macOS to load it instead. A main ruleset with rules but without [`ANCHOR_HOOKS`] is left as it
 /// is, and the setup fails.
 fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
+    use std::fmt::Write as _;
     if state.forget_main_of_another_boot(&boot_id()) {
         state.write()?;
     }
@@ -625,10 +628,11 @@ fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
     let mut rules =
         format!("nat pass on lo0 inet proto tcp from {SETUP_NET} to {SETUP_NET} -> 127.0.0.1\n");
     for address in setup_addresses() {
-        rules.push_str(&format!(
+        let _ = writeln!(
+            rules,
             "rdr pass on lo0 inet proto tcp from any to {address} -> {address} port \
-             {to_port}\n"
-        ));
+             {to_port}"
+        );
     }
     if !state.owns_anchor {
         refuse_their_anchor()?;
@@ -802,8 +806,7 @@ fn boot_id() -> String {
         return boot;
     }
     checked(SYSCTL, &["-n", "kern.bootsessionuuid"])
-        .map(|shown| shown.trim().to_owned())
-        .unwrap_or_default()
+        .map_or_else(|_| String::new(), |shown| shown.trim().to_owned())
 }
 
 /// How many bytes the check's own connection sends first, which no other program can guess.
@@ -838,7 +841,8 @@ fn check_redirect(reserved: tokio::net::TcpSocket, port: u16) -> io::Result<()> 
                     match listener.accept() {
                         Ok((accepted, _)) => {
                             if sent_first(&accepted, &nonce, deadline) {
-                                close_from_the_client(stream, accepted);
+                                close_from_the_client(stream, &accepted);
+                                drop(accepted);
                                 drop(reserved);
                                 return Ok(());
                             }
@@ -905,13 +909,13 @@ fn write_port_file(port: u16) -> io::Result<()> {
 
 /// Close the check's connection from its client's end first, and the end this took last, once the
 /// client's close arrives, waiting no more than a second for it. The end that closes first waits
-/// out TIME_WAIT on its address and port, and on macOS that keeps anything else from listening
+/// out `TIME_WAIT` on its address and port, and on macOS that keeps anything else from listening
 /// there: the end this took is at a setup address's port the setup picked, where the node listens
 /// next for the name with that address.
-fn close_from_the_client(client: TcpStream, accepted: TcpStream) {
+fn close_from_the_client(client: TcpStream, accepted: &TcpStream) {
     drop(client);
     let until = Instant::now() + Duration::from_secs(1);
-    let mut reader = &accepted;
+    let mut reader = accepted;
     let mut rest = [0; 64];
     loop {
         let left = until.saturating_duration_since(Instant::now());

@@ -89,7 +89,7 @@ async fn an_expired_code_is_refused() {
         assert_node_in_no_network(&a).await;
         assert_node_in_no_network(&b).await;
     })
-    .await
+    .await;
 }
 
 /// A code that a newer invite replaced is refused, in the same words.
@@ -117,7 +117,7 @@ async fn a_replaced_code_is_refused() {
 
         assert_node_in_no_network(&a).await;
     })
-    .await
+    .await;
 }
 
 /// A secret the node never issued is refused, and the code it did issue still works:
@@ -157,7 +157,7 @@ async fn a_wrong_secret_is_refused_and_the_real_code_still_works() {
         let network_a = client_c.network().await.expect("network on C");
         assert!(network_a.is_member(a.id()), "C joined A's network");
     })
-    .await
+    .await;
 }
 
 /// A node cannot join its own invite: that would make it a member of its own network.
@@ -187,7 +187,7 @@ async fn a_node_cannot_join_its_own_invite() {
 
         assert_node_in_no_network(&a).await;
     })
-    .await
+    .await;
 }
 
 /// A joiner learns the members its inviter already had, though it never met them.
@@ -229,7 +229,7 @@ async fn a_joiner_lists_the_members_its_inviter_had() {
         );
         assert_eq!(network_a.members.len(), 2, "{network_a:?}");
     })
-    .await
+    .await;
 }
 
 /// Neither node lists itself: a member list holds the *other* members.
@@ -261,7 +261,7 @@ async fn neither_node_lists_itself_after_a_join() {
             "B lists A and nobody else: {network_b:?}"
         );
     })
-    .await
+    .await;
 }
 
 /// Both nodes still hold the network after they are stopped and started again: the join
@@ -313,7 +313,7 @@ async fn both_nodes_keep_the_network_after_restarting() {
             );
         }
     })
-    .await
+    .await;
 }
 
 /// A join whose answer never arrived can be done again, with a new code, and the network
@@ -376,7 +376,7 @@ async fn a_member_whose_join_was_lost_can_join_again() {
         );
         assert_eq!(network_b.members.len(), 1, "B lists A once: {network_b:?}");
     })
-    .await
+    .await;
 }
 
 /// A node's newest join beats its own earlier leave, even at an inviter that never heard
@@ -458,7 +458,7 @@ async fn a_rejoin_beats_a_leave_the_inviter_never_heard_of() {
             "and kept I's stamp: {on_m}",
         );
     })
-    .await
+    .await;
 }
 
 /// The entry for `node` in a node's record.
@@ -536,7 +536,7 @@ async fn a_joiner_moves_its_counter_past_the_state_it_was_given() {
             "J's counter {counter} is past every stamp it holds: {on_j}",
         );
     })
-    .await
+    .await;
 }
 
 /// A join is refused when the address the invite carries does not belong to the node the
@@ -581,7 +581,7 @@ async fn an_invite_answered_by_the_wrong_node_is_refused() {
         assert_node_in_no_network(&a).await;
         assert_node_in_no_network(&b).await;
     })
-    .await
+    .await;
 }
 
 /// A join against an address nothing answers on ends as "unreachable", within the joining
@@ -633,7 +633,7 @@ async fn a_join_to_a_node_that_is_not_running_is_unreachable() {
         // Nothing was recorded: a join that never reached anyone made nobody a member.
         assert_node_in_no_network(&c).await;
     })
-    .await
+    .await;
 }
 
 /// An inviter that takes the connection and then answers nothing is a timeout, not an
@@ -677,7 +677,7 @@ async fn an_inviter_that_answers_nothing_is_a_timeout() {
 
         silent.close().await;
     })
-    .await
+    .await;
 }
 
 /// A join limit is a ceiling, not a delay: a join that fits inside a short one still joins.
@@ -704,7 +704,7 @@ async fn a_join_inside_its_limit_is_not_cut_short() {
         assert!(network_c.network.is_some(), "and not two empty ones");
         assert!(network_c.is_member(a.id()), "C lists A: {network_c:?}");
     })
-    .await
+    .await;
 }
 
 /// An endpoint that answers `noos/join/2` dials and then says nothing, holding the

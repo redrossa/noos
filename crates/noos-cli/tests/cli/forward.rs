@@ -421,7 +421,7 @@ fn fails_with(run: &mut Noos, args: &[&str], path: &Path, error: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "`noos {args:?}`: {stderr}");
     assert_eq!(stderr, error);
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
 }
 
 /// Something already at the path is refused before anything is created, and left as it was. A
@@ -596,7 +596,7 @@ fn a_member_on_an_older_release_does_not_expose_anything() {
     let exposed = sockets.path().join("web.sock");
     let _server = Server::echo(&exposed);
     // A node that doesn't speak the protocol, as noos 0.1.12 doesn't, though it has the name.
-    let inviter = Inviter::spawn_with(|config| config.share_sockets = false);
+    let inviter = Inviter::spawn_with(|config| config.withhold(noos_node::Shared::Sockets));
     inviter.node().expose("web", &exposed);
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = joined_node(&home, &inviter);

@@ -1,6 +1,7 @@
 //! Where a node keeps its state and how it reaches other nodes.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fmt,
     net::{Ipv4Addr, SocketAddr},
@@ -94,7 +95,7 @@ pub const NETWORK_LOCAL: &str = "local";
 /// What [`Config::invite_ttl`] starts at. Nothing reads it from the environment: it is
 /// the node's own setting rather than something each command decides, and only a test has
 /// a reason to want a shorter one.
-pub const DEFAULT_INVITE_TTL: Duration = Duration::from_secs(10 * 60);
+pub const DEFAULT_INVITE_TTL: Duration = Duration::from_mins(10);
 
 /// How long a node waits for one member to take an announcement about a join.
 ///
@@ -186,6 +187,7 @@ impl Platform {
     /// [`Error::MissingDataDir`] names them.
     ///
     /// [`Error::MissingDataDir`]: crate::Error::MissingDataDir
+    #[must_use]
     pub fn default_dir_vars(self) -> &'static str {
         match self {
             Platform::Linux | Platform::MacOs => "XDG_DATA_HOME or HOME",
@@ -322,6 +324,53 @@ pub enum NetworkMode {
     LocalOnly,
 }
 
+/// What a node shares with its members that a node on an older release lacks. A test withholds
+/// one, in [`Config::withheld`], to make a node stand in for a node on that release: one that is
+/// otherwise the same on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Shared {
+    /// Its hardware, on `noos/resources/1`. Withheld, the node stands in for a node on noos
+    /// 0.1.0: one that neither answers nor dials that protocol.
+    Hardware,
+    /// The members removed from its network, on `noos/removals/1`. Withheld, the node stands in
+    /// for a node on noos 0.1.9: one that neither answers nor dials that protocol, so it never
+    /// learns of a removal.
+    Removals,
+    /// Its usage, on `noos/usage/1`. Withheld, the node stands in for a node on noos 0.1.11 or
+    /// earlier: one that neither answers nor dials that protocol.
+    Usage,
+    /// Its exposed sockets, answering members that forward them on `noos/forward/1`. Withheld,
+    /// the node stands in for a node on noos 0.1.12 or earlier: one that doesn't answer that
+    /// protocol.
+    Sockets,
+    /// The names it exposes, given to its members with theirs taken, on `noos/services/1`.
+    /// Withheld, the node stands in for a node on noos 0.1.15 or earlier: one that neither
+    /// answers nor dials that protocol. Unlike [`Hardware`](Self::Hardware), it leaves
+    /// [`Config::post_quantum`] on, as 0.1.15 has it.
+    Services,
+    /// Running commands for its members, answering them on `noos/run/1`. Withheld, the node
+    /// stands in for a node on noos 0.1.15 or earlier: one that doesn't answer that protocol.
+    /// Unlike [`Hardware`](Self::Hardware), it leaves [`Config::post_quantum`] on, since 0.1.15
+    /// already agrees its keys with X25519MLKEM768.
+    Runs,
+    /// Its name, given to its members with theirs taken. Withheld, the node stands in for a node
+    /// on noos 0.1.33 or earlier: one that has no name, and doesn't give one or take its
+    /// members'. Like [`Runs`](Self::Runs), it leaves [`Config::post_quantum`] on, as 0.1.33 has
+    /// it.
+    Names,
+    /// Its network's name, learned, given to its members and taken from them, on a protocol of
+    /// its own. Withheld, the node stands in for a node on noos 0.1.40 or earlier: one that
+    /// neither learns the network's name nor passes it on. Like [`Names`](Self::Names), it
+    /// leaves [`Config::post_quantum`] on, as 0.1.40 has it.
+    NetworkName,
+    /// When it exposed and unexposed each name, given to its members with theirs taken, so the
+    /// name exposed last, wherever it was, is the one the network uses. Withheld, the node
+    /// stands in for a node on noos 0.1.37 or earlier: one that gives its names without those
+    /// times, ignores the times its members give, and lists every node that exposes a name.
+    /// Like [`Runs`](Self::Runs), it leaves [`Config::post_quantum`] on, as 0.1.37 has it.
+    ExposureTimes,
+}
+
 /// Settings shared by [`Node`](crate::Node) and [`Client`](crate::Client).
 ///
 /// The CLI finds its local node through the same `Config` the daemon was started with,
@@ -392,70 +441,12 @@ pub struct Config {
     /// Where this node looks for the tools it reads its hardware with (`df`, `uname` and the
     /// like), as a `PATH`. `None` is this process's own `PATH` when the node starts.
     pub tool_path: Option<OsString>,
-    /// Whether this node shares hardware with its members, on `noos/resources/1`.
+    /// What this node withholds from its members, to stand in for a node on an older release
+    /// that lacks it: see [`Shared`].
     ///
-    /// `true` unless a test turns it off, which makes the node stand in for a node on noos
-    /// 0.1.0: one that neither answers nor dials that protocol, and is otherwise the same on
-    /// the wire.
-    pub share_hardware: bool,
-    /// Whether this node shares the members removed from its network with its members, on
-    /// `noos/removals/1`.
-    ///
-    /// `true` unless a test turns it off, which makes the node stand in for a node on noos
-    /// 0.1.9: one that neither answers nor dials that protocol, so it never learns of a
-    /// removal, and is otherwise the same on the wire.
-    pub share_removals: bool,
-    /// Whether this node shares its usage with its members, on `noos/usage/1`.
-    ///
-    /// `true` unless a test turns it off, which makes the node stand in for a node on noos
-    /// 0.1.11 or earlier: one that neither answers nor dials that protocol, and is otherwise
-    /// the same on the wire.
-    pub share_usage: bool,
-    /// Whether this node answers members that forward its exposed sockets, on
-    /// `noos/forward/1`.
-    ///
-    /// `true` unless a test turns it off, which makes the node stand in for a node on noos
-    /// 0.1.12 or earlier: one that doesn't answer that protocol, and is otherwise the same on
-    /// the wire.
-    pub share_sockets: bool,
-    /// Whether this node gives the names it exposes to its members, and takes theirs, on
-    /// `noos/services/1`.
-    ///
-    /// `true` unless a test turns it off, which makes the node stand in for a node on noos
-    /// 0.1.15 or earlier: one that neither answers nor dials that protocol, and is otherwise the
-    /// same on the wire. Unlike the other `share_` settings, it leaves
-    /// [`post_quantum`](Self::post_quantum) on, as 0.1.15 has it.
-    pub share_services: bool,
-    /// Whether this node answers members that run commands on it, on `noos/run/1`.
-    ///
-    /// `true` unless a test turns it off, which makes the node stand in for a node on noos 0.1.15
-    /// or earlier: one that doesn't answer that protocol, and is otherwise the same on the wire.
-    /// Unlike the other `share_` settings, it leaves [`post_quantum`](Self::post_quantum) on,
-    /// since 0.1.15 already agrees its keys with X25519MLKEM768.
-    pub share_runs: bool,
-    /// Whether this node has a name, gives it to its members, and takes theirs.
-    ///
-    /// `true` unless a test turns it off, which makes the node stand in for a node on noos 0.1.33
-    /// or earlier: one that has no name, doesn't give one or take its members', and is otherwise
-    /// the same on the wire. Like [`share_runs`](Self::share_runs), it leaves
-    /// [`post_quantum`](Self::post_quantum) on, as 0.1.33 has it.
-    pub share_names: bool,
-    /// Whether this node knows its network's name, gives it to its members, and takes it from
-    /// them, on a protocol of its own.
-    ///
-    /// `true` unless a test turns it off, which makes the node stand in for a node on noos 0.1.40
-    /// or earlier: one that neither learns the network's name nor passes it on, and is otherwise
-    /// the same on the wire. Like [`share_names`](Self::share_names), it leaves
-    /// [`post_quantum`](Self::post_quantum) on, as 0.1.40 has it.
-    pub share_network_name: bool,
-    /// Whether this node gives its members when it exposed and unexposed each name, and takes
-    /// theirs, so the name exposed last, wherever it was, is the one the network uses.
-    ///
-    /// `true` unless a test turns it off, which makes the node stand in for a node on noos 0.1.37
-    /// or earlier: one that gives its names without those times, ignores the times its members
-    /// give, and lists every node that exposes a name. Like [`share_runs`](Self::share_runs), it
-    /// leaves [`post_quantum`](Self::post_quantum) on, as 0.1.37 has it.
-    pub share_exposure_times: bool,
+    /// Empty unless a test fills it: a node shares everything. Use [`shares`](Self::shares) and
+    /// [`withhold`](Self::withhold).
+    pub withheld: BTreeSet<Shared>,
     /// The UDP port this node's endpoint binds, on IPv4 only.
     ///
     /// `None` unless a test sets one, which lets the system pick a port, on IPv4 and IPv6. A
@@ -470,7 +461,8 @@ pub struct Config {
     /// 0.1.14 or earlier: one that agrees its keys with X25519 alone, and is otherwise the same
     /// on the wire.
     ///
-    /// Turning off any of the `share_` settings turns this off too: each stands in for a release
+    /// Withholding [`Shared::Hardware`], [`Shared::Removals`], [`Shared::Usage`] or
+    /// [`Shared::Sockets`] turns this off too: each stands in for a release
     /// from before X25519MLKEM768.
     pub post_quantum: bool,
     /// The file this node writes the key exchange of each of its connections to:
@@ -544,11 +536,13 @@ impl FromStr for DnsAddress {
 impl DnsAddress {
     /// The socket addresses it stands for, in the order to listen on them: `localhost` is
     /// 127.0.0.1, then `::1`, as for a [`TreeAddress`].
+    #[must_use]
     pub fn socket_addrs(&self) -> Vec<SocketAddr> {
         self.tcp.socket_addrs()
     }
 
     /// Whether its host is `localhost`, which stands for more than one address.
+    #[must_use]
     pub fn is_localhost(&self) -> bool {
         self.tcp.is_localhost()
     }
@@ -561,6 +555,7 @@ impl DnsAddress {
     /// [`DnsAddress::default`] is this for [`Platform::CURRENT`], and a config takes its own
     /// platform's: [`Config::new`] this build's, and [`Config::from_vars_on`] the one it is given,
     /// when [`ENV_DNS_ADDRESS`] is unset or empty.
+    #[must_use]
     pub fn default_on(platform: Platform) -> DnsAddress {
         let text = match platform {
             Platform::Windows => "127.0.0.1:53",
@@ -622,11 +617,13 @@ impl FromStr for TreeAddress {
 impl TreeAddress {
     /// The socket addresses it stands for, in the order to listen on them: `localhost` is
     /// 127.0.0.1, then `::1`.
+    #[must_use]
     pub fn socket_addrs(&self) -> Vec<SocketAddr> {
         self.tcp.socket_addrs()
     }
 
     /// Whether its host is `localhost`, which stands for more than one address.
+    #[must_use]
     pub fn is_localhost(&self) -> bool {
         self.tcp.is_localhost()
     }
@@ -639,6 +636,19 @@ impl fmt::Display for TreeAddress {
 }
 
 impl Config {
+    /// Whether this node shares `shared` with its members: unless it is
+    /// [withheld](Self::withheld).
+    #[must_use]
+    pub fn shares(&self, shared: Shared) -> bool {
+        !self.withheld.contains(&shared)
+    }
+
+    /// Withhold `shared` from this node's members, to stand in for a node on a release that
+    /// lacks it.
+    pub fn withhold(&mut self, shared: Shared) {
+        self.withheld.insert(shared);
+    }
+
     /// A config with `data_dir` as its only setting.
     ///
     /// The socket is `<data_dir>/noos.sock` (a named pipe named after `data_dir` on Windows),
@@ -669,15 +679,7 @@ impl Config {
             idle_limit: DEFAULT_IDLE_LIMIT,
             test_root: None,
             tool_path: None,
-            share_hardware: true,
-            share_removals: true,
-            share_usage: true,
-            share_sockets: true,
-            share_services: true,
-            share_runs: true,
-            share_names: true,
-            share_network_name: true,
-            share_exposure_times: true,
+            withheld: BTreeSet::new(),
             bind_port: None,
             post_quantum: true,
             key_exchange_log: None,
@@ -782,9 +784,9 @@ impl Config {
             network,
             test_root,
             key_exchange_log,
-            test_hostname,
-            tree_address,
             run_keep,
+            tree_address,
+            test_hostname,
             dns_addresses,
             dns_address,
             ..Config::new_on(platform, data_dir)
@@ -795,6 +797,7 @@ impl Config {
     ///
     /// Written with mode `0600` (owner read/write only) so no other user on the
     /// machine can read it. Its absence means the node has not run yet.
+    #[must_use]
     pub fn secret_key_path(&self) -> PathBuf {
         self.data_dir.join("secret.key")
     }
@@ -818,6 +821,7 @@ impl Config {
     ///
     /// [`NetworkMode::LocalOnly`]: crate::NetworkMode::LocalOnly
     /// [`Node::spawn`]: crate::Node::spawn
+    #[must_use]
     pub fn network_path(&self) -> PathBuf {
         self.data_dir.join("network.json")
     }
@@ -828,6 +832,7 @@ impl Config {
     /// Kept so a member that cannot be reached is still reported with the hardware it last
     /// gave, across restarts of this node. JSON, mode `0600`. Its absence means this node has
     /// received nobody's hardware.
+    #[must_use]
     pub fn resources_path(&self) -> PathBuf {
         self.data_dir.join("resources.json")
     }
@@ -837,6 +842,7 @@ impl Config {
     /// Each name `noos expose` gave, with the absolute path of its socket. Kept so the names
     /// survive a restart; leaving or joining a network doesn't change them. JSON, mode `0600`.
     /// Its absence means nothing is exposed.
+    #[must_use]
     pub fn exposed_path(&self) -> PathBuf {
         self.data_dir.join("exposed.json")
     }
@@ -846,6 +852,7 @@ impl Config {
     /// Kept so a member that cannot be reached is still listed with the names it last gave,
     /// across restarts of this node. Names only: a member never gives the paths or addresses
     /// behind them. JSON, mode `0600`. Its absence means no member has given any.
+    #[must_use]
     pub fn services_path(&self) -> PathBuf {
         self.data_dir.join("services.json")
     }
@@ -856,6 +863,7 @@ impl Config {
     /// and each name it has learned with the address it took, so both are kept across restarts
     /// and a name keeps its address for good: see the `dns` module. JSON, mode `0600`. Its
     /// absence means DNS is off and no name has taken an address.
+    #[must_use]
     pub fn dns_path(&self) -> PathBuf {
         self.data_dir.join("dns.json")
     }
@@ -865,6 +873,7 @@ impl Config {
     /// Each node ID `noos accept-runs add` gave, until `noos accept-runs remove` takes it out or
     /// that member leaves or is removed from the network. JSON, mode `0600`. Its absence means no
     /// member may run commands on this node.
+    #[must_use]
     pub fn accept_runs_path(&self) -> PathBuf {
         self.data_dir.join("accept-runs.json")
     }
@@ -876,6 +885,7 @@ impl Config {
     /// JSON, mode `0600`. Its absence means the owner never set or cleared one, and the node takes
     /// its name from its hostname as it starts: see
     /// [`NodeName::from_hostname`](crate::NodeName::from_hostname).
+    #[must_use]
     pub fn name_path(&self) -> PathBuf {
         self.data_dir.join("name.json")
     }
@@ -884,6 +894,7 @@ impl Config {
     ///
     /// One line for each run this node refused, started, or saw end. Appended to, never shortened
     /// or deleted, and readable and writable only by the user the node runs as.
+    #[must_use]
     pub fn runs_log_path(&self) -> PathBuf {
         self.data_dir.join("runs.log")
     }
@@ -893,6 +904,7 @@ impl Config {
     ///
     /// Each copy or set of changes is a folder in it, deleted once the run is over. Readable only
     /// by the user the node runs as: mode `0700`, or an access list of that user alone on Windows.
+    #[must_use]
     pub fn runs_path(&self) -> PathBuf {
         self.data_dir.join("runs")
     }
@@ -903,6 +915,7 @@ impl Config {
     /// A Unix socket, mode `0600`, there while the node runs: see the `tree` module. A node on
     /// Windows serves no tree here, only on [`tree_address`](Self::tree_address) when it has one,
     /// so nothing is ever at this path there.
+    #[must_use]
     pub fn tree_path(&self) -> PathBuf {
         self.data_dir.join("noos.9p")
     }
@@ -912,6 +925,7 @@ impl Config {
     ///
     /// 32 lowercase hex characters and a newline, new each time a node with a tree address
     /// starts, readable only by the user the node runs as, and there only while such a node runs.
+    #[must_use]
     pub fn tree_token_path(&self) -> PathBuf {
         self.data_dir.join("9p-token")
     }
@@ -937,6 +951,7 @@ impl Config {
     /// sends you.
     ///
     /// [`Error::DaemonFailedToStart`]: crate::Error::DaemonFailedToStart
+    #[must_use]
     pub fn log_path(&self) -> PathBuf {
         self.data_dir.join("node.log")
     }
@@ -969,6 +984,7 @@ impl Config {
     /// only a leftover file.
     ///
     /// [`Error::AlreadyRunning`]: crate::Error::AlreadyRunning
+    #[must_use]
     pub fn lock_path(&self) -> PathBuf {
         self.data_dir.join("node.lock")
     }

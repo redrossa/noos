@@ -3,11 +3,11 @@
 //!
 //! A member that has to be reached again by members that did not see it restart is started on a
 //! port of its own ([`Config::bind_port`]), so it comes back on the address they hold for it. A
-//! node with [`Config::share_network_name`] off stands in for a node on noos 0.1.40, which has no
+//! node with [`Shared::NetworkName`] withheld stands in for a node on noos 0.1.40, which has no
 //! network names.
 //!
 //! [`Config::bind_port`]: noos_node::Config::bind_port
-//! [`Config::share_network_name`]: noos_node::Config::share_network_name
+//! [`Shared::NetworkName`]: noos_node::Shared::NetworkName
 
 use std::time::{Duration, Instant};
 
@@ -72,7 +72,7 @@ async fn spawn(kind: Kind) -> TestNode {
             config.bind_port = Some(free_port());
         }
         if kind.old {
-            config.share_network_name = false;
+            config.withhold(noos_node::Shared::NetworkName);
         }
     })
     .await
@@ -258,7 +258,7 @@ async fn a_node_in_no_network_has_no_network_name() {
         join(&b, &a).await;
         assert_eq!(name_of(&a).await, None, "the setting changed nothing");
     })
-    .await
+    .await;
 }
 
 /// A network has no name until a member sets one: neither the inviter nor the node that joined has
@@ -273,7 +273,7 @@ async fn a_new_network_has_no_name() {
             assert_eq!(name_of(node).await, None);
         }
     })
-    .await
+    .await;
 }
 
 /// The member that sets or clears the name has it at once, and every other member learns it, and
@@ -303,7 +303,7 @@ async fn any_member_sets_or_clears_the_name_and_every_member_learns_it() {
             }
         }
     })
-    .await
+    .await;
 }
 
 /// Clearing a network that has no name is no failure, and leaves it with none.
@@ -317,7 +317,7 @@ async fn clearing_a_network_with_no_name_is_no_failure() {
         tokio::time::sleep(QUIET).await;
         assert_eq!(name_of(&nodes[0]).await, None);
     })
-    .await
+    .await;
 }
 
 /// A node that joins a network that has a name learns it within 10 seconds, from the member it
@@ -335,7 +335,7 @@ async fn a_node_that_joins_learns_the_name() {
         join(&c, &b).await;
         until_named(&c, "C, which joined through B, learns it", Some("reno")).await;
     })
-    .await
+    .await;
 }
 
 /// A member that was offline while the name changed learns it when it next reaches a member that
@@ -357,7 +357,7 @@ async fn a_member_that_was_offline_learns_the_name_from_any_member_that_has_it()
         let c = c_offline.start().await;
         until_named(&c, "C learns the name from B", Some("reno")).await;
     })
-    .await
+    .await;
 }
 
 /// The two nodes of `nodes`, the one with the greater node ID first.
@@ -393,7 +393,7 @@ async fn of_names_set_apart_every_member_ends_with_the_one_set_last() {
         assert_eq!(name_of(&early).await.as_deref(), Some("late"));
         assert_eq!(name_of(&late).await.as_deref(), Some("late"));
     })
-    .await
+    .await;
 }
 
 /// A clear is a change like any other: a member that clears the name after another member, which
@@ -419,7 +419,7 @@ async fn a_clear_made_last_wins_over_a_name_set_apart_before_it() {
         assert_eq!(name_of(&early).await, None);
         assert_eq!(name_of(&late).await, None);
     })
-    .await
+    .await;
 }
 
 /// The name is kept across restarts, with no member there to give it back, and so is a clear.
@@ -445,7 +445,7 @@ async fn the_name_is_kept_across_restarts() {
         assert_eq!(name_of(&b).await, None, "B kept the clear");
         drop(a_offline);
     })
-    .await
+    .await;
 }
 
 /// Leaving forgets the name, across a restart too, and a node that then joins a network with no
@@ -480,7 +480,7 @@ async fn leaving_forgets_the_name() {
             "the network B left keeps its name"
         );
     })
-    .await
+    .await;
 }
 
 /// A node that leaves a network with a name and joins another network that has one takes that
@@ -509,7 +509,7 @@ async fn a_node_that_joins_another_network_takes_its_name() {
         }
         assert_eq!(name_of(a).await.as_deref(), Some("reno"));
     })
-    .await
+    .await;
 }
 
 /// A member on noos 0.1.40, which has no network names, still joins a network that has a name,
@@ -544,7 +544,7 @@ async fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
             .await
             .expect("B pings the old member");
     })
-    .await
+    .await;
 }
 
 /// A member on noos 0.1.40 neither learns the name nor passes it on: it has none after A, which
@@ -576,5 +576,5 @@ async fn a_member_on_the_previous_release_does_not_pass_the_name_on() {
         let _a = a_offline.start_on_its_port().await;
         until_named(&c, "C learns the name from A", Some("reno")).await;
     })
-    .await
+    .await;
 }

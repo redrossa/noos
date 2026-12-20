@@ -1202,7 +1202,7 @@ fn run_refuses_requirements_that_are_not_valid_or_go_with_a_node_id() {
 /// `noos accept-runs` lists, `add` and `remove` each take one full node ID or name.
 #[test]
 fn accept_runs_receives_its_action_and_node_id() {
-    let names = NODE_NAMES.iter().map(|name| name.to_string());
+    let names = NODE_NAMES.iter().map(std::string::ToString::to_string);
     for id in sample_ids().into_iter().chain(names) {
         assert_eq!(calls_for(&["accept-runs"]), [accept_runs(None)]);
         for action in ["add", "remove"] {

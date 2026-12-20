@@ -38,11 +38,13 @@ impl Network {
     ///
     /// This node's own ID is not a member of its own network, and neither is a
     /// member that has left.
+    #[must_use]
     pub fn is_member(&self, node: NodeId) -> bool {
         self.members.iter().any(|member| member.node == node)
     }
 
     /// This node's record for `node`, if it is a member.
+    #[must_use]
     pub fn member(&self, node: NodeId) -> Option<&Member> {
         self.members.iter().find(|member| member.node == node)
     }

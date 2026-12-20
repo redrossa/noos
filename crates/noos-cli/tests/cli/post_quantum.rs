@@ -294,7 +294,36 @@ fn a_node_on_0_1_14_falls_back_to_x25519_and_works_as_before() {
         assert_eq!(after_the_time(&line, member), "direct");
     }
 
-    // Hardware, both ways, and usage where the old node can measure its free memory.
+    hardware_and_usage_arrive(&run, &old, this);
+
+    let local = free_port();
+    let (running, mut stream) = forward(
+        &mut run,
+        old.id(),
+        "web",
+        &format!("tcp:127.0.0.1:{local}"),
+        v4(local),
+    );
+    echoes(&mut stream, b"hello");
+    drop(stream);
+    stop_quietly(running);
+
+    run.reset_args()
+        .args(["remove", &third.id().to_string()])
+        .assert()
+        .success();
+    wait_until("the old node to learn of the removal", || {
+        !listed(&network(old.config())).contains(&third.id())
+    });
+
+    let connections = until_every_protocol(&noos_log);
+    all_agreed_with(&connections, "X25519", "the noos node");
+    all_agreed_with(&logged(&old_log), "X25519", "the old node");
+}
+
+/// The hardware of `run`'s node, `this`, and of `old`'s arrives at the other, and the usage of
+/// `old`'s at `run`'s where the old node can measure its free memory.
+fn hardware_and_usage_arrive(run: &Noos, old: &Inviter, this: NodeId) {
     wait_until("the hardware of the old node to arrive", || {
         let resources = block_on(async {
             let mut client = Client::connect(run.config()).await.expect("connect");
@@ -334,30 +363,6 @@ fn a_node_on_0_1_14_falls_back_to_x25519_and_works_as_before() {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-
-    let local = free_port();
-    let (running, mut stream) = forward(
-        &mut run,
-        old.id(),
-        "web",
-        &format!("tcp:127.0.0.1:{local}"),
-        v4(local),
-    );
-    echoes(&mut stream, b"hello");
-    drop(stream);
-    stop_quietly(running);
-
-    run.reset_args()
-        .args(["remove", &third.id().to_string()])
-        .assert()
-        .success();
-    wait_until("the old node to learn of the removal", || {
-        !listed(&network(old.config())).contains(&third.id())
-    });
-
-    let connections = until_every_protocol(&noos_log);
-    all_agreed_with(&connections, "X25519", "the noos node");
-    all_agreed_with(&logged(&old_log), "X25519", "the old node");
 }
 
 /// A node keeps the node ID its key from 0.1.14 gives: the key file is read as it was written.

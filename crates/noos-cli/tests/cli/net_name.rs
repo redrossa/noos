@@ -2,7 +2,7 @@
 //! and clears, and which `noos net` ends its `network` row with.
 //!
 //! This node is the `noos` binary's; the members are nodes inside the test ([`Inviter`],
-//! [`LocalNode`]). A member with [`noos_node::Config::share_network_name`] off stands in for a
+//! [`LocalNode`]). A member with [`noos_node::Shared::NetworkName`] withheld stands in for a
 //! node on noos 0.1.40, which has no network names. Every address here is a TCP address or none,
 //! so the tests run on Windows too.
 
@@ -321,7 +321,7 @@ fn a_name_with_clear_is_a_usage_error() {
             stderr.contains("Usage: noos net name [OPTIONS] [NAME]"),
             "{stderr}"
         );
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
         assert!(!node_running(node.config()), "{args:?} started a node");
     }
 }
@@ -548,7 +548,9 @@ fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
     let this = node_id(nodes.run.config());
 
     let home = tempfile::tempdir().expect("the old member's NOOS_HOME");
-    let old = LocalNode::in_dir_with(&home, |config| config.share_network_name = false);
+    let old = LocalNode::in_dir_with(&home, |config| {
+        config.withhold(noos_node::Shared::NetworkName);
+    });
     let code = stdout_of(&mut nodes.run, &["invite"]);
     old.block_on(async {
         let mut client = noos_node::Client::connect(old.config())

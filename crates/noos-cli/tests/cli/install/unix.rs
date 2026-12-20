@@ -138,7 +138,7 @@ case $1 in
 esac
 "#;
 
-/// gh: logs every run. `auth status` answers STUB_GH_AUTH (0 is logged in), and anything else
+/// gh: logs every run. `auth status` answers `STUB_GH_AUTH` (0 is logged in), and anything else
 /// fails, so an installer that leaned on gh would behave differently with it.
 const GH: &str = r#"#!/bin/sh
 printf 'gh %s\n' "$*" >>"$STUB_LOG"
@@ -150,8 +150,8 @@ esac
 "#;
 
 /// curl: logs its arguments, and any config it reads on stdin, then answers the URL from
-/// STUB_WEB/<url without https://>. A file there is a 200 with that body, a `.status` file
-/// beside it is that HTTP status, and anything else is a 404. STUB_OFFLINE fails as with no
+/// `STUB_WEB`/<url without https://>. A file there is a 200 with that body, a `.status` file
+/// beside it is that HTTP status, and anything else is a 404. `STUB_OFFLINE` fails as with no
 /// network. `-f` turns an HTTP error into exit 22, and `-w` prints `%{http_code}` as curl does.
 const CURL: &str = r#"#!/bin/sh
 {
@@ -200,7 +200,7 @@ if [ -n "$write" ]; then
 fi
 "#;
 
-/// The noos in each archive: says its version and logs every run. `status` answers STUB_NODE:
+/// The noos in each archive: says its version and logs every run. `status` answers `STUB_NODE`:
 /// `running`, `fail` to fail, and anything else is `not running`.
 fn noos_stub(version: &str, target: &str) -> String {
     format!(
@@ -277,7 +277,7 @@ fn web() -> &'static Path {
                 for asset in [format!("{name}.sha256"), name] {
                     assets.push(json!({
                         "name": asset,
-                        "uploader": { "login": "github-actions[bot]", "id": 41898282 },
+                        "uploader": { "login": "github-actions[bot]", "id": 41_898_282 },
                         "browser_download_url": format!("{DOWNLOADS}/{tag}/{asset}"),
                     }));
                 }
@@ -340,7 +340,7 @@ struct Case {
 }
 
 impl Case {
-    /// Linux on x86_64, no gh, no GITHUB_TOKEN, the default install folder off the PATH.
+    /// Linux on `x86_64`, no gh, no `GITHUB_TOKEN`, the default install folder off the PATH.
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("a temp folder");
         let root = dir.path();
@@ -501,7 +501,7 @@ impl Case {
     }
 
     /// The version and target of the noos installed in `dir`, the only file there.
-    fn installed_in(&self, dir: &Path) -> (String, String) {
+    fn installed_in(dir: &Path) -> (String, String) {
         let names: Vec<_> = fs::read_dir(dir)
             .expect("read the install folder")
             .map(|entry| entry.expect("an entry").file_name())
@@ -523,7 +523,7 @@ impl Case {
     }
 
     fn installed(&self) -> (String, String) {
-        self.installed_in(&self.install_dir())
+        Self::installed_in(&self.install_dir())
     }
 
     fn assert_nothing_installed(&self) {
@@ -1053,7 +1053,7 @@ fn install_sh_installs_into_noos_install_dir() {
         ],
     );
     assert_eq!(
-        case.installed_in(&dir),
+        Case::installed_in(&dir),
         ("1.2.3".to_owned(), TARGET.to_owned())
     );
     assert!(

@@ -304,6 +304,7 @@ enum Unelevated {
 
 impl Unelevated {
     fn start(run: &Noos, args: &[&str]) -> Unelevated {
+        use std::fmt::Write as _;
         let mut command = run.std_command();
         if !elevated() {
             let child = command
@@ -321,16 +322,19 @@ impl Unelevated {
             let key = key.to_string_lossy();
             match value {
                 Some(value) => {
-                    script.push_str(&format!("set \"{key}={}\"\r\n", value.to_string_lossy()));
+                    let _ = write!(script, "set \"{key}={}\"\r\n", value.to_string_lossy());
                 }
-                None => script.push_str(&format!("set \"{key}=\"\r\n")),
+                None => {
+                    let _ = write!(script, "set \"{key}=\"\r\n");
+                }
             }
         }
-        script.push_str(&format!(
+        let _ = write!(
+            script,
             "\"{}\" {} < nul > nul 2> nul\r\nexit /b %ERRORLEVEL%\r\n",
             Path::new(command.get_program()).display(),
             args.join(" ")
-        ));
+        );
         let job = dir.path().join("job.cmd");
         std::fs::write(&job, script).expect("write the batch file");
         let child =

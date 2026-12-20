@@ -61,7 +61,7 @@ async fn ping_a_member_returns_a_pong() {
         let pong = client_b.ping(a.id()).await.expect("B pings A");
         assert!(pong.rtt < Duration::from_secs(5), "{pong:?}");
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -82,7 +82,7 @@ async fn ping_a_node_that_is_not_a_member_is_refused() {
             other => panic!("expected NotMember for C, got {other:?}"),
         }
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -101,7 +101,7 @@ async fn ping_an_unknown_node_id_is_refused() {
             other => panic!("expected NotMember for an unknown id, got {other:?}"),
         }
     })
-    .await
+    .await;
 }
 
 /// A member that is not running is an unreachable node, within the node's own limit on a
@@ -146,7 +146,7 @@ async fn a_stopped_member_is_unreachable() {
         let member = network_a.member(b_id).expect("B is still a member");
         assert_eq!(member.connection, None, "{member:?}");
     })
-    .await
+    .await;
 }
 
 /// A failed ping must not make the node slow to stop.
@@ -182,7 +182,7 @@ async fn a_failed_ping_does_not_slow_down_shutdown() {
             "A took {took:?} to shut down after a failed ping",
         );
     })
-    .await
+    .await;
 }
 
 /// A member dialled at a good address still refuses a ping when it does not list the pinger,
@@ -244,7 +244,7 @@ async fn a_member_that_does_not_list_the_pinger_refuses_it() {
             "being pinged enrolled nobody: {network_b:?}",
         );
     })
-    .await
+    .await;
 }
 
 /// A pong names the link it travelled on. In `LocalOnly` there are no relays at all, so a
@@ -266,7 +266,7 @@ async fn a_ping_reports_the_route_it_travelled() {
             "a pong carries a measured time: {pong:?}"
         );
     })
-    .await
+    .await;
 }
 
 /// A member that takes the dial and answers nothing is a timeout, reported with the limit the
@@ -307,7 +307,7 @@ async fn a_member_that_answers_nothing_is_a_timeout() {
 
         silent.close().await;
     })
-    .await
+    .await;
 }
 
 /// Two members that never met, and never invited each other, can still reach each other.
@@ -327,7 +327,7 @@ async fn a_member_pings_a_member_it_never_met() {
             .expect("C pings B without going through A");
         assert!(pong.rtt > Duration::ZERO, "{pong:?}");
     })
-    .await
+    .await;
 }
 
 /// The members a joiner was only *listed* in an answer are members it can dial.
@@ -350,5 +350,5 @@ async fn a_joiner_pings_a_member_its_inviter_only_listed() {
             .expect("D pings A, a member it never met");
         assert!(pong.rtt > Duration::ZERO, "{pong:?}");
     })
-    .await
+    .await;
 }

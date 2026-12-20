@@ -80,7 +80,7 @@ pub(crate) fn free_port_probing(
     const COUNT: u16 = 12_000;
 
     let ipv6 = has_ipv6();
-    let start = std::process::id() as u16 % COUNT;
+    let start = u16::try_from(std::process::id() & u32::from(u16::MAX)).expect("16 bits") % COUNT;
     let deadline = Instant::now() + wait;
     let mut tried = 0;
     loop {
@@ -405,6 +405,7 @@ impl TwoNodes {
 /// `noos exposed`'s output for `entries`, in the order given: each name padded to the longest
 /// name's length plus two, then its address.
 fn listing(entries: &[(&str, &str)]) -> String {
+    use std::fmt::Write as _;
     let width = entries
         .iter()
         .map(|(name, _)| name.len())
@@ -413,8 +414,10 @@ fn listing(entries: &[(&str, &str)]) -> String {
         + 2;
     entries
         .iter()
-        .map(|(name, address)| format!("{name:width$}{address}\n"))
-        .collect()
+        .fold(String::new(), |mut text, (name, address)| {
+            let _ = writeln!(text, "{name:width$}{address}");
+            text
+        })
 }
 
 /// Text starting with `tcp:` that isn't a TCP address of the stated form is a usage error, exit 2,
@@ -438,7 +441,7 @@ fn a_tcp_address_not_of_the_stated_form_is_a_usage_error() {
             stderr.starts_with("error: invalid value"),
             "clap's usage error for `noos {args:?}`: {stderr}",
         );
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
         assert!(
             !node_running(noos.config()),
             "`noos {args:?}` started no node"

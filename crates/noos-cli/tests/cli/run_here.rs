@@ -179,7 +179,7 @@ fn the_copy_holds_every_file_folder_and_link_unchanged() {
     std::fs::write(dir.path().join("binary"), [0u8, 1, 2, 0xff, 0xfe, b'\n'])
         .expect("a binary file");
     let big: String = (0..200_000)
-        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .map(|i| char::from(b'a' + u8::try_from(i % 26).expect("a letter")))
         .collect();
     put(dir.path(), "sub/big.txt", &big);
     #[cfg(unix)]
@@ -241,7 +241,7 @@ fn the_copy_leaves_out_what_noosignore_matches() {
         "file sub/rooted.txt - kept",
     ]
     .iter()
-    .map(|line| line.to_string())
+    .map(std::string::ToString::to_string)
     .collect();
     assert_eq!(stdout_lines(&output), expected);
 }
@@ -691,7 +691,7 @@ fn a_change_that_cannot_be_written_back_is_reported() {
 fn a_member_on_an_older_release_does_not_accept_here() {
     for post_quantum in [false, true] {
         let inviter = Inviter::spawn_with(|config| {
-            config.share_runs = false;
+            config.withhold(noos_node::Shared::Runs);
             config.post_quantum = post_quantum;
         });
         let home = tempfile::tempdir().expect("temp NOOS_HOME");

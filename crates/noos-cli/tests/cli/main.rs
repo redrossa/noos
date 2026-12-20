@@ -47,6 +47,8 @@ mod interop;
 mod invite;
 mod join;
 mod leave;
+// The lints clippy holds noos-cli and noos-node to: its pedantic group, but two.
+mod lints;
 // The lines a node's log has for when it started and why it stopped.
 mod log_lifecycle;
 // A leftover file at the socket path of a node that is not running. A Windows node is reached

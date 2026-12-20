@@ -91,13 +91,17 @@ fn invite_carries_the_node_to_dial_and_the_secret() {
 
 #[test]
 fn invite_debug_redacts_the_secret() {
+    use std::fmt::Write as _;
     let invite = invite_for(
         STRANGER_HEX.parse().expect("valid node id"),
         sample_addr(),
         SECRET,
     );
     let debug = format!("{invite:?}");
-    let secret_hex: String = SECRET.iter().map(|byte| format!("{byte:02x}")).collect();
+    let secret_hex: String = SECRET.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    });
 
     // The secret as an array of bytes, which is what a derived Debug prints.
     assert!(

@@ -44,7 +44,7 @@ async fn two_nodes_on_this_version_agree_keys_with_x25519mlkem768() {
         let pong = client_b.ping(a.id()).await.expect("B pings A");
         assert!(pong.post_quantum, "B's connection to A: {pong:?}");
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -60,7 +60,7 @@ async fn a_node_on_0_1_14_agrees_keys_with_x25519_whichever_end_dials() {
         let pong = client_old.ping(new.id()).await.expect("the old node pings");
         assert!(!pong.post_quantum, "the old node's connection: {pong:?}");
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -75,7 +75,7 @@ async fn a_node_on_this_version_joins_with_a_code_from_a_node_on_0_1_14() {
         let network = client_old.network().await.expect("the old node's network");
         assert!(network.is_member(new.id()), "{network:?}");
     })
-    .await
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -90,7 +90,7 @@ async fn a_node_on_0_1_14_joins_with_a_code_from_a_node_on_this_version() {
         let network = client_new.network().await.expect("the new node's network");
         assert!(network.is_member(old.id()), "{network:?}");
     })
-    .await
+    .await;
 }
 
 /// The key a node on 0.1.14 wrote, its 32-byte ed25519 seed, gives the same node ID here.
@@ -108,7 +108,7 @@ async fn a_node_keeps_the_node_id_its_key_from_0_1_14_gives() {
         assert_eq!(node.id(), expected);
         assert_eq!(node.client().await.node_id(), expected);
     })
-    .await
+    .await;
 }
 
 /// A node that restarts and forwards straight away to a member on 0.1.12, which offers X25519
@@ -127,7 +127,10 @@ async fn a_restarted_node_hears_at_once_that_a_member_on_0_1_12_does_not_expose(
     const AT_ONCE: std::time::Duration = std::time::Duration::from_secs(10);
 
     bounded(async {
-        let old = spawn_changing_config(|config: &mut Config| config.share_sockets = false).await;
+        let old = spawn_changing_config(|config: &mut Config| {
+            config.withhold(noos_node::Shared::Sockets);
+        })
+        .await;
         let new =
             spawn_changing_config(|config: &mut Config| config.ping_limit = MEMBER_WAIT).await;
         join(&old, &new).await;
@@ -143,5 +146,5 @@ async fn a_restarted_node_hears_at_once_that_a_member_on_0_1_12_does_not_expose(
         }
         assert!(asked_at.elapsed() < AT_ONCE, "{:?}", asked_at.elapsed());
     })
-    .await
+    .await;
 }

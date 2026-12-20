@@ -32,7 +32,7 @@ impl Debug for NodeLock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NodeLock")
             .field("path", &self.path)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

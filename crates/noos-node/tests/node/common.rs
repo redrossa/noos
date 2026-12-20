@@ -23,15 +23,22 @@ pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// decide what a *request* waits for. This is the backstop for a test waiting on something
 /// that will never answer at all.
 ///
+/// The body is boxed: a test holds several nodes at once, and its future would be too large to
+/// move around.
+///
 /// [`TEST_TIMEOUT`]: crate::common::TEST_TIMEOUT
-pub async fn bounded<T>(test: impl Future<Output = T>) -> T {
-    match tokio::time::timeout(TEST_TIMEOUT, test).await {
-        Ok(done) => done,
-        Err(_) => panic!(
-            "hung: nothing happened in {} seconds, so something is waiting on a node that \
-             will never answer",
-            TEST_TIMEOUT.as_secs(),
-        ),
+pub fn bounded<T>(test: impl Future<Output = T>) -> impl Future<Output = T> {
+    let test = Box::pin(test);
+    async move {
+        if let Ok(done) = tokio::time::timeout(TEST_TIMEOUT, test).await {
+            done
+        } else {
+            panic!(
+                "hung: nothing happened in {} seconds, so something is waiting on a node that \
+                 will never answer",
+                TEST_TIMEOUT.as_secs(),
+            )
+        }
     }
 }
 
@@ -210,9 +217,13 @@ impl TestNode {
     /// This is how a test makes a member *offline*: its node ID stays a member of
     /// every network it joined, but nothing answers it.
     pub async fn stop(self) -> StoppedNode {
-        let TestNode { config, node, _dir } = self;
+        let TestNode {
+            config,
+            node,
+            _dir: dir,
+        } = self;
         node.shutdown().await.expect("shut node down");
-        StoppedNode { config, _dir }
+        StoppedNode { config, _dir: dir }
     }
 
     /// Stop this node and start it again with the same data directory.
@@ -234,8 +245,8 @@ impl StoppedNode {
     /// The started node owns the directory from here on, so it is what keeps the
     /// state alive.
     pub async fn start(self) -> TestNode {
-        let StoppedNode { config, _dir } = self;
-        TestNode::spawn_in(config, _dir).await
+        let StoppedNode { config, _dir: dir } = self;
+        TestNode::spawn_in(config, dir).await
     }
 
     /// Start it again on the port it was on, for a node started with
@@ -244,13 +255,17 @@ impl StoppedNode {
     /// The node that stopped may still be letting go of its socket for a moment, so a port
     /// still in use is tried again until [`SETTLE_TIMEOUT`] runs out.
     pub async fn start_on_its_port(self) -> TestNode {
-        let StoppedNode { config, _dir } = self;
+        let StoppedNode { config, _dir: dir } = self;
         let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
 
         loop {
             match Node::spawn(config.clone()).await {
                 Ok(node) => {
-                    return TestNode { config, node, _dir };
+                    return TestNode {
+                        config,
+                        node,
+                        _dir: dir,
+                    };
                 }
                 Err(noos_node::Error::Endpoint { .. }) if std::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
