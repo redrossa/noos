@@ -11,6 +11,8 @@
 // `noos accept-runs`, which members may run commands on a node.
 mod accept_runs;
 mod autostart;
+#[cfg(unix)]
+mod comments;
 mod common;
 // `noos connect`, standard input and output joined to a member's exposed socket, and SSH's proxy
 // command through it on Linux and macOS.
