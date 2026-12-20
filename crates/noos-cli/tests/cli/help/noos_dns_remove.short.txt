@@ -1,0 +1,6 @@
+Undo noos dns setup
+
+Usage: noos dns remove
+
+Options:
+  -h, --help  Print help

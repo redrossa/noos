@@ -1,0 +1,16 @@
+Offer a local socket to the members of this network.
+
+They reach it with `noos forward`. Exposing a name again replaces its path, and the names are kept across restarts. Exposing a name a member exposes takes it over from that member. Nothing is printed when it works.
+
+Usage: noos expose <NAME> <PATH>
+
+Arguments:
+  <NAME>
+          Name to offer the socket under: lowercase letters, digits and -
+
+  <PATH>
+          Path of the Unix socket to offer, or tcp:<HOST>:<PORT>
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

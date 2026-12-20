@@ -1,0 +1,9 @@
+Join another node's network using an invite from `noos invite`
+
+Usage: noos join <INVITE>
+
+Arguments:
+  <INVITE>  Invite code printed by `noos invite` on the inviting node
+
+Options:
+  -h, --help  Print help (see more with '--help')

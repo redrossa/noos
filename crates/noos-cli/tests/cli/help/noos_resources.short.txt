@@ -1,0 +1,6 @@
+Show the hardware of every node in this network
+
+Usage: noos resources
+
+Options:
+  -h, --help  Print help (see more with '--help')

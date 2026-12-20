@@ -1,0 +1,10 @@
+Offer a local socket to the members of this network
+
+Usage: noos expose <NAME> <PATH>
+
+Arguments:
+  <NAME>  Name to offer the socket under: lowercase letters, digits and -
+  <PATH>  Path of the Unix socket to offer, or tcp:<HOST>:<PORT>
+
+Options:
+  -h, --help  Print help (see more with '--help')

@@ -1,0 +1,32 @@
+Run a command on a member.
+
+Starts it there with exactly these arguments and no shell, as the user the member's node runs as, in that user's home directory. Its output, input and exit code are this command's. The member must allow this node first, with `noos accept-runs add`.
+
+With `--here`, it runs in a copy of the current folder instead, without the paths a `.noosignore` file in it matches, and what it changes there is changed here too before this command exits. A path that was changed here as well keeps this version, and the run's is written beside it, as `<PATH>.noos-<RUN_ID>`.
+
+Without a node ID, it runs on a node with room for what `--cpus`, `--memory` and `--gpu-memory` ask: this node, in the current folder, when it has room, and otherwise the member with the most free memory that has room and accepts it, as with `--here`. A size is a whole number and a unit, B, KiB, MiB, GiB or TiB, such as `16GiB`.
+
+Usage: noos run [OPTIONS] [NODE_ID] -- <COMMAND>...
+
+Arguments:
+  [NODE_ID]
+          Full ID or name of the member, as `noos net` prints them. Without it, noos chooses a node with room
+
+  <COMMAND>...
+          The command to run there, and its arguments
+
+Options:
+      --here
+          Run in a copy of the current folder, and bring its changes back
+
+      --cpus <N>
+          Free threads the command needs
+
+      --memory <SIZE>
+          Free memory the command needs
+
+      --gpu-memory <SIZE>
+          Free memory the command needs on one GPU
+
+  -h, --help
+          Print help (see a summary with '-h')

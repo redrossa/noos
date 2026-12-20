@@ -1,0 +1,13 @@
+Join another node's network using an invite from `noos invite`.
+
+A code works once and stops working after 10 minutes. Nothing is printed when the join succeeds: `noos net` shows what the node joined.
+
+Usage: noos join <INVITE>
+
+Arguments:
+  <INVITE>
+          Invite code printed by `noos invite` on the inviting node
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

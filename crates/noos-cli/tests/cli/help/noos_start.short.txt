@@ -1,0 +1,7 @@
+Start this node in the background
+
+Usage: noos start [OPTIONS]
+
+Options:
+      --foreground  Run the node in this terminal instead of the background
+  -h, --help        Print help (see more with '--help')

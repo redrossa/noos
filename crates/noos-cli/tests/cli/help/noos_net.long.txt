@@ -1,0 +1,9 @@
+Show this node's network and the members in it
+
+Usage: noos net [COMMAND]
+
+Commands:
+  name  Show or set this network's name
+
+Options:
+  -h, --help  Print help

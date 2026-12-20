@@ -1,0 +1,16 @@
+Show or set this network's name.
+
+With no name, prints this network's name, or nothing when it has none. Any member may set or clear it, and every member learns it.
+
+Usage: noos net name [OPTIONS] [NAME]
+
+Arguments:
+  [NAME]
+          Name to give this network: 1 to 32 lowercase letters, digits and -
+
+Options:
+      --clear
+          Remove this network's name
+
+  -h, --help
+          Print help (see a summary with '-h')

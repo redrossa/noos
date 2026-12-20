@@ -1,0 +1,12 @@
+Start this node in the background.
+
+Nothing happens if it is already running. With `--foreground` it runs in this terminal instead, until Ctrl+C, SIGTERM, or `noos stop` stops it.
+
+Usage: noos start [OPTIONS]
+
+Options:
+      --foreground
+          Run the node in this terminal instead of the background
+
+  -h, --help
+          Print help (see a summary with '-h')

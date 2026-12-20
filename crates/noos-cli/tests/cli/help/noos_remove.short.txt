@@ -1,0 +1,9 @@
+Remove a member from this network
+
+Usage: noos remove <NODE_ID>
+
+Arguments:
+  <NODE_ID>  Full ID or name of the member to remove, as `noos net` prints them
+
+Options:
+  -h, --help  Print help (see more with '--help')

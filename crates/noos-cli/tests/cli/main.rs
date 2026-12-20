@@ -37,6 +37,7 @@ mod foreground;
 #[cfg(unix)]
 mod forward;
 mod help;
+mod help_pages;
 // The container image: its workflows and scripts everywhere, and its containers where
 // NOOS_TEST_IMAGE names one.
 mod image;

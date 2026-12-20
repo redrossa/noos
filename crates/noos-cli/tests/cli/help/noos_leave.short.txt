@@ -1,0 +1,6 @@
+Leave this node's network
+
+Usage: noos leave
+
+Options:
+  -h, --help  Print help (see more with '--help')

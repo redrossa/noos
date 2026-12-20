@@ -1,0 +1,9 @@
+Stop this node.
+
+Waits until the node has exited. Nothing happens if it is not running.
+
+Usage: noos stop
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

@@ -23,7 +23,8 @@ sh scripts/test-install.sh
 sh scripts/test-checks.sh
 sh scripts/test-gate-inputs.sh
 sh scripts/test-flaky.sh
-sh scripts/test-no-clippy-allow.sh'
+sh scripts/test-no-clippy-allow.sh
+sh scripts/test-no-comments.sh'
 
 passed=0
 failed=0

@@ -1,0 +1,9 @@
+Show the hardware of every node in this network.
+
+Lists this node and every member, each with its system, CPU, memory, disks and GPUs. A member whose hardware this node hasn't received shows unknown. It never starts a node.
+
+Usage: noos resources
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

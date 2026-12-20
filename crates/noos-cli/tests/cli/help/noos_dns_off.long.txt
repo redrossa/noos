@@ -1,0 +1,6 @@
+Stop serving the network's services on this device
+
+Usage: noos dns off
+
+Options:
+  -h, --help  Print help

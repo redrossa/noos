@@ -1,0 +1,9 @@
+Ping another node in the network and wait for its pong
+
+Usage: noos ping <NODE_ID>
+
+Arguments:
+  <NODE_ID>  Full ID or name of the node to ping, as `noos net` prints them
+
+Options:
+  -h, --help  Print help (see more with '--help')

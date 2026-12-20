@@ -1,0 +1,6 @@
+List the sockets this node offers
+
+Usage: noos exposed
+
+Options:
+  -h, --help  Print help

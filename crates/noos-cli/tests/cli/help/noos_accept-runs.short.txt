@@ -1,0 +1,10 @@
+Choose which members may run commands on this node
+
+Usage: noos accept-runs [COMMAND]
+
+Commands:
+  add     Allow a member to run commands on this node
+  remove  Stop allowing a member to run commands on this node
+
+Options:
+  -h, --help  Print help (see more with '--help')

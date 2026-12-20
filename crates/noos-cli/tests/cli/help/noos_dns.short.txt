@@ -1,0 +1,12 @@
+Serve the network's services on addresses of their own on this device
+
+Usage: noos dns [COMMAND]
+
+Commands:
+  on      Serve each of the network's services on an address of its own on this device
+  off     Stop serving the network's services on this device
+  remove  Undo noos dns setup
+  setup   Set up this device to reach the network's services by name
+
+Options:
+  -h, --help  Print help (see more with '--help')
