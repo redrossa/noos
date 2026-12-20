@@ -3,8 +3,8 @@ use std::{thread, time::Duration};
 use tempfile::TempDir;
 
 use crate::common::{
-    Inviter, LocalNode, Noos, fails_with_code, help_section, listed, network, node_id,
-    node_running, run, stdout_of, wait_until,
+    Inviter, LocalNode, Noos, TwoNodes, assert_clap_refuses, fails_with_code, help_section, listed,
+    network, node_id, node_running, refused_before_starting, run, stdout_of, wait_until,
 };
 use crate::help::option_rows;
 
@@ -46,25 +46,12 @@ fn until_known(node: &LocalNode, expected: Option<&str>) {
     );
 }
 
-struct Joined {
-    run: Noos,
-    _home: TempDir,
-    inviter: Inviter,
-}
-
-impl Joined {
-    fn start() -> Self {
-        let inviter = Inviter::spawn();
-        let home = tempfile::tempdir().expect("temp NOOS_HOME");
-        let mut run = Noos::in_dir(&home);
+fn joined() -> TwoNodes {
+    TwoNodes::joining(Inviter::spawn(), |home, inviter| {
+        let mut run = Noos::in_dir(home);
         stdout_of(&mut run, &["join", &inviter.invite().to_string()]);
-
-        Self {
-            run,
-            _home: home,
-            inviter,
-        }
-    }
+        run
+    })
 }
 
 struct Named {
@@ -111,7 +98,7 @@ fn net_name_in_no_network_starts_the_node_and_says_so() {
 
 #[test]
 fn a_new_network_has_no_name() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
 
     assert_eq!(net_name(&mut nodes.run), "");
     assert_eq!(nodes.inviter.node().network_name(), None);
@@ -119,7 +106,7 @@ fn a_new_network_has_no_name() {
 
 #[test]
 fn net_name_sets_and_clears_the_name() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     let run = &mut nodes.run;
 
     assert_eq!(stdout_of(run, &["net", "name", "reno"]), "");
@@ -137,7 +124,7 @@ fn net_name_sets_and_clears_the_name() {
 
 #[test]
 fn names_at_the_limits_are_taken() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
 
     for name in ["a", "0", "a--b", "abcdefghijklmnopqrstuvwxyz012345"] {
         assert_eq!(stdout_of(&mut nodes.run, &["net", "name", name]), "");
@@ -168,25 +155,13 @@ fn a_name_that_is_not_valid_is_a_usage_error() {
         let mut run = Noos::new();
         let mut args = vec!["net", "name"];
         args.extend_from_slice(tokens);
-        fails_with_code(&mut run, &args, 2, &not_valid(name));
-
-        assert!(
-            !node_running(run.config()),
-            "`noos {}` started a node",
-            args.join(" "),
-        );
-        assert!(
-            !run.config().data_dir.exists(),
-            "`noos {}` created {:?}",
-            args.join(" "),
-            run.config().data_dir,
-        );
+        refused_before_starting(&mut run, &args, 2, &not_valid(name));
     }
 }
 
 #[test]
 fn a_name_that_is_not_valid_changes_nothing() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
 
     fails_with_code(
@@ -207,9 +182,7 @@ fn a_name_with_clear_is_a_usage_error() {
     ] {
         let mut node = Noos::new();
         let output = run(&mut node, args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
-        assert!(stderr.starts_with("error: "), "clap's format: {stderr}");
+        let stderr = assert_clap_refuses(&output, &format!("{args:?}"), "error: ");
         assert!(stderr.contains("cannot be used with"), "{stderr}");
         assert!(
             stderr.contains("Usage: noos net name [OPTIONS] [NAME]"),
@@ -222,7 +195,7 @@ fn a_name_with_clear_is_a_usage_error() {
 
 #[test]
 fn members_learn_the_name_and_its_changes_within_10_seconds() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     let member = nodes.inviter.node();
 
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
@@ -253,7 +226,7 @@ fn a_node_that_joins_learns_the_name() {
 
 #[test]
 fn net_ends_the_network_row_with_the_name() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     let id = network(nodes.run.config())
         .network
         .expect("the join put this node in a network");
@@ -291,10 +264,10 @@ fn net_ends_the_network_row_with_the_name() {
 
 #[test]
 fn the_name_is_kept_across_restarts() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
     until_known(nodes.inviter.node(), Some("reno"));
-    let Joined {
+    let TwoNodes {
         mut run,
         _home,
         inviter,
@@ -311,7 +284,7 @@ fn the_name_is_kept_across_restarts() {
 
 #[test]
 fn leave_forgets_the_name() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
     until_known(nodes.inviter.node(), Some("reno"));
 
@@ -345,7 +318,7 @@ fn leave_forgets_the_name() {
 
 #[test]
 fn a_node_that_joins_another_network_takes_its_name() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
     until_known(nodes.inviter.node(), Some("reno"));
     let named = Named::start("home");
@@ -421,7 +394,7 @@ fn help_lists_and_describes_net_name() {
 
 #[test]
 fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
     let this = node_id(nodes.run.config());
 
@@ -430,15 +403,7 @@ fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
         config.withhold(noos_node::Shared::NetworkName);
     });
     let code = stdout_of(&mut nodes.run, &["invite"]);
-    old.block_on(async {
-        let mut client = noos_node::Client::connect(old.config())
-            .await
-            .expect("connect to the old member");
-        client
-            .join(&code.trim_end().parse().expect("an invite"))
-            .await
-            .expect("the old member joins");
-    });
+    old.join_with_code(&code);
     wait_until("the old member to list this node", || {
         listed(&network(old.config())).contains(&this)
     });

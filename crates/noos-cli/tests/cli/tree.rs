@@ -11,37 +11,21 @@ use crate::common::{Noos, stdout_of};
 #[cfg(unix)]
 use crate::{
     common::{
-        Inviter, LocalNode, STRANGER_HEX, SilentMember, joined_node, node_id, seed_network,
-        seed_network_in, wait_until,
+        Inviter, LocalNode, STRANGER_HEX, SilentMember, assert_errno, joined_node, node_id,
+        seed_network, seed_network_in, tree, wait_until,
     },
     ninep::{
-        Client, EACCES, EBADF, EHOSTUNREACH, EIO, ENOENT, Error, O_RDONLY, O_RDWR, O_TRUNC,
-        O_WRONLY,
+        Client, EACCES, EBADF, EHOSTUNREACH, EIO, ENOENT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
     },
 };
 
 #[cfg(unix)]
 const ROOT: [&str; 6] = ["network", "nodes", "resources", "run", "self", "version"];
 
-#[cfg(unix)]
-fn tree(config: &Config) -> Client {
-    Client::connect(&config.tree_path())
-        .unwrap_or_else(|err| panic!("no tree served on {}: {err}", config.tree_path().display()))
-}
-
 fn started(dir: &tempfile::TempDir) -> Noos {
     let mut noos = Noos::in_dir(dir);
     stdout_of(&mut noos, &["start"]);
     noos
-}
-
-#[cfg(unix)]
-#[track_caller]
-fn assert_errno<T: std::fmt::Debug>(request: Result<T, Error>, errno: u32, what: &str) {
-    match request {
-        Err(Error::Errno(got)) => assert_eq!(got, errno, "{what}"),
-        other => panic!("{what}: expected errno {errno}, got {other:?}"),
-    }
 }
 
 #[cfg(unix)]
@@ -460,9 +444,7 @@ fn a_path_that_does_not_exist_fails_with_enoent() {
 #[cfg(unix)]
 #[test]
 fn a_ping_to_a_member_that_cannot_be_reached_fails_with_ehostunreach() {
-    let stranger: NodeId = STRANGER_HEX.parse().expect("a valid node id");
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    seed_network(&home, &[iroh::EndpointAddr::new(stranger.into())]);
+    let (stranger, home) = crate::common::seeded_with_a_stranger();
     let node = LocalNode::in_dir(&home);
     let mut client = tree(node.config());
 

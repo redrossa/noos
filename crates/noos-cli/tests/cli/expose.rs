@@ -4,19 +4,11 @@ use crate::common::{Noos, fails_with, stdout_of};
 
 #[cfg(unix)]
 fn listing(entries: &[(&str, &std::path::Path)]) -> String {
-    use std::fmt::Write as _;
-    let width = entries
+    let shown: Vec<(&str, std::path::Display)> = entries
         .iter()
-        .map(|(name, _)| name.len())
-        .max()
-        .unwrap_or(0)
-        + 2;
-    entries
-        .iter()
-        .fold(String::new(), |mut text, (name, path)| {
-            let _ = writeln!(text, "{name:width$}{}", path.display());
-            text
-        })
+        .map(|(name, path)| (*name, path.display()))
+        .collect();
+    crate::common::listing_of(&shown)
 }
 
 #[test]
@@ -48,11 +40,10 @@ fn a_name_that_is_not_valid_is_a_usage_error() {
     ] {
         for args in [vec!["expose", name, "web.sock"], vec!["unexpose", name]] {
             let output = Noos::new().args(&args).output().expect("run noos");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.code(), Some(2), "`noos {args:?}`: {stderr}");
-            assert!(
-                stderr.starts_with("error: invalid value"),
-                "clap's usage error for `noos {args:?}`: {stderr}",
+            crate::common::assert_clap_refuses(
+                &output,
+                &format!("`noos {args:?}`"),
+                "error: invalid value",
             );
             assert_eq!(output.stdout, b"");
         }

@@ -88,6 +88,19 @@ pub(crate) fn v4(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
+pub(crate) type Loopback = fn(u16) -> SocketAddr;
+
+pub(crate) fn loopback_hosts() -> Vec<(&'static str, Vec<Loopback>)> {
+    let mut hosts = vec![("127.0.0.1", vec![v4 as Loopback])];
+    if has_ipv6() {
+        hosts.push(("[::1]", vec![v6]));
+        hosts.push(("localhost", vec![v4, v6]));
+    } else {
+        hosts.push(("localhost", vec![v4]));
+    }
+    hosts
+}
+
 pub(crate) fn v6(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv6Addr::LOCALHOST, port))
 }
@@ -142,6 +155,25 @@ pub(crate) fn forward(
         .spawn();
 
     (running, first_connection(addr, TcpStream::connect))
+}
+
+fn alone_exposing(target: &str) -> (Noos, NodeId) {
+    let mut run = Noos::new();
+    stdout_of(&mut run, &["expose", "web", target]);
+    let this = node_id(run.config());
+    (run, this)
+}
+
+pub(crate) fn forward_on_v4(run: &mut Noos, node: NodeId, name: &str) -> (Running, TcpStream, u16) {
+    let local = free_port();
+    let (running, stream) = forward(
+        run,
+        node,
+        name,
+        &format!("tcp:127.0.0.1:{local}"),
+        v4(local),
+    );
+    (running, stream, local)
 }
 
 pub(crate) fn echoes(stream: &mut (impl Read + Write), bytes: &[u8]) {
@@ -224,19 +256,7 @@ impl TwoNodes {
 }
 
 fn listing(entries: &[(&str, &str)]) -> String {
-    use std::fmt::Write as _;
-    let width = entries
-        .iter()
-        .map(|(name, _)| name.len())
-        .max()
-        .unwrap_or(0)
-        + 2;
-    entries
-        .iter()
-        .fold(String::new(), |mut text, (name, address)| {
-            let _ = writeln!(text, "{name:width$}{address}");
-            text
-        })
+    crate::common::listing_of(entries)
 }
 
 #[test]
@@ -252,11 +272,10 @@ fn a_tcp_address_not_of_the_stated_form_is_a_usage_error() {
     ] {
         let mut noos = Noos::new();
         let output = run(&mut noos, &args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(2), "`noos {args:?}`: {stderr}");
-        assert!(
-            stderr.starts_with("error: invalid value"),
-            "clap's usage error for `noos {args:?}`: {stderr}",
+        crate::common::assert_clap_refuses(
+            &output,
+            &format!("`noos {args:?}`"),
+            "error: invalid value",
         );
         assert_eq!(output.stdout, b"");
         assert!(
@@ -382,21 +401,8 @@ fn closing_either_end_closes_the_other_after_its_bytes() {
 fn this_nodes_own_tcp_address_is_forwarded() {
     let port = free_port();
     let _server = Server::echo(v4(port));
-    let mut run = Noos::new();
-    stdout_of(
-        &mut run,
-        &["expose", "web", &format!("tcp:127.0.0.1:{port}")],
-    );
-    let this = node_id(run.config());
-    let local = free_port();
-
-    let (running, mut stream) = forward(
-        &mut run,
-        this,
-        "web",
-        &format!("tcp:127.0.0.1:{local}"),
-        v4(local),
-    );
+    let (mut run, this) = alone_exposing(&format!("tcp:127.0.0.1:{port}"));
+    let (running, mut stream, _local) = forward_on_v4(&mut run, this, "web");
 
     echoes(&mut stream, b"to myself");
     stop_quietly(running);
@@ -418,15 +424,7 @@ fn an_exposed_localhost_is_reached_on_ipv4_or_ipv6() {
             &["expose", "web", &format!("tcp:localhost:{port}")],
         );
         let this = node_id(run.config());
-        let local = free_port();
-
-        let (running, mut stream) = forward(
-            &mut run,
-            this,
-            "web",
-            &format!("tcp:127.0.0.1:{local}"),
-            v4(local),
-        );
+        let (running, mut stream, _local) = forward_on_v4(&mut run, this, "web");
 
         echoes(&mut stream, format!("through {addr}").as_bytes());
         stop_quietly(running);
@@ -437,12 +435,7 @@ fn an_exposed_localhost_is_reached_on_ipv4_or_ipv6() {
 fn forward_listens_on_localhost_and_ipv6_loopback() {
     let port = free_port();
     let _server = Server::echo(v4(port));
-    let mut run = Noos::new();
-    stdout_of(
-        &mut run,
-        &["expose", "web", &format!("tcp:127.0.0.1:{port}")],
-    );
-    let this = node_id(run.config());
+    let (mut run, this) = alone_exposing(&format!("tcp:127.0.0.1:{port}"));
 
     let local = free_port();
     let (running, mut stream) = forward(
@@ -532,15 +525,7 @@ fn a_connection_that_cannot_be_joined_is_reported() {
     let _server = Server::echo(v4(port));
     let mut nodes = TwoNodes::exposing_tcp("web", &format!("tcp:127.0.0.1:{port}"));
     let member = nodes.inviter.id();
-    let local = free_port();
-
-    let (mut running, stream) = forward(
-        &mut nodes.run,
-        member,
-        "db",
-        &format!("tcp:127.0.0.1:{local}"),
-        v4(local),
-    );
+    let (mut running, stream, local) = forward_on_v4(&mut nodes.run, member, "db");
 
     refused(
         &mut running,
@@ -559,14 +544,7 @@ fn nothing_at_an_exposed_tcp_address_is_reported() {
     let port = free_port();
     let mut nodes = TwoNodes::exposing_tcp("web", &format!("tcp:127.0.0.1:{port}"));
     let member = nodes.inviter.id();
-    let local = free_port();
-    let (mut running, stream) = forward(
-        &mut nodes.run,
-        member,
-        "web",
-        &format!("tcp:127.0.0.1:{local}"),
-        v4(local),
-    );
+    let (mut running, stream, _local) = forward_on_v4(&mut nodes.run, member, "web");
     refused(
         &mut running,
         stream,
@@ -574,20 +552,8 @@ fn nothing_at_an_exposed_tcp_address_is_reported() {
     );
     drop(running);
 
-    let mut run = Noos::new();
-    stdout_of(
-        &mut run,
-        &["expose", "web", &format!("tcp:localhost:{port}")],
-    );
-    let this = node_id(run.config());
-    let local = free_port();
-    let (mut running, stream) = forward(
-        &mut run,
-        this,
-        "web",
-        &format!("tcp:127.0.0.1:{local}"),
-        v4(local),
-    );
+    let (mut run, this) = alone_exposing(&format!("tcp:localhost:{port}"));
+    let (mut running, stream, _local) = forward_on_v4(&mut run, this, "web");
     refused(
         &mut running,
         stream,
@@ -600,12 +566,7 @@ fn nothing_at_an_exposed_tcp_address_is_reported() {
 fn a_signal_stops_listening_and_exits_zero() {
     let port = free_port();
     let _server = Server::echo(v4(port));
-    let mut run = Noos::new();
-    stdout_of(
-        &mut run,
-        &["expose", "web", &format!("tcp:127.0.0.1:{port}")],
-    );
-    let this = node_id(run.config());
+    let (mut run, this) = alone_exposing(&format!("tcp:127.0.0.1:{port}"));
 
     for signal in ["INT", "TERM"] {
         let local = free_port();

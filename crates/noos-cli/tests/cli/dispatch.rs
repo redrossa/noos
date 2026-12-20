@@ -440,24 +440,27 @@ fn join_receives_the_invite_it_was_given() {
     }
 }
 
-fn assert_value_refused(command: &str, tokens: &[&str]) {
-    let args: Vec<_> = std::iter::once(command)
-        .chain(tokens.iter().copied())
-        .collect();
-    let err = Cli::try_parse_from(std::iter::once("noos").chain(args.iter().copied()))
-        .expect_err("a value the command's parser rejects must not parse");
+fn bad_targets() -> [String; 13] {
+    let upper = STRANGER_HEX.to_uppercase();
+    [
+        STRANGER_HEX.to_owned(),
+        format!("{STRANGER_HEX}:"),
+        format!("{STRANGER_HEX}:Web"),
+        format!("{STRANGER_HEX}:web:1"),
+        format!("{upper}:web"),
+        ":web".to_owned(),
+        format!("{STRANGER_HEX} :web"),
+        "Forge:web".to_owned(),
+        "forge-:web".to_owned(),
+        "forge_1:web".to_owned(),
+        "abcdefghijklmnopqrstuvwxyz0123456:web".to_owned(),
+        "forge:".to_owned(),
+        "forge:Web".to_owned(),
+    ]
+}
 
-    assert_eq!(
-        err.kind(),
-        ErrorKind::ValueValidation,
-        "`noos {}` should be refused as a bad argument: {err}",
-        args.join(" "),
-    );
-    assert!(
-        err.to_string().contains(&value_of(tokens)),
-        "the complaint should name the value it refused: {err}",
-    );
-    assert_eq!(err.exit_code(), USAGE_ERROR, "`noos {}`", args.join(" "));
+fn assert_value_refused(command: &str, tokens: &[&str]) {
+    assert_value_refused_named(command, tokens, &value_of(tokens));
 }
 
 const USAGE_ERROR: i32 = 2;
@@ -674,22 +677,7 @@ fn forward_receives_a_node_name_and_a_socket_name() {
 
 #[test]
 fn forward_refuses_a_target_that_is_not_a_node_id_and_a_name() {
-    let upper = STRANGER_HEX.to_uppercase();
-    let targets = [
-        STRANGER_HEX.to_owned(),
-        format!("{STRANGER_HEX}:"),
-        format!("{STRANGER_HEX}:Web"),
-        format!("{STRANGER_HEX}:web:1"),
-        format!("{upper}:web"),
-        ":web".to_owned(),
-        format!("{STRANGER_HEX} :web"),
-        "Forge:web".to_owned(),
-        "forge-:web".to_owned(),
-        "forge_1:web".to_owned(),
-        "abcdefghijklmnopqrstuvwxyz0123456:web".to_owned(),
-        "forge:".to_owned(),
-        "forge:Web".to_owned(),
-    ];
+    let targets = bad_targets();
 
     for target in &targets {
         assert_value_refused_named("forward", &[target, "web.sock"], target);
@@ -754,22 +742,7 @@ fn connect_receives_a_name_without_a_node_id() {
 
 #[test]
 fn connect_refuses_a_target_that_is_not_a_node_id_and_a_name() {
-    let upper = STRANGER_HEX.to_uppercase();
-    let targets = [
-        STRANGER_HEX.to_owned(),
-        format!("{STRANGER_HEX}:"),
-        format!("{STRANGER_HEX}:Web"),
-        format!("{STRANGER_HEX}:web:1"),
-        format!("{upper}:web"),
-        ":web".to_owned(),
-        format!("{STRANGER_HEX} :web"),
-        "Forge:web".to_owned(),
-        "forge-:web".to_owned(),
-        "forge_1:web".to_owned(),
-        "abcdefghijklmnopqrstuvwxyz0123456:web".to_owned(),
-        "forge:".to_owned(),
-        "forge:Web".to_owned(),
-    ];
+    let targets = bad_targets();
     for target in &targets {
         assert_value_refused_named("connect", &[target], target);
     }

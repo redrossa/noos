@@ -6,6 +6,7 @@ use std::{
 
 use tempfile::TempDir;
 
+use crate::common::same_dir;
 use crate::{
     common::{Noos, node_id, test_run_program},
     run::{Pair, RUN_FAILURE, assert_run_failure, log_lines},
@@ -37,13 +38,6 @@ fn run_anywhere(noos: &mut Noos, dir: &Path, options: &[&str], steps: &[&str]) -
     anywhere(noos, dir, options, steps)
         .output()
         .expect("run noos run")
-}
-
-fn same_dir(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
 }
 
 fn ran(output: &Output) -> Vec<String> {
@@ -332,12 +326,7 @@ mod machines {
             let next_dir = tempfile::tempdir().expect("next's NOOS_HOME");
             let next = LocalNode::in_dir_with(&next_dir, |config| machines[2].host_config(config));
             next.join(&most);
-            let here_dir = tempfile::tempdir().expect("here's NOOS_HOME");
-            let mut here = Noos::in_dir(&here_dir);
-            machines[0]
-                .host(here.args(["join", &most.invite().to_string()]))
-                .assert()
-                .success();
+            let (here_dir, mut here) = crate::resources::joined_on(&machines[0], &most);
 
             until_shown(&mut here, MEMBER_WITHIN, "every node's usage", |shown| {
                 shown.contains(&free_line("19.5"))

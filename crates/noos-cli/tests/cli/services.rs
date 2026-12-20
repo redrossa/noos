@@ -147,6 +147,30 @@ pub(crate) fn member_exposes_web(nodes: &mut TwoNodes, port: u16) {
     );
 }
 
+fn member_serves_web(nodes: &mut TwoNodes) -> Labelled {
+    let port = free_port();
+    let server = Labelled::serve(port, "member");
+    member_exposes_web(nodes, port);
+    server
+}
+
+fn second_member(nodes: &mut TwoNodes) -> Member {
+    reach(&mut nodes.run, nodes.inviter.id());
+    let second = Member::join(&nodes.inviter);
+    until_member(&nodes.run, second.id());
+    second
+}
+
+fn second_exposes_web(nodes: &mut TwoNodes, second: &Member) -> u16 {
+    let port = free_port();
+    second.node.expose_tcp("web", &tcp(port));
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", Some(port), &[second.id()])]),
+    );
+    port
+}
+
 pub(crate) fn this_node_exposes_web(nodes: &mut TwoNodes, port: u16) {
     let this = nodes.this();
     stdout_of(&mut nodes.run, &["expose", "web", &tcp(port)]);
@@ -415,15 +439,8 @@ fn a_member_that_cannot_be_reached_is_listed_with_the_names_it_last_gave() {
 #[test]
 fn a_member_that_leaves_is_no_longer_listed() {
     let mut nodes = TwoNodes::start();
-    reach(&mut nodes.run, nodes.inviter.id());
-    let second = Member::join(&nodes.inviter);
-    until_member(&nodes.run, second.id());
-    let port = free_port();
-    second.node.expose_tcp("web", &tcp(port));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(port), &[second.id()])]),
-    );
+    let second = second_member(&mut nodes);
+    let _port = second_exposes_web(&mut nodes, &second);
     reach(&mut nodes.run, second.id());
 
     second.node.leave();
@@ -435,12 +452,7 @@ fn a_member_that_leaves_is_no_longer_listed() {
 fn a_removed_member_is_no_longer_listed() {
     let mut nodes = TwoNodes::start();
     let second = Member::join(&nodes.inviter);
-    let port = free_port();
-    second.node.expose_tcp("web", &tcp(port));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(port), &[second.id()])]),
-    );
+    let _port = second_exposes_web(&mut nodes, &second);
 
     stdout_of(&mut nodes.run, &["remove", &second.id().to_string()]);
 
@@ -450,13 +462,7 @@ fn a_removed_member_is_no_longer_listed() {
 #[test]
 fn forward_by_name_carries_bytes_and_prints_nothing() {
     let mut nodes = TwoNodes::start();
-    let port = free_port();
-    let _server = Labelled::serve(port, "member");
-    nodes.inviter.node().expose_tcp("web", &tcp(port));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(port), &[nodes.inviter.id()])]),
-    );
+    let _server = member_serves_web(&mut nodes);
 
     let local = free_port();
     let (running, mut stream) = forward_name(&mut nodes.run, "web", local);
@@ -595,13 +601,7 @@ fn forward_by_name_starts_before_any_node_exposes_the_name() {
     let (mut running, first) = forward_name(&mut nodes.run, "web", local);
     refused(&mut running, first, "noos: no node serves web");
 
-    let port = free_port();
-    let _server = Labelled::serve(port, "member");
-    nodes.inviter.node().expose_tcp("web", &tcp(port));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(port), &[nodes.inviter.id()])]),
-    );
+    let _server = member_serves_web(&mut nodes);
 
     let mut stream = connect(v4(local));
     assert_eq!(label(&mut stream), "member");
@@ -796,10 +796,7 @@ fn a_join_after_this_node_reached_the_inviter_is_listed_when_it_returns() {
 #[test]
 fn until_member_returns_once_this_node_lists_the_member() {
     let mut nodes = TwoNodes::start();
-    reach(&mut nodes.run, nodes.inviter.id());
-    let second = Member::join(&nodes.inviter);
-
-    until_member(&nodes.run, second.id());
+    let second = second_member(&mut nodes);
 
     assert!(listed(&network(nodes.run.config())).contains(&second.id()));
 }
@@ -840,9 +837,7 @@ fn until_member_gives_up_within_10_seconds_when_this_node_never_answers() {
 #[test]
 fn a_member_this_node_reached_has_told_it_of_its_leave_when_leave_returns() {
     let mut nodes = TwoNodes::start();
-    reach(&mut nodes.run, nodes.inviter.id());
-    let second = Member::join(&nodes.inviter);
-    until_member(&nodes.run, second.id());
+    let second = second_member(&mut nodes);
     reach(&mut nodes.run, second.id());
 
     second.node.leave();

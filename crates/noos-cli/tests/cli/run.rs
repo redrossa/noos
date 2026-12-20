@@ -9,7 +9,7 @@ use noos_node::{Invite, NodeId};
 use tempfile::TempDir;
 
 use crate::common::{
-    Inviter, LocalNode, Noos, NotListed, Running, STRANGER_HEX, listed, network, node_id,
+    Inviter, LocalNode, Noos, NotListed, Running, STRANGER_HEX, listed, network, node_id, same_dir,
     test_run_program, wait_until,
 };
 
@@ -186,10 +186,6 @@ fn an_argument_that_is_not_utf8_reaches_the_command_unchanged() {
 
     assert_ran(&output);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "66ff6f80\n");
-}
-
-fn same_dir(a: &Path, b: &Path) -> bool {
-    a.canonicalize().expect("a folder") == b.canonicalize().expect("a folder")
 }
 
 #[test]

@@ -1,4 +1,6 @@
-use crate::common::{SPECS, help_section, noos, section_lines};
+use crate::common::{
+    SPECS, assert_listed_between, command_names, help_section, noos, section_lines,
+};
 
 fn stdout_of(args: &[&str]) -> String {
     let output = noos().args(args).output().expect("noos should run");
@@ -174,11 +176,7 @@ fn top_level_help_lists_the_socket_commands_aligned() {
         );
     }
 
-    let names: Vec<String> = help_section(&help, "Commands:")
-        .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| name != "help")
-        .collect();
+    let names = command_names(&help);
     let mut sorted = names.clone();
     sorted.sort();
     assert_eq!(names, sorted, "commands in alphabetical order");
@@ -186,29 +184,10 @@ fn top_level_help_lists_the_socket_commands_aligned() {
 
 #[test]
 fn top_level_help_lists_services_aligned() {
-    let help = stdout_of(&["--help"]);
-    let lines: Vec<&str> = help.lines().collect();
-
-    let services =
-        "  services     List the services the network offers, and which nodes offer them";
-    assert!(
-        lines.contains(&services),
-        "`noos --help` lists {services:?}:\n{help}"
-    );
-
-    let names: Vec<String> = help_section(&help, "Commands:")
-        .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| name != "help")
-        .collect();
-    let at = names
-        .iter()
-        .position(|name| name == "services")
-        .expect("services is listed");
-    assert_eq!(
-        (names[at - 1].as_str(), names[at + 1].as_str()),
+    assert_listed_between(
+        &stdout_of(&["--help"]),
+        "  services     List the services the network offers, and which nodes offer them",
         ("run", "start"),
-        "between run and start: {names:?}"
     );
 }
 
@@ -232,26 +211,10 @@ fn forward_help_says_the_node_id_may_be_left_out() {
 
 #[test]
 fn top_level_help_lists_connect_aligned() {
-    let help = stdout_of(&["--help"]);
-
-    let connect = "  connect      Join standard input and output to a member's exposed socket";
-    assert!(
-        help.lines().any(|line| line == connect),
-        "`noos --help` lists {connect:?}:\n{help}"
-    );
-
-    let names: Vec<String> = help_section(&help, "Commands:")
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    let at = names
-        .iter()
-        .position(|name| name == "connect")
-        .expect("connect is listed");
-    assert_eq!(
-        (names[at - 1].as_str(), names[at + 1].as_str()),
+    assert_listed_between(
+        &stdout_of(&["--help"]),
+        "  connect      Join standard input and output to a member's exposed socket",
         ("accept-runs", "dns"),
-        "between accept-runs and dns: {names:?}"
     );
 }
 
@@ -286,26 +249,9 @@ fn connect_help_gives_the_ssh_proxy_command_example() {
 
 #[test]
 fn top_level_help_lists_dns_aligned() {
-    let help = stdout_of(&["--help"]);
-
-    let dns =
-        "  dns          Serve the network's services on addresses of their own on this device";
-    assert!(
-        help.lines().any(|line| line == dns),
-        "`noos --help` lists {dns:?}:\n{help}"
-    );
-
-    let names: Vec<String> = help_section(&help, "Commands:")
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    let at = names
-        .iter()
-        .position(|name| name == "dns")
-        .expect("dns is listed");
-    assert_eq!(
-        (names[at - 1].as_str(), names[at + 1].as_str()),
+    assert_listed_between(
+        &stdout_of(&["--help"]),
+        "  dns          Serve the network's services on addresses of their own on this device",
         ("connect", "expose"),
-        "between connect and expose: {names:?}"
     );
 }

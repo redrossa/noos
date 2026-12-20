@@ -963,6 +963,39 @@ pub fn section_lines<'a>(help: &'a str, header: &str) -> impl Iterator<Item = &'
         .take_while(|line| line.trim().is_empty() || line.starts_with(' '))
 }
 
+pub fn top_level_help() -> String {
+    let output = noos().arg("--help").output().expect("run the noos binary");
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).expect("UTF-8 help")
+}
+
+pub fn command_names(help: &str) -> Vec<String> {
+    help_section(help, "Commands:")
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name != "help")
+        .collect()
+}
+
+#[track_caller]
+pub fn assert_listed_between(help: &str, row: &str, (before, after): (&str, &str)) {
+    assert!(
+        help.lines().any(|line| line == row),
+        "`noos --help` lists {row:?} aligned with the other commands:\n{help}"
+    );
+    let name = row.split_whitespace().next().expect("a command name");
+    let names = command_names(help);
+    let at = names
+        .iter()
+        .position(|listed| listed == name)
+        .unwrap_or_else(|| panic!("{name} is listed: {names:?}"));
+    assert_eq!(
+        (names[at - 1].as_str(), names[at + 1].as_str()),
+        (before, after),
+        "between {before} and {after}: {names:?}"
+    );
+}
+
 pub fn help_section(help: &str, header: &str) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
 
@@ -1041,6 +1074,119 @@ pub fn fails_with(noos: &mut Noos, args: &[&str], stderr: &str) {
 #[track_caller]
 pub fn fails_with_code(noos: &mut Noos, args: &[&str], code: i32, stderr: &str) {
     crate::support::outputs::assert_failed_with(&run(noos, args), args, code, stderr);
+}
+
+pub fn listing_of<T: std::fmt::Display>(entries: &[(&str, T)]) -> String {
+    use std::fmt::Write as _;
+    let width = entries
+        .iter()
+        .map(|(name, _)| name.len())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    entries
+        .iter()
+        .fold(String::new(), |mut text, (name, shown)| {
+            let _ = writeln!(text, "{name:width$}{shown}");
+            text
+        })
+}
+
+#[track_caller]
+pub fn assert_errno<T: std::fmt::Debug>(
+    request: Result<T, crate::ninep::Error>,
+    errno: u32,
+    what: &str,
+) {
+    match request {
+        Err(crate::ninep::Error::Errno(got)) => assert_eq!(got, errno, "{what}"),
+        other => panic!("{what}: expected errno {errno}, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+pub fn tree(config: &noos_node::Config) -> crate::ninep::Client {
+    crate::ninep::Client::connect(&config.tree_path())
+        .unwrap_or_else(|err| panic!("no tree served on {}: {err}", config.tree_path().display()))
+}
+
+pub fn seeded_with_a_stranger() -> (NodeId, TempDir) {
+    let stranger: NodeId = STRANGER_HEX.parse().expect("a valid node id");
+    let home = tempfile::tempdir().expect("temp NOOS_HOME");
+    seed_network(&home, &[iroh::EndpointAddr::new(stranger.into())]);
+    (stranger, home)
+}
+
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+pub fn run_to_exit(noos: &mut Noos, args: &[&str]) -> (Option<i32>, String, String) {
+    let mut running = noos.reset_args().args(args).spawn();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = running.try_wait() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "`noos {}` is still running",
+            args.join(" ")
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    (status.code(), running.stdout_text(), running.stderr_text())
+}
+
+#[track_caller]
+pub fn refuses_to_start(
+    home: &TempDir,
+    noos: &mut Noos,
+    every: &[&[&str]],
+    value: &str,
+    invalid: &str,
+) {
+    for args in every {
+        let (code, stdout, stderr) = run_to_exit(noos, args);
+        assert_eq!(stderr, invalid, "`noos {}` with {value:?}", args.join(" "));
+        assert_eq!(code, Some(1), "{value:?}");
+        assert_eq!(stdout, "", "{value:?}");
+        assert!(!node_running(noos.config()), "a node started on {value:?}");
+    }
+
+    let mut plain = Noos::in_dir(home);
+    assert_eq!(stdout_of(&mut plain, &["status"]), "not running\n");
+}
+
+#[track_caller]
+pub fn refused_before_starting(run: &mut Noos, args: &[&str], code: i32, stderr: &str) {
+    fails_with_code(run, args, code, stderr);
+
+    assert!(
+        !node_running(run.config()),
+        "`noos {}` started a node",
+        args.join(" "),
+    );
+    assert!(
+        !run.config().data_dir.exists(),
+        "`noos {}` created {}",
+        args.join(" "),
+        run.config().data_dir.display(),
+    );
+}
+
+#[track_caller]
+pub fn assert_clap_refuses(output: &std::process::Output, what: &str, starts: &str) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(2), "{what}: {stderr}");
+    assert!(
+        stderr.starts_with(starts),
+        "clap's error for {what}: {stderr}"
+    );
+    stderr
 }
 
 #[cfg(unix)]
@@ -1290,6 +1436,15 @@ impl LocalNode {
 
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
+    }
+
+    pub fn join_with_code(&self, code: &str) {
+        self.with_client(async |client: &mut Client| {
+            client
+                .join(&code.trim_end().parse().expect("an invite"))
+                .await
+                .expect("the old member joins");
+        });
     }
 
     pub fn with_client<T>(&self, ask: impl AsyncFnOnce(&mut Client) -> T) -> T {

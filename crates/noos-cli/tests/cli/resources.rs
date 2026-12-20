@@ -197,6 +197,23 @@ fn taskset() -> String {
     taskset.to_str().expect("a UTF-8 path").to_owned()
 }
 
+fn started_on(machine: &Machine) -> (Noos, NodeId) {
+    let mut run = noos();
+    start_on(machine, &mut run);
+    let id = node_id(run.config());
+    (run, id)
+}
+
+pub(crate) fn joined_on(machine: &Machine, inviter: &Inviter) -> (tempfile::TempDir, Noos) {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+    machine
+        .host(run.args(["join", &inviter.invite().to_string()]))
+        .assert()
+        .success();
+    (dir, run)
+}
+
 fn start_on(machine: &Machine, run: &mut Noos) {
     machine
         .host(run.reset_args().arg("start"))
@@ -242,9 +259,7 @@ fn until_resources(run: &mut Noos, expected: &str) {
 #[test]
 fn outside_a_network_it_prints_only_this_nodes_block() {
     let machine = Machine::full(MODEL);
-    let mut run = noos();
-    start_on(&machine, &mut run);
-    let id = node_id(run.config());
+    let (mut run, id) = started_on(&machine);
 
     let shown = without_usage(&resources(&mut run));
 
@@ -263,12 +278,7 @@ fn prints_this_node_first_then_every_member_by_node_id_with_an_empty_line_betwee
     let other = Inviter::spawn_with(|config| machines[2].host_config(config));
     other.join(&inviter);
 
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
-    machines[0]
-        .host(run.args(["join", &inviter.invite().to_string()]))
-        .assert()
-        .success();
+    let (_dir, mut run) = joined_on(&machines[0], &inviter);
     let this = node_id(run.config());
 
     let mut members = [(inviter.id(), "Inviter CPU"), (other.id(), "Other CPU")];
@@ -331,9 +341,7 @@ fn a_member_on_noos_0_1_0_shows_unknown() {
 #[test]
 fn values_the_machine_cannot_report_show_as_unknown() {
     let machine = Machine::bare();
-    let mut run = noos();
-    start_on(&machine, &mut run);
-    let id = node_id(run.config());
+    let (mut run, id) = started_on(&machine);
 
     let shown = resources(&mut run);
 
@@ -462,9 +470,7 @@ fn cgroup_limits_that_cannot_be_read_are_skipped() {
     machine.file("/proc/self/cgroup", "0::/a/b\n");
     machine.file("/sys/fs/cgroup/a/b/memory.max", "lots\n");
     machine.file("/sys/fs/cgroup/a/b/cpu.max", "some 100000\n");
-    let mut run = noos();
-    start_on(&machine, &mut run);
-    let id = node_id(run.config());
+    let (mut run, id) = started_on(&machine);
 
     let shown = without_usage(&resources(&mut run));
 
@@ -570,9 +576,7 @@ fn tools_are_the_ones_found_first_in_the_nodes_path_when_it_starts() {
 #[test]
 fn it_reports_the_hardware_the_node_had_when_it_started() {
     let machine = Machine::full(MODEL);
-    let mut run = noos();
-    start_on(&machine, &mut run);
-    let id = node_id(run.config());
+    let (mut run, id) = started_on(&machine);
 
     machine.file("/proc/meminfo", "MemTotal: 1024 kB\n");
     machine.tool("uname", "echo aarch64");
@@ -750,9 +754,7 @@ pub(crate) fn until_shown(
 #[test]
 fn usage_is_unknown_until_the_node_first_measures() {
     let machine = Machine::full(MODEL);
-    let mut run = noos();
-    start_on(&machine, &mut run);
-    let id = node_id(run.config());
+    let (mut run, id) = started_on(&machine);
 
     let shown = resources(&mut run);
 
@@ -768,9 +770,7 @@ fn usage_is_unknown_until_the_node_first_measures() {
 #[test]
 fn busy_follows_cpu_and_free_follows_memory_once_the_node_has_measured() {
     let machine = Machine::full(MODEL);
-    let mut run = noos();
-    start_on(&machine, &mut run);
-    let id = node_id(run.config());
+    let (mut run, id) = started_on(&machine);
 
     machine.stat(|_| [200, 0, 50, 650, 100, 0, 0, 0, 0, 0]);
 
@@ -830,12 +830,7 @@ fn a_gpu_whose_free_memory_is_not_a_number_shows_unknown_free() {
 fn a_members_usage_is_shown_in_its_block() {
     let machines = [Machine::full("Self CPU"), Machine::full("Inviter CPU")];
     let inviter = Inviter::spawn_with(|config| machines[1].host_config(config));
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
-    machines[0]
-        .host(run.args(["join", &inviter.invite().to_string()]))
-        .assert()
-        .success();
+    let (_dir, mut run) = joined_on(&machines[0], &inviter);
 
     let expected = format!(
         "\n{}\n{}",

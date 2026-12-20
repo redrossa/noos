@@ -3,11 +3,14 @@ use std::{thread, time::Duration};
 use noos_node::{ENV_TEST_HOSTNAME, NodeId, NodeName};
 use tempfile::TempDir;
 
-use crate::common::{fails_with_code, run, stdout_of};
+use crate::common::{
+    assert_clap_refuses, assert_listed_between, fails_with_code, refused_before_starting, run,
+    stdout_of, top_level_help,
+};
 use crate::{
     common::{
-        Inviter, LocalNode, Noos, help_section, listed, network, node_id, node_running, noos,
-        test_run_program, wait_until,
+        Inviter, LocalNode, Noos, listed, network, node_id, node_running, test_run_program,
+        wait_until,
     },
     tcp::{Server, echoes, first_connection, free_port, stop_quietly, v4},
 };
@@ -87,6 +90,17 @@ struct TwoNamed {
 }
 
 impl TwoNamed {
+    fn with_member_web() -> (Self, Server) {
+        let nodes = TwoNamed::start();
+        let theirs = free_port();
+        let server = Server::echo(v4(theirs));
+        nodes
+            .inviter
+            .node()
+            .expose_tcp("web", &format!("tcp:127.0.0.1:{theirs}"));
+        (nodes, server)
+    }
+
     fn start() -> Self {
         let inviter = inviter_on_host("desktop");
         let home = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -263,19 +277,7 @@ fn a_name_that_is_not_valid_is_a_usage_error() {
         let mut run = on_host("laptop");
         let mut args = vec!["name"];
         args.extend_from_slice(tokens);
-        fails_with_code(&mut run, &args, 2, &not_valid(name));
-
-        assert!(
-            !node_running(run.config()),
-            "`noos {}` started a node",
-            args.join(" "),
-        );
-        assert!(
-            !run.config().data_dir.exists(),
-            "`noos {}` created {:?}",
-            args.join(" "),
-            run.config().data_dir,
-        );
+        refused_before_starting(&mut run, &args, 2, &not_valid(name));
     }
 }
 
@@ -297,9 +299,7 @@ fn a_name_with_clear_is_a_usage_error() {
     ] {
         let mut node = on_host("laptop");
         let output = run(&mut node, args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
-        assert!(stderr.starts_with("error: "), "clap's format: {stderr}");
+        let stderr = assert_clap_refuses(&output, &format!("{args:?}"), "error: ");
         assert!(stderr.contains("cannot be used with"), "{stderr}");
         assert_eq!(output.stdout, b"");
         assert!(!node_running(node.config()), "{args:?} started a node");
@@ -308,27 +308,10 @@ fn a_name_with_clear_is_a_usage_error() {
 
 #[test]
 fn help_lists_name_between_leave_and_net() {
-    let output = noos().arg("--help").output().expect("run the noos binary");
-    assert!(output.status.success());
-    let help = String::from_utf8(output.stdout).expect("UTF-8 help");
-
-    assert!(
-        help.lines()
-            .any(|line| line == "  name         Show or set this node's name"),
-        "`noos --help` lists `name` aligned with the other commands:\n{help}",
-    );
-    let names: Vec<String> = help_section(&help, "Commands:")
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    let at = names
-        .iter()
-        .position(|name| name == "name")
-        .expect("name is listed");
-    assert_eq!(
-        (names[at - 1].as_str(), names[at + 1].as_str()),
+    assert_listed_between(
+        &top_level_help(),
+        "  name         Show or set this node's name",
         ("leave", "net"),
-        "{names:?}"
     );
 }
 
@@ -453,13 +436,7 @@ fn run_takes_a_name() {
 
 #[test]
 fn forward_takes_a_name() {
-    let mut nodes = TwoNamed::start();
-    let theirs = free_port();
-    let _their_server = Server::echo(v4(theirs));
-    nodes
-        .inviter
-        .node()
-        .expose_tcp("web", &format!("tcp:127.0.0.1:{theirs}"));
+    let (mut nodes, _their_server) = TwoNamed::with_member_web();
     let ours = free_port();
     let _our_server = Server::echo(v4(ours));
     stdout_of(
@@ -487,13 +464,7 @@ fn forward_takes_a_name() {
 
 #[test]
 fn connect_takes_a_name() {
-    let mut nodes = TwoNamed::start();
-    let theirs = free_port();
-    let _their_server = Server::echo(v4(theirs));
-    nodes
-        .inviter
-        .node()
-        .expose_tcp("web", &format!("tcp:127.0.0.1:{theirs}"));
+    let (mut nodes, _their_server) = TwoNamed::with_member_web();
 
     let mut command = nodes
         .run
@@ -626,15 +597,7 @@ fn a_member_on_the_previous_release_is_shown_without_a_name() {
         config.withhold(noos_node::Shared::Names);
     });
     let code = stdout_of(&mut nodes.run, &["invite"]);
-    old.block_on(async {
-        let mut client = noos_node::Client::connect(old.config())
-            .await
-            .expect("connect to the old member");
-        client
-            .join(&code.trim_end().parse().expect("an invite"))
-            .await
-            .expect("the old member joins");
-    });
+    old.join_with_code(&code);
     let this = nodes.this;
     wait_until("the old member to list this node", || {
         listed(&network(old.config())).contains(&this)
