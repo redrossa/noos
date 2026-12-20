@@ -5,8 +5,8 @@ use noos_node::{DEFAULT_ANNOUNCE_TIMEOUT, Error, Member, Network, NetworkId, Nod
 
 use crate::common::{
     Status, TRIO_ANNOUNCE_LIMIT, TestNode, bounded, connected_trio, issue, joined_trio,
-    keyed_config, read_record, record_entry, seeded_config, spawn_changing_config, stranger,
-    until_network, write_record,
+    keyed_config, read_record, record_entry, seeded_config, seeded_node, spawn_changing_config,
+    stranger, until_network, write_record,
 };
 use crate::protocols::{CountingMember, Peer, SilentMemberHandler};
 
@@ -816,8 +816,7 @@ async fn a_member_in_another_network_is_recorded_as_left() {
 }
 
 async fn expect_recorded_as_left(b: TestNode) {
-    let (config, _network, dir) = seeded_config(&[b.addr()]);
-    let a = TestNode::spawn_in(config, dir).await;
+    let (a, _network) = seeded_node(&[b.addr()]).await;
 
     expect_a_records_left(&a, &b).await;
 }
@@ -1103,8 +1102,7 @@ async fn a_node_in_no_network_dials_nobody_when_it_starts() {
         let in_none = CountingMember::default();
         let t = Peer::bind_member(in_none.clone()).await;
 
-        let (config, _network, dir) = seeded_config(&[s.addr()]);
-        let _a = TestNode::spawn_in(config, dir).await;
+        let (_a, _network) = seeded_node(&[s.addr()]).await;
 
         let (config, dir) = crate::common::temp_config();
         write_record(

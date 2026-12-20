@@ -5,9 +5,11 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::common::{
-    SETTLE_TIMEOUT, TestNode, bounded, issue, seeded_config, spawn_changing_config,
+    SETTLE_TIMEOUT, TestNode, bounded, join, seeded_node_with, spawn_changing_config,
 };
-use crate::protocols::{Peer, read_frame, refusal, write_frame};
+use crate::protocols::{
+    Peer, assert_refused_before_anything_was_sent, member_node, read_frame, write_frame,
+};
 
 const SERVICES_ALPN: &[u8] = b"noos/services/1";
 
@@ -97,16 +99,6 @@ async fn exposed_here(node: &TestNode) -> Vec<String> {
         .into_iter()
         .map(|exposed| exposed.name.to_string())
         .collect()
-}
-
-async fn join(joiner: &TestNode, inviter: &TestNode) {
-    let invite = issue(inviter).await;
-    joiner
-        .client()
-        .await
-        .join(&invite)
-        .await
-        .expect("join the inviter");
 }
 
 async fn node_with(change: impl FnOnce(&mut Config)) -> TestNode {
@@ -223,34 +215,82 @@ async fn until_listed_with_port(
     }
 }
 
+async fn timed_member_node() -> (Peer, TestNode, noos_node::NetworkId) {
+    let member = Peer::bind().await;
+    let (a, network) = seeded_node_with(&[member.addr()], |config| {
+        config.test_exposed_at = Some(1_000);
+    })
+    .await;
+    (member, a, network)
+}
+
+async fn give_names(
+    dialler: &Peer,
+    node: &TestNode,
+    network: noos_node::NetworkId,
+    names: Vec<String>,
+    times: Option<&TimesWire>,
+) -> (iroh::endpoint::Connection, iroh::endpoint::RecvStream) {
+    let connection = dialler.open(node, SERVICES_ALPN).await;
+    let (mut send, recv) = connection.open_bi().await.expect("open a stream");
+    let message = ServicesWire::Names {
+        network: *network.as_bytes(),
+        names,
+    };
+    match times {
+        Some(times) => write_frame_with(&mut send, &message, times).await,
+        None => write_frame(&mut send, &message).await.expect("give names"),
+    }
+    send.finish().expect("finish the stream");
+    (connection, recv)
+}
+
+async fn three_joined() -> (TestNode, TestNode, TestNode) {
+    let a = TestNode::spawn().await;
+    let b = TestNode::spawn().await;
+    let c = TestNode::spawn().await;
+    join(&b, &a).await;
+    join(&c, &a).await;
+    (a, b, c)
+}
+
+async fn two_joined_with_an_old_member() -> (TestNode, TestNode, TestNode) {
+    let a = TestNode::spawn().await;
+    let b = TestNode::spawn().await;
+    let old = node_with(|config| config.withhold(noos_node::Shared::ExposureTimes)).await;
+    join(&b, &a).await;
+    join(&old, &a).await;
+    (a, b, old)
+}
+
+async fn web_on_a_known_to_b() -> (TestNode, TestNode) {
+    let a = TestNode::spawn().await;
+    let b = TestNode::spawn().await;
+    join(&b, &a).await;
+    expose(&a, "web").await;
+    until_exposing(&b, "web", &[a.id()], "B learns A's web").await;
+    (a, b)
+}
+
+async fn web_taken_over_by_b() -> (TestNode, TestNode) {
+    let (a, b) = web_on_a_known_to_b().await;
+    tick().await;
+    expose(&b, "web").await;
+    until_exposing(&a, "web", &[b.id()], "A lists B's web").await;
+    (a, b)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_is_given_no_names_and_its_names_are_never_listed() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[member.addr()]);
-        let a = TestNode::spawn_in(config, dir).await;
+        let (member, a, network) = member_node().await;
         expose(&a, "web").await;
         let stranger = Peer::bind().await;
 
-        let connection = stranger
-            .dial(a.addr(), SERVICES_ALPN)
-            .await
-            .expect("a node offers the services protocol to anyone who asks");
-        let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
-        write_frame(
-            &mut send,
-            &ServicesWire::Names {
-                network: *network.as_bytes(),
-                names: vec!["evil".to_owned()],
-            },
-        )
-        .await
-        .expect("give names");
+        let (connection, mut recv) =
+            give_names(&stranger, &a, network, vec!["evil".to_owned()], None).await;
 
-        let reason = refusal(&connection).await;
-        assert!(reason.contains("not a member"), "refused: {reason:?}");
-        let rest = recv.read_to_end(1 << 16).await.unwrap_or_default();
-        assert!(rest.is_empty(), "nothing was sent before the refusal");
+        assert_refused_before_anything_was_sent(&connection, &mut recv).await;
 
         let listed = services(&a).await;
         assert_eq!(exposing(&listed, "evil"), [], "{listed:?}");
@@ -265,27 +305,18 @@ async fn a_stranger_is_given_no_names_and_its_names_are_never_listed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_gives_its_names_is_given_this_nodes() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[member.addr()]);
-        let a = TestNode::spawn_in(config, dir).await;
+        let (member, a, network) = member_node().await;
         expose(&a, "web").await;
         expose(&a, "api").await;
 
-        let connection = member
-            .dial(a.addr(), SERVICES_ALPN)
-            .await
-            .expect("a member may open the services protocol");
-        let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
-        write_frame(
-            &mut send,
-            &ServicesWire::Names {
-                network: *network.as_bytes(),
-                names: vec!["db".to_owned(), "web".to_owned()],
-            },
+        let (connection, mut recv) = give_names(
+            &member,
+            &a,
+            network,
+            vec!["db".to_owned(), "web".to_owned()],
+            None,
         )
-        .await
-        .expect("give names");
-        send.finish().expect("finish the stream");
+        .await;
 
         let ServicesWire::Answer { names } = read_frame(&mut recv).await else {
             panic!("a member's names are answered with this node's");
@@ -310,30 +341,13 @@ async fn a_member_that_gives_its_names_is_given_this_nodes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_is_given_when_each_name_was_exposed_and_unexposed() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (mut config, network, dir) = seeded_config(&[member.addr()]);
-        config.test_exposed_at = Some(1_000);
-        let a = TestNode::spawn_in(config, dir).await;
+        let (member, a, network) = timed_member_node().await;
         expose(&a, "web").await;
         expose(&a, "old").await;
         unexpose(&a, "old").await;
         expose(&a, "api").await;
 
-        let connection = member
-            .dial(a.addr(), SERVICES_ALPN)
-            .await
-            .expect("a member may open the services protocol");
-        let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
-        write_frame(
-            &mut send,
-            &ServicesWire::Names {
-                network: *network.as_bytes(),
-                names: vec![],
-            },
-        )
-        .await
-        .expect("give names");
-        send.finish().expect("finish the stream");
+        let (connection, mut recv) = give_names(&member, &a, network, vec![], None).await;
 
         let (answer, times) = read_frame_with::<_, ServicesWire, TimesWire>(&mut recv).await;
         let ServicesWire::Answer { names } = answer else {
@@ -360,30 +374,20 @@ async fn a_member_is_given_when_each_name_was_exposed_and_unexposed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_gives_a_later_time_for_a_name_takes_it_over() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (mut config, network, dir) = seeded_config(&[member.addr()]);
-        config.test_exposed_at = Some(1_000);
-        let a = TestNode::spawn_in(config, dir).await;
+        let (member, a, network) = timed_member_node().await;
         expose(&a, "web").await;
         expose(&a, "api").await;
 
-        let connection = member
-            .dial(a.addr(), SERVICES_ALPN)
-            .await
-            .expect("a member may open the services protocol");
-        let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
-        write_frame_with(
-            &mut send,
-            &ServicesWire::Names {
-                network: *network.as_bytes(),
-                names: vec!["web".to_owned()],
-            },
-            &TimesWire {
+        let (connection, mut recv) = give_names(
+            &member,
+            &a,
+            network,
+            vec!["web".to_owned()],
+            Some(&TimesWire {
                 events: vec![event("web", 2_000, member.id(), true, Some(8080))],
-            },
+            }),
         )
         .await;
-        send.finish().expect("finish the stream");
         let _: ServicesWire = read_frame(&mut recv).await;
         connection.close(0u32.into(), b"done");
 
@@ -405,11 +409,7 @@ async fn a_member_that_gives_a_later_time_for_a_name_takes_it_over() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_name_exposed_on_another_member_moves_to_it() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-        let c = TestNode::spawn().await;
-        join(&b, &a).await;
-        join(&c, &a).await;
+        let (a, b, c) = three_joined().await;
         expose(&a, "web").await;
         until_exposing(&c, "web", &[a.id()], "C learns A's web").await;
 
@@ -435,11 +435,7 @@ async fn a_name_exposed_on_another_member_moves_to_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_was_offline_gives_up_a_name_taken_while_it_was_away() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-        join(&b, &a).await;
-        expose(&a, "web").await;
-        until_exposing(&b, "web", &[a.id()], "B learns A's web").await;
+        let (a, b) = web_on_a_known_to_b().await;
 
         let stopped = a.stop().await;
         expose(&b, "web").await;
@@ -519,14 +515,7 @@ async fn of_names_exposed_apart_at_the_same_time_the_greater_node_id_wins() {
 #[tokio::test(flavor = "multi_thread")]
 async fn exposing_a_name_again_takes_it_back() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-        join(&b, &a).await;
-        expose(&a, "web").await;
-        until_exposing(&b, "web", &[a.id()], "B learns A's web").await;
-        tick().await;
-        expose(&b, "web").await;
-        until_exposing(&a, "web", &[b.id()], "A lists B's web").await;
+        let (a, b) = web_taken_over_by_b().await;
 
         tick().await;
         expose(&a, "web").await;
@@ -548,14 +537,7 @@ async fn exposing_a_name_again_takes_it_back() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unexposing_a_taken_name_removes_it_and_the_node_it_was_taken_from_does_not_get_it_back() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-        join(&b, &a).await;
-        expose(&a, "web").await;
-        until_exposing(&b, "web", &[a.id()], "B learns A's web").await;
-        tick().await;
-        expose(&b, "web").await;
-        until_exposing(&a, "web", &[b.id()], "A lists B's web").await;
+        let (a, b) = web_taken_over_by_b().await;
 
         tick().await;
         unexpose(&b, "web").await;
@@ -573,11 +555,7 @@ async fn unexposing_a_taken_name_removes_it_and_the_node_it_was_taken_from_does_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_offline_through_a_takeover_and_unexpose_does_not_get_the_name_back() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-        join(&b, &a).await;
-        expose(&a, "web").await;
-        until_exposing(&b, "web", &[a.id()], "B learns A's web").await;
+        let (a, b) = web_on_a_known_to_b().await;
 
         let stopped = a.stop().await;
         tick().await;
@@ -623,11 +601,7 @@ async fn a_member_that_was_offline_hears_of_a_takeover_from_any_member_that_know
 #[tokio::test(flavor = "multi_thread")]
 async fn a_previous_release_members_name_is_used_only_while_no_newer_member_exposes_it() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-        let old = node_with(|config| config.withhold(noos_node::Shared::ExposureTimes)).await;
-        join(&b, &a).await;
-        join(&old, &a).await;
+        let (a, b, old) = two_joined_with_an_old_member().await;
         expose(&old, "web").await;
         until_exposing(&a, "web", &[old.id()], "A lists the old member's web").await;
 
@@ -724,11 +698,7 @@ async fn a_name_has_the_port_of_its_tcp_address_and_none_at_a_path() {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_member_learns_each_names_port_and_each_change_to_it() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-        let c = TestNode::spawn().await;
-        join(&b, &a).await;
-        join(&c, &a).await;
+        let (a, b, c) = three_joined().await;
 
         expose_at(&a, "web", "tcp:127.0.0.1:6789").await;
         for (node, what) in [(&b, "B"), (&c, "C")] {
@@ -776,10 +746,7 @@ async fn every_member_learns_each_names_port_and_each_change_to_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_is_given_each_names_port_and_not_its_host_or_path() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (mut config, network, dir) = seeded_config(&[member.addr()]);
-        config.test_exposed_at = Some(1_000);
-        let a = TestNode::spawn_in(config, dir).await;
+        let (member, a, network) = timed_member_node().await;
         expose_at(&a, "web", "tcp:203.0.113.77:6789").await;
         expose_at(&a, "api", "tcp:[2001:db8::4d]:8443").await;
         expose_at(&a, "old", "tcp:198.51.100.9:22").await;
@@ -789,21 +756,7 @@ async fn a_member_is_given_each_names_port_and_not_its_host_or_path() {
         #[cfg(unix)]
         expose_path(&a, "db", &place.path().join("their-secret-place.sock")).await;
 
-        let connection = member
-            .dial(a.addr(), SERVICES_ALPN)
-            .await
-            .expect("a member may open the services protocol");
-        let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
-        write_frame(
-            &mut send,
-            &ServicesWire::Names {
-                network: *network.as_bytes(),
-                names: vec![],
-            },
-        )
-        .await
-        .expect("give names");
-        send.finish().expect("finish the stream");
+        let (connection, mut recv) = give_names(&member, &a, network, vec![], None).await;
 
         let mut len = [0u8; 4];
         recv.read_exact(&mut len)
@@ -862,30 +815,21 @@ async fn a_member_is_given_each_names_port_and_not_its_host_or_path() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_port_a_member_gives_is_listed_with_its_name() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[member.addr()]);
-        let a = TestNode::spawn_in(config, dir).await;
+        let (member, a, network) = member_node().await;
 
-        let connection = member
-            .dial(a.addr(), SERVICES_ALPN)
-            .await
-            .expect("a member may open the services protocol");
-        let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
-        write_frame_with(
-            &mut send,
-            &ServicesWire::Names {
-                network: *network.as_bytes(),
-                names: vec!["db".to_owned(), "web".to_owned()],
-            },
-            &TimesWire {
+        let (connection, mut recv) = give_names(
+            &member,
+            &a,
+            network,
+            vec!["db".to_owned(), "web".to_owned()],
+            Some(&TimesWire {
                 events: vec![
                     event("db", 2_000, member.id(), true, None),
                     event("web", 2_000, member.id(), true, Some(6789)),
                 ],
-            },
+            }),
         )
         .await;
-        send.finish().expect("finish the stream");
         let _: ServicesWire = read_frame(&mut recv).await;
         connection.close(0u32.into(), b"done");
 
@@ -905,11 +849,7 @@ async fn a_port_a_member_gives_is_listed_with_its_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_previous_release_members_names_are_listed_without_ports() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-        let old = node_with(|config| config.withhold(noos_node::Shared::ExposureTimes)).await;
-        join(&b, &a).await;
-        join(&old, &a).await;
+        let (a, b, old) = two_joined_with_an_old_member().await;
         expose_at(&old, "db", "tcp:127.0.0.1:5432").await;
         expose_at(&old, "web", "tcp:127.0.0.1:7001").await;
         for (node, what) in [(&a, "A"), (&b, "B")] {

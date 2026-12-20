@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use noos_node::{Client, Error, NetworkId, Route};
 
 use crate::common::{
-    Status, TestNode, bounded, issue, joined_trio, record_entry, seeded_config,
+    Status, TestNode, bounded, issue, joined_trio, record_entry, seeded_node_with,
     spawn_changing_config, stranger, temp_config, write_record,
 };
 use crate::protocols::{Peer, SilentMemberHandler};
@@ -228,9 +228,8 @@ async fn a_ping_reports_the_route_it_travelled() {
 async fn a_member_that_answers_nothing_is_a_timeout() {
     bounded(async {
         let silent = Peer::bind_member(SilentMemberHandler).await;
-        let (mut config, _network, dir) = seeded_config(&[silent.addr()]);
-        config.ping_limit = PING_LIMIT;
-        let a = TestNode::spawn_in(config, dir).await;
+        let (a, _network) =
+            seeded_node_with(&[silent.addr()], |config| config.ping_limit = PING_LIMIT).await;
 
         let mut client_a = a.client().await;
 

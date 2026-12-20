@@ -5,7 +5,8 @@ use noos_node::{
 };
 
 use crate::common::{
-    TestNode, bounded, issue, joined_trio, seeded_config, spawn_changing_config, until_held,
+    TestNode, bounded, issue, joined_trio, seeded_node, seeded_node_with, spawn_changing_config,
+    until_held,
 };
 use crate::protocols::{CountingMember, Peer};
 
@@ -177,9 +178,7 @@ async fn a_connection_someone_keeps_using_outlives_its_idle_window() {
         let member = CountingMember::default();
         let s = Peer::bind_member(member.clone()).await;
 
-        let (mut config, _network, dir) = seeded_config(&[s.addr()]);
-        config.idle_limit = IDLE;
-        let a = TestNode::spawn_in(config, dir).await;
+        let (a, _network) = seeded_node_with(&[s.addr()], |config| config.idle_limit = IDLE).await;
         let mut client_a = a.client().await;
         until_held(&mut client_a, s.id()).await;
 
@@ -222,8 +221,7 @@ async fn reporting_a_network_dials_nobody() {
         let member = CountingMember::default();
         let s = Peer::bind_member(member.clone()).await;
 
-        let (config, _network, dir) = seeded_config(&[s.addr()]);
-        let a = TestNode::spawn_in(config, dir).await;
+        let (a, _network) = seeded_node(&[s.addr()]).await;
         let mut client_a = a.client().await;
         until_held(&mut client_a, s.id()).await;
         assert_eq!(member.count(), 1, "the dial A starts with");

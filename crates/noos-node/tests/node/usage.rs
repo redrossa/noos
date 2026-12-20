@@ -1,8 +1,6 @@
 use std::{
     fs,
     future::Future,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -11,15 +9,15 @@ use iroh::{
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
 };
-use noos_node::{Client, Config, NodeId, Resources, Usage};
+use noos_node::{Client, NodeId, Resources, Usage};
 use serde::{Deserialize, Serialize};
-use tempfile::TempDir;
 
-use crate::common::{
-    Status, TRIO_ANNOUNCE_LIMIT, TestNode, issue, record_entry, seeded_config,
-    spawn_changing_config, temp_config, write_record,
+use crate::common::{TestNode, join, seeded_node_with};
+use crate::machine::{
+    Machine, all_list_and_ping_each_other, config_with_a_left_node, listed, member_node_on,
+    node_on, old_node_on, resources, until_shown,
 };
-use crate::protocols::{Peer, read_frame, refusal, write_frame};
+use crate::protocols::{Peer, assert_refused_before_anything_was_sent, read_frame, write_frame};
 
 const USAGE_ALPN: &[u8] = b"noos/usage/1";
 
@@ -47,109 +45,41 @@ fn bounded_for<T>(limit: Duration, test: impl Future<Output = T>) -> impl Future
 
 const GIB_KIB: u64 = 1 << 20;
 
-struct Machine {
-    dir: TempDir,
+fn machine_with_free(model: &str, free: u64) -> Machine {
+    let machine = Machine::new(model);
+    let vm_stat = machine.file("vm_stat.txt");
+    machine.tool("vm_stat", &format!("cat '{}'", vm_stat.display()));
+    set_free(&machine, free);
+    machine
 }
 
-impl Machine {
-    fn new(model: &str, free: u64) -> Machine {
-        let dir = tempfile::tempdir().expect("a temp dir for a machine");
-        let machine = Machine { dir };
-        fs::create_dir_all(machine.bin()).expect("a tools dir");
-
-        let proc = machine.root().join("proc");
-        fs::create_dir_all(&proc).expect("a proc dir in the root");
-        fs::write(
-            proc.join("cpuinfo"),
-            format!("processor\t: 0\nmodel name\t: {model}\n"),
-        )
-        .expect("write a cpuinfo");
-        let quoted = model.replace('\'', "'\\''");
-        machine.tool(
-            "sysctl",
-            &format!(
-                "case \"$2\" in\n\
-                 machdep.cpu.brand_string) echo '{quoted}' ;;\n\
-                 hw.logicalcpu) echo 1 ;;\n\
-                 *) exit 1 ;;\n\
-                 esac"
-            ),
-        );
-        let vm_stat = machine.dir.path().join("vm_stat.txt");
-        machine.tool("vm_stat", &format!("cat '{}'", vm_stat.display()));
-
-        machine.set_free(free);
-        machine
-    }
-
-    fn root(&self) -> PathBuf {
-        self.dir.path().join("root")
-    }
-
-    fn bin(&self) -> PathBuf {
-        self.dir.path().join("bin")
-    }
-
-    fn tool(&self, name: &str, script: &str) {
-        let at = self.bin().join(name);
-        fs::write(&at, format!("#!/bin/sh\n{script}\n")).expect("write a tool");
-        fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).expect("make it runnable");
-    }
-
-    fn set_free(&self, free: u64) {
-        fs::write(
-            self.root().join("proc/meminfo"),
-            format!("MemTotal:       33554432 kB\nMemAvailable:   {free} kB\n"),
-        )
-        .expect("write a meminfo");
-        fs::write(
-            self.dir.path().join("vm_stat.txt"),
-            format!(
-                "Mach Virtual Memory Statistics: (page size of 4096 bytes)\n\
-                 Pages free:                               {}.\n\
-                 Pages active:                             1000.\n\
-                 Pages inactive:                              0.\n\
-                 Pages speculative:                           0.\n",
-                free / 4
-            ),
-        )
-        .expect("write what vm_stat prints");
-    }
-
-    fn host(&self, config: &mut Config) {
-        config.test_root = Some(self.root());
-        config.tool_path = Some(self.bin().into_os_string());
-        config.announce_timeout = TRIO_ANNOUNCE_LIMIT;
-    }
+fn set_free(machine: &Machine, free: u64) {
+    fs::write(
+        machine.root().join("proc/meminfo"),
+        format!("MemTotal:       33554432 kB\nMemAvailable:   {free} kB\n"),
+    )
+    .expect("write a meminfo");
+    fs::write(
+        machine.file("vm_stat.txt"),
+        format!(
+            "Mach Virtual Memory Statistics: (page size of 4096 bytes)\n\
+             Pages free:                               {}.\n\
+             Pages active:                             1000.\n\
+             Pages inactive:                              0.\n\
+             Pages speculative:                           0.\n",
+            free / 4
+        ),
+    )
+    .expect("write what vm_stat prints");
 }
 
-async fn node_on(machine: &Machine) -> TestNode {
-    spawn_changing_config(|config| machine.host(config)).await
-}
-
-async fn old_node_on(machine: &Machine) -> TestNode {
-    spawn_changing_config(|config| {
-        machine.host(config);
-        config.withhold(noos_node::Shared::Usage);
-    })
-    .await
-}
-
-async fn join(inviter: &TestNode, joiner: &TestNode) {
-    let invite = issue(inviter).await;
-    joiner
-        .client()
-        .await
-        .join(&invite)
-        .await
-        .expect("join the inviter");
-}
-
-async fn resources(client: &mut Client) -> Resources {
-    client
-        .resources()
-        .await
-        .expect("the node reports resources")
+async fn two_joined(free_a: u64, free_b: u64) -> (Machine, Machine, TestNode, TestNode) {
+    let machine_a = machine_with_free("CPU A", free_a);
+    let machine_b = machine_with_free("CPU B", free_b);
+    let a = node_on(&machine_a).await;
+    let b = node_on(&machine_b).await;
+    join(&b, &a).await;
+    (machine_a, machine_b, a, b)
 }
 
 fn member_usage(resources: &Resources, node: NodeId) -> Usage {
@@ -178,18 +108,7 @@ async fn until(
     what: &str,
     settled: impl Fn(&Resources) -> bool,
 ) -> (Instant, Resources) {
-    let deadline = Instant::now() + within;
-    loop {
-        let shown = resources(client).await;
-        if settled(&shown) {
-            return (Instant::now(), shown);
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{what}: still not so after {within:?}: {shown:?}",
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    until_shown(client, within, what, settled).await
 }
 
 async fn until_own_free(client: &mut Client, within: Duration, kib: u64) -> Instant {
@@ -224,7 +143,7 @@ async fn until_member_free(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_nodes_own_usage_is_unknown_until_its_first_measurement() {
     bounded_for(Duration::from_secs(60), async {
-        let machine = Machine::new("CPU A", 8 * GIB_KIB);
+        let machine = machine_with_free("CPU A", 8 * GIB_KIB);
         let started = Instant::now();
         let a = node_on(&machine).await;
         let mut client = a.client().await;
@@ -245,12 +164,12 @@ async fn a_nodes_own_usage_is_unknown_until_its_first_measurement() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_measures_its_usage_every_10_seconds() {
     bounded_for(Duration::from_secs(60), async {
-        let machine = Machine::new("CPU A", 8 * GIB_KIB);
+        let machine = machine_with_free("CPU A", 8 * GIB_KIB);
         let a = node_on(&machine).await;
         let mut client = a.client().await;
         let first = until_own_free(&mut client, Duration::from_secs(13), 8 * GIB_KIB).await;
 
-        machine.set_free(6 * GIB_KIB);
+        set_free(&machine, 6 * GIB_KIB);
         let second = until_own_free(&mut client, Duration::from_secs(12), 6 * GIB_KIB).await;
 
         let apart = second - first;
@@ -266,17 +185,11 @@ async fn a_node_measures_its_usage_every_10_seconds() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_members_usage_reaches_another_member_within_15_seconds_of_being_measured() {
     bounded_for(Duration::from_secs(90), async {
-        let (machine_a, machine_b) = (
-            Machine::new("CPU A", 8 * GIB_KIB),
-            Machine::new("CPU B", 4 * GIB_KIB),
-        );
-        let a = node_on(&machine_a).await;
-        let b = node_on(&machine_b).await;
-        join(&a, &b).await;
+        let (_machine_a, machine_b, a, b) = two_joined(8 * GIB_KIB, 4 * GIB_KIB).await;
         let (mut client_a, mut client_b) = (a.client().await, b.client().await);
         until_own_free(&mut client_b, Duration::from_secs(13), 4 * GIB_KIB).await;
 
-        machine_b.set_free(2 * GIB_KIB);
+        set_free(&machine_b, 2 * GIB_KIB);
         let measured = until_own_free(&mut client_b, Duration::from_secs(12), 2 * GIB_KIB).await;
         let arrived = until_member_free(
             &mut client_a,
@@ -297,13 +210,7 @@ async fn a_members_usage_reaches_another_member_within_15_seconds_of_being_measu
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_not_heard_from_in_30_seconds_shows_unknown_usage_and_keeps_its_hardware() {
     bounded_for(Duration::from_secs(120), async {
-        let (machine_a, machine_b) = (
-            Machine::new("CPU A", 8 * GIB_KIB),
-            Machine::new("CPU B", 4 * GIB_KIB),
-        );
-        let a = node_on(&machine_a).await;
-        let b = node_on(&machine_b).await;
-        join(&a, &b).await;
+        let (_machine_a, _machine_b, a, b) = two_joined(8 * GIB_KIB, 4 * GIB_KIB).await;
         let mut client_a = a.client().await;
         until_member_free(&mut client_a, Duration::from_secs(30), b.id(), 4 * GIB_KIB).await;
 
@@ -343,10 +250,8 @@ async fn a_member_never_heard_from_shows_unknown_usage() {
         let member_addr = member.addr();
         member.close().await;
 
-        let machine = Machine::new("CPU A", 8 * GIB_KIB);
-        let (mut config, _network, dir) = seeded_config(&[member_addr]);
-        machine.host(&mut config);
-        let a = TestNode::spawn_in(config, dir).await;
+        let machine = machine_with_free("CPU A", 8 * GIB_KIB);
+        let (a, _network) = seeded_node_with(&[member_addr], |config| machine.host(config)).await;
         let mut client = a.client().await;
         until_own_free(&mut client, Duration::from_secs(13), 8 * GIB_KIB).await;
 
@@ -385,15 +290,8 @@ async fn a_node_gives_its_usage_only_to_members_of_its_network() {
         let (to_member, to_left) = (Collector::default(), Collector::default());
         let member = Peer::bind_with(USAGE_ALPN, to_member.clone()).await;
         let left = Peer::bind_with(USAGE_ALPN, to_left.clone()).await;
-        let machine = Machine::new("CPU A", 8 * GIB_KIB);
-        let (mut config, dir) = temp_config();
-        machine.host(&mut config);
-        let network = noos_node::NetworkId::generate();
-        let nodes = [
-            record_entry(&left.addr(), Status::Left, 3, left.id()),
-            record_entry(&member.addr(), Status::Joined, 1, member.id()),
-        ];
-        write_record(&config, 3, Some(network), &nodes);
+        let machine = machine_with_free("CPU A", 8 * GIB_KIB);
+        let (config, network, dir) = config_with_a_left_node(&machine, &left, &member);
         let _a = TestNode::spawn_in(config, dir).await;
 
         let deadline = Instant::now() + EVERY + REACHES_WITHIN;
@@ -426,21 +324,15 @@ async fn a_node_gives_its_usage_only_to_members_of_its_network() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_gives_its_usage_is_shown_with_it() {
     bounded_for(Duration::from_secs(30), async {
-        let member = Peer::bind().await;
-        let machine = Machine::new("CPU A", 8 * GIB_KIB);
-        let (mut config, network, dir) = seeded_config(&[member.addr()]);
-        machine.host(&mut config);
-        let a = TestNode::spawn_in(config, dir).await;
+        let machine = machine_with_free("CPU A", 8 * GIB_KIB);
+        let (member, a, network) = member_node_on(&machine).await;
 
         let given = Usage {
             busy: Some(42),
             free: Some(3 << 30),
             gpus: vec![Some(1 << 30), None],
         };
-        let connection = member
-            .dial(a.addr(), USAGE_ALPN)
-            .await
-            .expect("a member may open the usage protocol");
+        let connection = member.open(&a, USAGE_ALPN).await;
         let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
         write_frame(
             &mut send,
@@ -467,11 +359,8 @@ async fn a_member_that_gives_its_usage_is_shown_with_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_is_refused_and_its_usage_is_never_kept() {
     bounded_for(Duration::from_secs(30), async {
-        let member = Peer::bind().await;
-        let machine = Machine::new("CPU A", 8 * GIB_KIB);
-        let (mut config, network, dir) = seeded_config(&[member.addr()]);
-        machine.host(&mut config);
-        let a = TestNode::spawn_in(config, dir).await;
+        let machine = machine_with_free("CPU A", 8 * GIB_KIB);
+        let (member, a, network) = member_node_on(&machine).await;
         let stranger = Peer::bind().await;
         let given = Usage {
             busy: Some(42),
@@ -483,10 +372,7 @@ async fn a_stranger_is_refused_and_its_usage_is_never_kept() {
             (&stranger, *network.as_bytes()),
             (&member, *noos_node::NetworkId::generate().as_bytes()),
         ] {
-            let connection = dialler
-                .dial(a.addr(), USAGE_ALPN)
-                .await
-                .expect("a node offers the usage protocol to anyone who asks");
+            let connection = dialler.open(&a, USAGE_ALPN).await;
             let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
             write_frame(
                 &mut send,
@@ -498,15 +384,15 @@ async fn a_stranger_is_refused_and_its_usage_is_never_kept() {
             .await
             .expect("give usage");
 
-            let reason = refusal(&connection).await;
-            assert!(reason.contains("not a member"), "refused: {reason:?}");
-            let rest = recv.read_to_end(1 << 16).await.unwrap_or_default();
-            assert!(rest.is_empty(), "nothing was sent before the refusal");
+            assert_refused_before_anything_was_sent(&connection, &mut recv).await;
         }
 
         let shown = resources(&mut a.client().await).await;
-        let listed: Vec<NodeId> = shown.members.iter().map(|member| member.node).collect();
-        assert_eq!(listed, [member.id()], "the stranger is never listed");
+        assert_eq!(
+            listed(&shown),
+            [member.id()],
+            "the stranger is never listed"
+        );
         assert_eq!(member_usage(&shown, member.id()), Usage::default());
 
         stranger.close().await;
@@ -519,35 +405,18 @@ async fn a_stranger_is_refused_and_its_usage_is_never_kept() {
 async fn members_on_noos_0_1_11_show_unknown_usage_and_still_join_net_and_ping() {
     bounded_for(Duration::from_secs(90), async {
         let machines = [
-            Machine::new("New", 8 * GIB_KIB),
-            Machine::new("Old", 4 * GIB_KIB),
-            Machine::new("New 2", 2 * GIB_KIB),
+            machine_with_free("New", 8 * GIB_KIB),
+            machine_with_free("Old", 4 * GIB_KIB),
+            machine_with_free("New 2", 2 * GIB_KIB),
         ];
         let new = node_on(&machines[0]).await;
-        let old = old_node_on(&machines[1]).await;
+        let old = old_node_on(&machines[1], noos_node::Shared::Usage).await;
         let new_2 = node_on(&machines[2]).await;
 
-        join(&new, &old).await;
-        join(&old, &new_2).await;
+        join(&old, &new).await;
+        join(&new_2, &old).await;
 
-        let mut client_new = new.client().await;
-        let mut client_old = old.client().await;
-        let mut client_new_2 = new_2.client().await;
-        for (client, others) in [
-            (&mut client_new, [old.id(), new_2.id()]),
-            (&mut client_old, [new.id(), new_2.id()]),
-            (&mut client_new_2, [new.id(), old.id()]),
-        ] {
-            let network =
-                crate::common::until_network(client, "every node lists the others", |network| {
-                    others.iter().all(|other| network.is_member(*other))
-                })
-                .await;
-            assert_eq!(network.members.len(), 2, "{network:?}");
-            for other in others {
-                client.ping(other).await.expect("a member answers a ping");
-            }
-        }
+        let mut client_new = all_list_and_ping_each_other(&new, &old, &new_2).await;
 
         until_member_free(
             &mut client_new,

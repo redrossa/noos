@@ -8,6 +8,8 @@ mod invite;
 mod join;
 mod key_exchange;
 mod lifecycle;
+#[cfg(unix)]
+mod machine;
 mod names;
 mod network;
 mod network_name;

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use noos_node::{Client, Config, Error, NamedNode, NodeId, NodeName};
 
-use crate::common::{SETTLE_TIMEOUT, TestNode, bounded, issue, spawn_changing_config};
+use crate::common::{SETTLE_TIMEOUT, TestNode, bounded, join, spawn_changing_config};
 
 fn not_valid(input: &str) -> String {
     format!(
@@ -73,16 +73,6 @@ async fn until_names(client: &mut Client, what: &str, expected: &[(NodeId, Strin
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-}
-
-async fn join(joiner: &TestNode, inviter: &TestNode) {
-    let invite = issue(inviter).await;
-    joiner
-        .client()
-        .await
-        .join(&invite)
-        .await
-        .expect("join the inviter");
 }
 
 #[test]

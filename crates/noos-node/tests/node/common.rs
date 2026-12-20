@@ -50,6 +50,10 @@ pub async fn until_network(
     }
 }
 
+pub fn member_ids(network: &Network) -> Vec<NodeId> {
+    network.members.iter().map(|member| member.node).collect()
+}
+
 pub async fn until_held(client: &mut Client, node: NodeId) {
     until_network(
         client,
@@ -137,6 +141,14 @@ impl TestNode {
             .expect("connect client to its local node")
     }
 
+    pub async fn network(&self) -> Network {
+        self.client()
+            .await
+            .network()
+            .await
+            .expect("the node reports its network")
+    }
+
     pub async fn stop(self) -> StoppedNode {
         let TestNode {
             config,
@@ -201,6 +213,19 @@ pub fn seeded_config(members: &[EndpointAddr]) -> (Config, NetworkId, TempDir) {
     (config, network_id, dir)
 }
 
+pub async fn seeded_node(members: &[EndpointAddr]) -> (TestNode, NetworkId) {
+    seeded_node_with(members, |_| {}).await
+}
+
+pub async fn seeded_node_with(
+    members: &[EndpointAddr],
+    change: impl FnOnce(&mut Config),
+) -> (TestNode, NetworkId) {
+    let (mut config, network, dir) = seeded_config(members);
+    change(&mut config);
+    (TestNode::spawn_in(config, dir).await, network)
+}
+
 pub fn keyed_config() -> (Config, NodeId, TempDir) {
     let (config, dir) = temp_config();
     std::fs::create_dir_all(&config.data_dir).expect("create the data directory");
@@ -259,6 +284,16 @@ pub fn read_record(config: &Config) -> serde_json::Value {
 pub async fn issue(node: &TestNode) -> Invite {
     let mut client = node.client().await;
     client.invite().await.expect("issue an invite")
+}
+
+pub async fn join(joiner: &TestNode, inviter: &TestNode) {
+    let invite = issue(inviter).await;
+    joiner
+        .client()
+        .await
+        .join(&invite)
+        .await
+        .expect("join the inviter's network");
 }
 
 pub async fn joined_trio() -> (TestNode, TestNode, TestNode, Client, Client, Client) {

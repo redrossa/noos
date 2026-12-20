@@ -3,8 +3,8 @@ use std::time::Duration;
 use noos_node::{Config, Error, NodeId};
 
 use crate::common::{
-    TRIO_ANNOUNCE_LIMIT, TestNode, bounded, issue, joined_trio, spawn_changing_config, stranger,
-    until_network,
+    TRIO_ANNOUNCE_LIMIT, TestNode, bounded, issue, join, joined_trio, spawn_changing_config,
+    stranger, until_network,
 };
 
 const QUIET: Duration = Duration::from_secs(3);
@@ -52,16 +52,6 @@ async fn spawn(kind: Kind) -> TestNode {
         }
     })
     .await
-}
-
-async fn join(joiner: &TestNode, inviter: &TestNode) {
-    let invite = issue(inviter).await;
-    joiner
-        .client()
-        .await
-        .join(&invite)
-        .await
-        .expect("join the inviter's network");
 }
 
 async fn network_of(kinds: &[Kind]) -> Vec<TestNode> {
