@@ -121,14 +121,33 @@ impl TwoNodes {
     }
 }
 
-#[test]
-fn bytes_pass_both_ways_unchanged() {
+fn echoing_forward(greeting: &[u8]) -> (TwoNodes, PathBuf, Running, UnixStream) {
     let mut nodes = TwoNodes::start();
     let local = nodes.local();
     let running = forward(&mut nodes.run, nodes.inviter.id(), "web", &local);
-
     let mut stream = connect(&local);
-    echoes(&mut stream, b"hello");
+    echoes(&mut stream, greeting);
+    (nodes, local, running, stream)
+}
+
+fn forwarding_to_a_server() -> (
+    Server,
+    (TempDir, TempDir, Inviter, Noos),
+    Running,
+    UnixStream,
+) {
+    let (sockets, exposed) = web_socket();
+    let server = Server::bind(&exposed);
+    let inviter = Inviter::spawn();
+    inviter.node().expose("web", &exposed);
+    let (home, run, local, running) = forwarding_to(&inviter, &sockets);
+    let stream = connect(&local);
+    (server, (sockets, home, inviter, run), running, stream)
+}
+
+#[test]
+fn bytes_pass_both_ways_unchanged() {
+    let (_nodes, _local, running, mut stream) = echoing_forward(b"hello");
 
     let writer = stream.try_clone().expect("clone the stream");
     round_trips_a_megabyte(&mut stream, writer);
@@ -139,13 +158,7 @@ fn bytes_pass_both_ways_unchanged() {
 
 #[test]
 fn closing_the_local_end_closes_the_exposed_end_after_its_bytes() {
-    let (sockets, exposed) = web_socket();
-    let server = Server::bind(&exposed);
-    let inviter = Inviter::spawn();
-    inviter.node().expose("web", &exposed);
-    let (_home, _run, local, running) = forwarding_to(&inviter, &sockets);
-
-    let mut stream = connect(&local);
+    let (server, _forwarding, running, mut stream) = forwarding_to_a_server();
     stream.write_all(b"goodbye").expect("write to the forward");
     drop(stream);
 
@@ -157,13 +170,7 @@ fn closing_the_local_end_closes_the_exposed_end_after_its_bytes() {
 
 #[test]
 fn closing_the_exposed_end_closes_the_local_end_after_its_bytes() {
-    let (sockets, exposed) = web_socket();
-    let server = Server::bind(&exposed);
-    let inviter = Inviter::spawn();
-    inviter.node().expose("web", &exposed);
-    let (_home, _run, local, running) = forwarding_to(&inviter, &sockets);
-
-    let mut stream = connect(&local);
+    let (server, _forwarding, running, mut stream) = forwarding_to_a_server();
     let mut far = server.next();
     far.write_all(b"goodbye")
         .expect("write from the exposed end");
@@ -258,11 +265,7 @@ fn connections_are_independent() {
 #[test]
 fn a_signal_closes_the_connections_and_removes_the_socket() {
     for signal in ["INT", "TERM"] {
-        let mut nodes = TwoNodes::start();
-        let local = nodes.local();
-        let running = forward(&mut nodes.run, nodes.inviter.id(), "web", &local);
-        let mut stream = connect(&local);
-        echoes(&mut stream, b"before");
+        let (_nodes, local, running, mut stream) = echoing_forward(b"before");
 
         stop(running, signal);
 
@@ -489,6 +492,16 @@ fn a_member_that_does_not_list_this_node_is_reported() {
 
 const SHUTDOWN_FRAME: [u8; 5] = [0, 0, 0, 1, 1];
 
+fn assert_could_not_connect(local: &Path, running: &mut Running, member: NodeId) {
+    let mut stream = connect(local);
+    let _ = stream.write_all(&SHUTDOWN_FRAME);
+    assert_eq!(read_to_close(&mut stream), b"", "closed without any bytes");
+    assert_eq!(
+        running.stderr_line(),
+        format!("noos: {member} could not connect to web")
+    );
+}
+
 #[test]
 fn a_path_that_leads_into_the_members_data_folder_is_not_connected() {
     let sockets = sockets();
@@ -498,13 +511,7 @@ fn a_path_that_leads_into_the_members_data_folder_is_not_connected() {
     inviter.node().expose("web", &link);
     let (_home, _run, local, mut running) = forwarding_to(&inviter, &sockets);
 
-    let mut stream = connect(&local);
-    let _ = stream.write_all(&SHUTDOWN_FRAME);
-    assert_eq!(read_to_close(&mut stream), b"", "closed without any bytes");
-    assert_eq!(
-        running.stderr_line(),
-        format!("noos: {} could not connect to web", inviter.id())
-    );
+    assert_could_not_connect(&local, &mut running, inviter.id());
     assert!(
         crate::common::node_running(inviter.config()),
         "the member's node is still answering its own commands"
@@ -529,13 +536,7 @@ fn a_path_that_leads_into_this_nodes_data_folder_is_not_connected() {
     let local = sockets.path().join("local.sock");
     let mut running = forward(&mut run, this, "web", &local);
 
-    let mut stream = connect(&local);
-    let _ = stream.write_all(&SHUTDOWN_FRAME);
-    assert_eq!(read_to_close(&mut stream), b"", "closed without any bytes");
-    assert_eq!(
-        running.stderr_line(),
-        format!("noos: {this} could not connect to web")
-    );
+    assert_could_not_connect(&local, &mut running, this);
     assert!(
         crate::common::node_running(run.config()),
         "the node is still answering its own commands"

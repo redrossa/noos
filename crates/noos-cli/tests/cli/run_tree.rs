@@ -1,5 +1,4 @@
 use std::{
-    path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -7,7 +6,7 @@ use std::{
 use noos_node::Config;
 use tempfile::TempDir;
 
-use crate::common::{TREE_ROOT, assert_errno, same_dir, tree};
+use crate::common::{TREE_ROOT, assert_errno, lines_ran_in, tree};
 use crate::{
     common::{LocalNode, Noos, node_id, test_run_program, wait_until},
     ninep::{
@@ -228,13 +227,7 @@ fn a_run_from_the_root_runs_here_in_the_home_of_the_nodes_user() {
         format!("{}\n", pair.here_id)
     );
     let stdout = read_run(&mut client, "run", run, "stdout");
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 2, "{stdout}");
-    assert!(
-        same_dir(Path::new(lines[0]), here_home.path()),
-        "ran in {}",
-        lines[0]
-    );
+    let lines = lines_ran_in(&stdout, 2, here_home.path());
     assert_eq!(lines[1], "set on here's node");
     assert_eq!(read_run(&mut client, "run", run, "status"), "0\n");
     assert_eq!(pair.there_log(), Vec::<String>::new());
@@ -251,13 +244,7 @@ fn a_run_from_a_member_runs_on_that_member() {
         format!("{}\n", pair.there_id)
     );
     let stdout = read_run(&mut client, &dir, run, "stdout");
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 2, "{stdout}");
-    assert!(
-        same_dir(Path::new(lines[0]), pair.there_home.path()),
-        "ran in {}",
-        lines[0]
-    );
+    let lines = lines_ran_in(&stdout, 2, pair.there_home.path());
     assert_eq!(lines[1], MEMBER_VALUE);
     assert_eq!(read_run(&mut client, &dir, run, "status"), "0\n");
     let here = pair.here_id.to_string();
@@ -742,7 +729,7 @@ mod machines {
         let cwd = read_run(&mut client, "run", run, "stdout");
         let home = std::env::home_dir().expect("the home folder of this test's user");
         assert!(
-            super::same_dir(std::path::Path::new(cwd.trim_end()), &home),
+            crate::common::same_dir(std::path::Path::new(cwd.trim_end()), &home),
             "ran in {cwd}"
         );
     }

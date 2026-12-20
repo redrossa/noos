@@ -1,4 +1,4 @@
-use noos_node::{Client, Invite, NodeId, Route};
+use noos_node::{Client, Config, Invite, NodeId, Route};
 
 use crate::common::{Inviter, LocalNode, Noos, block_on, listed, network, node_id, wait_until};
 
@@ -44,7 +44,6 @@ fn another_node_joins_with_a_code_from_noos_invite() {
         .trim_end()
         .parse()
         .expect("`noos invite` prints a code");
-    let this = node_id(run.config());
 
     let other = LocalNode::spawn();
     block_on(async {
@@ -57,15 +56,7 @@ fn another_node_joins_with_a_code_from_noos_invite() {
             .expect("join with the printed code");
     });
 
-    wait_until("the noos node to list the other node", || {
-        listed(&network(run.config())).contains(&other.id())
-    });
-    wait_until("the other node to list the noos node", || {
-        listed(&network(other.config())).contains(&this)
-    });
-
-    noos_pings(&mut run, other.id());
-    ping_from(other.config(), this);
+    both_list_and_ping(&mut run, other.config(), other.id());
 }
 
 #[test]
@@ -79,15 +70,19 @@ fn noos_joins_with_a_code_from_another_node() {
         .success()
         .stdout("")
         .stderr("");
-    let this = node_id(run.config());
 
+    both_list_and_ping(&mut run, other.config(), other.id());
+}
+
+fn both_list_and_ping(run: &mut Noos, other: &Config, other_id: NodeId) {
+    let this = node_id(run.config());
     wait_until("the noos node to list the other node", || {
-        listed(&network(run.config())).contains(&other.id())
+        listed(&network(run.config())).contains(&other_id)
     });
     wait_until("the other node to list the noos node", || {
-        listed(&network(other.config())).contains(&this)
+        listed(&network(other)).contains(&this)
     });
 
-    noos_pings(&mut run, other.id());
-    ping_from(other.config(), this);
+    noos_pings(run, other_id);
+    ping_from(other, this);
 }

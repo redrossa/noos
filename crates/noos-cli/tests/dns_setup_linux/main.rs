@@ -31,18 +31,19 @@ fn restart_resolved() -> bool {
 }
 
 fn sudo_works() -> bool {
-    Command::new("sudo")
-        .args(["-n", "true"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    quietly_succeeds("sudo", &["-n", "true"])
 }
 
 fn resolved_running() -> bool {
-    Command::new("systemctl")
-        .args(["is-active", "--quiet", "systemd-resolved.service"])
+    quietly_succeeds(
+        "systemctl",
+        &["is-active", "--quiet", "systemd-resolved.service"],
+    )
+}
+
+fn quietly_succeeds(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

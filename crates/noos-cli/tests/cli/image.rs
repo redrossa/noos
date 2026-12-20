@@ -197,7 +197,7 @@ mod scripts {
         fs,
         io::{self, Write},
         os::unix::fs::PermissionsExt,
-        path::Path,
+        path::{Path, PathBuf},
         process::{Command, Output, Stdio},
     };
 
@@ -315,6 +315,13 @@ mod scripts {
             .expect("run sh")
     }
 
+    fn made_context(archives: &Path) -> (tempfile::TempDir, PathBuf, Output) {
+        let out = tempfile::tempdir().expect("a temp folder");
+        let context = out.path().join("context");
+        let output = image_context(archives, &context);
+        (out, context, output)
+    }
+
     fn binary(seed: u8) -> Vec<u8> {
         (0..=u8::MAX)
             .chain(0..=u8::MAX)
@@ -327,10 +334,7 @@ mod scripts {
         let archives = tempfile::tempdir().expect("a temp folder");
         write_archive(archives.path(), AMD64_ARCHIVE, &binary(0));
         write_archive(archives.path(), ARM64_ARCHIVE, &binary(7));
-        let out = tempfile::tempdir().expect("a temp folder");
-        let context = out.path().join("context");
-
-        let output = image_context(archives.path(), &context);
+        let (_out, context, output) = made_context(archives.path());
         assert_eq!(String::from_utf8_lossy(&output.stderr), "");
         assert_eq!(String::from_utf8_lossy(&output.stdout), "");
         assert_eq!(output.status.code(), Some(0));
@@ -350,10 +354,7 @@ mod scripts {
     fn image_context_without_an_archive_fails_and_makes_nothing() {
         let archives = tempfile::tempdir().expect("a temp folder");
         write_archive(archives.path(), AMD64_ARCHIVE, &binary(0));
-        let out = tempfile::tempdir().expect("a temp folder");
-        let context = out.path().join("context");
-
-        let output = image_context(archives.path(), &context);
+        let (_out, context, output) = made_context(archives.path());
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
             format!("no {}/{ARM64_ARCHIVE}\n", archives.path().display())

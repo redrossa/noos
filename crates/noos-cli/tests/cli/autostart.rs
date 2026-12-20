@@ -1,4 +1,6 @@
-use crate::common::{Inviter, Noos, STRANGER_HEX, data_dir_is_taken, node_id, node_running};
+use crate::common::{
+    Inviter, Noos, STRANGER_HEX, data_dir_is_taken, node_id, node_running, one_home_twice,
+};
 
 enum Answer {
     Prints,
@@ -210,10 +212,7 @@ fn net_and_ping_never_start_a_node() {
 #[test]
 fn two_commands_started_together_leave_exactly_one_node() {
     let inviter = Inviter::spawn();
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-
-    let mut one = Noos::in_dir(&dir);
-    let mut two = Noos::in_dir(&dir);
+    let (_dir, mut one, mut two) = one_home_twice();
 
     let mut first = one.arg("invite").spawn();
     let mut second = two.args(["join", &inviter.invite().to_string()]).spawn();

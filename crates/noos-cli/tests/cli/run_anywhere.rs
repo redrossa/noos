@@ -1,12 +1,8 @@
-use std::{
-    io::Write,
-    path::Path,
-    process::{Output, Stdio},
-};
+use std::{path::Path, process::Output};
 
 use tempfile::TempDir;
 
-use crate::common::same_dir;
+use crate::common::{lines_ran_in, output_with_stdin, same_dir};
 use crate::{
     common::{Noos, node_id, test_run_program},
     run::{Pair, RUN_FAILURE, assert_run_failure, log_lines},
@@ -55,45 +51,32 @@ fn without_a_node_id_it_runs_here_in_the_current_folder() {
     let mut pair = Pair::start();
     let dir = folder();
 
-    let mut child = anywhere(
-        pair.here.env(COMMAND_VAR, "set for noos run"),
-        dir.path(),
-        &[],
-        &[
-            "cwd",
-            "env",
-            COMMAND_VAR,
-            "write",
-            "b.txt",
-            "beta",
-            "cat",
-            "err",
-            "oops",
-            "exit",
-            "3",
-        ],
-    )
-    .std_command()
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .expect("start noos run");
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    stdin.write_all(b"typed in\n").expect("write stdin");
-    drop(stdin);
-    let output = child.wait_with_output().expect("wait for noos run");
+    let output = output_with_stdin(
+        anywhere(
+            pair.here.env(COMMAND_VAR, "set for noos run"),
+            dir.path(),
+            &[],
+            &[
+                "cwd",
+                "env",
+                COMMAND_VAR,
+                "write",
+                "b.txt",
+                "beta",
+                "cat",
+                "err",
+                "oops",
+                "exit",
+                "3",
+            ],
+        ),
+        b"typed in\n".to_vec(),
+    );
 
     assert_eq!(output.status.code(), Some(3));
     assert_eq!(String::from_utf8_lossy(&output.stderr), "oops\n");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 3, "{stdout}");
-    assert!(
-        same_dir(Path::new(lines[0]), dir.path()),
-        "ran in {}",
-        lines[0]
-    );
+    let lines = lines_ran_in(&stdout, 3, dir.path());
     assert_eq!(lines[1], "set for noos run");
     assert_eq!(lines[2], "typed in");
     assert_eq!(
@@ -274,7 +257,7 @@ fn a_command_run_here_stops_and_exits_as_with_a_member() {
         crate::common::wait_until("the command to be gone", || {
             std::process::Command::new("kill")
                 .args(["-0", &pid.to_string()])
-                .stderr(Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .status()
                 .is_ok_and(|status| !status.success())
         });

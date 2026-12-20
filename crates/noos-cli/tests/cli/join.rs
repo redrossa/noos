@@ -1,11 +1,9 @@
 use iroh::EndpointAddr;
 use noos_node::Invite;
-use predicates::prelude::*;
 use predicates::str::contains;
 
 use crate::common::{
-    Inviter, Noos, STRANGER_HEX, assert_started_nothing, listed, network, node_id, noos,
-    test_secret,
+    Inviter, Noos, STRANGER_HEX, assert_invalid_values, listed, network, node_id, noos, test_secret,
 };
 
 fn strangers_code(addr: EndpointAddr) -> String {
@@ -105,24 +103,17 @@ fn a_node_already_in_a_network_is_told_to_leave_first() {
 
 #[test]
 fn a_code_that_is_not_a_code_is_a_usage_error() {
-    for args in [
-        vec!["join", "abc123"],
-        vec!["join", "noos1notlongenough"],
-        vec!["join", "with space"],
-        vec!["join", "nöde-ünïcödé"],
-        vec!["join", "--", "-starts-with-dash"],
-        vec!["join", "--", "--looks-like-a-flag"],
-    ] {
-        let mut run = noos();
-        run.args(&args)
-            .assert()
-            .code(2)
-            .stdout("")
-            .stderr(contains("error:").and(contains("invalid value")))
-            .stderr(contains("For more information, try '--help'."));
-
-        assert_started_nothing(&run, &args);
-    }
+    assert_invalid_values(
+        &[
+            vec!["join", "abc123"],
+            vec!["join", "noos1notlongenough"],
+            vec!["join", "with space"],
+            vec!["join", "nöde-ünïcödé"],
+            vec!["join", "--", "-starts-with-dash"],
+            vec!["join", "--", "--looks-like-a-flag"],
+        ],
+        &[],
+    );
 }
 
 #[test]

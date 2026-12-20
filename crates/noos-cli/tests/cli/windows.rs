@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use noos_node::{Config, ENV_HOME};
+use noos_node::{Config, ENV_HOME, NodeId};
 use noos_sys::testing::{
     LoggedOnUser, attach_console, elevated, pipe_server_pid, terminate, visible_windows,
     wait_for_exit,
@@ -19,8 +19,9 @@ use windows_sys::Win32::{
 
 use crate::common::{
     Inviter, Noos, SAMPLE_INVITE, STRANGER_HEX, StderrFile, listed, network, node_id, node_running,
-    noos, wait_for_client, wait_until,
+    noos, started_node, wait_for_client, wait_until,
 };
+use crate::support::windows::{run_ok, suffix};
 
 const HELPER_JOB: &str = "NOOS_CLI_TEST_CONSOLE_HELPER";
 
@@ -107,28 +108,40 @@ pub(crate) fn node_pid(config: &Config) -> u32 {
     pipe_server_pid(&pipe).unwrap_or_else(|err| panic!("ask the pipe for its server: {err}"))
 }
 
-fn run_ok(program: &str, args: &[&str]) {
-    let output = StdCommand::new(program)
-        .args(args)
-        .output()
-        .unwrap_or_else(|err| panic!("run {program}: {err}"));
-    assert!(
-        output.status.success(),
-        "{program} {args:?} failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+fn started_alone() -> (Noos, NodeId) {
+    let mut run = noos();
+    run.arg("start").assert().success();
+    let id = node_id(run.config());
+    (run, id)
 }
 
-fn suffix() -> String {
-    use std::fmt::Write as _;
-    let dir = tempfile::tempdir().expect("a temp dir to name things after");
-    let name = dir.path().file_name().expect("a temp dir has a name");
-    let mut hex = String::new();
-    for byte in name.as_encoded_bytes() {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex.chars().rev().take(8).collect()
+fn assert_resources_unknown(run: &mut Noos, id: NodeId) {
+    run.reset_args()
+        .arg("resources")
+        .assert()
+        .success()
+        .stdout(format!(
+            "{id} (self)\n  system  windows unknown\n  cpu     unknown\n  busy    unknown\n\
+             \x20 memory  unknown\n  free    unknown\n"
+        ))
+        .stderr("");
+}
+
+fn shared_folder() -> tempfile::TempDir {
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+    let shared = tempfile::Builder::new()
+        .prefix("noos-shared-")
+        .tempdir_in(format!("{drive}\\"))
+        .expect("a folder at the root of the system drive");
+    run_ok(
+        "icacls",
+        &[
+            &shared.path().display().to_string(),
+            "/grant",
+            "*S-1-1-0:(OI)(CI)RX",
+        ],
+    );
+    shared
 }
 
 pub(crate) fn can_administer(what: &str) -> bool {
@@ -274,37 +287,17 @@ fn every_command_needs_noos_home_or_localappdata() {
 
 #[test]
 fn resources_on_windows_shows_the_system_and_unknown_hardware() {
-    let mut run = noos();
-    run.arg("start").assert().success();
-    let id = node_id(run.config());
+    let (mut run, id) = started_alone();
 
-    run.reset_args()
-        .arg("resources")
-        .assert()
-        .success()
-        .stdout(format!(
-            "{id} (self)\n  system  windows unknown\n  cpu     unknown\n  busy    unknown\n\
-             \x20 memory  unknown\n  free    unknown\n"
-        ))
-        .stderr("");
+    assert_resources_unknown(&mut run, id);
 }
 
 #[test]
 fn resources_on_windows_shows_busy_and_free_unknown_once_measured() {
-    let mut run = noos();
-    run.arg("start").assert().success();
-    let id = node_id(run.config());
+    let (mut run, id) = started_alone();
     std::thread::sleep(Duration::from_secs(12));
 
-    run.reset_args()
-        .arg("resources")
-        .assert()
-        .success()
-        .stdout(format!(
-            "{id} (self)\n  system  windows unknown\n  cpu     unknown\n  busy    unknown\n\
-             \x20 memory  unknown\n  free    unknown\n"
-        ))
-        .stderr("");
+    assert_resources_unknown(&mut run, id);
 }
 
 #[test]
@@ -376,17 +369,7 @@ fn a_node_outlives_the_console_that_started_it() {
 fn ctrl_c_stops_a_foreground_node_within_two_seconds() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = Noos::in_dir(&dir);
-    run.args(["start", "--foreground"]);
-
-    let mut node = run
-        .std_command()
-        .creation_flags(CREATE_NEW_CONSOLE)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start a foreground node");
-    wait_for_client(run.config());
+    let mut node = spawned_in_own_console(&mut run);
 
     assert_eq!(run_helper("press-ctrl-c", node.id()), 0, "press Ctrl+C");
     let pressed = Instant::now();
@@ -463,10 +446,7 @@ fn ctrl_c_stops_a_tcp_forward() {
 
 #[test]
 fn a_node_ended_with_taskkill_is_not_running_and_starts_again_as_the_same_node() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
-    run.arg("start").assert().success();
-    let id = node_id(run.config());
+    let (_dir, mut run, id) = started_node();
     let pid = node_pid(run.config());
 
     force_kill(pid);
@@ -615,19 +595,7 @@ fn another_user_cannot_open_the_node_s_private_files() {
     let other = OtherUser::create();
     let inviter = Inviter::spawn();
 
-    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
-    let shared = tempfile::Builder::new()
-        .prefix("noos-shared-")
-        .tempdir_in(format!("{drive}\\"))
-        .expect("a folder at the root of the system drive");
-    run_ok(
-        "icacls",
-        &[
-            &shared.path().display().to_string(),
-            "/grant",
-            "*S-1-1-0:(OI)(CI)RX",
-        ],
-    );
+    let shared = shared_folder();
     let readable = shared.path().join("readable.txt");
     std::fs::write(&readable, "anyone may read this").expect("write a readable file");
     other
@@ -711,19 +679,7 @@ fn another_user_cannot_open_the_runs_log() {
     let other = OtherUser::create();
     let inviter = Inviter::spawn();
 
-    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
-    let shared = tempfile::Builder::new()
-        .prefix("noos-shared-")
-        .tempdir_in(format!("{drive}\\"))
-        .expect("a folder at the root of the system drive");
-    run_ok(
-        "icacls",
-        &[
-            &shared.path().display().to_string(),
-            "/grant",
-            "*S-1-1-0:(OI)(CI)RX",
-        ],
-    );
+    let shared = shared_folder();
 
     let mut member = Noos::with_data_dir(shared.path());
     member
@@ -772,19 +728,7 @@ fn another_user_cannot_open_the_9p_token() {
 
     let other = OtherUser::create();
 
-    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
-    let shared = tempfile::Builder::new()
-        .prefix("noos-shared-")
-        .tempdir_in(format!("{drive}\\"))
-        .expect("a folder at the root of the system drive");
-    run_ok(
-        "icacls",
-        &[
-            &shared.path().display().to_string(),
-            "/grant",
-            "*S-1-1-0:(OI)(CI)RX",
-        ],
-    );
+    let shared = shared_folder();
 
     let mut node = Noos::with_data_dir(shared.path());
     node.env(
@@ -809,19 +753,7 @@ fn another_user_cannot_open_a_runs_copy_of_a_folder() {
 
     let other = OtherUser::create();
 
-    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
-    let shared = tempfile::Builder::new()
-        .prefix("noos-shared-")
-        .tempdir_in(format!("{drive}\\"))
-        .expect("a folder at the root of the system drive");
-    run_ok(
-        "icacls",
-        &[
-            &shared.path().display().to_string(),
-            "/grant",
-            "*S-1-1-0:(OI)(CI)RX",
-        ],
-    );
+    let shared = shared_folder();
 
     let mut member = Noos::with_data_dir(shared.path());
     let invite = member.arg("invite").output().expect("run noos invite");
@@ -864,6 +796,12 @@ fn another_user_cannot_open_a_runs_copy_of_a_folder() {
 }
 
 pub(crate) fn foreground_in_own_console(run: &mut Noos) -> Child {
+    let node = spawned_in_own_console(run);
+    crate::log_lifecycle::wait_for_lines(run.config(), 1);
+    node
+}
+
+fn spawned_in_own_console(run: &mut Noos) -> Child {
     run.args(["start", "--foreground"]);
     let node = run
         .std_command()
@@ -874,7 +812,6 @@ pub(crate) fn foreground_in_own_console(run: &mut Noos) -> Child {
         .spawn()
         .expect("start a foreground node");
     wait_for_client(run.config());
-    crate::log_lifecycle::wait_for_lines(run.config(), 1);
     node
 }
 
@@ -1028,19 +965,27 @@ pub(crate) fn wait_for_stopped_line(
 
 #[test]
 fn ctrl_break_is_logged_for_a_foreground_node() {
-    use crate::log_lifecycle::{assert_started_and_stopped, now};
-
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = Noos::in_dir(&dir);
+    ctrl_break_is_logged(
+        &mut run,
+        Duration::from_secs(10),
+        "the node exits within 10 seconds of Ctrl+Break",
+    );
+}
+
+pub(crate) fn ctrl_break_is_logged(run: &mut Noos, wait: Duration, exits: &str) {
+    use crate::log_lifecycle::{assert_started_and_stopped, now};
+
     let from = now();
-    let mut node = PseudoconsoleNode::start(&mut run);
+    let mut node = PseudoconsoleNode::start(run);
 
     let stopping = now();
     node.type_keys(b"\x1b[3;70;0;1;8;1_\x1b[3;70;0;0;8;1_");
     let text = wait_for_stopped_line(run.config(), &mut *node.node);
     let to = now();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + wait;
     let status = loop {
         if let Some(status) = portable_pty::Child::try_wait(&mut *node.node).expect("poll") {
             break Some(status);
@@ -1053,7 +998,7 @@ fn ctrl_break_is_logged_for_a_foreground_node() {
     node.end();
 
     assert_started_and_stopped(&text, from, stopping, "Ctrl+Break", to);
-    let status = status.expect("the node exits within 10 seconds of Ctrl+Break");
+    let status = status.expect(exits);
     assert_eq!(status.exit_code(), 0, "it exits 0");
 }
 
@@ -1087,19 +1032,7 @@ fn another_user_cannot_open_a_foreground_node_s_log() {
 
     let other = OtherUser::create();
 
-    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
-    let shared = tempfile::Builder::new()
-        .prefix("noos-shared-")
-        .tempdir_in(format!("{drive}\\"))
-        .expect("a folder at the root of the system drive");
-    run_ok(
-        "icacls",
-        &[
-            &shared.path().display().to_string(),
-            "/grant",
-            "*S-1-1-0:(OI)(CI)RX",
-        ],
-    );
+    let shared = shared_folder();
 
     let mut run = Noos::with_data_dir(shared.path());
     let mut running = run.args(["start", "--foreground"]).spawn();

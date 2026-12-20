@@ -2,12 +2,10 @@ use std::time::Duration;
 
 use noos_cli::format_rtt;
 use noos_node::{NetworkId, NodeId};
-use predicates::prelude::*;
-use predicates::str::contains;
 
 use crate::common::{
-    Inviter, LocalNode, Noos, STRANGER_HEX, SilentMember, assert_started_nothing, seed_network,
-    seed_network_in,
+    Inviter, LocalNode, Noos, STRANGER_HEX, SilentMember, assert_invalid_values, joined_node,
+    seed_network, seed_network_in,
 };
 
 fn pong(line: &str) -> (String, String, String) {
@@ -25,11 +23,7 @@ fn pong(line: &str) -> (String, String, String) {
 fn a_ping_prints_the_node_its_time_and_its_route() {
     let inviter = Inviter::spawn();
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-
-    let mut run = Noos::in_dir(&dir);
-    run.args(["join", &inviter.invite().to_string()])
-        .assert()
-        .success();
+    let mut run = joined_node(&dir, &inviter);
 
     let output = run
         .reset_args()
@@ -100,14 +94,11 @@ fn a_node_this_node_does_not_list_is_named() {
     let _node = LocalNode::in_dir(&dir);
 
     let stranger: NodeId = STRANGER_HEX.parse().expect("a valid node id");
-    let mut run = Noos::in_dir(&dir);
-    run.args(["ping", &stranger.to_string()])
-        .assert()
-        .code(1)
-        .stdout("")
-        .stderr(format!(
-            "noos: {stranger} is not a member of this network\n"
-        ));
+    ping_fails(
+        &dir,
+        stranger,
+        &format!("noos: {stranger} is not a member of this network\n"),
+    );
 }
 
 #[test]
@@ -117,12 +108,11 @@ fn a_member_with_no_address_could_not_be_reached() {
     seed_network(&dir, &[iroh::EndpointAddr::new(stranger.into())]);
     let _node = LocalNode::in_dir(&dir);
 
-    let mut run = Noos::in_dir(&dir);
-    run.args(["ping", &stranger.to_string()])
-        .assert()
-        .code(1)
-        .stdout("")
-        .stderr(format!("noos: could not reach {stranger}\n"));
+    ping_fails(
+        &dir,
+        stranger,
+        &format!("noos: could not reach {stranger}\n"),
+    );
 }
 
 #[test]
@@ -136,12 +126,7 @@ fn a_member_that_does_not_list_this_node_refused_it() {
     let _node = LocalNode::in_dir(&dir);
 
     let member = other.id();
-    let mut run = Noos::in_dir(&dir);
-    run.args(["ping", &member.to_string()])
-        .assert()
-        .code(1)
-        .stdout("")
-        .stderr(format!("noos: {member} refused the ping\n"));
+    ping_fails(&dir, member, &format!("noos: {member} refused the ping\n"));
 }
 
 #[test]
@@ -152,36 +137,33 @@ fn a_member_that_answers_nothing_did_not_answer() {
     let _node = LocalNode::in_dir(&dir);
 
     let member = silent.id();
-    let mut run = Noos::in_dir(&dir);
-    run.args(["ping", &member.to_string()])
-        .assert()
-        .code(1)
-        .stdout("")
-        .stderr(format!("noos: {member} did not answer\n"));
+    ping_fails(&dir, member, &format!("noos: {member} did not answer\n"));
 }
 
 #[test]
 fn a_value_that_is_not_a_node_id_is_a_usage_error() {
     let prefix = STRANGER_HEX[..10].to_uppercase();
 
-    for args in [
-        vec!["ping", "Abc123"],
-        vec!["ping", "not_a_node_id"],
-        vec!["ping", &prefix],
-        vec!["ping", ""],
-        vec!["ping", "with space"],
-        vec!["ping", "nöde-ünïcödé"],
-        vec!["ping", "--", "-starts-with-dash"],
-        vec!["ping", "--", "--looks-like-a-flag"],
-    ] {
-        let mut run = Noos::new();
-        run.args(&args)
-            .assert()
-            .code(2)
-            .stdout("")
-            .stderr(contains("error:").and(contains("invalid value")))
-            .stderr(contains("For more information, try '--help'."));
+    assert_invalid_values(
+        &[
+            vec!["ping", "Abc123"],
+            vec!["ping", "not_a_node_id"],
+            vec!["ping", &prefix],
+            vec!["ping", ""],
+            vec!["ping", "with space"],
+            vec!["ping", "nöde-ünïcödé"],
+            vec!["ping", "--", "-starts-with-dash"],
+            vec!["ping", "--", "--looks-like-a-flag"],
+        ],
+        &[],
+    );
+}
 
-        assert_started_nothing(&run, &args);
-    }
+fn ping_fails(dir: &tempfile::TempDir, member: NodeId, stderr: &str) {
+    Noos::in_dir(dir)
+        .args(["ping", &member.to_string()])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(stderr.to_owned());
 }

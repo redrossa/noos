@@ -37,24 +37,32 @@ fn listing(nodes: &[NodeId]) -> String {
     })
 }
 
-#[test]
-fn no_member_may_run_commands_until_one_is_added() {
-    let mut pair = Pair::joined();
-    let here = pair.here_id.to_string();
-
-    assert_printed(&accept_runs(&mut pair.there, &[]), "");
-    assert_run_failure(
-        &pair.run(&["exit", "0"]),
-        &format!("{} does not accept noos run from this node", pair.there_id),
-    );
-
-    assert_printed(&accept_runs(&mut pair.there, &["add", &here]), "");
-
+fn assert_only_here_allowed(pair: &mut Pair) {
     assert_printed(
         &accept_runs(&mut pair.there, &[]),
         &listing(&[pair.here_id]),
     );
     assert_eq!(pair.run(&["exit", "0"]).status.code(), Some(0));
+}
+
+fn assert_none_allowed(pair: &mut Pair) {
+    assert_printed(&accept_runs(&mut pair.there, &[]), "");
+    assert_run_failure(
+        &pair.run(&["exit", "0"]),
+        &format!("{} does not accept noos run from this node", pair.there_id),
+    );
+}
+
+#[test]
+fn no_member_may_run_commands_until_one_is_added() {
+    let mut pair = Pair::joined();
+    let here = pair.here_id.to_string();
+
+    assert_none_allowed(&mut pair);
+
+    assert_printed(&accept_runs(&mut pair.there, &["add", &here]), "");
+
+    assert_only_here_allowed(&mut pair);
 }
 
 #[test]
@@ -64,11 +72,7 @@ fn remove_stops_allowing_a_member() {
 
     assert_printed(&accept_runs(&mut pair.there, &["remove", &here]), "");
 
-    assert_printed(&accept_runs(&mut pair.there, &[]), "");
-    assert_run_failure(
-        &pair.run(&["exit", "0"]),
-        &format!("{} does not accept noos run from this node", pair.there_id),
-    );
+    assert_none_allowed(&mut pair);
 }
 
 #[test]
@@ -164,11 +168,7 @@ fn the_list_is_kept_across_restarts() {
         "kept in the data folder"
     );
 
-    assert_printed(
-        &accept_runs(&mut pair.there, &[]),
-        &listing(&[pair.here_id]),
-    );
-    assert_eq!(pair.run(&["exit", "0"]).status.code(), Some(0));
+    assert_only_here_allowed(&mut pair);
 }
 
 fn until_none_allowed(pair: &mut Pair) {
@@ -242,11 +242,7 @@ fn leaving_drops_the_whole_list() {
         crate::common::listed(&crate::common::network(pair.there.config())).contains(&here_id)
     });
 
-    assert_printed(&accept_runs(&mut pair.there, &[]), "");
-    assert_run_failure(
-        &pair.run(&["exit", "0"]),
-        &format!("{} does not accept noos run from this node", pair.there_id),
-    );
+    assert_none_allowed(&mut pair);
 }
 
 #[test]

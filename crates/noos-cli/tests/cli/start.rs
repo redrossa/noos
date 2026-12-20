@@ -1,4 +1,4 @@
-use crate::common::{Noos, data_dir_is_taken, node_id, node_running};
+use crate::common::{Noos, data_dir_is_taken, node_id, node_running, started_node};
 
 #[cfg(unix)]
 const SURVIVE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -42,10 +42,7 @@ fn a_second_start_leaves_the_running_node_alone() {
 
 #[test]
 fn start_after_stop_is_the_same_node() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
-    run.arg("start").assert().success();
-    let id = node_id(run.config());
+    let (_dir, mut run, id) = started_node();
 
     run.reset_args().arg("stop").assert().success();
     assert!(!node_running(run.config()), "stopped");

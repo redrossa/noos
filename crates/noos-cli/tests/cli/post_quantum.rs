@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use crate::common::{
     Inviter, LocalNode, Noos, block_on, joined_node, listed, network, node_id, noos, wait_until,
 };
-use crate::tcp::{Server, echoes, forward, free_port, stop_quietly, v4};
+use crate::tcp::{Server, echoes, forward_on_v4, free_port, stop_quietly, v4};
 
 const ALPNS: [&str; 7] = [
     "noos/join/2",
@@ -174,22 +174,7 @@ fn every_connection_between_two_nodes_on_this_version_is_post_quantum() {
     let line = ping_line(&mut run, inviter.id());
     assert_eq!(after_the_time(&line, inviter.id()), "direct, post-quantum");
 
-    let local = free_port();
-    let (running, mut stream) = forward(
-        &mut run,
-        inviter.id(),
-        "web",
-        &format!("tcp:127.0.0.1:{local}"),
-        v4(local),
-    );
-    echoes(&mut stream, b"hello");
-    drop(stream);
-    stop_quietly(running);
-
-    run.reset_args()
-        .args(["remove", &third.id().to_string()])
-        .assert()
-        .success();
+    forward_once_then_remove(&mut run, inviter.id(), third.id());
 
     let connections = until_every_protocol(&noos_log);
     all_agreed_with(&connections, "X25519MLKEM768", "the noos node");
@@ -261,22 +246,7 @@ fn a_node_on_0_1_14_falls_back_to_x25519_and_works_as_before() {
 
     hardware_and_usage_arrive(&run, &old, this);
 
-    let local = free_port();
-    let (running, mut stream) = forward(
-        &mut run,
-        old.id(),
-        "web",
-        &format!("tcp:127.0.0.1:{local}"),
-        v4(local),
-    );
-    echoes(&mut stream, b"hello");
-    drop(stream);
-    stop_quietly(running);
-
-    run.reset_args()
-        .args(["remove", &third.id().to_string()])
-        .assert()
-        .success();
+    forward_once_then_remove(&mut run, old.id(), third.id());
     wait_until("the old node to learn of the removal", || {
         !listed(&network(old.config())).contains(&third.id())
     });
@@ -341,4 +311,16 @@ fn a_node_keeps_its_node_id_from_0_1_14() {
     run.arg("start").assert().success();
 
     assert_eq!(node_id(&config), expected);
+}
+
+fn forward_once_then_remove(run: &mut Noos, member: NodeId, third: NodeId) {
+    let (running, mut stream, _local) = forward_on_v4(run, member, "web");
+    echoes(&mut stream, b"hello");
+    drop(stream);
+    stop_quietly(running);
+
+    run.reset_args()
+        .args(["remove", &third.to_string()])
+        .assert()
+        .success();
 }

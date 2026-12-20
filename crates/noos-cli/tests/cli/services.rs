@@ -111,6 +111,14 @@ pub(crate) fn until_member(noos: &Noos, member: NodeId) {
     }
 }
 
+fn forwarding_unserved_web() -> (TwoNodes, u16, Running) {
+    let mut nodes = TwoNodes::start();
+    let local = free_port();
+    let (mut running, first) = forward_name(&mut nodes.run, "web", local);
+    refused(&mut running, first, "noos: no node serves web");
+    (nodes, local, running)
+}
+
 fn forward_name(noos: &mut Noos, name: &str, port: u16) -> (Running, TcpStream) {
     let running = noos
         .reset_args()
@@ -562,12 +570,8 @@ fn forward_by_name_reports_the_node_that_exposes_it_when_it_cannot_be_reached() 
 
 #[test]
 fn a_connection_no_node_serves_is_closed_and_reported() {
-    let mut nodes = TwoNodes::start();
-    let local = free_port();
+    let (_nodes, local, mut running) = forwarding_unserved_web();
 
-    let (mut running, first) = forward_name(&mut nodes.run, "web", local);
-
-    refused(&mut running, first, "noos: no node serves web");
     refused(&mut running, connect(v4(local)), "noos: no node serves web");
 }
 
@@ -596,10 +600,7 @@ fn a_connection_no_node_accepts_is_closed_and_reported() {
 
 #[test]
 fn forward_by_name_starts_before_any_node_exposes_the_name() {
-    let mut nodes = TwoNodes::start();
-    let local = free_port();
-    let (mut running, first) = forward_name(&mut nodes.run, "web", local);
-    refused(&mut running, first, "noos: no node serves web");
+    let (mut nodes, local, running) = forwarding_unserved_web();
 
     let _server = member_serves_web(&mut nodes);
 

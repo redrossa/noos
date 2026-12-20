@@ -1,9 +1,7 @@
 use noos_node::{Client, Config, Error as NodeError, NodeId};
-use predicates::prelude::*;
-use predicates::str::contains;
 
 use crate::common::{
-    LocalNode, Noos, STRANGER_HEX, TwoNodes, assert_listed_between, assert_started_nothing,
+    LocalNode, Noos, STRANGER_HEX, TwoNodes, assert_invalid_values, assert_listed_between,
     block_on, command_names, listed, network, node_id, node_running, noos, stdout_of,
     top_level_help, wait_until,
 };
@@ -309,25 +307,17 @@ fn removing_this_node_with_no_network_says_it_is_in_no_network() {
 fn a_value_that_is_not_a_node_id_is_a_usage_error() {
     let upper = STRANGER_HEX[..10].to_uppercase();
 
-    for args in [
-        vec!["remove", "Abc123"],
-        vec!["remove", upper.as_str()],
-        vec!["remove", "forge-"],
-        vec!["remove", "abcdefghijklmnopqrstuvwxyz0123456"],
-        vec!["remove", ""],
-        vec!["remove", "--", "-starts-with-dash"],
-    ] {
-        let mut run = Noos::new();
-        run.args(&args)
-            .assert()
-            .code(2)
-            .stdout("")
-            .stderr(contains("error:").and(contains("invalid value")))
-            .stderr(contains("'<NODE_ID>'"))
-            .stderr(contains("For more information, try '--help'."));
-
-        assert_started_nothing(&run, &args);
-    }
+    assert_invalid_values(
+        &[
+            vec!["remove", "Abc123"],
+            vec!["remove", upper.as_str()],
+            vec!["remove", "forge-"],
+            vec!["remove", "abcdefghijklmnopqrstuvwxyz0123456"],
+            vec!["remove", ""],
+            vec!["remove", "--", "-starts-with-dash"],
+        ],
+        &["'<NODE_ID>'"],
+    );
 }
 
 #[test]

@@ -148,29 +148,11 @@ fn ctrl_break_is_logged_for_an_elevated_foreground_node() {
         return;
     }
     let mut this = Noos::new();
-    let from = now();
-    let mut node = PseudoconsoleNode::start(&mut this);
-
-    let stopping = now();
-    node.type_keys(b"\x1b[3;70;0;1;8;1_\x1b[3;70;0;0;8;1_");
-    let text = wait_for_stopped_line(this.config(), &mut *node.node);
-    let to = now();
-
-    let deadline = Instant::now() + WAIT;
-    let status = loop {
-        if let Some(status) = portable_pty::Child::try_wait(&mut *node.node).expect("poll") {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    node.end();
-
-    assert_started_and_stopped(&text, from, stopping, "Ctrl+Break", to);
-    let status = status.expect("`noos start --foreground` exits within 10 seconds of Ctrl+Break");
-    assert_eq!(status.exit_code(), 0, "it exits 0");
+    crate::windows::ctrl_break_is_logged(
+        &mut this,
+        WAIT,
+        "`noos start --foreground` exits within 10 seconds of Ctrl+Break",
+    );
 }
 
 #[test]

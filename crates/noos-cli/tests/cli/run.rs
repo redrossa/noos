@@ -1,7 +1,6 @@
 use std::{
-    io::Write,
     path::Path,
-    process::{Output, Stdio},
+    process::Output,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -9,8 +8,8 @@ use noos_node::{Invite, NodeId};
 use tempfile::TempDir;
 
 use crate::common::{
-    Inviter, LocalNode, Noos, NotListed, Running, STRANGER_HEX, listed, network, node_id, same_dir,
-    test_run_program, wait_until,
+    Inviter, LocalNode, Noos, NotListed, Running, STRANGER_HEX, lines_ran_in, listed, network,
+    node_id, output_with_stdin, test_run_program, wait_until,
 };
 
 pub(crate) const RUN_FAILURE: i32 = 255;
@@ -170,16 +169,7 @@ fn the_command_gets_exactly_its_arguments() {
 #[cfg(unix)]
 #[test]
 fn an_argument_that_is_not_utf8_reaches_the_command_unchanged() {
-    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
-
-    let mut pair = Pair::start();
-    let odd = OsString::from_vec(vec![b'f', 0xff, b'o', 0x80]);
-
-    let output = pair
-        .run_command(&["args"])
-        .arg(&odd)
-        .output()
-        .expect("run noos run");
+    let (_pair, output) = args_from_bytes(vec![b'f', 0xff, b'o', 0x80]);
 
     assert_ran(&output);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "66ff6f80\n");
@@ -193,14 +183,7 @@ fn the_command_runs_as_the_members_user_at_home_with_its_environment() {
 
     assert_ran(&output);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 3, "{stdout}");
-    assert!(
-        same_dir(Path::new(lines[0]), pair.there_home.path()),
-        "ran in {}, not {}",
-        lines[0],
-        pair.there_home.path().display()
-    );
+    let lines = lines_ran_in(&stdout, 3, pair.there_home.path());
     assert_eq!(lines[1], MEMBER_VALUE, "the member's node's environment");
     #[cfg(unix)]
     {
@@ -249,21 +232,10 @@ fn stdin_is_passed_on_and_its_end_closes_the_commands() {
         .map(|i| u8::try_from(i % 256).expect("a byte"))
         .collect();
 
-    let mut child = pair
-        .run_command(&["cat", "out", "stdin ended"])
-        .std_command()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start noos run");
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let sent = input.clone();
-    let writer = std::thread::spawn(move || {
-        stdin.write_all(&sent).expect("write stdin");
-    });
-    let output = child.wait_with_output().expect("wait for noos run");
-    writer.join().expect("the writer finished");
+    let output = output_with_stdin(
+        pair.run_command(&["cat", "out", "stdin ended"]),
+        input.clone(),
+    );
 
     assert_ran(&output);
     let mut expected = input;
@@ -361,26 +333,7 @@ fn a_member_that_does_not_allow_this_node_refuses() {
 
 #[test]
 fn a_member_on_an_older_release_does_not_accept_runs() {
-    for post_quantum in [false, true] {
-        let inviter = Inviter::spawn_with(|config| {
-            config.withhold(noos_node::Shared::Runs);
-            config.post_quantum = post_quantum;
-        });
-        let home = tempfile::tempdir().expect("temp NOOS_HOME");
-        let node = LocalNode::in_dir(&home);
-        node.join(&inviter);
-
-        let output = Noos::in_dir(&home)
-            .args(["run", &inviter.id().to_string(), "--"])
-            .arg(test_run_program())
-            .output()
-            .expect("run noos run");
-
-        assert_run_failure(
-            &output,
-            &format!("{} does not accept noos run from this node", inviter.id()),
-        );
-    }
+    assert_older_members_refuse(None, &[]);
 }
 
 #[test]
@@ -459,7 +412,7 @@ fn usage_errors_exit_255() {
 fn alive(pid: &str) -> bool {
     std::process::Command::new("kill")
         .args(["-0", pid])
-        .stderr(Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .expect("run kill -0")
         .success()
@@ -483,6 +436,60 @@ fn ended(pair: &Pair) -> String {
         code.is_some()
     });
     code.expect("an ended line")
+}
+
+#[cfg(unix)]
+fn args_from_bytes(bytes: Vec<u8>) -> (Pair, Output) {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let mut pair = Pair::start();
+    let output = pair
+        .run_command(&["args"])
+        .arg(OsString::from_vec(bytes))
+        .output()
+        .expect("run noos run");
+    (pair, output)
+}
+
+pub(crate) fn stop_the_member(pair: &mut Pair, running: &mut Running) {
+    pair.there.reset_args().arg("stop").assert().success();
+    assert_eq!(running.wait().code(), Some(RUN_FAILURE));
+}
+
+pub(crate) fn assert_lost(running: &mut Running, member: NodeId, after: &str) {
+    assert_eq!(
+        running.stderr_text(),
+        format!("noos: lost the connection to {member}; the command was stopped{after}\n")
+    );
+}
+
+pub(crate) fn assert_older_members_refuse(cwd: Option<&Path>, options: &[&str]) {
+    for post_quantum in [false, true] {
+        let inviter = Inviter::spawn_with(|config| {
+            config.withhold(noos_node::Shared::Runs);
+            config.post_quantum = post_quantum;
+        });
+        let home = tempfile::tempdir().expect("temp NOOS_HOME");
+        let node = LocalNode::in_dir(&home);
+        node.join(&inviter);
+
+        let mut run = Noos::in_dir(&home);
+        if let Some(cwd) = cwd {
+            run.current_dir(cwd);
+        }
+        let output = run
+            .arg("run")
+            .args(options)
+            .args([&inviter.id().to_string(), "--"])
+            .arg(test_run_program())
+            .output()
+            .expect("run noos run");
+
+        assert_run_failure(
+            &output,
+            &format!("{} does not accept noos run from this node", inviter.id()),
+        );
+    }
 }
 
 fn start_waiting(pair: &mut Pair) -> (Running, String) {
@@ -522,16 +529,16 @@ fn a_signal_stops_a_run_whose_stdin_is_not_read() {
     let mut child = pair
         .run_command(&["pid", &file_arg, "out", "waiting", "sleep", "60"])
         .std_command()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .expect("start noos run");
     let mut stdin = child.stdin.take().expect("piped stdin");
     std::thread::spawn(move || {
         let chunk = vec![0u8; 1 << 20];
         for _ in 0..512 {
-            if stdin.write_all(&chunk).is_err() {
+            if std::io::Write::write_all(&mut stdin, &chunk).is_err() {
                 return;
             }
         }
@@ -590,16 +597,9 @@ fn a_lost_connection_is_reported_and_stops_the_command() {
     let mut pair = Pair::start();
     let (mut running, pid) = start_waiting(&mut pair);
 
-    pair.there.reset_args().arg("stop").assert().success();
+    stop_the_member(&mut pair, &mut running);
 
-    assert_eq!(running.wait().code(), Some(RUN_FAILURE));
-    assert_eq!(
-        running.stderr_text(),
-        format!(
-            "noos: lost the connection to {}; the command was stopped\n",
-            pair.there_id
-        )
-    );
+    assert_lost(&mut running, pair.there_id, "");
     #[cfg(unix)]
     wait_until("the command to stop", || !alive(&pid));
     #[cfg(not(unix))]
@@ -611,8 +611,7 @@ fn a_member_whose_node_stops_logs_the_end_of_its_run() {
     let mut pair = Pair::start();
     let (mut running, pid) = start_waiting(&mut pair);
 
-    pair.there.reset_args().arg("stop").assert().success();
-    assert_eq!(running.wait().code(), Some(RUN_FAILURE));
+    stop_the_member(&mut pair, &mut running);
 
     let lines = pair.there_log();
     assert_eq!(lines.len(), 2, "{lines:#?}");
@@ -787,15 +786,7 @@ fn runs_log_is_private_to_the_nodes_user() {
 #[cfg(unix)]
 #[test]
 fn runs_log_writes_bytes_that_are_not_utf8_as_replacement_characters() {
-    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
-
-    let mut pair = Pair::start();
-    let odd = OsString::from_vec(vec![b'f', 0xff, b'o']);
-    let output = pair
-        .run_command(&["args"])
-        .arg(&odd)
-        .output()
-        .expect("run noos run");
+    let (pair, output) = args_from_bytes(vec![b'f', 0xff, b'o']);
     assert_eq!(output.status.code(), Some(0));
 
     let lines = pair.there_log();

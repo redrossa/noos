@@ -161,6 +161,7 @@ fn every_release_target_builds_the_key_exchange_from_rust_alone() {
 
 #[cfg(windows)]
 mod windows {
+    use crate::install::windows::sha256_hex;
 
     use std::{
         fs,
@@ -231,17 +232,6 @@ mod windows {
             .expect("run tar");
         assert!(status.success(), "tar unpacks the zip");
         dir
-    }
-
-    fn sha256_hex(bytes: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
-        use std::fmt::Write as _;
-        Sha256::digest(bytes)
-            .iter()
-            .fold(String::new(), |mut text, byte| {
-                let _ = write!(text, "{byte:02x}");
-                text
-            })
     }
 
     fn zip_line(out: &Path) -> String {

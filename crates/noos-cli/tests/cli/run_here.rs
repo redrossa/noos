@@ -1,14 +1,13 @@
 use std::{
-    io::Write,
     path::{Path, PathBuf},
-    process::{Output, Stdio},
+    process::Output,
 };
 
 use tempfile::TempDir;
 
 use crate::{
-    common::{Inviter, LocalNode, Noos, Running, test_run_program, wait_until},
-    run::{Pair, RUN_FAILURE, assert_run_failure},
+    common::{Noos, Running, output_with_stdin, same_dir, test_run_program, wait_until},
+    run::{Pair, RUN_FAILURE, assert_lost, assert_older_members_refuse, stop_the_member},
 };
 
 #[path = "../stub/tree.rs"]
@@ -94,11 +93,18 @@ fn assert_exited(output: &Output, code: i32) {
     assert!(output.stderr.is_empty(), "said nothing: {stderr}");
 }
 
-fn same_dir(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+fn start_waiting_for_go(
+    pair: &mut Pair,
+    dir: &Path,
+    before: &[&str],
+    after: &[&str],
+) -> (Running, PathBuf) {
+    let go = pair.there_home.path().join("go");
+    let go_arg = go.display().to_string();
+    let mut steps = before.to_vec();
+    steps.extend(["out", "ready", "wait", &go_arg]);
+    steps.extend(after);
+    (start_ready(pair, dir, &steps), go)
 }
 
 fn start_ready(pair: &mut Pair, dir: &Path, steps: &[&str]) -> Running {
@@ -112,21 +118,13 @@ fn here_runs_the_command_in_a_copy_of_the_current_folder() {
     let mut pair = Pair::start();
     let dir = folder(&[("a.txt", "alpha"), ("sub/b.txt", "beta")]);
 
-    let mut child = pair
-        .here_command(
+    let output = output_with_stdin(
+        pair.here_command(
             dir.path(),
             &["cwd", "tree", "cat", "err", "oops", "exit", "3"],
-        )
-        .std_command()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start noos run --here");
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    stdin.write_all(b"typed in\n").expect("write stdin");
-    drop(stdin);
-    let output = child.wait_with_output().expect("wait for noos run");
+        ),
+        b"typed in\n".to_vec(),
+    );
 
     assert_eq!(output.status.code(), Some(3));
     assert_eq!(String::from_utf8_lossy(&output.stderr), "oops\n");
@@ -358,10 +356,7 @@ fn a_path_changed_here_too_keeps_its_local_version() {
         ("deleted-there.txt", "base"),
         ("untouched.txt", "base"),
     ]);
-    let go = pair.there_home.path().join("go");
-    let go_arg = go.display().to_string();
-
-    let mut running = start_ready(
+    let (mut running, go) = start_waiting_for_go(
         &mut pair,
         dir.path(),
         &[
@@ -382,13 +377,8 @@ fn a_path_changed_here_too_keeps_its_local_version() {
             "write",
             "run-only.txt",
             "run",
-            "out",
-            "ready",
-            "wait",
-            &go_arg,
-            "exit",
-            "3",
         ],
+        &["exit", "3"],
     );
     put(dir.path(), "both.txt", "local");
     put(dir.path(), "same.txt", "same");
@@ -491,16 +481,12 @@ fn a_lost_connection_brings_nothing_back() {
         ],
     );
 
-    pair.there.reset_args().arg("stop").assert().success();
+    stop_the_member(&mut pair, &mut running);
 
-    assert_eq!(running.wait().code(), Some(RUN_FAILURE));
-    assert_eq!(
-        running.stderr_text(),
-        format!(
-            "noos: lost the connection to {}; the command was stopped and its changes were not \
-             brought back\n",
-            pair.there_id
-        )
+    assert_lost(
+        &mut running,
+        pair.there_id,
+        " and its changes were not brought back",
     );
     assert_eq!(tree_lines(dir.path()), before);
 }
@@ -528,7 +514,7 @@ fn a_folder_that_cannot_be_read_is_not_copied() {
     }
     chmod(&dir.path().join("b.txt"), 0o644);
     let first = shown(dir.path()).join("b.txt");
-    assert_run_failure(&output, &format!("could not copy {}", first.display()));
+    crate::run::assert_run_failure(&output, &format!("could not copy {}", first.display()));
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(!pid_file.exists(), "the command never ran");
 }
@@ -553,7 +539,7 @@ fn a_folder_that_cannot_be_written_is_not_copied() {
         } else {
             shown(dir.path()).join(locked)
         };
-        assert_run_failure(&output, &format!("could not copy {}", path.display()));
+        crate::run::assert_run_failure(&output, &format!("could not copy {}", path.display()));
         assert!(!pid_file.exists(), "the command never ran");
     }
 }
@@ -596,9 +582,7 @@ fn the_copy_is_deleted_when_the_run_fails() {
 fn a_change_that_cannot_be_written_back_is_reported() {
     let mut pair = Pair::start();
     let dir = folder(&[("sub/old.txt", "x")]);
-    let go = pair.there_home.path().join("go");
-    let go_arg = go.display().to_string();
-    let mut running = start_ready(
+    let (mut running, go) = start_waiting_for_go(
         &mut pair,
         dir.path(),
         &[
@@ -611,11 +595,8 @@ fn a_change_that_cannot_be_written_back_is_reported() {
             "write",
             "z.txt",
             "after",
-            "out",
-            "ready",
-            "wait",
-            &go_arg,
         ],
+        &[],
     );
     chmod(&dir.path().join("sub"), 0o555);
     std::fs::write(&go, "").expect("let the command end");
@@ -637,27 +618,9 @@ fn a_change_that_cannot_be_written_back_is_reported() {
 
 #[test]
 fn a_member_on_an_older_release_does_not_accept_here() {
-    for post_quantum in [false, true] {
-        let inviter = Inviter::spawn_with(|config| {
-            config.withhold(noos_node::Shared::Runs);
-            config.post_quantum = post_quantum;
-        });
-        let home = tempfile::tempdir().expect("temp NOOS_HOME");
-        let node = LocalNode::in_dir(&home);
-        node.join(&inviter);
-        let dir = folder(&[("a.txt", "alpha")]);
+    let dir = folder(&[("a.txt", "alpha")]);
 
-        let output = Noos::in_dir(&home)
-            .current_dir(dir.path())
-            .args(["run", "--here", &inviter.id().to_string(), "--"])
-            .arg(test_run_program())
-            .output()
-            .expect("run noos run");
+    assert_older_members_refuse(Some(dir.path()), &["--here"]);
 
-        assert_run_failure(
-            &output,
-            &format!("{} does not accept noos run from this node", inviter.id()),
-        );
-        assert_eq!(tree_lines(dir.path()), ["file a.txt - alpha"]);
-    }
+    assert_eq!(tree_lines(dir.path()), ["file a.txt - alpha"]);
 }

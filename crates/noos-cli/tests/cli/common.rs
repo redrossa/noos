@@ -1133,6 +1133,50 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+pub fn started_node() -> (TempDir, Noos, NodeId) {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut run = Noos::in_dir(&dir);
+    run.arg("start").assert().success();
+    let id = node_id(run.config());
+    (dir, run, id)
+}
+
+pub fn one_home_twice() -> (TempDir, Noos, Noos) {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let one = Noos::in_dir(&dir);
+    let two = Noos::in_dir(&dir);
+    (dir, one, two)
+}
+
+pub fn output_with_stdin(noos: &Noos, input: Vec<u8>) -> Output {
+    let mut child = noos
+        .std_command()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start noos");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let writer = std::thread::spawn(move || {
+        stdin.write_all(&input).expect("write stdin");
+    });
+    let output = child.wait_with_output().expect("wait for noos");
+    writer.join().expect("the writer finished");
+    output
+}
+
+pub fn lines_ran_in<'a>(stdout: &'a str, count: usize, dir: &Path) -> Vec<&'a str> {
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), count, "{stdout}");
+    assert!(
+        same_dir(Path::new(lines[0]), dir),
+        "ran in {}, not {}",
+        lines[0],
+        dir.display()
+    );
+    lines
+}
+
 pub fn run_to_exit(noos: &mut Noos, args: &[&str]) -> (Option<i32>, String, String) {
     let mut running = noos.reset_args().args(args).spawn();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -1174,6 +1218,30 @@ pub fn refuses_to_start(
 pub fn refused_before_starting(run: &mut Noos, args: &[&str], code: i32, stderr: &str) {
     fails_with_code(run, args, code, stderr);
     assert_started_nothing(run, args);
+}
+
+pub fn assert_invalid_values(cases: &[Vec<&str>], says: &[&str]) {
+    use predicates::prelude::PredicateBooleanExt;
+
+    for args in cases {
+        let mut run = Noos::new();
+        let mut assert = run
+            .args(args)
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(
+                predicates::str::contains("error:").and(predicates::str::contains("invalid value")),
+            )
+            .stderr(predicates::str::contains(
+                "For more information, try '--help'.",
+            ));
+        for text in says {
+            assert = assert.stderr(predicates::str::contains(*text));
+        }
+
+        assert_started_nothing(&run, args);
+    }
 }
 
 #[track_caller]

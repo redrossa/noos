@@ -1,6 +1,6 @@
 use noos_node::Invite;
 
-use crate::common::{Noos, data_dir_is_taken, node_id, node_running};
+use crate::common::{Noos, data_dir_is_taken, node_id, node_running, one_home_twice};
 
 fn invite_code(noos: &mut Noos) -> Invite {
     let output = noos.arg("invite").output().expect("run the noos binary");
@@ -109,10 +109,7 @@ fn two_invites_print_different_codes_against_one_node() {
 
 #[test]
 fn two_invite_processes_started_together_leave_exactly_one_daemon() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-
-    let mut one = Noos::in_dir(&dir);
-    let mut two = Noos::in_dir(&dir);
+    let (_dir, mut one, mut two) = one_home_twice();
 
     let mut first = one.arg("invite").spawn();
     let mut second = two.arg("invite").spawn();

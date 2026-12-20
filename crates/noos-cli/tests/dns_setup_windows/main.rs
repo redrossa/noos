@@ -3,6 +3,7 @@
 #[path = "../dns_setup_shared/mod.rs"]
 mod shared;
 
+use shared::support::windows::{run_ok, suffix};
 use shared::{
     Device, FIRST, Http, Machine, Network, Node, WAIT, at, free_port, listing, machine_lock,
     needs_rights, on_ci, run,
@@ -28,22 +29,6 @@ const NOOS_RULE: &str = ".noos -> 127.0.0.1";
 
 const NOT_PORT_53: &str =
     "noos: Windows sends lookups only to port 53; unset NOOS_DNS_ADDRESS or give it port 53\n";
-
-#[track_caller]
-fn run_ok(program: &str, args: &[&str]) -> String {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|err| panic!("run {program}: {err}"));
-    assert!(
-        output.status.success(),
-        "{program} {args:?} failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
 
 fn powershell(script: &str) -> (bool, String) {
     run(
@@ -205,17 +190,6 @@ fn refused(addr: SocketAddr) {
 fn port_53_is_free() -> bool {
     let server = at(Ipv4Addr::LOCALHOST, 53);
     UdpSocket::bind(server).is_ok() && TcpListener::bind(server).is_ok()
-}
-
-fn suffix() -> String {
-    use std::fmt::Write as _;
-    let dir = tempfile::tempdir().expect("a temp dir to name things after");
-    let name = dir.path().file_name().expect("a temp dir has a name");
-    let mut hex = String::new();
-    for byte in name.as_encoded_bytes() {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex.chars().rev().take(8).collect()
 }
 
 fn folders() -> Vec<PathBuf> {

@@ -616,15 +616,8 @@ fn a_unix_socket_is_forwarded_to_a_tcp_address() {
     inviter.node().expose("web", &exposed);
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = joined_node(&home, &inviter);
-    let local = free_port();
 
-    let (running, mut stream) = forward(
-        &mut run,
-        inviter.id(),
-        "web",
-        &format!("tcp:127.0.0.1:{local}"),
-        v4(local),
-    );
+    let (running, mut stream, _local) = forward_on_v4(&mut run, inviter.id(), "web");
 
     echoes(&mut stream, b"socket to port");
     stop(running, "TERM");

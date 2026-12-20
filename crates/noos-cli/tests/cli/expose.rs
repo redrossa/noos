@@ -1,4 +1,10 @@
 #[cfg(unix)]
+use std::path::PathBuf;
+
+#[cfg(unix)]
+use tempfile::TempDir;
+
+#[cfg(unix)]
 use crate::common::{Inviter, joined_node};
 use crate::common::{Noos, fails_with, stdout_of};
 
@@ -232,12 +238,18 @@ fn unexposing_a_name_stops_listing_it() {
 }
 
 #[cfg(unix)]
-#[test]
-fn exposed_names_survive_a_restart() {
+fn exposing_web() -> (TempDir, PathBuf, Noos) {
     let sockets = tempfile::tempdir().expect("a folder for sockets");
     let web = sockets.path().join("web.sock");
     let mut noos = Noos::new();
     stdout_of(&mut noos, &["expose", "web", web.to_str().unwrap()]);
+    (sockets, web, noos)
+}
+
+#[cfg(unix)]
+#[test]
+fn exposed_names_survive_a_restart() {
+    let (_sockets, web, mut noos) = exposing_web();
 
     stdout_of(&mut noos, &["stop"]);
     assert!(
@@ -256,10 +268,7 @@ fn exposed_names_survive_a_restart() {
 fn the_exposed_names_are_kept_private() {
     use std::os::unix::fs::PermissionsExt;
 
-    let sockets = tempfile::tempdir().expect("a folder for sockets");
-    let web = sockets.path().join("web.sock");
-    let mut noos = Noos::new();
-    stdout_of(&mut noos, &["expose", "web", web.to_str().unwrap()]);
+    let (_sockets, _web, noos) = exposing_web();
 
     let mode = std::fs::metadata(noos.config().exposed_path())
         .expect("the exposed names are kept")

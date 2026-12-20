@@ -256,14 +256,18 @@ fn until_resources(run: &mut Noos, expected: &str) {
     }
 }
 
-#[test]
-fn outside_a_network_it_prints_only_this_nodes_block() {
-    let machine = Machine::full(MODEL);
-    let (mut run, id) = started_on(&machine);
+fn assert_only_full_block(machine: &Machine) {
+    let (mut run, id) = started_on(machine);
 
     let shown = without_usage(&resources(&mut run));
 
     assert_eq!(shown, format!("{id} (self)\n{}", full_lines(MODEL)));
+}
+
+#[test]
+fn outside_a_network_it_prints_only_this_nodes_block() {
+    let machine = Machine::full(MODEL);
+    assert_only_full_block(&machine);
 }
 
 #[test]
@@ -470,11 +474,7 @@ fn cgroup_limits_that_cannot_be_read_are_skipped() {
     machine.file("/proc/self/cgroup", "0::/a/b\n");
     machine.file("/sys/fs/cgroup/a/b/memory.max", "lots\n");
     machine.file("/sys/fs/cgroup/a/b/cpu.max", "some 100000\n");
-    let (mut run, id) = started_on(&machine);
-
-    let shown = without_usage(&resources(&mut run));
-
-    assert_eq!(shown, format!("{id} (self)\n{}", full_lines(MODEL)));
+    assert_only_full_block(&machine);
 }
 
 #[test]

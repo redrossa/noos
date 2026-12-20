@@ -1,4 +1,4 @@
-use crate::common::{LocalNode, Noos, noos};
+use crate::common::{LocalNode, Noos, noos, started_node};
 
 #[test]
 fn status_with_no_node_is_not_running() {
@@ -19,10 +19,7 @@ fn status_with_no_node_is_not_running() {
 
 #[test]
 fn status_follows_start_and_stop() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
-
-    run.arg("start").assert().success();
+    let (_dir, mut run, _id) = started_node();
     run.reset_args()
         .arg("status")
         .assert()
@@ -54,9 +51,7 @@ fn a_node_in_another_process_is_running() {
 #[cfg(unix)]
 #[test]
 fn a_leftover_socket_file_is_not_running() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
-    run.arg("start").assert().success();
+    let (_dir, mut run, _id) = started_node();
     run.reset_args().arg("stop").assert().success();
     let socket = run.config().socket_path.clone();
     std::fs::write(&socket, b"").expect("leave a socket file behind");

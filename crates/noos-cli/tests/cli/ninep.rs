@@ -135,29 +135,26 @@ impl Client {
             next_fid: ROOT + 1,
         };
 
-        let mut body = Vec::new();
-        put_u32(&mut body, client.msize);
-        put_str(&mut body, version);
-        let mut reply = client.request_tagged(TVERSION, u16::MAX, &body)?;
+        let body = Body::default().u32(client.msize).str(version);
+        let mut reply = client.request_tagged(TVERSION, u16::MAX, &body.0)?;
         client.msize = reply.u32()?.min(client.msize);
         client.version = reply.string()?;
         Ok(client)
     }
 
     pub fn attach(&mut self, aname: &str) -> Result<()> {
-        let mut body = Vec::new();
-        put_u32(&mut body, ROOT);
-        put_u32(&mut body, NOFID);
-        put_str(&mut body, "");
-        put_str(&mut body, aname);
-        put_u32(&mut body, NOFID);
-        self.request(TATTACH, &body).map(drop)
+        let body = Body::default()
+            .u32(ROOT)
+            .u32(NOFID)
+            .str("")
+            .str(aname)
+            .u32(NOFID);
+        self.request(TATTACH, &body.0).map(drop)
     }
 
     pub fn statfs_fid(&mut self, fid: u32) -> Result<u32> {
-        let mut body = Vec::new();
-        put_u32(&mut body, fid);
-        let mut reply = self.request(TSTATFS, &body)?;
+        let body = Body::default().u32(fid);
+        let mut reply = self.request(TSTATFS, &body.0)?;
         reply.u32()
     }
 
@@ -184,25 +181,20 @@ impl Client {
     }
 
     pub fn walk_names(&mut self, fid: u32, newfid: u32, names: &[&str]) -> Result<u16> {
-        let mut body = Vec::new();
-        put_u32(&mut body, fid);
-        put_u32(&mut body, newfid);
-        put_u16(
-            &mut body,
-            u16::try_from(names.len()).expect("a length that fits"),
-        );
+        let mut body = Body::default()
+            .u32(fid)
+            .u32(newfid)
+            .u16(u16::try_from(names.len()).expect("a length that fits"));
         for name in names {
-            put_str(&mut body, name);
+            body = body.str(name);
         }
-        let mut reply = self.request(TWALK, &body)?;
+        let mut reply = self.request(TWALK, &body.0)?;
         reply.u16()
     }
 
     pub fn lopen(&mut self, fid: u32, flags: u32) -> Result<()> {
-        let mut body = Vec::new();
-        put_u32(&mut body, fid);
-        put_u32(&mut body, flags);
-        self.request(TLOPEN, &body).map(drop)
+        let body = Body::default().u32(fid).u32(flags);
+        self.request(TLOPEN, &body.0).map(drop)
     }
 
     pub fn open(&mut self, path: &str, flags: u32) -> Result<u32> {
@@ -215,11 +207,11 @@ impl Client {
     }
 
     pub fn read_at(&mut self, fid: u32, offset: u64, count: u32) -> Result<Vec<u8>> {
-        let mut body = Vec::new();
-        put_u32(&mut body, fid);
-        put_u64(&mut body, offset);
-        put_u32(&mut body, count.min(self.msize - 24));
-        let mut reply = self.request(TREAD, &body)?;
+        let body = Body::default()
+            .u32(fid)
+            .u64(offset)
+            .u32(count.min(self.msize - 24));
+        let mut reply = self.request(TREAD, &body.0)?;
         let count = reply.u32()? as usize;
         Ok(reply.bytes(count)?.to_vec())
     }
@@ -227,11 +219,11 @@ impl Client {
     pub fn read_fid(&mut self, fid: u32) -> Result<Vec<u8>> {
         let mut contents = Vec::new();
         loop {
-            let mut body = Vec::new();
-            put_u32(&mut body, fid);
-            put_u64(&mut body, contents.len() as u64);
-            put_u32(&mut body, self.msize - 24);
-            let mut reply = self.request(TREAD, &body)?;
+            let body = Body::default()
+                .u32(fid)
+                .u64(contents.len() as u64)
+                .u32(self.msize - 24);
+            let mut reply = self.request(TREAD, &body.0)?;
             let count = reply.u32()? as usize;
             if count == 0 {
                 return Ok(contents);
@@ -244,11 +236,8 @@ impl Client {
         let mut names = Vec::new();
         let mut offset = 0;
         loop {
-            let mut body = Vec::new();
-            put_u32(&mut body, fid);
-            put_u64(&mut body, offset);
-            put_u32(&mut body, self.msize - 24);
-            let mut reply = self.request(TREADDIR, &body)?;
+            let body = Body::default().u32(fid).u64(offset).u32(self.msize - 24);
+            let mut reply = self.request(TREADDIR, &body.0)?;
             let count = reply.u32()? as usize;
             if count == 0 {
                 return Ok(names);
@@ -264,23 +253,18 @@ impl Client {
     }
 
     pub fn write_fid(&mut self, fid: u32, bytes: &[u8]) -> Result<u32> {
-        let mut body = Vec::new();
-        put_u32(&mut body, fid);
-        put_u64(&mut body, 0);
-        put_u32(
-            &mut body,
-            u32::try_from(bytes.len()).expect("a length that fits"),
-        );
-        body.extend_from_slice(bytes);
-        let mut reply = self.request(TWRITE, &body)?;
+        let body = Body::default()
+            .u32(fid)
+            .u64(0)
+            .u32(u32::try_from(bytes.len()).expect("a length that fits"))
+            .raw(bytes);
+        let mut reply = self.request(TWRITE, &body.0)?;
         reply.u32()
     }
 
     pub fn getattr_fid(&mut self, fid: u32) -> Result<Attr> {
-        let mut body = Vec::new();
-        put_u32(&mut body, fid);
-        put_u64(&mut body, 0x7ff);
-        let mut reply = self.request(TGETATTR, &body)?;
+        let body = Body::default().u32(fid).u64(0x7ff);
+        let mut reply = self.request(TGETATTR, &body.0)?;
         reply.u64()?;
         let qid_type = reply.u8()?;
         reply.bytes(12)?;
@@ -299,9 +283,8 @@ impl Client {
     }
 
     pub fn clunk(&mut self, fid: u32) -> Result<()> {
-        let mut body = Vec::new();
-        put_u32(&mut body, fid);
-        self.request(TCLUNK, &body).map(drop)
+        let body = Body::default().u32(fid);
+        self.request(TCLUNK, &body.0).map(drop)
     }
 
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>> {
@@ -334,66 +317,50 @@ impl Client {
     }
 
     pub fn lcreate(&mut self, dir: &str, name: &str) -> Result<()> {
-        let fid = self.walk(dir)?;
-        let mut body = Vec::new();
-        put_u32(&mut body, fid);
-        put_str(&mut body, name);
-        put_u32(&mut body, O_WRONLY);
-        put_u32(&mut body, 0o644);
-        put_u32(&mut body, 0);
-        let created = self.request(TLCREATE, &body).map(drop);
-        self.clunk(fid)?;
-        created
+        self.in_dir(dir, name, TLCREATE, |body, _| {
+            body.u32(O_WRONLY).u32(0o644).u32(0)
+        })
     }
 
     pub fn mkdir(&mut self, dir: &str, name: &str) -> Result<()> {
-        let fid = self.walk(dir)?;
-        let mut body = Vec::new();
-        put_u32(&mut body, fid);
-        put_str(&mut body, name);
-        put_u32(&mut body, 0o755);
-        put_u32(&mut body, 0);
-        let made = self.request(TMKDIR, &body).map(drop);
-        self.clunk(fid)?;
-        made
+        self.in_dir(dir, name, TMKDIR, |body, _| body.u32(0o755).u32(0))
     }
 
     pub fn unlinkat(&mut self, dir: &str, name: &str) -> Result<()> {
-        let fid = self.walk(dir)?;
-        let mut body = Vec::new();
-        put_u32(&mut body, fid);
-        put_str(&mut body, name);
-        put_u32(&mut body, 0);
-        let removed = self.request(TUNLINKAT, &body).map(drop);
-        self.clunk(fid)?;
-        removed
+        self.in_dir(dir, name, TUNLINKAT, |body, _| body.u32(0))
     }
 
     pub fn renameat(&mut self, dir: &str, name: &str, to: &str) -> Result<()> {
+        self.in_dir(dir, name, TRENAMEAT, |body, fid| body.u32(fid).str(to))
+    }
+
+    fn in_dir(
+        &mut self,
+        dir: &str,
+        name: &str,
+        kind: u8,
+        tail: impl FnOnce(Body, u32) -> Body,
+    ) -> Result<()> {
         let fid = self.walk(dir)?;
-        let mut body = Vec::new();
-        put_u32(&mut body, fid);
-        put_str(&mut body, name);
-        put_u32(&mut body, fid);
-        put_str(&mut body, to);
-        let renamed = self.request(TRENAMEAT, &body).map(drop);
+        let body = tail(Body::default().u32(fid).str(name), fid);
+        let done = self.request(kind, &body.0).map(drop);
         self.clunk(fid)?;
-        renamed
+        done
     }
 
     pub fn truncate(&mut self, path: &str, size: u64) -> Result<()> {
         let fid = self.walk(path)?;
-        let mut body = Vec::new();
-        put_u32(&mut body, fid);
-        put_u32(&mut body, 0x8);
-        put_u32(&mut body, 0);
-        put_u32(&mut body, 0);
-        put_u32(&mut body, 0);
-        put_u64(&mut body, size);
+        let mut body = Body::default()
+            .u32(fid)
+            .u32(0x8)
+            .u32(0)
+            .u32(0)
+            .u32(0)
+            .u64(size);
         for _ in 0..4 {
-            put_u64(&mut body, 0);
+            body = body.u64(0);
         }
-        let truncated = self.request(TSETATTR, &body).map(drop);
+        let truncated = self.request(TSETATTR, &body.0).map(drop);
         self.clunk(fid)?;
         truncated
     }
@@ -403,15 +370,12 @@ impl Client {
     }
 
     fn request_tagged(&mut self, kind: u8, tag: u16, body: &[u8]) -> Result<Reader> {
-        let mut message = Vec::with_capacity(7 + body.len());
-        put_u32(
-            &mut message,
-            u32::try_from(7 + body.len()).expect("a message that fits"),
-        );
-        message.push(kind);
-        put_u16(&mut message, tag);
-        message.extend_from_slice(body);
-        self.stream.write_all(&message)?;
+        let message = Body::default()
+            .u32(u32::try_from(7 + body.len()).expect("a message that fits"))
+            .raw(&[kind])
+            .u16(tag)
+            .raw(body);
+        self.stream.write_all(&message.0)?;
 
         let mut size = [0; 4];
         self.stream.read_exact(&mut size)?;
@@ -481,19 +445,29 @@ impl Reader {
     }
 }
 
-fn put_u16(out: &mut Vec<u8>, value: u16) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
+#[derive(Default)]
+struct Body(Vec<u8>);
 
-fn put_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
+impl Body {
+    fn raw(mut self, bytes: &[u8]) -> Self {
+        self.0.extend_from_slice(bytes);
+        self
+    }
 
-fn put_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
+    fn u16(self, value: u16) -> Self {
+        self.raw(&value.to_le_bytes())
+    }
 
-fn put_str(out: &mut Vec<u8>, text: &str) {
-    put_u16(out, u16::try_from(text.len()).expect("a length that fits"));
-    out.extend_from_slice(text.as_bytes());
+    fn u32(self, value: u32) -> Self {
+        self.raw(&value.to_le_bytes())
+    }
+
+    fn u64(self, value: u64) -> Self {
+        self.raw(&value.to_le_bytes())
+    }
+
+    fn str(self, text: &str) -> Self {
+        self.u16(u16::try_from(text.len()).expect("a length that fits"))
+            .raw(text.as_bytes())
+    }
 }
