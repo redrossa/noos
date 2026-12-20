@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.60](https://github.com/redrossa/noos/compare/v0.1.59...v0.1.60) - 2026-12-20
+
+### Added
+
+- *(sys)* start a program with a basic user's rights on windows ([#216](https://github.com/redrossa/noos/pull/216))
+
+### Fixed
+
+- wait for the host's cpu ticks to grow in noos-sys's macos test ([#115](https://github.com/redrossa/noos/pull/115))
+
+### Other
+
+- check every change for duplicated code ([#242](https://github.com/redrossa/noos/pull/242))
+- remove the duplicated code from noos-cli and noos-node ([#235](https://github.com/redrossa/noos/pull/235))
+- *(sys)* hold noos-sys to the code rules ([#227](https://github.com/redrossa/noos/pull/227))
+- keep unsafe code in one crate, noos-sys ([#104](https://github.com/redrossa/noos/pull/104))
+
 ## [0.1.59](https://github.com/redrossa/noos/compare/v0.1.58...v0.1.59) - 2026-12-20
 
 ### Added
