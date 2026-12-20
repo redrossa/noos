@@ -1,17 +1,3 @@
-//! The lints `cargo clippy --all-targets --locked -- -D warnings` holds `noos-cli` and
-//! `noos-node` to: clippy's `pedantic` group, all but `missing_errors_doc` and
-//! `missing_panics_doc`, set once in the workspace's `Cargo.toml`. `noos-sys` keeps its own.
-//!
-//! The checks in docs/checks.md run that command on Linux, and CI's `Clippy (macos)` and
-//! `Clippy (windows)` jobs on the other platforms, so these tests don't lint the whole
-//! workspace again. They check what the command depends on instead:
-//!
-//! - the workspace's lint settings, and that the two crates take them and nothing else;
-//! - that clippy, run with those settings on a small crate of its own, fails on a pedantic
-//!   lint in its sources and in its tests, and not on the two lints left out;
-//! - that no source in the two crates turns a clippy lint off, and no clippy configuration
-//!   file loosens one, such as a higher `too_many_lines` threshold.
-
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -22,14 +8,10 @@ use tempfile::TempDir;
 
 use crate::release::{code_lines, repo, repo_file};
 
-/// The crates held to the workspace's lints.
 const LINTED_CRATES: [&str; 2] = ["noos-cli", "noos-node"];
 
-/// The pedantic lints left out: functions needn't document their errors and panics.
 const LEFT_OUT: [&str; 2] = ["missing_errors_doc", "missing_panics_doc"];
 
-/// The lines of the table `header` names in a TOML file, without comments or blank lines,
-/// or `None` if the file has no such table.
 fn table<'a>(text: &'a str, header: &str) -> Option<Vec<&'a str>> {
     let lines = code_lines(text);
     let start = lines.iter().position(|line| *line == header)?;
@@ -42,7 +24,6 @@ fn table<'a>(text: &'a str, header: &str) -> Option<Vec<&'a str>> {
     )
 }
 
-/// The `key = value` pairs of a table's lines, both trimmed.
 fn pairs<'a>(lines: &[&'a str]) -> Vec<(&'a str, &'a str)> {
     lines
         .iter()
@@ -55,7 +36,6 @@ fn pairs<'a>(lines: &[&'a str]) -> Vec<(&'a str, &'a str)> {
         .collect()
 }
 
-/// The headers of every table in a TOML file whose name starts with `prefix`.
 fn headers_starting_with<'a>(text: &'a str, prefix: &str) -> Vec<&'a str> {
     code_lines(text)
         .into_iter()
@@ -138,8 +118,6 @@ fn the_workspace_turns_on_pedantic_lints_for_noos_cli_and_noos_node_but_not_noos
         "noos-sys's clippy lints are unchanged"
     );
 
-    // Clippy reads a `clippy.toml` or `.clippy.toml` from a crate's folder or any folder
-    // above it, which could raise thresholds such as `too_many_lines`'s 100 lines.
     let mut folders = vec![repo()];
     folders.extend(LINTED_CRATES.map(|name| repo().join("crates").join(name)));
     folders.push(repo().join("crates"));
@@ -155,8 +133,6 @@ fn the_workspace_turns_on_pedantic_lints_for_noos_cli_and_noos_node_but_not_noos
     }
 }
 
-/// A source with only the two lints left out: a function returning a `Result` without an
-/// `# Errors` section, and one that can panic without a `# Panics` section.
 const LEFT_OUT_ONLY: &str = "\
 //! A crate clippy checks with the workspace's lints.
 
@@ -172,8 +148,6 @@ pub fn first(bytes: &[u8]) -> u8 {
 }
 ";
 
-/// A source with two pedantic lints: `cast_possible_truncation`, and `too_many_lines` in a
-/// function of 120 lines.
 fn pedantic_source() -> String {
     let mut source = String::from(
         "
@@ -196,7 +170,6 @@ pub fn long(value: u64) -> u64 {
     source
 }
 
-/// A test with a pedantic lint, `cast_possible_truncation`.
 const PEDANTIC_TEST: &str = "\
 //! Tests of the crate clippy checks.
 
@@ -210,8 +183,6 @@ fn keeps_the_low_byte() {
 }
 ";
 
-/// A crate in a workspace of its own, in a temporary folder, with this workspace's
-/// `[workspace.lints.*]` tables, its library `lib`, and its one test `test` if any.
 fn probe_crate(lib: &str, test: Option<&str>) -> TempDir {
     let manifest = repo_file("Cargo.toml");
     let mut lints = String::new();
@@ -251,8 +222,6 @@ fn probe_crate(lib: &str, test: Option<&str>) -> TempDir {
     dir
 }
 
-/// Runs `cargo clippy --all-targets --offline -- -D warnings` on the crate in `dir`, the
-/// checks' command but for `--offline`, since the crate has no dependencies and no lock file.
 fn clippy(dir: &Path) -> Output {
     let target: PathBuf = dir.join("target");
     Command::new(env!("CARGO"))
@@ -270,7 +239,6 @@ fn clippy(dir: &Path) -> Output {
         .expect("run cargo clippy")
 }
 
-/// The output's stderr, which has clippy's findings.
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
@@ -318,7 +286,6 @@ fn clippy_fails_on_pedantic_lints_in_tests() {
     );
 }
 
-/// Every Rust file under `dir`, but build output.
 fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
         let path = entry.expect("read a folder entry").path();
@@ -332,7 +299,6 @@ fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-/// Each attribute in a Rust source, `#[...]` or `#![...]`, with the line it starts on.
 fn attributes(source: &str) -> Vec<(usize, String)> {
     let bytes = source.as_bytes();
     let mut found = Vec::new();

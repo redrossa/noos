@@ -1,14 +1,3 @@
-//! `noos expose` and `noos forward` with TCP addresses, `tcp:<HOST>:<PORT>`, on every platform.
-//!
-//! Each test puts a TCP server of its own behind a name a node exposes, or listens with
-//! `noos forward` and connects to it the way a program on this machine would. The member is a
-//! node inside the test ([`Inviter`]), or this node itself. The Unix-socket side of the same
-//! commands is `expose.rs`'s and `forward.rs`'s; the tests here that mix the two run on Unix only.
-//! Ctrl+C on Windows is `windows.rs`'s.
-//!
-//! A port is picked by asking the system for a free one and letting it go again, so a test that
-//! listens there is not racing anything else of its own.
-
 use std::{
     io::{Read, Write},
     net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream},
@@ -28,49 +17,14 @@ use crate::common::{
     Inviter, Noos, Running, STRANGER_HEX, joined_node, node_id, node_running, wait_until,
 };
 
-/// How long a test waits for a server to be connected to, or for bytes to arrive.
 const WAIT: Duration = Duration::from_secs(10);
 
-/// What `noos forward` says for a host it won't listen on.
 const NOT_LOOPBACK: &str = "noos: noos forward listens only on 127.0.0.1, [::1] or localhost\n";
 
-/// A port nothing listens on right now, on 127.0.0.1 and, where this machine has it, on `::1`.
-///
-/// Taken from below the ports a system hands out for outgoing connections, which start at 32768
-/// on Linux and 49152 on macOS and Windows: a port a test lets go of and binds again a moment
-/// later could otherwise be the source port of some connection by then. Each call in this process
-/// takes the next one, so tests running side by side don't pick the same.
-///
-/// Each port is probed by listening on it and letting it go again, which [`free_port_probing`]
-/// makes safe from the copies of those probes other processes may hold.
 pub(crate) fn free_port() -> u16 {
     free_port_probing(TcpListener::bind, WAIT)
 }
 
-/// [`free_port`], listening on each address it probes with `bind`, and searching for at most
-/// `wait`: [`TcpListener::bind`] and [`WAIT`], but in the tests of it.
-///
-/// Must count up through the ports as [`free_port`] describes, from 20000 for 12000 ports, starting
-/// at this process's ID modulo 12000 and taking the next port on each call in this process. A port
-/// is free when `bind` succeeds on 127.0.0.1 and, where [`has_ipv6`], on `::1`.
-///
-/// On Linux and macOS, it must also return only a port nothing accepts connections on any more
-/// once its probes are let go of, on 127.0.0.1 or, where [`has_ipv6`], `::1`; a port something
-/// still accepts connections on, or that doesn't refuse a connection at once, is passed over and
-/// the next one probed. The whole search takes at most `wait`, each connection only what is
-/// left of it, and past that it fails, saying how many ports it tried and why the last didn't do. A
-/// process that another test is starting holds a copy of every socket this process has open,
-/// until it runs its program, so a probe let go of here can still be listening there. A program
-/// that then listens at the port, such as `noos forward`, can't, and a connection to the port
-/// goes to the copy instead, which resets it as that process runs its program: so
-/// `tcp::forward_listens_on_localhost_and_ipv6_loopback` read `Connection reset by peer` once.
-/// After its probes are let go of, connecting is how it sees a copy: a connection that is
-/// refused means no socket there listens, and none can start to, since the probes are gone from
-/// this process.
-///
-/// On Windows, a process doesn't inherit sockets, so there is no copy to look for, and it doesn't
-/// connect: a refused connection there takes about a second, which every test that takes a port
-/// would pay.
 pub(crate) fn free_port_probing(
     bind: impl Fn(SocketAddr) -> std::io::Result<TcpListener>,
     wait: Duration,
@@ -84,7 +38,6 @@ pub(crate) fn free_port_probing(
     let deadline = Instant::now() + wait;
     let mut tried = 0;
     loop {
-        // Each term below COUNT, so their sum fits in a u16 however far NEXT has counted.
         let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst) % COUNT) % COUNT;
         tried += 1;
         let mut addrs = vec![v4(port)];
@@ -106,9 +59,6 @@ pub(crate) fn free_port_probing(
     }
 }
 
-/// Why a port is passed over, when something may still accept connections at any of `addrs`,
-/// whose probes this process has let go of: a copy of a probe that a process another test is
-/// starting holds. Each connection takes at most what is left until `deadline`.
 #[cfg(unix)]
 fn copy_still_listens(addrs: &[SocketAddr], deadline: Instant) -> Option<String> {
     addrs.iter().find_map(|addr| {
@@ -124,14 +74,11 @@ fn copy_still_listens(addrs: &[SocketAddr], deadline: Instant) -> Option<String>
     })
 }
 
-/// On Windows, a process doesn't inherit sockets, so no copy can listen: see [`free_port_probing`].
 #[cfg(windows)]
 fn copy_still_listens(_addrs: &[SocketAddr], _deadline: Instant) -> Option<String> {
     None
 }
 
-/// Whether this machine can listen on `::1`. Some containers have no IPv6 at all, and there
-/// the IPv6 halves of these tests have nothing to check.
 pub(crate) fn has_ipv6() -> bool {
     TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
 }
@@ -144,10 +91,6 @@ pub(crate) fn v6(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv6Addr::LOCALHOST, port))
 }
 
-/// A TCP server of the test's own, at an address a node exposes.
-///
-/// It either echoes every connection back, or hands each one to the test, which is how a test
-/// sees what arrived at the exposed end. Dropping it stops it.
 pub(crate) struct Server {
     accepted: mpsc::Receiver<TcpStream>,
     stop: Arc<AtomicBool>,
@@ -155,20 +98,15 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    /// A server at `addr` that hands each connection to [`Server::next`].
     pub(crate) fn bind(addr: SocketAddr) -> Self {
         Self::serve(addr, false)
     }
 
-    /// A server at `addr` that writes back whatever each connection sends it, until that
-    /// connection closes.
     pub(crate) fn echo(addr: SocketAddr) -> Self {
         Self::serve(addr, true)
     }
 
     fn serve(addr: SocketAddr, echo: bool) -> Self {
-        // A port `free_port` just let go of may still be held for a moment by a process another
-        // test is starting, which on Unix holds a copy of every socket until it runs its program.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let listener = loop {
             match TcpListener::bind(addr) {
@@ -219,7 +157,6 @@ impl Server {
         }
     }
 
-    /// The next connection made to this server.
     pub(crate) fn next(&self) -> TcpStream {
         let stream = self
             .accepted
@@ -239,7 +176,6 @@ impl Drop for Server {
     }
 }
 
-/// Connect to `addr`, the way a program on this machine would.
 pub(crate) fn connect(addr: SocketAddr) -> TcpStream {
     let stream = TcpStream::connect_timeout(&addr, WAIT)
         .unwrap_or_else(|err| panic!("connect {addr}: {err}"));
@@ -247,14 +183,6 @@ pub(crate) fn connect(addr: SocketAddr) -> TcpStream {
     stream
 }
 
-/// Wait until something listens at `addr`, connecting with `connect`, and return the first
-/// connection made, which the caller then uses like any other.
-///
-/// Each attempt runs to its end, with no time limit of the wait's own. An attempt given up on
-/// while still under way can reach the listener afterwards: on Windows, a connection to a port
-/// nothing listens on yet is tried again 500 ms later. The listener would then get a connection
-/// nobody uses, and `noos forward` would report refusing it. A connection on this machine ends
-/// soon on its own, refused or made, so the wait still ends.
 pub(crate) fn first_connection(
     addr: SocketAddr,
     connect: impl Fn(SocketAddr) -> std::io::Result<TcpStream>,
@@ -269,8 +197,6 @@ pub(crate) fn first_connection(
     first
 }
 
-/// Run `noos forward <node>:<name> <address>`, wait until it accepts connections at `addr`, and
-/// return it with that first connection, which is joined like any other.
 pub(crate) fn forward(
     run: &mut Noos,
     node: NodeId,
@@ -286,7 +212,6 @@ pub(crate) fn forward(
     (running, first_connection(addr, TcpStream::connect))
 }
 
-/// Send `bytes` on `stream` and read the same bytes back, as an echo server answers them.
 pub(crate) fn echoes(stream: &mut TcpStream, bytes: &[u8]) {
     stream.write_all(bytes).expect("write to the forward");
     let mut back = vec![0; bytes.len()];
@@ -296,10 +221,6 @@ pub(crate) fn echoes(stream: &mut TcpStream, bytes: &[u8]) {
     assert_eq!(back, bytes, "the bytes came back unchanged");
 }
 
-/// Everything `stream` has to read until it is closed, which must come within [`WAIT`].
-///
-/// A connection closed with bytes this end wrote still unread reads as reset or aborted rather
-/// than ended, which is a close all the same.
 pub(crate) fn read_to_close(stream: &mut TcpStream) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut chunk = [0; 4096];
@@ -321,7 +242,6 @@ pub(crate) fn read_to_close(stream: &mut TcpStream) -> Vec<u8> {
     }
 }
 
-/// Stop a running `noos forward` with `signal`, and expect it to exit 0 having printed nothing.
 #[cfg(unix)]
 fn stop(mut running: Running, signal: &str) {
     running.signal(signal);
@@ -331,7 +251,6 @@ fn stop(mut running: Running, signal: &str) {
     assert_eq!(running.stderr_text(), "", "said nothing");
 }
 
-/// What `noos <args>` exited with, printed and said.
 fn run(noos: &mut Noos, args: &[&str]) -> std::process::Output {
     noos.reset_args()
         .args(args)
@@ -339,7 +258,6 @@ fn run(noos: &mut Noos, args: &[&str]) -> std::process::Output {
         .expect("run the noos binary")
 }
 
-/// Run `noos <args>` and expect it to exit 0 and say nothing on stderr. Returns its stdout.
 fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
     let output = run(noos, args);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -352,7 +270,6 @@ fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
-/// Run `noos <args>` and expect exit `code`, nothing printed, and exactly `error` said.
 fn fails_with(noos: &mut Noos, args: &[&str], code: i32, error: &str) {
     let output = run(noos, args);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -370,17 +287,12 @@ fn fails_with(noos: &mut Noos, args: &[&str], code: i32, error: &str) {
     );
 }
 
-/// A connection that can't be joined is closed without any bytes, `noos forward` says why in one
-/// line, and keeps running.
 pub(crate) fn refused(running: &mut Running, mut stream: TcpStream, error: &str) {
     assert_eq!(read_to_close(&mut stream), b"", "closed without any bytes");
     assert_eq!(running.stderr_line(), error);
     assert!(running.try_wait().is_none(), "`noos forward` keeps running");
 }
 
-/// A `noos` node in a network with `inviter`, which exposes `name` at `address`.
-///
-/// Its fields go in the order they stop: this node before its `NOOS_HOME`.
 struct TwoNodes {
     run: Noos,
     _home: TempDir,
@@ -402,8 +314,6 @@ impl TwoNodes {
     }
 }
 
-/// `noos exposed`'s output for `entries`, in the order given: each name padded to the longest
-/// name's length plus two, then its address.
 fn listing(entries: &[(&str, &str)]) -> String {
     use std::fmt::Write as _;
     let width = entries
@@ -420,8 +330,6 @@ fn listing(entries: &[(&str, &str)]) -> String {
         })
 }
 
-/// Text starting with `tcp:` that isn't a TCP address of the stated form is a usage error, exit 2,
-/// for both commands, before a node is started.
 #[test]
 fn a_tcp_address_not_of_the_stated_form_is_a_usage_error() {
     let target = format!("{STRANGER_HEX}:web");
@@ -449,8 +357,6 @@ fn a_tcp_address_not_of_the_stated_form_is_a_usage_error() {
     }
 }
 
-/// `noos expose <NAME> tcp:<HOST>:<PORT>` prints nothing and exits 0 whether or not anything
-/// listens there, and `noos exposed` lists the address as it was given, among the others.
 #[test]
 fn exposing_a_tcp_address_lists_it_as_given() {
     let mut noos = Noos::new();
@@ -474,11 +380,9 @@ fn exposing_a_tcp_address_lists_it_as_given() {
     ]);
     assert_eq!(stdout_of(&mut noos, &["exposed"]), expected);
 
-    // Kept across a restart, like a path.
     stdout_of(&mut noos, &["stop"]);
     assert_eq!(stdout_of(&mut noos, &["exposed"]), expected);
 
-    // Exposing a name again replaces its address.
     stdout_of(&mut noos, &["expose", "model", "tcp:localhost:11435"]);
     stdout_of(&mut noos, &["unexpose", "lan"]);
     assert_eq!(
@@ -492,9 +396,6 @@ fn exposing_a_tcp_address_lists_it_as_given() {
     );
 }
 
-/// A member's connection to an exposed TCP address goes to that address, connected from the
-/// exposing node, and `noos forward` listens on a TCP address: bytes pass both ways, in order and
-/// unchanged, and it prints nothing while it works.
 #[test]
 fn a_members_tcp_address_is_forwarded_to_a_tcp_address() {
     let port = free_port();
@@ -511,7 +412,6 @@ fn a_members_tcp_address_is_forwarded_to_a_tcp_address() {
     );
     echoes(&mut stream, b"hello");
 
-    // More than any buffer on the way holds, written while it is read back.
     let big: Vec<u8> = (0..1 << 20).map(|i: u32| (i % 251) as u8).collect();
     let mut writer = stream.try_clone().expect("clone the stream");
     let sent = big.clone();
@@ -521,7 +421,6 @@ fn a_members_tcp_address_is_forwarded_to_a_tcp_address() {
     writing.join().expect("the writer finished");
     assert!(back == big, "a megabyte came back in order and unchanged");
 
-    // Another connection, at the same time, is a connection of its own.
     let mut second = connect(v4(local));
     echoes(&mut second, b"second");
     echoes(&mut stream, b"first again");
@@ -530,9 +429,6 @@ fn a_members_tcp_address_is_forwarded_to_a_tcp_address() {
     stop_quietly(running);
 }
 
-/// Stop a `noos forward` that is still running, and expect it to have printed and said nothing:
-/// with SIGTERM on Unix, and on Windows, which has no SIGTERM, by ending it (Ctrl+C there is
-/// `windows.rs`'s).
 pub(crate) fn stop_quietly(mut running: Running) {
     assert!(
         running.try_wait().is_none(),
@@ -550,8 +446,6 @@ pub(crate) fn stop_quietly(mut running: Running) {
     }
 }
 
-/// When the local end closes, the exposed end is closed once the bytes already written have
-/// arrived, and the other way around.
 #[test]
 fn closing_either_end_closes_the_other_after_its_bytes() {
     let port = free_port();
@@ -581,7 +475,6 @@ fn closing_either_end_closes_the_other_after_its_bytes() {
     stop_quietly(running);
 }
 
-/// A node forwards a TCP address it exposes itself, in no network.
 #[test]
 fn this_nodes_own_tcp_address_is_forwarded() {
     let port = free_port();
@@ -606,7 +499,6 @@ fn this_nodes_own_tcp_address_is_forwarded() {
     stop_quietly(running);
 }
 
-/// An exposed `localhost` is connected to on 127.0.0.1 or on `::1`, whichever accepts.
 #[test]
 fn an_exposed_localhost_is_reached_on_ipv4_or_ipv6() {
     let mut addrs = vec![v4(free_port())];
@@ -638,7 +530,6 @@ fn an_exposed_localhost_is_reached_on_ipv4_or_ipv6() {
     }
 }
 
-/// `noos forward` on `localhost` listens on 127.0.0.1 and on `::1`, and on `[::1]` on `::1`.
 #[test]
 fn forward_listens_on_localhost_and_ipv6_loopback() {
     let port = free_port();
@@ -684,8 +575,6 @@ fn forward_listens_on_localhost_and_ipv6_loopback() {
     }
 }
 
-/// `noos forward` listens only on loopback: any other host fails with exit 2, before anything
-/// else, so not even a node is started, and whatever else would have failed isn't reported.
 #[test]
 fn forward_refuses_a_host_that_is_not_loopback() {
     let target = format!("{STRANGER_HEX}:web");
@@ -707,8 +596,6 @@ fn forward_refuses_a_host_that_is_not_loopback() {
     }
 }
 
-/// When it can't listen, such as when the port is in use, `noos forward` fails with exit 1, and
-/// says so before it says anything about the member.
 #[test]
 fn forward_fails_when_it_cannot_listen() {
     let taken = TcpListener::bind("127.0.0.1:0").expect("a port to take");
@@ -727,7 +614,6 @@ fn forward_fails_when_it_cannot_listen() {
             1,
             &format!("noos: could not listen on {address}\n"),
         );
-        // A member in a network this node isn't in: the port is still what is reported.
         fails_with(
             &mut run,
             &["forward", &format!("{STRANGER_HEX}:web"), &address],
@@ -737,8 +623,6 @@ fn forward_fails_when_it_cannot_listen() {
     }
 }
 
-/// A connection that can't be joined is closed without any bytes and reported in one line, as for
-/// a Unix socket, and `noos forward` keeps running.
 #[test]
 fn a_connection_that_cannot_be_joined_is_reported() {
     let port = free_port();
@@ -767,8 +651,6 @@ fn a_connection_that_cannot_be_joined_is_reported() {
     );
 }
 
-/// When nothing accepts connections at an exposed TCP address, the connection is reported as the
-/// member not connecting, as for a Unix socket: for a member's address, and for this node's own.
 #[test]
 fn nothing_at_an_exposed_tcp_address_is_reported() {
     let port = free_port();
@@ -810,7 +692,6 @@ fn nothing_at_an_exposed_tcp_address_is_reported() {
     );
 }
 
-/// On Ctrl+C or SIGTERM, `noos forward` closes its open connections, stops listening, and exits 0.
 #[cfg(unix)]
 #[test]
 fn a_signal_stops_listening_and_exits_zero() {
@@ -852,7 +733,6 @@ fn a_signal_stops_listening_and_exits_zero() {
     }
 }
 
-/// A Unix socket a member exposes is forwarded to a TCP address.
 #[cfg(unix)]
 #[test]
 fn a_unix_socket_is_forwarded_to_a_tcp_address() {
@@ -887,7 +767,6 @@ fn a_unix_socket_is_forwarded_to_a_tcp_address() {
     stop(running, "TERM");
 }
 
-/// A TCP address a member exposes is forwarded to a Unix socket.
 #[cfg(unix)]
 #[test]
 fn a_tcp_address_is_forwarded_to_a_unix_socket() {
@@ -924,9 +803,6 @@ fn a_tcp_address_is_forwarded_to_a_unix_socket() {
     );
 }
 
-/// The search for a free port takes at most its wait, [`WAIT`] in [`free_port`]: when no port
-/// will do, it fails then, saying how many ports it tried and why the last didn't do, rather than
-/// searching on. The wait here is short, so the search takes few of the ports other tests use.
 #[test]
 #[should_panic(expected = "no free port within 50ms: tried")]
 fn the_search_for_a_free_port_ends_within_its_wait() {
@@ -942,11 +818,6 @@ fn the_search_for_a_free_port_ends_within_its_wait() {
     );
 }
 
-/// A port whose probe is still listening elsewhere once it is let go of is not given out: a
-/// process another test is starting holds a copy of every socket this process has open, until
-/// it runs its program. The copy here is held for the whole test, so the port can only be passed
-/// over. The port given instead is one nothing accepts connections on, and that can be listened
-/// on, on 127.0.0.1 and, where this machine has it, on `::1`.
 #[cfg(unix)]
 #[test]
 fn a_port_whose_probe_is_still_listening_elsewhere_is_not_given_out() {
@@ -956,7 +827,6 @@ fn a_port_whose_probe_is_still_listening_elsewhere_is_not_given_out() {
         let probe = TcpListener::bind(addr)?;
         let mut copies = holding.lock().expect("the copies");
         if copies.is_empty() {
-            // The copy a process that is starting holds of the first probe.
             copies.push(probe.try_clone().expect("copy the probe"));
         }
         Ok(probe)
@@ -990,10 +860,6 @@ fn a_port_whose_probe_is_still_listening_elsewhere_is_not_given_out() {
     }
 }
 
-/// Waiting for a listener leaves it no connection but the one the wait returns, even when an
-/// attempt to connect takes longer than the wait would give it. On Windows, an attempt that finds
-/// nothing listening yet tries again 500 ms later, and that try may reach `noos forward` once it
-/// listens. The first attempt here stands for that one.
 #[test]
 fn waiting_for_a_listener_leaves_no_connection_it_does_not_use() {
     let listener = TcpListener::bind(v4(0)).expect("a listener");
@@ -1008,7 +874,6 @@ fn waiting_for_a_listener_leaves_no_connection_it_does_not_use() {
 
     let mut first = first_connection(addr, connect);
 
-    // Every connection that arrives while an attempt could still be under way.
     listener
         .set_nonblocking(true)
         .expect("a listener that can be polled");
@@ -1030,7 +895,6 @@ fn waiting_for_a_listener_leaves_no_connection_it_does_not_use() {
         accepted.len()
     );
 
-    // That one connection is the one the wait returned.
     let mut server = accepted.remove(0);
     server
         .set_nonblocking(false)

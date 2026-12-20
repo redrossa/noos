@@ -1,14 +1,3 @@
-//! The network's name: what it may be, who may set or clear it, how every member learns it, which
-//! change wins when members change it apart, and what restarting, leaving and joining do to it.
-//!
-//! A member that has to be reached again by members that did not see it restart is started on a
-//! port of its own ([`Config::bind_port`]), so it comes back on the address they hold for it. A
-//! node with [`Shared::NetworkName`] withheld stands in for a node on noos 0.1.40, which has no
-//! network names.
-//!
-//! [`Config::bind_port`]: noos_node::Config::bind_port
-//! [`Shared::NetworkName`]: noos_node::Shared::NetworkName
-
 use std::time::{Duration, Instant};
 
 use noos_node::{Client, Config, Error, NetworkName};
@@ -18,11 +7,8 @@ use crate::common::{
     until_network,
 };
 
-/// How long a test watches a node to see that a name does *not* reach it: past the time a name
-/// takes to travel between two members that reach each other.
 const QUIET: Duration = Duration::from_secs(3);
 
-/// What a node says a name that isn't valid is.
 fn not_valid(input: &str) -> String {
     format!(
         "'{input}' is not a valid name; it takes 1 to 32 lowercase letters, digits and -, not \
@@ -34,7 +20,6 @@ fn name(text: &str) -> NetworkName {
     text.parse().expect("a valid network name")
 }
 
-/// A port nothing is bound on right now, for a member that has to come back on the same address.
 fn free_port() -> u16 {
     std::net::UdpSocket::bind(("0.0.0.0", 0))
         .and_then(|socket| socket.local_addr())
@@ -42,12 +27,9 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// How a node in these tests is started.
 #[derive(Debug, Clone, Copy)]
 struct Kind {
-    /// On a port of its own, so it can stop and start again where its members dial it.
     fixed_port: bool,
-    /// Standing in for a node on noos 0.1.40: no network names.
     old: bool,
 }
 
@@ -64,7 +46,6 @@ const OLD: Kind = Kind {
     old: true,
 };
 
-/// A node of `kind`, which waits [`TRIO_ANNOUNCE_LIMIT`] for a member it tells something.
 async fn spawn(kind: Kind) -> TestNode {
     spawn_changing_config(|config: &mut Config| {
         config.announce_timeout = TRIO_ANNOUNCE_LIMIT;
@@ -78,7 +59,6 @@ async fn spawn(kind: Kind) -> TestNode {
     .await
 }
 
-/// `joiner` joins `inviter`'s network with a code `inviter` issued.
 async fn join(joiner: &TestNode, inviter: &TestNode) {
     let invite = issue(inviter).await;
     joiner
@@ -89,9 +69,6 @@ async fn join(joiner: &TestNode, inviter: &TestNode) {
         .expect("join the inviter's network");
 }
 
-/// One node per kind, the first inviting every other one, in order, each joiner reaching every
-/// node before it before the next joins: so every node lists every other one, and a test that
-/// stops one doesn't leave another that never heard of a joiner.
 async fn network_of(kinds: &[Kind]) -> Vec<TestNode> {
     let mut nodes = Vec::new();
     for kind in kinds {
@@ -120,7 +97,6 @@ async fn network_of(kinds: &[Kind]) -> Vec<TestNode> {
     nodes
 }
 
-/// `node`'s network's name, as `noos net name` asks for it.
 async fn name_of(node: &TestNode) -> Option<String> {
     node.client()
         .await
@@ -130,7 +106,6 @@ async fn name_of(node: &TestNode) -> Option<String> {
         .map(|name| name.as_str().to_owned())
 }
 
-/// Give `node`'s network the name `text`, or clear it, as `noos net name` asks.
 async fn set(node: &TestNode, text: Option<&str>) {
     let name = text.map(name);
     node.client()
@@ -140,14 +115,10 @@ async fn set(node: &TestNode, text: Option<&str>) {
         .expect("the node takes its network's name");
 }
 
-/// Ask `node` for its network's name until it is `expected`, for up to [`SETTLE_TIMEOUT`], 10
-/// seconds, the time a member has to learn it.
 async fn until_named(node: &TestNode, what: &str, expected: Option<&str>) {
     until_named_by(node, what, expected, Instant::now() + SETTLE_TIMEOUT).await;
 }
 
-/// Ask `node` for its network's name until it is `expected`, which it has to be by `deadline`: a
-/// read that finds it after the deadline fails too.
 async fn until_named_by(node: &TestNode, what: &str, expected: Option<&str>, deadline: Instant) {
     let mut client = node.client().await;
     loop {
@@ -172,7 +143,6 @@ async fn until_named_by(node: &TestNode, what: &str, expected: Option<&str>, dea
     }
 }
 
-/// `node` has no network, so asking for its network's name fails.
 async fn expect_not_in_network(client: &mut Client) {
     match client.network_name().await {
         Err(Error::NotInNetwork) => {}
@@ -180,8 +150,6 @@ async fn expect_not_in_network(client: &mut Client) {
     }
 }
 
-/// A network name is 1 to 32 lowercase ASCII letters, digits and `-`, not starting or ending with
-/// `-`, as a node name is, and it reads back as it was given.
 #[test]
 fn a_network_name_is_1_to_32_lowercase_letters_digits_and_dashes() {
     for text in [
@@ -192,7 +160,6 @@ fn a_network_name_is_1_to_32_lowercase_letters_digits_and_dashes() {
         "a-b-c",
         "a--b",
         "123",
-        // 32 characters, the most a name may have.
         "abcdefghijklmnopqrstuvwxyz012345",
     ] {
         let parsed: NetworkName = text
@@ -204,13 +171,10 @@ fn a_network_name_is_1_to_32_lowercase_letters_digits_and_dashes() {
     assert_eq!(NetworkName::MAX_LEN, 32);
 }
 
-/// Anything else is not a network name, and the error says what a name takes, in the words a node
-/// name's error has.
 #[test]
 fn anything_else_is_not_a_valid_network_name() {
     for text in [
         "",
-        // 33 characters.
         "abcdefghijklmnopqrstuvwxyz0123456",
         "-reno",
         "reno-",
@@ -237,8 +201,6 @@ fn anything_else_is_not_a_valid_network_name() {
     }
 }
 
-/// A node in no network has no network to name: asking for, setting and clearing its name all
-/// fail, and a node that then joins a network finds no name there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_in_no_network_has_no_network_name() {
     bounded(async {
@@ -261,8 +223,6 @@ async fn a_node_in_no_network_has_no_network_name() {
     .await;
 }
 
-/// A network has no name until a member sets one: neither the inviter nor the node that joined has
-/// one, even after the time a name takes to travel.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_network_has_no_name() {
     bounded(async {
@@ -276,9 +236,6 @@ async fn a_new_network_has_no_name() {
     .await;
 }
 
-/// The member that sets or clears the name has it at once, and every other member learns it, and
-/// each change to it, within 10 seconds of the change: one deadline for all of them. Any member may make a change: the inviter, the node it
-/// invited, and a member neither of them invited the other.
 #[tokio::test(flavor = "multi_thread")]
 async fn any_member_sets_or_clears_the_name_and_every_member_learns_it() {
     bounded(async {
@@ -306,7 +263,6 @@ async fn any_member_sets_or_clears_the_name_and_every_member_learns_it() {
     .await;
 }
 
-/// Clearing a network that has no name is no failure, and leaves it with none.
 #[tokio::test(flavor = "multi_thread")]
 async fn clearing_a_network_with_no_name_is_no_failure() {
     bounded(async {
@@ -320,8 +276,6 @@ async fn clearing_a_network_with_no_name_is_no_failure() {
     .await;
 }
 
-/// A node that joins a network that has a name learns it within 10 seconds, from the member it
-/// joined through.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_joins_learns_the_name() {
     bounded(async {
@@ -338,9 +292,6 @@ async fn a_node_that_joins_learns_the_name() {
     .await;
 }
 
-/// A member that was offline while the name changed learns it when it next reaches a member that
-/// has it, though that is not the member that made the change: C is offline while A names the
-/// network, and A is offline when C comes back and reaches B.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_was_offline_learns_the_name_from_any_member_that_has_it() {
     bounded(async {
@@ -360,7 +311,6 @@ async fn a_member_that_was_offline_learns_the_name_from_any_member_that_has_it()
     .await;
 }
 
-/// The two nodes of `nodes`, the one with the greater node ID first.
 fn greater_first(mut nodes: Vec<TestNode>) -> (TestNode, TestNode) {
     let second = nodes.pop().expect("two nodes");
     let first = nodes.pop().expect("two nodes");
@@ -371,9 +321,6 @@ fn greater_first(mut nodes: Vec<TestNode>) -> (TestNode, TestNode) {
     }
 }
 
-/// Two members that can't reach each other each set the name, one after the other: once they
-/// reach each other, both have the name set last. The member that set it first has the greater
-/// node ID, so it is the order of the changes that decides, not the IDs.
 #[tokio::test(flavor = "multi_thread")]
 async fn of_names_set_apart_every_member_ends_with_the_one_set_last() {
     bounded(async {
@@ -396,8 +343,6 @@ async fn of_names_set_apart_every_member_ends_with_the_one_set_last() {
     .await;
 }
 
-/// A clear is a change like any other: a member that clears the name after another member, which
-/// it can't reach, renamed the network, leaves every member with no name.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_clear_made_last_wins_over_a_name_set_apart_before_it() {
     bounded(async {
@@ -422,7 +367,6 @@ async fn a_clear_made_last_wins_over_a_name_set_apart_before_it() {
     .await;
 }
 
-/// The name is kept across restarts, with no member there to give it back, and so is a clear.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_name_is_kept_across_restarts() {
     bounded(async {
@@ -448,8 +392,6 @@ async fn the_name_is_kept_across_restarts() {
     .await;
 }
 
-/// Leaving forgets the name, across a restart too, and a node that then joins a network with no
-/// name has none, and gives the one it had to nobody.
 #[tokio::test(flavor = "multi_thread")]
 async fn leaving_forgets_the_name() {
     bounded(async {
@@ -483,8 +425,6 @@ async fn leaving_forgets_the_name() {
     .await;
 }
 
-/// A node that leaves a network with a name and joins another network that has one takes that
-/// network's name.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_joins_another_network_takes_its_name() {
     bounded(async {
@@ -512,8 +452,6 @@ async fn a_node_that_joins_another_network_takes_its_name() {
     .await;
 }
 
-/// A member on noos 0.1.40, which has no network names, still joins a network that has a name,
-/// lists its members, and pings and is pinged; the members on this release still learn the name.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
     bounded(async {
@@ -547,9 +485,6 @@ async fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
     .await;
 }
 
-/// A member on noos 0.1.40 neither learns the name nor passes it on: it has none after A, which
-/// reaches it, names the network, and C, offline while A names the network, comes back while only
-/// the old member is there, and learns nothing; once A is back, C learns it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_on_the_previous_release_does_not_pass_the_name_on() {
     bounded(async {

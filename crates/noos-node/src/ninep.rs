@@ -1,61 +1,3 @@
-//! A 9P2000.L server, over a Unix socket or TCP, for a tree of files whose contents are computed
-//! when each is opened, and of live files the tree answers each read and write of: what the `tree`
-//! module serves a node's network as.
-//!
-//! # The protocol
-//!
-//! 9P is a request and reply protocol for files, from Plan 9; 9P2000.L is the variant Linux's
-//! v9fs speaks, with Linux's errnos and its file attributes. Each message is its size in 4 bytes,
-//! its type in one, and a tag in two that pairs a reply with its request, then its fields, all
-//! little-endian; a string is its length in 2 bytes and its UTF-8. A client names a file by a
-//! fid, a number it picks: `Tattach` makes a fid the root, `Twalk` makes one for a path below
-//! another, `Tlopen` opens one, `Tread` and `Treaddir` read it, and `Tclunk` lets it go. A failure
-//! is an `Rlerror` with an errno, Linux's number for it whatever system the server is on.
-//!
-//! ```text
-//! client                                  server
-//! Tversion 65536 "9P2000.L"         ->
-//!                                   <-    Rversion 65536 "9P2000.L"
-//! Tattach fid 0                     ->
-//!                                   <-    Rattach (root)
-//! Twalk 0 -> 1 ["nodes", "<id>"]    ->
-//!                                   <-    Rwalk (2 qids)
-//! Tlopen 1 O_RDONLY                 ->    contents computed here
-//!                                   <-    Rlopen
-//! Tread 1 offset 0                  ->
-//!                                   <-    Rread "..."
-//! ```
-//!
-//! # What this server does
-//!
-//! - Every request but `Tversion` and `Tflush` is answered by a task of its own, so a file that
-//!   takes long to open, such as a ping, doesn't hold up the others on the connection. Replies
-//!   go out through one writer, whole, in the order they are ready.
-//! - A file's contents are computed when it is opened, and that open reads them, whatever happens
-//!   after. A failure to compute them that isn't "there is no such file" is kept, and answers each
-//!   read of that open with its errno, so a client sees it where it reads.
-//! - A live file is the tree's to answer instead: each read and write of an open goes to the tree,
-//!   which may make a read wait, and what it opened goes once every fid opened as it is let go,
-//!   or its connection closes.
-//! - Only the files whose mode the tree gives write bits take writes, and only once they are
-//!   opened to write: every other write, and every request that would create, remove, rename or
-//!   change an attribute, fails with `EACCES`, as opening a read-only file to write or truncate
-//!   does. A file that takes writes may be truncated to nothing, which changes nothing, as a
-//!   shell's `>` does before it writes. A file opened to read needs read bits in its mode.
-//! - A name that isn't there fails a walk with `ENOENT`. A walk of several names that stops part
-//!   of the way answers with the names it walked, as 9P has it, and makes no fid.
-//! - Directories have mode `0555` and files the mode the tree gives, `0444` unless it says
-//!   otherwise, all owned by the user the server runs as, and a file's size is the length of what
-//!   opening it reads now; a file the tree says it can't size without acting, such as a ping, has
-//!   size 0 until it is opened.
-//! - A directory lists its names in order, without `.` and `..`.
-//! - On TCP, which any program on the machine can connect to, an attach succeeds only when its
-//!   attach name (`aname`) is the server's token, and fails with `EACCES` otherwise. Every request
-//!   but `Tversion`, `Tflush` and `Tattach` names a fid that only an attach makes, so a client
-//!   that hasn't attached with the token gets `EBADF` for all of them and is served nothing.
-//! - `Tflush` stops the request it names, if it is still running, before it is answered, so no
-//!   reply to that request comes after the `Rflush`, as 9P requires.
-
 #[cfg(unix)]
 use std::path::Path;
 use std::{
@@ -79,7 +21,6 @@ use tokio::{
 use crate::fs;
 use crate::{Error, Result, TreeAddress};
 
-/// The errnos this server answers with: Linux's numbers, as 9P2000.L has them on every platform.
 pub(crate) const ENOENT: u32 = 2;
 pub(crate) const EIO: u32 = 5;
 pub(crate) const EBADF: u32 = 9;
@@ -92,53 +33,35 @@ pub(crate) const EPIPE: u32 = 32;
 pub(crate) const EOPNOTSUPP: u32 = 95;
 pub(crate) const EHOSTUNREACH: u32 = 113;
 
-/// What is at a path in a [`Tree`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Dir,
     File,
 }
 
-/// A tree of files a [`serve`] serves, named by their paths, a name per directory below the root:
-/// `[]` is the root, `["nodes", "<id>"]` a directory in it.
 pub(crate) trait Tree: Send + Sync + 'static {
-    /// What an open live file holds: see [`Contents::Live`]. Dropped when the last fid it was
-    /// opened as is let go, or its connection closes.
     type Handle: Send + Sync + 'static;
 
-    /// What is at `path` now, or `None` when nothing is.
     fn kind(&self, path: &[String]) -> Option<Kind>;
 
-    /// The permission bits of the file at `path`: `0o444`, read-only, unless the tree says it
-    /// takes writes.
     fn mode(&self, _path: &[String]) -> u32 {
         0o444
     }
 
-    /// The names in the directory at `path`, ordered by name, each with what it is; `None` when
-    /// it isn't a directory any more.
     fn list(&self, path: &[String]) -> Option<Vec<(String, Kind)>>;
 
-    /// Open the file at `path` for `access`, which its [`mode`](Self::mode) allows: what it reads,
-    /// computed now, or a live file. `None` when it isn't there any more.
     fn open(
         &self,
         path: &[String],
         access: Access,
     ) -> impl Future<Output = Option<Contents<Self::Handle>>> + Send;
 
-    /// What the file at `path` would read, for its size, or `None` for a file that can't be
-    /// sized without acting, such as a ping: what opening it does.
     fn peek(&self, path: &[String]) -> impl Future<Output = Option<Vec<u8>>> + Send;
 
-    /// The size of the file at `path` now, for one that isn't open: the length of what
-    /// [`peek`](Self::peek) gives, unless the tree can say it without computing that, or `None`
-    /// for a file that can't be sized without acting.
     fn size_of(&self, path: &[String]) -> impl Future<Output = Option<u64>> + Send {
         async move { self.peek(path).await.map(|contents| contents.len() as u64) }
     }
 
-    /// Read at most `count` bytes of a live file from `offset`, waiting as long as the file says.
     fn read(
         &self,
         _handle: &Self::Handle,
@@ -148,7 +71,6 @@ pub(crate) trait Tree: Send + Sync + 'static {
         std::future::ready(Ok(Vec::new()))
     }
 
-    /// Write `data` to a live file opened to write, and the count it took.
     fn write(
         &self,
         _handle: &Self::Handle,
@@ -157,46 +79,33 @@ pub(crate) trait Tree: Send + Sync + 'static {
         std::future::ready(Err(EACCES))
     }
 
-    /// The size of a live file now.
     fn size(&self, _handle: &Self::Handle) -> u64 {
         0
     }
 }
 
-/// What a file is opened for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Access {
     pub(crate) read: bool,
     pub(crate) write: bool,
 }
 
-/// What opening a file gives.
 pub(crate) enum Contents<H> {
-    /// What it reads, computed when it was opened, whatever happens after; or the errno each of
-    /// its reads fails with.
     Fixed(std::result::Result<Vec<u8>, u32>),
-    /// A file whose reads and writes the tree answers as they come: see [`Tree::read`] and
-    /// [`Tree::write`].
     Live(H),
 }
 
-/// The largest message this server takes or sends.
 const MAX_MSIZE: u32 = 128 * 1024;
 
-/// The bytes before a message's fields: size, type and tag.
 const HEADER: u32 = 7;
 
-/// What `Rread` and `Rreaddir` take of a message before their data: the header and the count.
 const IO_HEADER: u32 = HEADER + 4;
 
-/// The version this server speaks, and what it answers a client that offers another.
 const VERSION: &str = "9P2000.L";
 const UNKNOWN: &str = "unknown";
 
-/// A walk takes at most this many names, as 9P has it.
 const MAX_WALK: usize = 16;
 
-// Message types: each reply is its request's type plus one.
 const RLERROR: u8 = 7;
 const TSTATFS: u8 = 8;
 const TLOPEN: u8 = 12;
@@ -226,36 +135,24 @@ const TWRITE: u8 = 118;
 const TCLUNK: u8 = 120;
 const TREMOVE: u8 = 122;
 
-/// `Tlopen`'s flags that would change a file: the access mode bits, and truncating or creating.
 const O_ACCMODE: u32 = 0o3;
 const O_WRONLY: u32 = 0o1;
 const O_CREAT: u32 = 0o100;
 const O_TRUNC: u32 = 0o1000;
 
-/// A qid's type for a directory, and a directory entry's types.
 const QID_DIR: u8 = 0x80;
 const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
 
-/// The attributes `Rgetattr` gives: every basic one.
 const GETATTR_BASIC: u64 = 0x7ff;
 
-/// `Tsetattr`'s mask bits: the size, and the times, which a file that takes writes lets a client
-/// set, and which change nothing.
 const SETATTR_SIZE: u32 = 0x8;
 const SETATTR_TIMES: u32 = 0x10 | 0x20 | 0x40 | 0x80 | 0x100;
 
-/// `Rgetlock`'s answer that nothing holds a lock.
 const F_UNLCK: u8 = 2;
 
-/// What `Rstatfs` says the file system is: v9fs's magic number.
 const V9FS_MAGIC: u32 = 0x0102_1997;
 
-/// Listen on `address`, on each address its host stands for: `localhost` is 127.0.0.1 and `::1`.
-///
-/// A machine with no IPv6 can't listen on `::1`, and there `localhost` is 127.0.0.1 alone; any
-/// other failure, such as a port in use on either, is [`Error::CouldNotListen`]: as `noos
-/// forward` listens.
 pub(crate) async fn bind_tcp(address: &TreeAddress) -> Result<Vec<TcpListener>> {
     let mut listeners = Vec::new();
     for (at, addr) in address.socket_addrs().into_iter().enumerate() {
@@ -278,8 +175,6 @@ pub(crate) async fn bind_tcp(address: &TreeAddress) -> Result<Vec<TcpListener>> 
     Ok(listeners)
 }
 
-/// Bind `socket` for clients of this user alone, mode `0600`, clearing whatever a server that was
-/// killed left there first: the caller owns the folder it is in, so nothing there is a server.
 #[cfg(unix)]
 pub(crate) fn bind(socket: &Path) -> Result<UnixListener> {
     use std::os::unix::fs::PermissionsExt;
@@ -294,14 +189,11 @@ pub(crate) fn bind(socket: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// Serve `tree` to every client of `listener`, until the task this returns is stopped, which
-/// closes every connection with it and stops every request still running on them.
 #[cfg(unix)]
 pub(crate) fn serve<T: Tree>(listener: UnixListener, tree: Arc<T>) -> JoinHandle<()> {
     tokio::spawn(accept_all(listener, tree, None))
 }
 
-/// [`serve`], on every one of `listeners`, to the clients that attach with `token` alone.
 pub(crate) fn serve_tcp<T: Tree>(
     listeners: Vec<TcpListener>,
     tree: Arc<T>,
@@ -309,7 +201,6 @@ pub(crate) fn serve_tcp<T: Tree>(
 ) -> JoinHandle<()> {
     let token: Arc<str> = token.into();
     tokio::spawn(async move {
-        // Stopping this task drops these, which stops each listener's task and its connections.
         let mut accepting = JoinSet::new();
         for listener in listeners {
             accepting.spawn(accept_all(
@@ -322,7 +213,6 @@ pub(crate) fn serve_tcp<T: Tree>(
     })
 }
 
-/// A listener a connection is accepted from.
 trait Accept: Send + 'static {
     type Stream: AsyncRead + AsyncWrite + Send + 'static;
 
@@ -343,14 +233,11 @@ impl Accept for TcpListener {
 
     async fn accept_stream(&self) -> io::Result<Self::Stream> {
         let (stream, _addr) = self.accept().await?;
-        // A reply is a small write the client waits on.
         let _ = stream.set_nodelay(true);
         Ok(stream)
     }
 }
 
-/// Answer every client of `listener`, each attaching with `token` when there is one, until this
-/// is dropped, which drops every connection with it.
 async fn accept_all<L: Accept, T: Tree>(listener: L, tree: Arc<T>, token: Option<Arc<str>>) {
     let mut connections = JoinSet::new();
     loop {
@@ -359,7 +246,6 @@ async fn accept_all<L: Accept, T: Tree>(listener: L, tree: Arc<T>, token: Option
                 Ok(stream) => {
                     connections.spawn(serve_connection(stream, Arc::clone(&tree), token.clone()));
                 }
-                // Out of file descriptors, say: the next may work.
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
             },
             Some(_) = connections.join_next(), if !connections.is_empty() => (),
@@ -367,7 +253,6 @@ async fn accept_all<L: Accept, T: Tree>(listener: L, tree: Arc<T>, token: Option
     }
 }
 
-/// One fid: the path it names, and what opening it gave, once it is open.
 struct Fid<H> {
     path: Vec<String>,
     open: Option<Opened<H>>,
@@ -382,13 +267,9 @@ impl<H> Clone for Fid<H> {
     }
 }
 
-/// What an open fid reads.
 enum Opened<H> {
-    /// A file's contents, or the errno each read fails with.
     File(std::result::Result<Arc<Vec<u8>>, u32>),
-    /// A live file, and what it was opened for.
     Live(Arc<H>, Access),
-    /// A directory's entries.
     Dir(Arc<Vec<(String, Kind)>>),
 }
 
@@ -404,13 +285,9 @@ impl<H> Clone for Opened<H> {
 
 type Fids<H> = Arc<Mutex<HashMap<u32, Fid<H>>>>;
 
-/// A task this connection started, stopped when this is dropped: so a connection that is
-/// dropped, as every one is when [`serve`]'s task is stopped, leaves none of its requests
-/// running, holding the tree.
 struct Running(JoinHandle<()>);
 
 impl Running {
-    /// Stop the task, and wait until it has.
     async fn stop(mut self) {
         self.0.abort();
         let _ = (&mut self.0).await;
@@ -423,8 +300,6 @@ impl Drop for Running {
     }
 }
 
-/// Answer one client until it hangs up or sends something that isn't 9P. With a `token`, an attach
-/// must name it.
 async fn serve_connection<S, T>(stream: S, tree: Arc<T>, token: Option<Arc<str>>)
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
@@ -433,7 +308,6 @@ where
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (replies, mut outgoing) = mpsc::channel::<Vec<u8>>(64);
 
-    // One writer, so each reply goes out whole.
     let mut writing = Running(tokio::spawn(async move {
         while let Some(reply) = outgoing.recv().await {
             if writer.write_all(&reply).await.is_err() {
@@ -455,7 +329,6 @@ where
 
         match kind {
             TVERSION => {
-                // A new session: whatever was running and every fid goes.
                 for (_, task) in running.drain() {
                     task.stop().await;
                 }
@@ -493,21 +366,16 @@ where
                     };
                     let _ = replies.send(reply).await;
                 }));
-                // A tag a client reuses while its request still runs is its own mistake: the
-                // earlier request keeps running, and only the later can be flushed.
                 running.insert(tag, task);
             }
         }
     }
 
-    // The client hung up: what it asked for goes with it, and the replies already made go out.
     drop(running);
     drop(replies);
     let _ = (&mut writing.0).await;
 }
 
-/// Read one message: its type, tag and fields. Fails on a message larger than `limit`, or
-/// smaller than its header, as well as on a connection that ends.
 async fn read_message(
     reader: &mut (impl AsyncReadExt + Unpin),
     limit: u32,
@@ -526,7 +394,6 @@ async fn read_message(
     Ok((kind, tag, body))
 }
 
-/// A message of `kind` with `tag` and `fields`, as it goes on the wire.
 fn encode(kind: u8, tag: u16, fields: &[u8]) -> Vec<u8> {
     let mut message = Vec::with_capacity(HEADER as usize + fields.len());
     let length = u32::try_from(fields.len()).expect("a reply fits in its msize");
@@ -537,14 +404,11 @@ fn encode(kind: u8, tag: u16, fields: &[u8]) -> Vec<u8> {
     message
 }
 
-/// `Rversion`'s fields for a `Tversion`'s, agreeing `msize`: 9P2000.L or nothing.
 fn version(body: &[u8], msize: &mut u32) -> Vec<u8> {
     let mut fields = Fields::new(body);
     let offered = fields.u32().unwrap_or(0);
     let version = fields.string().unwrap_or_default();
 
-    // `9P2000.L` and anything after it, as 9P has it: a version with more after a dot is that
-    // version with extensions this server doesn't know.
     let speaks = version == VERSION || version.starts_with("9P2000.L.");
     *msize = offered.clamp(IO_HEADER + 1, MAX_MSIZE);
 
@@ -554,16 +418,12 @@ fn version(body: &[u8], msize: &mut u32) -> Vec<u8> {
     reply
 }
 
-/// What a request is answered in: its connection's fids, the token an attach must name, if any,
-/// and the message size agreed.
 struct Session<'a, H> {
     fids: &'a Fids<H>,
     token: Option<&'a str>,
     msize: u32,
 }
 
-/// Whether `given` is `token`, taking as long for every `given` of its length, so the time an
-/// attach takes says nothing about how much of a guess was right.
 fn is_token(given: &str, token: &str) -> bool {
     given.len() == token.len()
         && given
@@ -573,7 +433,6 @@ fn is_token(given: &str, token: &str) -> bool {
             == 0
 }
 
-/// The fields of the reply to a request of `kind` with `body`, or the errno it fails with.
 async fn answer<T: Tree>(
     tree: &T,
     session: Session<'_, T::Handle>,
@@ -583,8 +442,6 @@ async fn answer<T: Tree>(
     let Session { fids, token, msize } = session;
     let mut fields = Fields::new(body);
 
-    // Every request but these names a fid first, which only an attach makes: one that isn't there
-    // is `EBADF`, whatever the request, so nothing is served before an attach.
     if !matches!(kind, TATTACH | TAUTH | TVERSION | TFLUSH) {
         let fid = Fields::new(body).u32()?;
         if !fids.lock().expect("fids lock").contains_key(&fid) {
@@ -634,24 +491,20 @@ async fn answer<T: Tree>(
             None => Err(EBADF),
         },
         TREMOVE => {
-            // A remove lets its fid go whether or not it removes anything, as 9P has it.
             fids.lock().expect("fids lock").remove(&fields.u32()?);
             Err(EACCES)
         }
         TSTATFS => Ok(statfs()),
         TFSYNC => Ok(Vec::new()),
-        // Nothing can change, so a lock has nothing to protect, and is always given.
         TLOCK => Ok(vec![0]),
         TGETLOCK => getlock(&mut fields),
         TLCREATE | TSYMLINK | TMKNOD | TRENAME | TXATTRCREATE | TLINK | TMKDIR | TRENAMEAT
         | TUNLINKAT => Err(EACCES),
         TREADLINK => Err(EINVAL),
-        // `Tauth` and `Txattrwalk` (30) among them: no authentication, and no extended attributes.
         _ => Err(EOPNOTSUPP),
     }
 }
 
-/// `Tattach`: a fid at the tree's root, for the token if the tree has one.
 fn attach<H>(
     fids: &Fids<H>,
     token: Option<&str>,
@@ -676,8 +529,6 @@ fn attach<H>(
     Ok(qid(&[], Kind::Dir))
 }
 
-/// `Tstatfs`: a file system of 4096-byte blocks, none of them free, and names of up to 255
-/// bytes.
 fn statfs() -> Vec<u8> {
     let mut reply = Vec::new();
     put_u32(&mut reply, V9FS_MAGIC);
@@ -689,7 +540,6 @@ fn statfs() -> Vec<u8> {
     reply
 }
 
-/// `Tgetlock`: the lock asked about, unlocked.
 fn getlock(fields: &mut Fields) -> std::result::Result<Vec<u8>, u32> {
     fields.u32()?;
     fields.u8()?;
@@ -705,7 +555,6 @@ fn getlock(fields: &mut Fields) -> std::result::Result<Vec<u8>, u32> {
     Ok(reply)
 }
 
-/// `Twalk`: walk the names from a fid, as a new fid or the same one.
 fn walk<T: Tree>(
     tree: &T,
     fids: &Fids<T::Handle>,
@@ -749,7 +598,6 @@ fn walk<T: Tree>(
 
     let walked = qids.len() / QID_LEN;
     if walked < names.len() {
-        // Not even the first name: nothing was walked, and that is the error.
         if walked == 0 {
             return Err(ENOENT);
         }
@@ -765,7 +613,6 @@ fn walk<T: Tree>(
     Ok(reply)
 }
 
-/// `Tgetattr`: what is at a fid's path, now.
 async fn getattr<T: Tree>(
     tree: &T,
     fids: &Fids<T::Handle>,
@@ -805,20 +652,16 @@ async fn getattr<T: Tree>(
     put_u64(&mut reply, size);
     put_u64(&mut reply, 4096);
     put_u64(&mut reply, size.div_ceil(512));
-    // Access, modification and change: now, since what a file reads is computed when it is.
     for _ in 0..3 {
         put_u64(&mut reply, now.as_secs());
         put_u64(&mut reply, u64::from(now.subsec_nanos()));
     }
-    // Birth, generation and data version: none.
     for _ in 0..4 {
         put_u64(&mut reply, 0);
     }
     Ok(reply)
 }
 
-/// The user and group a file is owned by: the server's own on Unix, and none on Windows, which
-/// has no such numbers.
 #[cfg(unix)]
 fn owner() -> (u32, u32) {
     (
@@ -832,9 +675,6 @@ fn owner() -> (u32, u32) {
     (0, 0)
 }
 
-/// `Tlopen`: open a fid, which computes what a file reads, or opens a live one. A file opens to
-/// write, or to truncate, only when its mode says it takes writes, and a directory never does;
-/// truncating such a file changes nothing.
 async fn lopen<T: Tree>(
     tree: &T,
     fids: &Fids<T::Handle>,
@@ -871,7 +711,6 @@ async fn lopen<T: Tree>(
         },
     };
 
-    // A fid let go while it was being opened stays gone.
     let mut fids = fids.lock().expect("fids lock");
     let found = fids.get_mut(&fid).ok_or(EBADF)?;
     found.open = Some(opened);
@@ -881,7 +720,6 @@ async fn lopen<T: Tree>(
     Ok(reply)
 }
 
-/// What the open `fid` is, if it is open.
 fn opened<H>(fids: &Fids<H>, fid: u32) -> std::result::Result<Opened<H>, u32> {
     fids.lock()
         .expect("fids lock")
@@ -892,7 +730,6 @@ fn opened<H>(fids: &Fids<H>, fid: u32) -> std::result::Result<Opened<H>, u32> {
         .ok_or(EBADF)
 }
 
-/// `Tread`: what an open file reads, from `offset`.
 async fn read<T: Tree>(
     tree: &T,
     fids: &Fids<T::Handle>,
@@ -930,8 +767,6 @@ async fn read<T: Tree>(
     Ok(reply)
 }
 
-/// `Twrite`: write to a live file opened to write. Anything else is `EACCES`, as nothing else
-/// takes writes.
 async fn write<T: Tree>(
     tree: &T,
     fids: &Fids<T::Handle>,
@@ -950,8 +785,6 @@ async fn write<T: Tree>(
     Ok(reply)
 }
 
-/// `Tsetattr`: only a file that takes writes takes one, and only to truncate it to nothing or set
-/// its times, which change nothing: what a shell's `>` does before it writes.
 fn setattr<T: Tree>(
     tree: &T,
     fids: &Fids<T::Handle>,
@@ -976,7 +809,6 @@ fn setattr<T: Tree>(
     }
 }
 
-/// `Treaddir`: the entries of an open directory, from the one after `offset`, as many as fit.
 fn readdir<H>(
     fids: &Fids<H>,
     fid: u32,
@@ -1001,7 +833,6 @@ fn readdir<H>(
         path.push(name.clone());
 
         let mut entry = qid(&path, *kind);
-        // The offset of the entry after this one, which is where the next read starts.
         put_u64(&mut entry, at as u64 + 1);
         entry.push(match kind {
             Kind::Dir => DT_DIR,
@@ -1024,11 +855,8 @@ fn readdir<H>(
     Ok(reply)
 }
 
-/// The length of a qid: type, version and path.
 const QID_LEN: usize = 13;
 
-/// The qid of what is at `path`: its type, version 0, and a number from its path, the same
-/// for the same path every time.
 fn qid(path: &[String], kind: Kind) -> Vec<u8> {
     let mut qid = Vec::with_capacity(QID_LEN);
     qid.push(match kind {
@@ -1036,7 +864,6 @@ fn qid(path: &[String], kind: Kind) -> Vec<u8> {
         Kind::File => 0,
     });
     put_u32(&mut qid, 0);
-    // FNV-1a over the path's names, each followed by a `/`.
     let number = path
         .iter()
         .flat_map(|name| name.bytes().chain(std::iter::once(b'/')))
@@ -1047,7 +874,6 @@ fn qid(path: &[String], kind: Kind) -> Vec<u8> {
     qid
 }
 
-/// A message's fields, read in order. A message shorter than its fields is `EINVAL`.
 struct Fields<'a>(&'a [u8]);
 
 impl<'a> Fields<'a> {
@@ -1114,7 +940,6 @@ fn put_str(out: &mut Vec<u8>, text: &str) {
 mod tests {
     use super::*;
 
-    /// A root with one file, `slow`, whose open never finishes, and `fast`, which reads `hi`.
     struct Slow;
 
     impl Tree for Slow {
@@ -1149,12 +974,10 @@ mod tests {
         }
     }
 
-    /// Send a message of `kind` with `tag` and `fields`.
     async fn send(stream: &mut (impl AsyncWrite + Unpin), kind: u8, tag: u16, fields: Vec<u8>) {
         stream.write_all(&encode(kind, tag, &fields)).await.unwrap();
     }
 
-    /// The next message: its type, tag and fields.
     async fn next(stream: &mut (impl AsyncRead + Unpin)) -> (u8, u16, Vec<u8>) {
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -1179,14 +1002,12 @@ mod tests {
         fields
     }
 
-    /// A connection to [`Slow`], versioned and attached as fid 0.
     async fn attached() -> tokio::io::DuplexStream {
         let (client, server) = tokio::io::duplex(64 * 1024);
         tokio::spawn(serve_connection(server, Arc::new(Slow), None));
         handshake(client).await
     }
 
-    /// `client`, versioned and attached as fid 0.
     async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(mut client: S) -> S {
         versioned(&mut client).await;
         let (kind, _, _) = attach(&mut client, "").await;
@@ -1194,7 +1015,6 @@ mod tests {
         client
     }
 
-    /// Agree on 9P2000.L on `client`.
     async fn versioned(client: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
         let mut fields = Vec::new();
         put_u32(&mut fields, 8192);
@@ -1203,7 +1023,6 @@ mod tests {
         assert_eq!(next(client).await.0, TVERSION + 1);
     }
 
-    /// Attach fid 0 with the attach name `aname`, and the reply.
     async fn attach(
         client: &mut (impl AsyncRead + AsyncWrite + Unpin),
         aname: &str,
@@ -1218,8 +1037,6 @@ mod tests {
         next(client).await
     }
 
-    /// On TCP, an attach must name the token: any other fails with `EACCES`, and makes no fid,
-    /// so every request after it that names one is `EBADF`.
     #[tokio::test]
     async fn an_attach_on_tcp_must_name_the_token() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1251,7 +1068,6 @@ mod tests {
         server.abort();
     }
 
-    /// Whether an attach name is the token compares every byte, and the length.
     #[test]
     fn a_token_is_the_same_bytes_alone() {
         assert!(is_token("0a1b", "0a1b"));
@@ -1260,8 +1076,6 @@ mod tests {
         }
     }
 
-    /// A flushed request is never answered: the `Rflush` comes, and nothing for the request after
-    /// it, so a client can use its tag again.
     #[tokio::test]
     async fn a_flushed_request_is_never_answered() {
         let mut client = attached().await;
@@ -1276,14 +1090,11 @@ mod tests {
         let (kind, tag, _) = next(&mut client).await;
         assert_eq!((kind, tag), (TFLUSH + 1, 6));
 
-        // The fid is still there, unopened, and the next answer is to the next request.
         send(&mut client, TCLUNK, 5, 1u32.to_le_bytes().to_vec()).await;
         let (kind, tag, _) = next(&mut client).await;
         assert_eq!((kind, tag), (TCLUNK + 1, 5));
     }
 
-    /// A walk that stops part of the way answers with the names it walked, and makes no fid; one
-    /// whose first name isn't there is `ENOENT`.
     #[tokio::test]
     async fn a_walk_part_of_the_way_makes_no_fid() {
         let mut client = attached().await;
@@ -1302,8 +1113,6 @@ mod tests {
         assert_eq!((kind, fields), (RLERROR, ENOENT.to_le_bytes().to_vec()));
     }
 
-    /// Stopping the server while a request is still running, as a node that stops does during a
-    /// slow open, stops that request too: nothing is left holding the tree.
     #[cfg(unix)]
     #[tokio::test]
     async fn stopping_the_server_stops_its_running_requests() {
@@ -1320,7 +1129,6 @@ mod tests {
         put_u32(&mut fields, 0);
         send(&mut client, TLOPEN, 3, fields).await;
 
-        // The open is running once it holds the tree.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while Arc::strong_count(&tree) < 4 {
             assert!(

@@ -1,10 +1,3 @@
-//! `noos run --here`: a command run on a member in a copy of the current folder, whose changes
-//! are brought back to it.
-//!
-//! The current folder is a temp folder of the test's own. The command is `noos-test-run` (see
-//! `tests/stub/run.rs`), whose steps change the copy and print it with `tree`, as
-//! [`tree_lines`] prints a folder here.
-
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -22,8 +15,6 @@ use crate::{
 mod tree;
 use tree::{symlink, tree_lines};
 
-/// A folder to run in, with the files `files` gives it: each a path, with `/` between its parts,
-/// and its contents. A path ending in `/` is a folder.
 fn folder(files: &[(&str, &str)]) -> TempDir {
     let dir = tempfile::tempdir().expect("a folder to run in");
     for (path, contents) in files {
@@ -32,7 +23,6 @@ fn folder(files: &[(&str, &str)]) -> TempDir {
     dir
 }
 
-/// Write `contents` at `path` under `root`, or make a folder there for a path ending in `/`.
 fn put(root: &Path, path: &str, contents: &str) {
     let at = root.join(path);
     if path.ends_with('/') {
@@ -45,12 +35,10 @@ fn put(root: &Path, path: &str, contents: &str) {
     }
 }
 
-/// The contents of the file at `path` under `root`, or `None` when nothing is there.
 fn read(root: &Path, path: &str) -> Option<String> {
     std::fs::read_to_string(root.join(path)).ok()
 }
 
-/// `root` as `noos run` shows it: absolute, as the system reports the folder a command runs in.
 fn shown(root: &Path) -> PathBuf {
     if cfg!(windows) {
         root.to_path_buf()
@@ -59,7 +47,6 @@ fn shown(root: &Path) -> PathBuf {
     }
 }
 
-/// Set the mode of `path`, in octal.
 #[cfg(unix)]
 fn chmod(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
@@ -67,7 +54,6 @@ fn chmod(path: &Path, mode: u32) {
 }
 
 impl Pair {
-    /// `noos run <there> --here -- noos-test-run <steps>` on `here`, in `dir`, ready to run.
     fn here_command(&mut self, dir: &Path, steps: &[&str]) -> &mut Noos {
         let there = self.there_id.to_string();
         self.here
@@ -78,14 +64,12 @@ impl Pair {
             .args(steps)
     }
 
-    /// Run `noos-test-run <steps>` on `there` in a copy of `dir`, and wait for it.
     fn run_here(&mut self, dir: &Path, steps: &[&str]) -> Output {
         self.here_command(dir, steps)
             .output()
             .expect("run noos run --here")
     }
 
-    /// The ID of the last run `there` started, as its `runs.log` has it.
     fn last_run_id(&self) -> String {
         self.there_log()
             .iter()
@@ -97,7 +81,6 @@ impl Pair {
     }
 }
 
-/// The lines of `output`'s stdout.
 fn stdout_lines(output: &Output) -> Vec<String> {
     String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -105,14 +88,12 @@ fn stdout_lines(output: &Output) -> Vec<String> {
         .collect()
 }
 
-/// Expect `output` to be a command's exit with `code`, nothing said on stderr.
 fn assert_exited(output: &Output, code: i32) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(code), "{stderr}");
     assert!(output.stderr.is_empty(), "said nothing: {stderr}");
 }
 
-/// Whether `a` and `b` are the same folder.
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -120,16 +101,12 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Start `steps` in a copy of `dir`, which print `ready` once they have changed the copy, and wait
-/// for that.
 fn start_ready(pair: &mut Pair, dir: &Path, steps: &[&str]) -> Running {
     let mut running = pair.here_command(dir, steps).spawn();
     assert_eq!(running.stdout_line(), "ready");
     running
 }
 
-/// The command runs as `noos run` runs it, with its output, input and exit code passed through,
-/// except in a copy of the current folder, which is neither that folder nor the member's home.
 #[test]
 fn here_runs_the_command_in_a_copy_of_the_current_folder() {
     let mut pair = Pair::start();
@@ -162,8 +139,6 @@ fn here_runs_the_command_in_a_copy_of_the_current_folder() {
     assert_eq!(lines[1..], expected[..]);
 }
 
-/// The copy holds every file, folder and link, with their contents, the executable bit of files
-/// and the targets of links unchanged.
 #[test]
 fn the_copy_holds_every_file_folder_and_link_unchanged() {
     let mut pair = Pair::start();
@@ -189,7 +164,6 @@ fn the_copy_holds_every_file_folder_and_link_unchanged() {
         put(dir.path(), "owner-only", "x");
         chmod(&dir.path().join("owner-only"), 0o744);
     }
-    // Links, where the system lets this user make them: Windows may not.
     let links = [
         ("a.txt", "link"),
         ("sub", "folder-link"),
@@ -209,7 +183,6 @@ fn the_copy_holds_every_file_folder_and_link_unchanged() {
     assert_eq!(stdout_lines(&output), tree_lines(dir.path()));
 }
 
-/// The copy leaves out what `.noosignore` matches, with `.gitignore`'s pattern syntax.
 #[test]
 fn the_copy_leaves_out_what_noosignore_matches() {
     let mut pair = Pair::start();
@@ -246,9 +219,6 @@ fn the_copy_leaves_out_what_noosignore_matches() {
     assert_eq!(stdout_lines(&output), expected);
 }
 
-/// Every file, folder and link the command creates, changes or deletes in the copy is created,
-/// changed or deleted the same way in the current folder, before `noos run` exits with the
-/// command's exit code. Nothing else changes.
 #[test]
 fn the_commands_changes_are_brought_back() {
     let mut pair = Pair::start();
@@ -336,7 +306,6 @@ fn the_commands_changes_are_brought_back() {
     assert_eq!(now, modified, "an unchanged file is left alone");
 }
 
-/// What `.noosignore` matches is neither copied nor brought back, and stays as it was here.
 #[test]
 fn paths_noosignore_matches_are_not_brought_back() {
     let mut pair = Pair::start();
@@ -379,11 +348,6 @@ fn paths_noosignore_matches_are_not_brought_back() {
     );
 }
 
-/// A path that was also changed here while the command ran keeps the version here, and the run's
-/// version is written beside it, with a notice on stderr for each. A path both sides changed the
-/// same way, and one the command deleted that was changed here, keep the version here with no
-/// notice; one deleted here that the command changed is a notice too. `noos run` still exits with
-/// the command's exit code, and its stdout is the command's.
 #[test]
 fn a_path_changed_here_too_keeps_its_local_version() {
     let mut pair = Pair::start();
@@ -473,8 +437,6 @@ fn a_path_changed_here_too_keeps_its_local_version() {
     assert_eq!(read(path, "untouched.txt").as_deref(), Some("base"));
 }
 
-/// On Ctrl+C or SIGTERM, `noos run` stops the command and still brings its changes back before it
-/// exits 130 or 143.
 #[cfg(unix)]
 #[test]
 fn a_signal_stops_the_command_and_brings_its_changes_back() {
@@ -507,8 +469,6 @@ fn a_signal_stops_the_command_and_brings_its_changes_back() {
     }
 }
 
-/// When the connection to the member is lost, nothing is brought back, and `noos run` says so and
-/// exits 255.
 #[test]
 fn a_lost_connection_brings_nothing_back() {
     let mut pair = Pair::start();
@@ -545,8 +505,6 @@ fn a_lost_connection_brings_nothing_back() {
     assert_eq!(tree_lines(dir.path()), before);
 }
 
-/// A folder or file that can't be read is not copied, the first by path naming it, and the
-/// command doesn't start.
 #[cfg(unix)]
 #[test]
 fn a_folder_that_cannot_be_read_is_not_copied() {
@@ -575,8 +533,6 @@ fn a_folder_that_cannot_be_read_is_not_copied() {
     assert!(!pid_file.exists(), "the command never ran");
 }
 
-/// A folder that can't be written to, so its changes couldn't be brought back, is not copied
-/// either, and the command doesn't start.
 #[cfg(unix)]
 #[test]
 fn a_folder_that_cannot_be_written_is_not_copied() {
@@ -602,8 +558,6 @@ fn a_folder_that_cannot_be_written_is_not_copied() {
     }
 }
 
-/// The copy is kept in a folder only the member's user can read, and is deleted once the changes
-/// are brought back.
 #[test]
 fn the_copy_is_private_and_deleted_after_the_run() {
     let mut pair = Pair::start();
@@ -620,7 +574,6 @@ fn the_copy_is_private_and_deleted_after_the_run() {
     wait_until("the copy to be deleted", || !copy.exists());
 }
 
-/// A run that fails, here because the member's node stops, deletes its copy too.
 #[test]
 fn the_copy_is_deleted_when_the_run_fails() {
     let mut pair = Pair::start();
@@ -638,9 +591,6 @@ fn the_copy_is_deleted_when_the_run_fails() {
     wait_until("the copy to be deleted", || !copy.exists());
 }
 
-/// A change that can't be written back into the current folder after the run stops there: `noos
-/// run` names it and exits 255, having brought back the changes before it, by path, and none
-/// after.
 #[cfg(unix)]
 #[test]
 fn a_change_that_cannot_be_written_back_is_reported() {
@@ -685,8 +635,6 @@ fn a_change_that_cannot_be_written_back_is_reported() {
     assert_eq!(read(dir.path(), "z.txt"), None);
 }
 
-/// A member on a release from before `noos run --here`, such as 0.1.12, which has no `noos run`,
-/// refuses it as it refuses `noos run`.
 #[test]
 fn a_member_on_an_older_release_does_not_accept_here() {
     for post_quantum in [false, true] {

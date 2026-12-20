@@ -1,10 +1,3 @@
-//! `noos run`: a command run on a member, its input and output carried both ways, its exit code
-//! passed on, and `noos run`'s own failures told apart from it.
-//!
-//! The member is a `noos` node of its own, started by the commands a person would run, in an
-//! environment the test chooses: its own home directory and a variable only it has. The command it
-//! runs is `noos-test-run` (see `tests/stub/run.rs`), so every platform runs the same program.
-
 use std::{
     io::Write,
     path::Path,
@@ -20,45 +13,33 @@ use crate::common::{
     test_run_program, wait_until,
 };
 
-/// What `noos run`'s own failures exit with.
 pub(crate) const RUN_FAILURE: i32 = 255;
 
-/// The variable only the member's node has, which a command run there sees.
 pub(crate) const MEMBER_VAR: &str = "NOOS_TEST_RUN_MEMBER";
 
-/// Its value.
 pub(crate) const MEMBER_VALUE: &str = "set on the member's node";
 
-/// Two `noos` nodes in one network: `here`, where `noos run` runs, and `there`, the member it runs
-/// commands on, whose node has a home directory of its own and [`MEMBER_VAR`] set.
-///
-/// Its fields go in the order they stop: both nodes before their folders.
 pub(crate) struct Pair {
     pub(crate) here: Noos,
     pub(crate) there: Noos,
     _here_dir: TempDir,
     _there_dir: TempDir,
-    /// The home directory of the user `there`'s node runs as.
     pub(crate) there_home: TempDir,
     pub(crate) here_id: NodeId,
     pub(crate) there_id: NodeId,
 }
 
 impl Pair {
-    /// Two nodes in one network, where `there` lets `here` run commands on it.
     pub(crate) fn start() -> Self {
         let mut pair = Self::joined();
         pair.allow();
         pair
     }
 
-    /// Two nodes in one network, where `there` lets nobody run commands on it.
     pub(crate) fn joined() -> Self {
         Self::joined_with(|_| {})
     }
 
-    /// [`Pair::joined`], with `change` made to `here` before its node starts: a variable it, and
-    /// its node, have, say.
     pub(crate) fn joined_with(change: impl FnOnce(&mut Noos)) -> Self {
         let here_dir = tempfile::tempdir().expect("here's NOOS_HOME");
         let there_dir = tempfile::tempdir().expect("there's NOOS_HOME");
@@ -97,7 +78,6 @@ impl Pair {
         }
     }
 
-    /// `there` lets `here` run commands on it.
     pub(crate) fn allow(&mut self) {
         self.there
             .reset_args()
@@ -108,7 +88,6 @@ impl Pair {
             .stderr("");
     }
 
-    /// `noos run <there> -- noos-test-run <steps>` on `here`, ready to run.
     pub(crate) fn run_command(&mut self, steps: &[&str]) -> &mut Noos {
         let there = self.there_id.to_string();
         self.here
@@ -118,18 +97,15 @@ impl Pair {
             .args(steps)
     }
 
-    /// Run `noos-test-run <steps>` on `there` from `here`, and wait for it.
     pub(crate) fn run(&mut self, steps: &[&str]) -> Output {
         self.run_command(steps).output().expect("run noos run")
     }
 
-    /// The lines of `there`'s `runs.log`, none when it isn't there.
     pub(crate) fn there_log(&self) -> Vec<String> {
         log_lines(self.there.config())
     }
 }
 
-/// The lines of the `runs.log` of the node in `config`, none when it isn't there.
 pub(crate) fn log_lines(config: &noos_node::Config) -> Vec<String> {
     match std::fs::read_to_string(config.runs_log_path()) {
         Ok(text) => text.lines().map(str::to_owned).collect(),
@@ -137,8 +113,6 @@ pub(crate) fn log_lines(config: &noos_node::Config) -> Vec<String> {
     }
 }
 
-/// Expect `output` to be one of `noos run`'s own failures: exit 255, nothing on stdout, and exactly
-/// `error` on stderr.
 pub(crate) fn assert_run_failure(output: &Output, error: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(RUN_FAILURE), "{stderr}");
@@ -146,7 +120,6 @@ pub(crate) fn assert_run_failure(output: &Output, error: &str) {
     assert!(output.stdout.is_empty(), "printed nothing");
 }
 
-/// Expect `output` to be a command's success: exit 0, nothing said on stderr.
 fn assert_ran(output: &Output) {
     assert_eq!(
         output.status.code(),
@@ -157,7 +130,6 @@ fn assert_ran(output: &Output) {
     assert!(output.stderr.is_empty(), "said nothing");
 }
 
-/// The hex of `bytes`, as `noos-test-run args` prints an argument.
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut text, b| {
@@ -166,8 +138,6 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// The command is started with exactly the arguments it was given: nothing a shell would read,
-/// such as spaces, quotes, globs and variables, is read, and empty arguments and flags are kept.
 #[test]
 fn the_command_gets_exactly_its_arguments() {
     use std::fmt::Write as _;
@@ -200,7 +170,6 @@ fn the_command_gets_exactly_its_arguments() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
 }
 
-/// An argument that isn't UTF-8 reaches a command on Linux or macOS byte for byte.
 #[cfg(unix)]
 #[test]
 fn an_argument_that_is_not_utf8_reaches_the_command_unchanged() {
@@ -219,14 +188,10 @@ fn an_argument_that_is_not_utf8_reaches_the_command_unchanged() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "66ff6f80\n");
 }
 
-/// Both paths as the system has them, so a link in a temp folder, such as macOS's `/var`, doesn't
-/// make the same folder look like two.
 fn same_dir(a: &Path, b: &Path) -> bool {
     a.canonicalize().expect("a folder") == b.canonicalize().expect("a folder")
 }
 
-/// The command runs as the user the member's node runs as, in that user's home directory, with the
-/// environment of the member's node.
 #[test]
 fn the_command_runs_as_the_members_user_at_home_with_its_environment() {
     let mut pair = Pair::start();
@@ -244,7 +209,6 @@ fn the_command_runs_as_the_members_user_at_home_with_its_environment() {
         pair.there_home.path().display()
     );
     assert_eq!(lines[1], MEMBER_VALUE, "the member's node's environment");
-    // The member's node runs as the user running these tests.
     #[cfg(unix)]
     {
         let uid = std::process::Command::new("id")
@@ -255,7 +219,6 @@ fn the_command_runs_as_the_members_user_at_home_with_its_environment() {
     }
 }
 
-/// What the command writes to stdout and stderr is written to `noos run`'s, unchanged.
 #[test]
 fn stdout_and_stderr_are_passed_on_unchanged() {
     let mut pair = Pair::start();
@@ -273,7 +236,6 @@ fn stdout_and_stderr_are_passed_on_unchanged() {
     );
 }
 
-/// What the command writes arrives while it still runs.
 #[test]
 fn output_arrives_as_the_command_writes_it() {
     let mut pair = Pair::start();
@@ -287,7 +249,6 @@ fn output_arrives_as_the_command_writes_it() {
     assert!(running.try_wait().is_none(), "the command is still running");
 }
 
-/// `noos run`'s stdin is the command's, and its end closes the command's stdin.
 #[test]
 fn stdin_is_passed_on_and_its_end_closes_the_commands() {
     let mut pair = Pair::start();
@@ -307,7 +268,6 @@ fn stdin_is_passed_on_and_its_end_closes_the_commands() {
     let sent = input.clone();
     let writer = std::thread::spawn(move || {
         stdin.write_all(&sent).expect("write stdin");
-        // Dropped here: stdin ends.
     });
     let output = child.wait_with_output().expect("wait for noos run");
     writer.join().expect("the writer finished");
@@ -318,7 +278,6 @@ fn stdin_is_passed_on_and_its_end_closes_the_commands() {
     assert!(output.stdout == expected, "the command read stdin back");
 }
 
-/// `noos run` exits with the command's exit code.
 #[test]
 fn noos_run_exits_with_the_commands_exit_code() {
     let mut pair = Pair::start();
@@ -330,7 +289,6 @@ fn noos_run_exits_with_the_commands_exit_code() {
     }
 }
 
-/// A command ended by signal N gives 128 + N.
 #[cfg(unix)]
 #[test]
 fn a_command_ended_by_a_signal_gives_128_plus_its_number() {
@@ -343,8 +301,6 @@ fn a_command_ended_by_a_signal_gives_128_plus_its_number() {
     }
 }
 
-/// A node in no network has no member to run a command on. That comes before the node not being a
-/// member, which in no network nobody is.
 #[test]
 fn a_node_in_no_network_is_refused() {
     let mut run = Noos::new();
@@ -358,7 +314,6 @@ fn a_node_in_no_network_is_refused() {
     assert_run_failure(&output, "this node is not in a network");
 }
 
-/// A node this node doesn't list as a member is refused, this node itself included.
 #[test]
 fn a_node_that_is_not_a_member_is_refused() {
     let mut pair = Pair::start();
@@ -375,13 +330,11 @@ fn a_node_that_is_not_a_member_is_refused() {
     }
 }
 
-/// A member whose node is gone can't be reached.
 #[test]
 fn a_member_that_cannot_be_reached_is_reported() {
     let inviter = Inviter::spawn();
     let member = inviter.id();
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    // A node of the test's own, so it gives up on a member sooner than a person's would.
     let node = LocalNode::in_dir_with(&home, |config| {
         config.ping_limit = Duration::from_secs(2);
     });
@@ -398,7 +351,6 @@ fn a_member_that_cannot_be_reached_is_reported() {
     assert_run_failure(&output, &format!("could not reach {member}"));
 }
 
-/// A member that hasn't allowed this node refuses the run, and the command doesn't run.
 #[test]
 fn a_member_that_does_not_allow_this_node_refuses() {
     let mut pair = Pair::joined();
@@ -414,9 +366,6 @@ fn a_member_that_does_not_allow_this_node_refuses() {
     assert!(!pid_file.exists(), "the command did not run");
 }
 
-/// A member on a release from before `noos run` doesn't accept it: one such as 0.1.12, which
-/// agrees its keys with X25519 alone, and one such as 0.1.15, which agrees them with
-/// X25519MLKEM768 and doesn't say it refuses the protocol.
 #[test]
 fn a_member_on_an_older_release_does_not_accept_runs() {
     for post_quantum in [false, true] {
@@ -441,8 +390,6 @@ fn a_member_on_an_older_release_does_not_accept_runs() {
     }
 }
 
-/// A node accepts runs only from members of its own network: a member this node lists, whose own
-/// record doesn't list this node, refuses it, and logs nothing about a node that isn't its member.
 #[test]
 fn a_member_that_does_not_list_this_node_refuses() {
     let network = NetworkId::generate();
@@ -466,7 +413,6 @@ fn a_member_that_does_not_list_this_node_refuses() {
     assert_eq!(log_lines(member.config()), Vec::<String>::new());
 }
 
-/// A command the member can't start is reported by the program's name, as it was given.
 #[test]
 fn a_command_that_cannot_start_is_reported() {
     let mut pair = Pair::start();
@@ -488,8 +434,6 @@ fn a_command_that_cannot_start_is_reported() {
     }
 }
 
-/// Usage errors exit 255 too: no `--`, no command, and a node that isn't a node ID in full or a
-/// node's name.
 #[test]
 fn usage_errors_exit_255() {
     let prefix = STRANGER_HEX[..16].to_uppercase();
@@ -519,11 +463,9 @@ fn usage_errors_exit_255() {
         assert_eq!(output.stdout, b"");
     }
 
-    // `--help` is no error.
     Noos::new().args(["run", "--help"]).assert().success();
 }
 
-/// Whether process `pid` is still running.
 #[cfg(unix)]
 fn alive(pid: &str) -> bool {
     std::process::Command::new("kill")
@@ -534,7 +476,6 @@ fn alive(pid: &str) -> bool {
         .success()
 }
 
-/// Wait for the command run with `steps` to write its pid to `file`, and return it.
 fn pid_in(file: &Path) -> String {
     wait_until("the command to start", || {
         std::fs::read_to_string(file).is_ok_and(|pid| !pid.is_empty())
@@ -542,7 +483,6 @@ fn pid_in(file: &Path) -> String {
     std::fs::read_to_string(file).expect("the pid")
 }
 
-/// Wait until `there` logs that the run it started ended, and return its exit code.
 fn ended(pair: &Pair) -> String {
     let mut code = None;
     wait_until("the member to log the run's end", || {
@@ -556,7 +496,6 @@ fn ended(pair: &Pair) -> String {
     code.expect("an ended line")
 }
 
-/// Start a command on `there` that writes its pid and waits, and wait until it runs.
 fn start_waiting(pair: &mut Pair) -> (Running, String) {
     let file = pair.there_home.path().join("pid");
     let file_arg = file.display().to_string();
@@ -567,7 +506,6 @@ fn start_waiting(pair: &mut Pair) -> (Running, String) {
     (running, pid_in(&file))
 }
 
-/// On Ctrl+C or SIGTERM, `noos run` stops the command on the member and exits 130 or 143.
 #[cfg(unix)]
 #[test]
 fn a_signal_stops_the_command_and_exits_128_plus_its_number() {
@@ -584,8 +522,6 @@ fn a_signal_stops_the_command_and_exits_128_plus_its_number() {
     }
 }
 
-/// A signal stops `noos run` even while it has more stdin to send than the command takes: a
-/// command that never reads its stdin, fed far more than any buffer on the way holds.
 #[cfg(unix)]
 #[test]
 fn a_signal_stops_a_run_whose_stdin_is_not_read() {
@@ -605,7 +541,6 @@ fn a_signal_stops_a_run_whose_stdin_is_not_read() {
     let mut stdin = child.stdin.take().expect("piped stdin");
     std::thread::spawn(move || {
         let chunk = vec![0u8; 1 << 20];
-        // Until `noos run` is gone and its stdin with it.
         for _ in 0..512 {
             if stdin.write_all(&chunk).is_err() {
                 return;
@@ -617,7 +552,6 @@ fn a_signal_stops_a_run_whose_stdin_is_not_read() {
     stdout.read_line(&mut line).expect("read a line");
     assert_eq!(line, "waiting\n");
     let pid = pid_in(&file);
-    // Long enough for every buffer between here and the command to fill.
     std::thread::sleep(Duration::from_secs(2));
 
     crate::common::signal(child.id(), "TERM");
@@ -638,12 +572,9 @@ fn a_signal_stops_a_run_whose_stdin_is_not_read() {
     assert!(!alive(&pid), "the command stopped");
 }
 
-/// A member that can't write its `runs.log` doesn't start the command at all, and says it couldn't
-/// start it.
 #[test]
 fn a_member_that_cannot_write_its_runs_log_does_not_start_the_command() {
     let mut pair = Pair::start();
-    // Something that can't be opened to append to, by anyone.
     std::fs::create_dir(pair.there.config().runs_log_path()).expect("a folder at runs.log");
     let pid_file = pair.there_home.path().join("pid");
     let pid = pid_file.display().to_string();
@@ -665,8 +596,6 @@ fn a_member_that_cannot_write_its_runs_log_does_not_start_the_command() {
     assert!(!pid_file.exists(), "the command never ran");
 }
 
-/// When the connection to the member is lost, `noos run` says so and exits 255, and the member's
-/// command is stopped.
 #[test]
 fn a_lost_connection_is_reported_and_stops_the_command() {
     let mut pair = Pair::start();
@@ -684,14 +613,10 @@ fn a_lost_connection_is_reported_and_stops_the_command() {
     );
     #[cfg(unix)]
     wait_until("the command to stop", || !alive(&pid));
-    // Windows has no `kill -0` to ask with.
     #[cfg(not(unix))]
     drop(pid);
 }
 
-/// When the member's node stops during a run, it stops the command and logs the run's end: the
-/// `ended` line with the run's ID, and the exit code of a command killed, 137 on Linux and macOS
-/// and 1 on Windows.
 #[test]
 fn a_member_whose_node_stops_logs_the_end_of_its_run() {
     let mut pair = Pair::start();
@@ -718,12 +643,10 @@ fn a_member_whose_node_stops_logs_the_end_of_its_run() {
     );
     #[cfg(unix)]
     assert!(!alive(&pid), "the command stopped");
-    // Windows has no `kill -0` to ask with.
     #[cfg(not(unix))]
     drop(pid);
 }
 
-/// When the member loses the connection to the node that ran the command, it stops the command.
 #[test]
 fn the_member_stops_the_command_when_the_connection_is_lost() {
     let mut pair = Pair::start();
@@ -734,13 +657,10 @@ fn the_member_stops_the_command_when_the_connection_is_lost() {
     ended(&pair);
     #[cfg(unix)]
     assert!(!alive(&pid), "the command stopped");
-    // Windows has no `kill -0` to ask with.
     #[cfg(not(unix))]
     drop(pid);
 }
 
-/// Seconds since 1970 of a time written `YYYY-MM-DDTHH:MM:SSZ`, which is RFC 3339 in UTC with
-/// whole seconds, or `None` for anything else.
 fn rfc3339_seconds(time: &str) -> Option<i64> {
     let bytes = time.as_bytes();
     let shape = bytes.len() == 20
@@ -758,7 +678,6 @@ fn rfc3339_seconds(time: &str) -> Option<i64> {
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
     let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
 
-    // Days since 1970 of a date in the Gregorian calendar.
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
     let of_era = year - era * 400;
@@ -769,7 +688,6 @@ fn rfc3339_seconds(time: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
-/// The time a line was written: RFC 3339 in UTC, close to now.
 fn assert_recent(time: &str) {
     let seconds = rfc3339_seconds(time)
         .unwrap_or_else(|| panic!("{time:?} is not RFC 3339 in UTC with whole seconds"));
@@ -781,20 +699,16 @@ fn assert_recent(time: &str) {
     assert!((now - seconds).abs() < 300, "{time} is not now");
 }
 
-/// A command as `runs.log` writes it: a JSON array of the program and its arguments.
 fn command_of(json: &str) -> Vec<String> {
     serde_json::from_str(json).unwrap_or_else(|err| panic!("{json:?} is not a JSON array: {err}"))
 }
 
-/// The program `noos-test-run` and `steps`, as `runs.log` should name them.
 fn logged(steps: &[&str]) -> Vec<String> {
     let mut command = vec![test_run_program().display().to_string()];
     command.extend(steps.iter().map(std::string::ToString::to_string));
     command
 }
 
-/// A run's lines: started, with a run ID of 16 lowercase hex characters and the command, then
-/// ended, with the same ID and the exit code, each with the time and the member that asked.
 #[test]
 fn runs_log_has_a_line_when_a_run_starts_and_one_when_it_ends() {
     let mut pair = Pair::start();
@@ -829,7 +743,6 @@ fn runs_log_has_a_line_when_a_run_starts_and_one_when_it_ends() {
     );
 }
 
-/// A refused run is one line, with the command it would have run.
 #[test]
 fn runs_log_has_a_line_when_a_run_is_refused() {
     let mut pair = Pair::joined();
@@ -846,7 +759,6 @@ fn runs_log_has_a_line_when_a_run_is_refused() {
     assert_eq!(command_of(parts[3]), logged(&steps));
 }
 
-/// Every run has an ID of its own, and the log is appended to, across restarts too.
 #[test]
 fn runs_log_is_appended_to_and_never_shortened() {
     let mut pair = Pair::start();
@@ -868,7 +780,6 @@ fn runs_log_is_appended_to_and_never_shortened() {
     assert!(lines[3].ends_with(" 1"), "{}", lines[3]);
 }
 
-/// The log is readable and writable only by the user the node runs as.
 #[cfg(unix)]
 #[test]
 fn runs_log_is_private_to_the_nodes_user() {
@@ -884,7 +795,6 @@ fn runs_log_is_private_to_the_nodes_user() {
     assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
 }
 
-/// An argument that isn't UTF-8 is logged with each byte that isn't part of UTF-8 as U+FFFD.
 #[cfg(unix)]
 #[test]
 fn runs_log_writes_bytes_that_are_not_utf8_as_replacement_characters() {

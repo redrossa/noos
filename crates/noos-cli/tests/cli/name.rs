@@ -1,13 +1,3 @@
-//! `noos name`, and names wherever a command takes a node: the name a node takes from its
-//! hostname, the name its owner sets or clears and keeps across restarts, the names `noos net`
-//! shows, how members learn them, and the commands that take a name in place of a node ID.
-//!
-//! This node is the `noos` binary's, with the hostname the test gives it in `NOOS_TEST_HOSTNAME`;
-//! the members are nodes inside the test ([`Inviter`], [`LocalNode`]), with the hostname the test
-//! gives them in [`noos_node::Config::test_hostname`]. So every name a node has until its owner
-//! sets or clears one is known. Every address here is a TCP address, so the tests run on Windows
-//! too.
-
 use std::{process::Output, thread, time::Duration};
 
 use noos_node::{ENV_TEST_HOSTNAME, NodeId, NodeName};
@@ -21,7 +11,6 @@ use crate::{
     tcp::{Server, echoes, first_connection, free_port, stop_quietly, v4},
 };
 
-/// What `noos name <NAME>` says, on stderr, for a name that isn't valid.
 fn not_valid(name: &str) -> String {
     format!(
         "noos: '{name}' is not a valid name; it takes 1 to 32 lowercase letters, digits and -, \
@@ -29,7 +18,6 @@ fn not_valid(name: &str) -> String {
     )
 }
 
-/// What a command says, on stderr, for a name more than one node has: `nodes`, in order.
 fn names_more_than_one(name: &str, nodes: &[NodeId]) -> String {
     let mut nodes: Vec<String> = nodes.iter().map(NodeId::to_string).collect();
     nodes.sort();
@@ -39,7 +27,6 @@ fn names_more_than_one(name: &str, nodes: &[NodeId]) -> String {
     )
 }
 
-/// What `noos <args>` exited with, printed and said.
 fn run(noos: &mut Noos, args: &[&str]) -> Output {
     noos.reset_args()
         .args(args)
@@ -47,7 +34,6 @@ fn run(noos: &mut Noos, args: &[&str]) -> Output {
         .expect("run the noos binary")
 }
 
-/// Run `noos <args>` and expect it to exit 0 and say nothing on stderr. Returns its stdout.
 fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
     let output = run(noos, args);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -60,7 +46,6 @@ fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
-/// Expect `noos <args>` to exit with `code`, print nothing, and say exactly `stderr`.
 #[track_caller]
 fn fails(noos: &mut Noos, args: &[&str], code: i32, stderr: &str) {
     let output = run(noos, args);
@@ -84,20 +69,17 @@ fn fails(noos: &mut Noos, args: &[&str], code: i32, stderr: &str) {
     );
 }
 
-/// A `noos` run in a data directory of its own, whose node takes its name from `hostname`.
 fn on_host(hostname: &str) -> Noos {
     let mut noos = Noos::new();
     noos.env(ENV_TEST_HOSTNAME, hostname);
     noos
 }
 
-/// An inviter inside the test whose node takes its name from `hostname`.
 fn inviter_on_host(hostname: &str) -> Inviter {
     let hostname = hostname.to_owned();
     Inviter::spawn_with(|config| config.test_hostname = Some(hostname))
 }
 
-/// The `self` row of `noos net`.
 fn self_row(noos: &mut Noos) -> String {
     stdout_of(noos, &["net"])
         .lines()
@@ -106,7 +88,6 @@ fn self_row(noos: &mut Noos) -> String {
         .to_owned()
 }
 
-/// The `member` row of `noos net` for `node`, or `None` when it lists no such member.
 fn member_row(noos: &mut Noos, node: NodeId) -> Option<String> {
     let prefix = format!("member   {node}  ");
     stdout_of(noos, &["net"])
@@ -115,7 +96,6 @@ fn member_row(noos: &mut Noos, node: NodeId) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The name a `member` or `self` row of `noos net` ends with: its last column.
 fn name_column(row: &str) -> String {
     row.rsplit("  ")
         .next()
@@ -123,14 +103,12 @@ fn name_column(row: &str) -> String {
         .to_owned()
 }
 
-/// Wait up to 10 seconds for `noos net` on `noos` to show `name` for `node`.
 fn until_member_named(noos: &mut Noos, node: NodeId, name: &str) {
     wait_until(&format!("`noos net` to name {node} {name}"), || {
         member_row(noos, node).is_some_and(|row| name_column(&row) == name)
     });
 }
 
-/// Wait up to 10 seconds for `node` to know the name `name` for `named`, or with `None`, no name.
 fn until_known(node: &LocalNode, named: NodeId, name: Option<&str>) {
     wait_until(&format!("{} to name {named} {name:?}", node.id()), || {
         let known = node.names();
@@ -142,10 +120,6 @@ fn until_known(node: &LocalNode, named: NodeId, name: Option<&str>) {
     });
 }
 
-/// This node, run by the `noos` binary on the host `laptop`, in a network with an inviter on the
-/// host `desktop`, once each knows the other's name.
-///
-/// Its fields go in the order they stop: this node before its `NOOS_HOME`.
 struct TwoNamed {
     run: Noos,
     _home: TempDir,
@@ -178,7 +152,6 @@ impl TwoNamed {
     }
 }
 
-/// Another member of `inviter`'s network, in a data directory of its own, on the host `hostname`.
 struct Member {
     node: LocalNode,
     _home: TempDir,
@@ -200,9 +173,6 @@ impl Member {
     }
 }
 
-/// `noos name` prints the name the node took from its hostname, and a newline: the hostname in
-/// lowercase, with what isn't a letter, digit or `-` made `-`. Like `noos invite`, it starts the
-/// node when none is running.
 #[test]
 fn name_prints_the_name_the_hostname_gave_the_node() {
     let mut run = on_host("My_Laptop.local");
@@ -215,7 +185,6 @@ fn name_prints_the_name_the_hostname_gave_the_node() {
     );
 }
 
-/// A hostname that leaves nothing gives no name, and `noos name` prints nothing.
 #[test]
 fn a_hostname_that_leaves_nothing_gives_no_name() {
     let mut run = on_host("...");
@@ -223,7 +192,6 @@ fn a_hostname_that_leaves_nothing_gives_no_name() {
     assert_eq!(stdout_of(&mut run, &["name"]), "");
 }
 
-/// Without `NOOS_TEST_HOSTNAME`, a node takes its name from the machine's hostname.
 #[test]
 fn an_unnamed_node_takes_its_name_from_the_machines_hostname() {
     let hostname = machine_hostname();
@@ -240,8 +208,6 @@ fn an_unnamed_node_takes_its_name_from_the_machines_hostname() {
     );
 }
 
-/// This machine's hostname, as the system reports it: `/proc/sys/kernel/hostname` on Linux, and
-/// the `hostname` command elsewhere.
 fn machine_hostname() -> String {
     let text = if cfg!(target_os = "linux") {
         std::fs::read_to_string("/proc/sys/kernel/hostname").expect("read the hostname")
@@ -255,8 +221,6 @@ fn machine_hostname() -> String {
     text.trim().to_owned()
 }
 
-/// `noos name <NAME>` sets the name and prints nothing; `noos name --clear` removes it and prints
-/// nothing, after which `noos name` prints nothing.
 #[test]
 fn name_sets_and_clears_the_name() {
     let mut run = on_host("laptop");
@@ -270,12 +234,10 @@ fn name_sets_and_clears_the_name() {
     assert_eq!(stdout_of(&mut run, &["name", "--clear"]), "");
     assert_eq!(stdout_of(&mut run, &["name"]), "");
 
-    // Clearing a node that has no name is no failure.
     assert_eq!(stdout_of(&mut run, &["name", "--clear"]), "");
     assert_eq!(stdout_of(&mut run, &["name"]), "");
 }
 
-/// The names at the edges of what a name may be are taken.
 #[test]
 fn names_at_the_limits_are_taken() {
     let mut run = on_host("laptop");
@@ -286,7 +248,6 @@ fn names_at_the_limits_are_taken() {
     }
 }
 
-/// A name that was set stays across restarts, though the hostname changed.
 #[test]
 fn a_name_that_was_set_is_kept_across_restarts() {
     let mut run = on_host("alpha");
@@ -297,7 +258,6 @@ fn a_name_that_was_set_is_kept_across_restarts() {
     assert_eq!(stdout_of(&mut run, &["name"]), "studio\n");
 }
 
-/// A name that was cleared stays cleared across restarts: the hostname doesn't come back.
 #[test]
 fn a_name_that_was_cleared_stays_cleared_across_restarts() {
     let mut run = on_host("alpha");
@@ -311,8 +271,6 @@ fn a_name_that_was_cleared_stays_cleared_across_restarts() {
     assert_eq!(stdout_of(&mut run, &["name"]), "", "another hostname");
 }
 
-/// Until its owner sets or clears one, a node's name is its hostname as it is when the node
-/// starts.
 #[test]
 fn an_unset_name_follows_the_hostname_at_each_start() {
     let mut run = on_host("alpha");
@@ -323,8 +281,6 @@ fn an_unset_name_follows_the_hostname_at_each_start() {
     assert_eq!(stdout_of(&mut run, &["name"]), "beta\n");
 }
 
-/// A name that isn't valid fails with what a name takes, exit 2, before a node is started or
-/// anything is created.
 #[test]
 fn a_name_that_is_not_valid_is_a_usage_error() {
     let cases: &[(&[&str], &str)] = &[
@@ -364,7 +320,6 @@ fn a_name_that_is_not_valid_is_a_usage_error() {
     }
 }
 
-/// A name that isn't valid changes nothing on a node that is running.
 #[test]
 fn a_name_that_is_not_valid_changes_nothing() {
     let mut run = on_host("laptop");
@@ -375,7 +330,6 @@ fn a_name_that_is_not_valid_changes_nothing() {
     assert_eq!(stdout_of(&mut run, &["name"]), "studio\n");
 }
 
-/// A name and `--clear` together are clap's usage error, exit 2, in clap's format.
 #[test]
 fn a_name_with_clear_is_a_usage_error() {
     for args in [
@@ -393,8 +347,6 @@ fn a_name_with_clear_is_a_usage_error() {
     }
 }
 
-/// `noos --help` lists `name` with its one line, aligned with the other commands, between `leave`
-/// and `net`.
 #[test]
 fn help_lists_name_between_leave_and_net() {
     let output = noos().arg("--help").output().expect("run the noos binary");
@@ -421,7 +373,6 @@ fn help_lists_name_between_leave_and_net() {
     );
 }
 
-/// `noos net` ends the `self` row and each `member` row with the node's name, after two spaces.
 #[test]
 fn net_ends_each_row_with_the_name() {
     let mut nodes = TwoNamed::start();
@@ -437,8 +388,6 @@ fn net_ends_each_row_with_the_name() {
     assert_eq!(row.split_whitespace().count(), 4, "{row:?}");
 }
 
-/// A node with no name ends its row with `-`: this node, whose hostname leaves nothing, and a
-/// member whose owner cleared its name.
 #[test]
 fn net_shows_a_node_with_no_name_as_a_dash() {
     let inviter = inviter_on_host("desktop");
@@ -460,8 +409,6 @@ fn net_shows_a_node_with_no_name_as_a_dash() {
     );
 }
 
-/// A name set or cleared with `noos name` reaches a member within 10 seconds, and a member's new
-/// name reaches this node's `noos net` within 10 seconds.
 #[test]
 fn members_learn_a_name_and_its_changes_within_10_seconds() {
     let mut nodes = TwoNamed::start();
@@ -481,8 +428,6 @@ fn members_learn_a_name_and_its_changes_within_10_seconds() {
     until_member_named(&mut nodes.run, member, "-");
 }
 
-/// A member that was offline while a node's name changed learns it when it next reaches that
-/// node: here this node, stopped while the inviter was renamed, as it starts again.
 #[test]
 fn a_member_that_was_offline_learns_a_name_when_it_next_reaches_the_node() {
     let mut nodes = TwoNamed::start();
@@ -495,7 +440,6 @@ fn a_member_that_was_offline_learns_a_name_when_it_next_reaches_the_node() {
     until_member_named(&mut nodes.run, member, "tower");
 }
 
-/// `noos ping <NAME>` pings the member with that name, as `noos ping <NODE_ID>` would.
 #[test]
 fn ping_takes_a_name() {
     let mut nodes = TwoNamed::start();
@@ -509,8 +453,6 @@ fn ping_takes_a_name() {
     );
 }
 
-/// `noos accept-runs add <NAME>` and `noos accept-runs remove <NAME>` allow and stop allowing the
-/// member with that name, as they would by its node ID.
 #[test]
 fn accept_runs_takes_a_name() {
     let mut nodes = TwoNamed::start();
@@ -532,7 +474,6 @@ fn accept_runs_takes_a_name() {
     assert_eq!(stdout_of(&mut nodes.run, &["accept-runs"]), "");
 }
 
-/// `noos run <NAME> -- <COMMAND>` runs the command on the member with that name.
 #[test]
 fn run_takes_a_name() {
     let mut nodes = TwoNamed::start();
@@ -551,8 +492,6 @@ fn run_takes_a_name() {
     assert_eq!(output.status.code(), Some(3));
 }
 
-/// `noos forward <NAME>:<SOCKET> <PATH>` serves the socket the member with that name exposes, and
-/// this node's own name serves this node's.
 #[test]
 fn forward_takes_a_name() {
     let mut nodes = TwoNamed::start();
@@ -587,8 +526,6 @@ fn forward_takes_a_name() {
     }
 }
 
-/// `noos connect <NAME>:<SOCKET>` joins its standard input and output to the socket the member
-/// with that name exposes.
 #[test]
 fn connect_takes_a_name() {
     let mut nodes = TwoNamed::start();
@@ -611,7 +548,6 @@ fn connect_takes_a_name() {
     let mut child = command.spawn().expect("run noos connect");
     let mut stdin = child.stdin.take().expect("its standard input");
     std::io::Write::write_all(&mut stdin, b"through the member's socket").expect("write stdin");
-    // The echo server closes once it reads the end of standard input, and so does connect.
     drop(stdin);
     let output = child.wait_with_output().expect("wait for noos connect");
 
@@ -620,7 +556,6 @@ fn connect_takes_a_name() {
     assert_eq!(output.status.code(), Some(0));
 }
 
-/// `noos remove <NAME>` removes the member with that name.
 #[test]
 fn remove_takes_a_name() {
     let mut nodes = TwoNamed::start();
@@ -635,8 +570,6 @@ fn remove_takes_a_name() {
     assert_eq!(member_row(&mut nodes.run, member), None);
 }
 
-/// A name no node has fails as a well-formed node ID no node has does, with the name where the ID
-/// would be, and changes nothing.
 #[test]
 fn a_name_no_node_has_fails_as_an_unknown_node_id_does() {
     let mut nodes = TwoNamed::start();
@@ -675,8 +608,6 @@ fn a_name_no_node_has_fails_as_an_unknown_node_id_does() {
     assert_eq!(stdout_of(&mut nodes.run, &["accept-runs"]), "");
 }
 
-/// On a node in no network, a name no node has is refused by `noos remove` as an unknown node ID
-/// is: there is no network to remove it from.
 #[test]
 fn removing_a_name_with_no_network_says_there_is_no_network() {
     let mut run = on_host("laptop");
@@ -689,8 +620,6 @@ fn removing_a_name_with_no_network_says_there_is_no_network() {
     );
 }
 
-/// A name two members have is refused wherever a node is expected, naming both nodes in order,
-/// exit 1, `noos run` included; nothing changes.
 #[test]
 fn a_name_more_than_one_member_has_is_refused() {
     let mut nodes = TwoNamed::start();
@@ -720,8 +649,6 @@ fn a_name_more_than_one_member_has_is_refused() {
     assert_eq!(stdout_of(&mut nodes.run, &["accept-runs"]), "");
 }
 
-/// This node counts as one of the nodes with a name: a name this node and a member both have is
-/// refused too.
 #[test]
 fn a_name_this_node_and_a_member_have_is_refused() {
     let mut nodes = TwoNamed::start();
@@ -731,9 +658,6 @@ fn a_name_this_node_and_a_member_have_is_refused() {
     fails(&mut nodes.run, &["ping", "desktop"], 1, &refused);
 }
 
-/// A member on the previous release, 0.1.33, which has no names, still joins with a code
-/// `noos invite` printed, is listed by `noos net` without a name, whatever its hostname, and
-/// answers `noos ping`.
 #[test]
 fn a_member_on_the_previous_release_is_shown_without_a_name() {
     let mut nodes = TwoNamed::start();
@@ -756,8 +680,6 @@ fn a_member_on_the_previous_release_is_shown_without_a_name() {
     wait_until("the old member to list this node", || {
         listed(&network(old.config())).contains(&this)
     });
-    // A member on this release renamed after the old one joined shows that names have had time
-    // to arrive.
     let member = nodes.member();
     nodes.inviter.node().set_name(Some("tower"));
     until_member_named(&mut nodes.run, member, "tower");

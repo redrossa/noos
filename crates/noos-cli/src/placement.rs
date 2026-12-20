@@ -1,34 +1,6 @@
-//! Where `noos run` without a node ID runs its command: this node or a member with room for it.
-//!
-//! # The problem
-//!
-//! `noos run --memory 16GiB -- train` names no node, so noos has to pick one. It knows what each
-//! node has free from `noos resources`: this node's own usage, and the usage each member gave in
-//! the last 30 seconds. A member that gave none lately has every value unknown.
-//!
-//! # The rule
-//!
-//! A node fits when it has room for every requirement given:
-//!
-//! - `--cpus <N>`: at least `N` free threads, the threads of its `cpu` line times one minus its
-//!   `busy` share, rounded down. 12 threads 25% busy is 9 free threads.
-//! - `--memory <SIZE>`: at least `SIZE` bytes of `free` memory, as the node measured it, not as
-//!   `noos resources` rounds it.
-//! - `--gpu-memory <SIZE>`: one GPU with at least `SIZE` bytes free.
-//!
-//! A requirement that isn't given always fits, and an unknown value never fits one that is.
-//!
-//! This node goes first when it fits. Then the members that fit, by most free memory, most free
-//! threads, and smallest node ID, in that order. A member whose free memory or threads are unknown
-//! goes after those whose values are known.
-
-//! The rule itself is in `noos_node`, so a node choosing for a run started through its file tree
-//! chooses as `noos run` does: this module is what `noos run` takes of it.
-
-pub use noos_node::{Needs, Place, fits, free_threads, parse_cpus, parse_size, places, tries_next};
-// What the tests below build their nodes from.
 #[cfg(test)]
 use noos_node::{Error as NodeError, Hardware, NodeId, Resources, Usage};
+pub use noos_node::{Needs, Place, fits, free_threads, parse_cpus, parse_size, places, tries_next};
 
 #[cfg(test)]
 mod tests {
@@ -38,7 +10,6 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
-    /// A Linux machine with `threads` threads and one GPU per entry of `gpus`.
     fn hardware(threads: u32, gpus: usize) -> Hardware {
         Hardware {
             os: "linux".to_owned(),
@@ -136,12 +107,10 @@ mod tests {
             free_threads(Some(&hardware(12, 0)), &usage(Some(100), None, vec![])),
             Some(0)
         );
-        // 7 * 0.67 = 4.69.
         assert_eq!(
             free_threads(Some(&hardware(7, 0)), &usage(Some(33), None, vec![])),
             Some(4)
         );
-        // 3 * 0.5 = 1.5.
         assert_eq!(
             free_threads(Some(&hardware(3, 0)), &usage(Some(50), None, vec![])),
             Some(1)
@@ -186,7 +155,6 @@ mod tests {
             Some(&machine),
             &free
         ));
-        // Free memory is enough without the hardware's other lines.
         assert!(fits(&needs(None, Some(GIB), None), None, &free));
     }
 
@@ -200,13 +168,11 @@ mod tests {
             &free
         ));
         assert!(fits(&needs(None, None, Some(GIB)), Some(&machine), &free));
-        // 4 + 10 is enough between them, but no one GPU has it.
         assert!(!fits(
             &needs(None, None, Some(12 * GIB)),
             Some(&machine),
             &free
         ));
-        // No GPU at all.
         let none = usage(None, None, vec![]);
         assert!(!fits(
             &needs(None, None, Some(1)),
@@ -264,7 +230,6 @@ mod tests {
         ));
     }
 
-    /// Resources with this node's `usage` on a 12-thread machine, and `members`.
     fn resources(usage: Usage, members: Vec<MemberHardware>) -> Resources {
         Resources {
             hardware: hardware(12, 1),
@@ -307,19 +272,16 @@ mod tests {
         let res = resources(
             usage(Some(100), Some(GIB), vec![]),
             vec![
-                // Most memory.
                 member(
                     mid,
                     Some(hardware(4, 0)),
                     usage(Some(0), Some(32 * GIB), vec![]),
                 ),
-                // Same memory, more threads than `high`.
                 member(
                     top,
                     Some(hardware(16, 0)),
                     usage(Some(0), Some(16 * GIB), vec![]),
                 ),
-                // Same memory and threads: the smaller ID first.
                 member(
                     high,
                     Some(hardware(8, 0)),
@@ -355,9 +317,7 @@ mod tests {
                     Some(hardware(8, 1)),
                     usage(Some(0), Some(GIB), vec![Some(GIB)]),
                 ),
-                // Not heard from in the last 30 seconds: every value unknown.
                 member(b, Some(hardware(64, 1)), Usage::default()),
-                // No hardware given.
                 member(c, None, usage(Some(0), Some(64 * GIB), vec![])),
             ],
         );
@@ -377,8 +337,6 @@ mod tests {
         assert_eq!(places(&needs(None, None, Some(2 * GIB)), &res), []);
     }
 
-    /// Members whose free memory or threads are unknown, as on a member whose machine doesn't
-    /// report them, go after those whose values are known.
     #[test]
     fn unknown_free_memory_or_threads_go_after_known_ones() {
         let mut ids = [id(1), id(2), id(3), id(4)];
@@ -387,17 +345,13 @@ mod tests {
         let res = resources(
             usage(None, None, vec![]),
             vec![
-                // Memory unknown, threads known.
                 member(
                     first,
                     Some(hardware(64, 1)),
                     usage(Some(0), None, vec![Some(GIB)]),
                 ),
-                // Both unknown.
                 member(second, None, usage(None, None, vec![Some(GIB)])),
-                // Memory known, threads unknown.
                 member(third, None, usage(None, Some(GIB), vec![Some(GIB)])),
-                // Both known: as much memory as `third`, and fewer threads than `first`.
                 member(
                     fourth,
                     Some(hardware(1, 1)),

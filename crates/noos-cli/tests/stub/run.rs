@@ -1,28 +1,3 @@
-//! The command the tests of `noos run` run on a member, built by cargo like noos itself, so a test
-//! runs the same program on every platform and writes no program of its own.
-//!
-//! Its arguments are steps, done in order, after which it exits 0:
-//!
-//! - `out <TEXT>` and `err <TEXT>` write `<TEXT>` and a newline to stdout or stderr.
-//! - `cwd` prints the directory it runs in, `env <NAME>` the variable's value or `<unset>`, and
-//!   `uid` the ID of the user it runs as, `-` off Unix.
-//! - `cat` copies stdin to stdout until stdin ends.
-//! - `bytes <N>` writes `N` bytes to stdout: byte `i` is `i % 251`.
-//! - `pid <FILE>` writes its process ID to `<FILE>`.
-//! - `sleep <SECONDS>` waits.
-//! - `exit <CODE>` exits with `<CODE>`, and `signal <N>` kills itself with signal `N`, on Unix.
-//! - `args` prints each argument after it, one per line, as the hex of its bytes, and stops.
-//!
-//! And for the tests of `noos run --here`, with paths relative to the directory it runs in:
-//!
-//! - `write <PATH> <TEXT>` writes `<TEXT>`, with no newline, to the file `<PATH>`, replacing it.
-//! - `mkdir <PATH>` makes a folder, `remove <PATH>` removes a file, link or folder and all it
-//!   holds, and `link <TARGET> <PATH>` makes a symbolic link to `<TARGET>`.
-//! - `chmod <PATH> <MODE>` sets a file's mode, in octal, on Unix.
-//! - `tree` prints every file, folder and link under its directory, as `tree_lines` writes them.
-//! - `mode` prints the mode of its directory in octal, `-` off Unix.
-//! - `wait <PATH>` waits until `<PATH>` exists, for up to a minute.
-
 use std::{
     ffi::OsString,
     io::{self, Read, Write},
@@ -34,7 +9,6 @@ use std::{
 #[path = "tree.rs"]
 mod tree;
 
-/// The bytes of `arg`, exactly as they were given on Unix, and as UTF-8 elsewhere.
 fn bytes_of(arg: &OsString) -> Vec<u8> {
     #[cfg(unix)]
     {
@@ -53,8 +27,6 @@ fn text(arg: Option<OsString>, step: &str) -> String {
         .into_owned()
 }
 
-/// Do `step`, one that prints, taking its values from `args`: `false` for a step that is not
-/// one.
 fn print_step(step: &str, args: &mut dyn Iterator<Item = OsString>) -> bool {
     use std::fmt::Write as _;
     let mut stdout = io::stdout();
@@ -138,7 +110,6 @@ fn print_step(step: &str, args: &mut dyn Iterator<Item = OsString>) -> bool {
     true
 }
 
-/// Do `step`, one that acts on this process or its files, taking its values from `args`, or `false` for a step that isn't one.
 fn act_step(step: &str, args: &mut dyn Iterator<Item = OsString>) -> bool {
     match step {
         "pid" => {
@@ -157,8 +128,6 @@ fn act_step(step: &str, args: &mut dyn Iterator<Item = OsString>) -> bool {
             let signal: i32 = text(args.next(), step).parse().expect("a signal");
             #[cfg(unix)]
             {
-                // At this process, which is what this step is for. A signal sent to the
-                // sender itself arrives before the call returns.
                 let signal =
                     rustix::process::Signal::from_named_raw(signal).expect("a named signal");
                 let _ = rustix::process::kill_process(rustix::process::getpid(), signal);

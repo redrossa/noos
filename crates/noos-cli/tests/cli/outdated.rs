@@ -1,10 +1,3 @@
-//! A node that still runs an older noos, from before `noos resources`: one that says, in its
-//! hello, that it speaks local protocol 5 or below, and so could not read the request.
-//!
-//! `noos resources` tells the person to restart it rather than sending a request it cannot
-//! read. The node here is a stand-in: a Unix socket at the node's socket path that answers
-//! `Hello` the way a node on that protocol does, and records every request it is sent.
-
 use std::{
     io::{Read, Write},
     os::unix::net::{UnixListener, UnixStream},
@@ -18,18 +11,12 @@ use std::{
 
 use crate::common::{Noos, STRANGER_HEX};
 
-/// The variant index of `Hello` in the local protocol's requests and replies: the first of
-/// each, spelled out here because the order of the variants is part of the encoding.
 const HELLO: u8 = 0;
 
-/// The variant index of `Resources` in the local protocol's requests.
 const RESOURCES_REQUEST: u8 = 7;
 
-/// The variant index of `Resources` in the local protocol's replies.
 const RESOURCES_REPLY: u8 = 8;
 
-/// A stand-in node on `run`'s socket path that answers `Hello` as a node on `protocol`
-/// does, and keeps the body of every request it is sent.
 struct OldNode {
     requests: Arc<Mutex<Vec<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
@@ -41,7 +28,6 @@ impl OldNode {
         OldNode::serve_with(run, protocol, None)
     }
 
-    /// The same, answering a `Resources` request with `resources`, the body of its reply.
     fn serve_with(run: &Noos, protocol: u8, resources: Option<Vec<u8>>) -> OldNode {
         let config = run.config();
         config.create_data_dir().expect("create the data directory");
@@ -73,7 +59,6 @@ impl OldNode {
         }
     }
 
-    /// Every request body it was sent, in order.
     fn requests(&self) -> Vec<Vec<u8>> {
         self.requests.lock().expect("requests lock").clone()
     }
@@ -88,8 +73,6 @@ impl Drop for OldNode {
     }
 }
 
-/// Answer one connection: `Hello` with this node's ID and `protocol`, `Resources` with
-/// `resources` when there is one, and nothing else, until the client hangs up.
 fn answer(
     mut stream: UnixStream,
     protocol: u8,
@@ -111,8 +94,6 @@ fn answer(
         }
         requests.lock().expect("requests lock").push(body.clone());
         let reply = match (body.as_slice(), resources) {
-            // `Reply::Hello { node, protocol }`: the variant, the 32 bytes of the ID, then the
-            // protocol as a varint, which is one byte below 128.
             ([HELLO], _) => {
                 let mut reply = vec![HELLO];
                 reply.extend(hex(STRANGER_HEX));
@@ -120,7 +101,6 @@ fn answer(
                 reply
             }
             ([RESOURCES_REQUEST], Some(resources)) => resources.to_vec(),
-            // A node on this protocol cannot read anything newer: it hangs up.
             _ => return,
         };
         let mut frame = u32::try_from(reply.len())
@@ -141,8 +121,6 @@ fn hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Against a node on protocol 5, `noos resources` asks it nothing past the hello: exit 1,
-/// nothing on stdout, and one line on stderr that says to restart the node.
 #[test]
 fn resources_against_a_node_on_an_older_noos_says_to_restart_it() {
     let mut run = Noos::new();
@@ -160,14 +138,11 @@ fn resources_against_a_node_on_an_older_noos_says_to_restart_it() {
     );
 }
 
-/// The same stand-in on protocol 6, the first that answers `Resources`, is sent the request:
-/// so 5 is where the line is drawn, not somewhere lower.
 #[test]
 fn resources_against_a_node_on_protocol_6_sends_the_request() {
     let mut run = Noos::new();
     let node = OldNode::serve(&run, 6);
 
-    // The stand-in hangs up on the request, so the command fails, for another reason.
     let output = run.arg("resources").output().expect("run the noos binary");
     let err = String::from_utf8_lossy(&output.stderr);
 
@@ -179,12 +154,9 @@ fn resources_against_a_node_on_protocol_6_sends_the_request() {
     assert_ne!(requests[1], [HELLO], "the second is the Resources request");
 }
 
-/// Against a node on protocol 7, from before nodes measured their usage, `noos resources`
-/// asks for its resources and nothing more, and shows its busy and free as unknown.
 #[test]
 fn resources_against_a_node_on_protocol_7_shows_busy_and_free_unknown() {
     let mut run = Noos::new();
-    // `Reply::Resources`: a Linux machine that knows nothing else, and no members.
     let mut reply = vec![RESOURCES_REPLY, 5];
     reply.extend(b"linux");
     reply.extend([0, 0, 0, 0, 0, 0]);

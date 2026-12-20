@@ -1,21 +1,3 @@
-//! `noos dns setup` and `noos dns remove` where nothing of the device changes: on Linux, where they
-//! fail before any change.
-//!
-//! On macOS, Linux and Windows they change the machine, so their tests there are test binaries of
-//! their own, `tests/dns_setup`, `tests/dns_setup_linux` and `tests/dns_setup_windows`, which cargo
-//! runs apart from this one.
-//!
-//! On Linux, `noos dns setup` checks the system before anything else: it starts no node and runs
-//! no `sudo` when systemd-resolved isn't running, `noos: noos dns setup needs systemd-resolved`, or
-//! when `nft` isn't installed, `noos: noos dns setup needs nftables`. When both are missing, the
-//! first is said, as the issue lists systemd-resolved first. `NOOS_TEST_DNS_SETUP_SYSTEM`, for tests
-//! only, stands in for what the system has: a comma-separated list of `systemd-resolved` and
-//! `nftables`, in any order, or `none` for neither. Empty, it behaves as unset, and the system
-//! itself is checked. Then `noos dns setup` asks for administrator rights with `sudo`, the one
-//! first on `PATH`, as on a Mac, before it starts a node; a refused `sudo` fails with `noos: noos
-//! dns setup needs administrator rights` and changes nothing. What `sudo` says on stderr is left
-//! out.
-
 #[cfg(target_os = "linux")]
 mod linux {
     use std::{
@@ -28,13 +10,10 @@ mod linux {
     use crate::common::{Noos, node_running};
     use crate::dns_lookups::answer_on_a_port_of_its_own;
 
-    /// What stands in for what the system has, for tests only: see the module's documentation.
     const SYSTEM: &str = "NOOS_TEST_DNS_SETUP_SYSTEM";
 
-    /// How long a test waits for something to happen after the command that causes it.
     const WAIT: Duration = Duration::from_secs(10);
 
-    /// What `noos <args>` exited with, printed and said.
     fn run(noos: &mut Noos, args: &[&str]) -> Output {
         noos.reset_args()
             .args(args)
@@ -42,7 +21,6 @@ mod linux {
             .expect("run the noos binary")
     }
 
-    /// Run `noos <args>` and expect it to exit 0 and say nothing on stderr. Returns its stdout.
     #[track_caller]
     fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
         let output = run(noos, args);
@@ -56,7 +34,6 @@ mod linux {
         String::from_utf8(output.stdout).expect("UTF-8 output")
     }
 
-    /// Run `noos <args>` and expect it to exit 1, print nothing, and say exactly `stderr`.
     #[track_caller]
     fn fails(noos: &mut Noos, args: &[&str], stderr: &str) {
         let output = run(noos, args);
@@ -80,20 +57,13 @@ mod linux {
         );
     }
 
-    /// How a [`SudoStub`] refuses.
     #[derive(Debug, Clone, Copy)]
     enum Refusal {
-        /// It exits 1, as after three wrong passwords.
         WrongPassword,
-        /// It is ended by SIGINT, as by Ctrl+C at its prompt.
         Cancelled,
-        /// It waits at its prompt until it is interrupted, and then exits 1, as `sudo` does when
-        /// Ctrl+C interrupts the terminal's foreground group.
         AtThePrompt,
     }
 
-    /// A `sudo` first on `PATH` that records each run and refuses, saying on stderr what `sudo`
-    /// says then.
     struct SudoStub {
         dir: tempfile::TempDir,
     }
@@ -120,7 +90,6 @@ mod linux {
             Self { dir }
         }
 
-        /// Give `noos` a `PATH` with this stub first.
         fn put_on(&self, noos: &mut Noos) {
             let path = std::env::join_paths(std::iter::once(self.dir.path().to_path_buf()).chain(
                 std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
@@ -129,14 +98,11 @@ mod linux {
             noos.env("PATH", path);
         }
 
-        /// Whether anything ran it.
         fn ran(&self) -> bool {
             self.dir.path().join("runs").exists()
         }
     }
 
-    /// A run with a stub `sudo` that refuses, and with `system` standing in for what the system
-    /// has.
     fn with_system(system: &str, refusal: Refusal) -> (Noos, SudoStub) {
         let mut noos = Noos::new();
         answer_on_a_port_of_its_own(&mut noos);
@@ -146,8 +112,6 @@ mod linux {
         (noos, sudo)
     }
 
-    /// Expect `noos` to have started no node, and to have written nothing of noos's: its data
-    /// directory isn't there.
     #[track_caller]
     fn no_node(noos: &Noos, what: &str) {
         assert!(!node_running(noos.config()), "{what}: no node is running");
@@ -158,9 +122,6 @@ mod linux {
         );
     }
 
-    /// Without systemd-resolved running, `noos dns setup` fails with `needs systemd-resolved`,
-    /// exit 1, before anything else: it starts no node and asks for no rights. With nftables
-    /// missing too, that is still what it says, as systemd-resolved is checked first.
     #[test]
     fn setup_without_systemd_resolved_fails_before_anything_else() {
         for system in ["nftables", "none"] {
@@ -180,8 +141,6 @@ mod linux {
         }
     }
 
-    /// Without `nft`, `noos dns setup` fails with `needs nftables`, exit 1, before anything else:
-    /// it starts no node and asks for no rights.
     #[test]
     fn setup_without_nftables_fails_before_anything_else() {
         let (mut noos, sudo) = with_system("systemd-resolved", Refusal::WrongPassword);
@@ -196,8 +155,6 @@ mod linux {
         no_node(&noos, "without nftables");
     }
 
-    /// A value of `NOOS_TEST_DNS_SETUP_SYSTEM` it doesn't take fails `noos dns setup` as an
-    /// invalid environment variable does, before anything else.
     #[test]
     fn setup_with_an_invalid_system_variable_fails_before_anything_else() {
         for value in ["systemd", "nftables,iptables", "nftables;systemd-resolved"] {
@@ -217,10 +174,6 @@ mod linux {
         }
     }
 
-    /// With systemd-resolved and nftables there, `noos dns setup` asks `sudo` for administrator
-    /// rights before it starts a node. When `sudo` refuses, as after wrong passwords or when it is
-    /// cancelled, it fails with `noos dns setup needs administrator rights`, exit 1, says nothing
-    /// of what `sudo` said, and starts no node.
     #[test]
     fn setup_refused_by_sudo_starts_no_node() {
         for system in ["systemd-resolved,nftables", "nftables,systemd-resolved"] {
@@ -242,8 +195,6 @@ mod linux {
         }
     }
 
-    /// Wait up to 10 seconds for the first line of `noos dns` to be `first`, and return all it
-    /// printed.
     #[track_caller]
     fn until_dns_starts(noos: &mut Noos, first: &str) -> String {
         let deadline = Instant::now() + WAIT;
@@ -260,9 +211,6 @@ mod linux {
         }
     }
 
-    /// On a running node, DNS off or on, each failure of `noos dns setup` before the machine is
-    /// changed, a missing systemd-resolved, missing nftables and a refused `sudo`, leaves `noos
-    /// dns` as it was, and the node running.
     #[test]
     fn setup_failing_on_a_running_node_leaves_dns_as_it_was() {
         let failures = [
@@ -302,9 +250,6 @@ mod linux {
         }
     }
 
-    /// Ctrl+C at `sudo`'s prompt, which interrupts the terminal's whole foreground group, noos
-    /// with `sudo`, is a refusal: `noos dns setup` fails with `needs administrator rights`, exit
-    /// 1, and starts no node.
     #[test]
     fn ctrl_c_at_the_setup_prompt_is_a_refusal() {
         let (mut noos, sudo) = with_system("systemd-resolved,nftables", Refusal::AtThePrompt);

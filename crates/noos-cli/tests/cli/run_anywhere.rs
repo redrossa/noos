@@ -1,9 +1,3 @@
-//! `noos run` without a node ID: a command run on whichever node has room for it, this node in the
-//! current folder when it fits, and otherwise a member in a copy of it.
-//!
-//! The command is `noos-test-run` (see `tests/stub/run.rs`). On Linux, the nodes run on machines
-//! the tests make, as in [`crate::resources`], so what each has free is known.
-
 use std::{
     io::Write,
     path::Path,
@@ -17,23 +11,18 @@ use crate::{
     run::{Pair, RUN_FAILURE, assert_run_failure, log_lines},
 };
 
-/// What `noos run` says when no node fits.
 const NO_ROOM: &str = "no node has room for this command";
 
-/// The usage line of `noos run`, which its usage errors print.
 const USAGE: &str = "Usage: noos run [OPTIONS] [NODE_ID] -- <COMMAND>...";
 
-/// A variable only the `noos run` command has, not the node it talks to.
 const COMMAND_VAR: &str = "NOOS_TEST_RUN_COMMAND";
 
-/// A folder to run in, with `a.txt`.
 fn folder() -> TempDir {
     let dir = tempfile::tempdir().expect("a folder to run in");
     std::fs::write(dir.path().join("a.txt"), "alpha").expect("a file");
     dir
 }
 
-/// `noos run <options> -- noos-test-run <steps>` on `noos`, in `dir`, ready to run.
 fn anywhere<'a>(noos: &'a mut Noos, dir: &Path, options: &[&str], steps: &[&str]) -> &'a mut Noos {
     noos.current_dir(dir)
         .reset_args()
@@ -44,14 +33,12 @@ fn anywhere<'a>(noos: &'a mut Noos, dir: &Path, options: &[&str], steps: &[&str]
         .args(steps)
 }
 
-/// Run it, and wait for it.
 fn run_anywhere(noos: &mut Noos, dir: &Path, options: &[&str], steps: &[&str]) -> Output {
     anywhere(noos, dir, options, steps)
         .output()
         .expect("run noos run")
 }
 
-/// Whether `a` and `b` are the same folder.
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -59,7 +46,6 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Expect `output` to be a command's success, nothing said on stderr, and return its stdout lines.
 fn ran(output: &Output) -> Vec<String> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
@@ -70,9 +56,6 @@ fn ran(output: &Output) -> Vec<String> {
         .collect()
 }
 
-/// With no requirements this node always fits, so in a network whose member would take the run,
-/// the command runs here: in the current folder itself, with this command's environment, input,
-/// output and exit code, and with nothing in either node's `runs.log`.
 #[test]
 fn without_a_node_id_it_runs_here_in_the_current_folder() {
     let mut pair = Pair::start();
@@ -119,7 +102,6 @@ fn without_a_node_id_it_runs_here_in_the_current_folder() {
     );
     assert_eq!(lines[1], "set for noos run");
     assert_eq!(lines[2], "typed in");
-    // Written in the folder itself, while it ran.
     assert_eq!(
         std::fs::read_to_string(dir.path().join("b.txt")).expect("b.txt"),
         "beta"
@@ -128,7 +110,6 @@ fn without_a_node_id_it_runs_here_in_the_current_folder() {
     assert_eq!(log_lines(pair.here.config()), Vec::<String>::new());
 }
 
-/// Outside a network, the command runs on this node, which also starts it.
 #[test]
 fn outside_a_network_it_runs_here() {
     let dir = folder();
@@ -150,7 +131,6 @@ fn outside_a_network_it_runs_here() {
     assert_eq!(lines[1], "done");
 }
 
-/// When nothing has room, outside a network or in one, it fails, and nothing runs.
 #[test]
 fn when_no_node_has_room_it_fails() {
     let mut pair = Pair::start();
@@ -175,7 +155,6 @@ fn when_no_node_has_room_it_fails() {
     assert_eq!(pair.there_log(), Vec::<String>::new());
 }
 
-/// A command this node can't start is reported with this node's ID, as a member's would be.
 #[test]
 fn a_command_this_node_cannot_start_is_reported_with_its_id() {
     let dir = folder();
@@ -196,8 +175,6 @@ fn a_command_this_node_cannot_start_is_reported_with_its_id() {
     assert_run_failure(&output, &format!("{this} could not start {missing}"));
 }
 
-/// Requirements that aren't valid, or that go with a node ID, and `--here` without one, are usage
-/// errors, which exit 255 like every other failure of `noos run`.
 #[test]
 fn invalid_requirements_are_usage_errors_that_exit_255() {
     let id = crate::common::STRANGER_HEX;
@@ -238,7 +215,6 @@ fn invalid_requirements_are_usage_errors_that_exit_255() {
     }
 }
 
-/// `noos run --help` describes the requirements.
 #[test]
 fn help_describes_the_requirements() {
     let output = Noos::new()
@@ -271,8 +247,6 @@ fn help_describes_the_requirements() {
     assert!(help.contains(USAGE), "{help}");
 }
 
-/// A command run here is stopped by SIGTERM and Ctrl+C, which `noos run` exits 143 and 130 with,
-/// and one a signal ends exits 128 + its number.
 #[cfg(unix)]
 #[test]
 fn a_command_run_here_stops_and_exits_as_with_a_member() {
@@ -313,7 +287,6 @@ fn a_command_run_here_stops_and_exits_as_with_a_member() {
     }
 }
 
-/// Nodes on machines the tests make, whose free memory, threads and GPU memory are known.
 #[cfg(target_os = "linux")]
 mod machines {
     use noos_node::NodeId;
@@ -326,7 +299,6 @@ mod machines {
         run::{assert_run_failure, log_lines},
     };
 
-    /// A [`Machine::full`] with `kib` KiB of memory available, as `/proc/meminfo` says.
     fn machine(model: &str, kib: u64) -> Machine {
         let machine = Machine::full(model);
         machine.file(
@@ -336,15 +308,10 @@ mod machines {
         machine
     }
 
-    /// The `free` line `noos resources` shows for `gib` GiB.
     fn free_line(gib: &str) -> String {
         format!("\n  free    {gib} GiB\n")
     }
 
-    /// This node, with 19.5 GiB free, and two members: `most` with 40 GiB free and `next` with
-    /// 30 GiB, once this node has measured its usage and both members' have arrived.
-    ///
-    /// Its fields go in the order they stop: the nodes before their machines.
     struct Network {
         here: Noos,
         most: Inviter,
@@ -393,7 +360,6 @@ mod machines {
         }
     }
 
-    /// The lines of `runs.log` that say `node` started a run.
     fn started(config: &noos_node::Config, node: NodeId) -> Vec<String> {
         log_lines(config)
             .into_iter()
@@ -402,9 +368,6 @@ mod machines {
             .collect()
     }
 
-    /// This node runs a command it has room for, even when a member has more. When it hasn't, the
-    /// fitting member with the most free memory runs it, in a copy of the current folder whose
-    /// changes come back, as `noos run <NODE_ID> --here` would, and nothing says which node it was.
     #[test]
     fn it_runs_here_when_this_node_fits_and_otherwise_on_the_member_with_most_free_memory() {
         let mut net = Network::start();
@@ -413,7 +376,6 @@ mod machines {
         let here_id = net.here_id();
         let dir = folder();
 
-        // 19.5 GiB is 19968 MiB, to the byte.
         let lines = ran(&run_anywhere(
             &mut net.here,
             dir.path(),
@@ -441,7 +403,6 @@ mod machines {
         assert_eq!(started(net.most.config(), here_id).len(), 1);
         assert_eq!(started(net.next.config(), here_id), Vec::<String>::new());
 
-        // Only `next` and `most` have 30 GiB free, and `most` has more.
         ran(&run_anywhere(
             &mut net.here,
             dir.path(),
@@ -452,8 +413,6 @@ mod machines {
         assert_eq!(started(net.next.config(), here_id), Vec::<String>::new());
     }
 
-    /// A member that doesn't accept the run is passed over for the next fitting node, and when
-    /// none is left the error is the last member's.
     #[test]
     fn it_passes_over_members_that_do_not_accept_it() {
         let mut net = Network::start();
@@ -461,13 +420,11 @@ mod machines {
         let (most, next_id) = (net.most.id(), net.next.id());
         let dir = folder();
 
-        // Neither accepts: `next` was tried last.
         let output = run_anywhere(&mut net.here, dir.path(), &["--memory", "25GiB"], &[]);
         assert_run_failure(
             &output,
             &format!("{next_id} does not accept noos run from this node"),
         );
-        // Only `most` fits.
         let output = run_anywhere(&mut net.here, dir.path(), &["--memory", "35GiB"], &[]);
         assert_run_failure(
             &output,
@@ -489,15 +446,11 @@ mod machines {
         assert_run_failure(&output, NO_ROOM);
     }
 
-    /// Outside a network, this node runs the command when it fits each requirement given, by its
-    /// free threads, its free memory to the byte and its GPU's free memory, and otherwise there is
-    /// no room.
     #[test]
     fn outside_a_network_it_runs_here_only_when_this_node_fits() {
         let machine = machine("Here CPU", 20_447_232);
         let mut here = Noos::new();
         machine.host(here.arg("start")).assert().success();
-        // A quarter of each CPU's ticks used.
         machine.stat(|_| [200, 0, 50, 650, 100, 0, 0, 0, 0, 0]);
         until_shown(&mut here, MEASURED_WITHIN, "the node measured", |shown| {
             shown.contains("\n  busy    25%\n") && shown.contains(&free_line("19.5"))
@@ -525,8 +478,6 @@ mod machines {
         }
     }
 
-    /// A value the node can't measure never fits a requirement given, however small, and one
-    /// that isn't given still fits.
     #[test]
     fn an_unknown_value_never_fits() {
         let machine = Machine::full("Here CPU");
