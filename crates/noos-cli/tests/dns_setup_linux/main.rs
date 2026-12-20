@@ -4,9 +4,9 @@
 mod shared;
 
 use shared::{
-    ATTEMPT, Device, FIRST, Http, Machine, Network, Node, Refusal, SudoStub, WAIT, answer_ssh, at,
-    break_the_node, closed_without_any_bytes, fails_to_start_the_node, free_port, get, listing,
-    machine_lock, needs_rights, on_ci, run, sudo, unreachable, until_answered, until_curl,
+    ATTEMPT, Device, FIRST, Http, Machine, Network, WAIT, answer_ssh, at, closed_without_any_bytes,
+    free_port, get, listing, machine_lock, on_ci, run, sudo, unreachable, until_answered,
+    until_curl,
 };
 
 use std::{
@@ -413,12 +413,6 @@ impl Device for Snapshot {
     }
 }
 
-impl Machine<Snapshot> {
-    fn take() -> Option<Self> {
-        Snapshot::machine()
-    }
-}
-
 fn clean(before: &Snapshot) {
     if unit_known() || has_table() {
         sudo(&[env!("CARGO_BIN_EXE_noos"), "dns", "remove", "--apply"]);
@@ -511,17 +505,10 @@ fn setup_reaches_a_service_on_a_member_by_name_at_any_port() {
 
 #[test]
 fn setup_reaches_next_exposed_at_3000_by_name_and_resolvectl_shows_it() {
-    let Some(_machine) = Machine::take() else {
+    let Some((net, server, _machine)) = shared::next_at_3000::<Snapshot>() else {
         return;
     };
-    let net = Network::start();
-    let server = Http::serve_on(3000, "next at 3000");
-    net.member.quiet(&["expose", "next", "tcp:127.0.0.1:3000"]);
-
-    net.this.setup();
-
-    net.this
-        .until_dns(&listing(&net.this.server(), &[("next", FIRST, 3000, true)]));
+    shared::next_at_3000_is_listed(&net.this);
     until_resolvectl_shows("next.reno.noos", FIRST);
     until_curl("http://next.reno.noos/", "next at 3000");
     until_curl("http://next.reno.noos:3000/", "next at 3000");
@@ -538,7 +525,7 @@ fn setup_reaches_next_exposed_at_3000_by_name_and_resolvectl_shows_it() {
 
 #[test]
 fn ssh_reaches_the_ssh_server_of_a_service_by_name() {
-    let Some(_machine) = Machine::take() else {
+    let Some(_machine) = Snapshot::machine() else {
         return;
     };
     let net = Network::start();
@@ -590,7 +577,7 @@ fn ssh_reaches_the_ssh_server_of_a_service_by_name() {
 
 #[test]
 fn a_service_at_a_port_below_1024_is_listening_after_setup() {
-    let Some(_machine) = Machine::take() else {
+    let Some(_machine) = Snapshot::machine() else {
         return;
     };
     let net = Network::start();
@@ -614,7 +601,7 @@ fn each_address_goes_to_its_own_service_at_any_port() {
 
 #[test]
 fn addresses_above_127_77_0_254_are_reached_at_any_port() {
-    let Some(_machine) = Machine::take() else {
+    let Some(_machine) = Snapshot::machine() else {
         return;
     };
     let (last, above) = (
@@ -675,20 +662,9 @@ fn a_connection_no_node_accepts_is_closed_without_any_bytes_at_any_port() {
 
 #[test]
 fn setup_is_kept_by_the_system() {
-    let Some(_machine) = Machine::take() else {
+    let Some((net, kept, _machine)) = shared::kept_running::<Snapshot>("kept by the system") else {
         return;
     };
-    let copy = tempfile::tempdir().expect("a folder for a copy of noos");
-    let exe = copy.path().join("noos");
-    std::fs::copy(env!("CARGO_BIN_EXE_noos"), &exe).expect("copy noos");
-    let mut net = Network::start_with(|node| node.exe = exe.clone());
-    let kept = Http::serve("kept by the system");
-    net.this.quiet(&["expose", "kept", &kept.tcp()]);
-
-    net.this.setup();
-
-    std::fs::remove_file(&exe).expect("remove the copy of noos");
-    net.this.exe = PathBuf::from(env!("CARGO_BIN_EXE_noos"));
     assert_eq!(
         unit_enabled(),
         (true, "enabled\n".to_owned()),
@@ -766,25 +742,14 @@ impl Drop for TheirTable {
 
 #[test]
 fn setup_leaves_the_firewall_and_other_loopback_connections_alone() {
-    let Some(_machine) = Machine::take() else {
+    let Some(_machine) = Snapshot::machine() else {
         return;
     };
     let theirs_server = Http::serve("their rule's server");
     let theirs = TheirTable::load(theirs_server.port);
     let before = Snapshot::take();
     until_answered(at(Ipv4Addr::new(127, 78, 0, 1), 9), "their rule's server");
-    let net = Network::start();
-    let server = Http::serve("the server itself");
-    net.this.quiet(&["expose", "alone", &server.tcp()]);
-    let other = Http::serve("another server");
-
-    net.this.setup();
-
-    net.this.until_dns(&listing(
-        &net.this.server(),
-        &[("alone", FIRST, server.port, true)],
-    ));
-    until_curl("http://alone.reno.noos/", "the server itself");
+    let (net, server, other) = shared::alone_is_set_up();
     Snapshot::take().kept(&before);
     assert!(
         tables(&ruleset()).contains_key(&format!("table ip {}", theirs.name)),
@@ -801,12 +766,7 @@ fn setup_leaves_the_firewall_and_other_loopback_connections_alone() {
         Ok("another server")
     );
     for address in [Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2)] {
-        let listener = TcpListener::bind((address, 0)).expect("a listener");
-        let addr = listener.local_addr().expect("its address");
-        let _client = TcpStream::connect_timeout(&addr, WAIT).expect("connect to the listener");
-        listener
-            .accept()
-            .expect("the listener takes the connection");
+        shared::a_listener_takes_a_connection(address);
     }
 
     net.this.quiet(&["dns", "remove"]);
@@ -816,7 +776,7 @@ fn setup_leaves_the_firewall_and_other_loopback_connections_alone() {
 
 #[test]
 fn names_not_ending_in_noos_resolve_as_before() {
-    let Some(_machine) = Machine::take() else {
+    let Some(_machine) = Snapshot::machine() else {
         return;
     };
     let host = run("hostname", &[]).1.trim().to_owned();
@@ -826,13 +786,7 @@ fn names_not_ending_in_noos_resolve_as_before() {
         .filter(|(_, found)| !found.is_empty())
         .collect();
     let internet = !getent("github.com").is_empty();
-    let net = Network::start();
-    let server = Http::serve("next");
-    net.this.quiet(&["expose", "next", &server.tcp()]);
-
-    net.this.setup();
-
-    until_curl("http://next.reno.noos/", "next");
+    let (_net, _server) = shared::next_served("http://next.reno.noos/");
     for (name, found) in &local {
         assert_eq!(&getent(name), found, "{name} resolves as before");
     }
@@ -959,7 +913,7 @@ fn global_answer(query: &[u8]) -> Option<Vec<u8>> {
 
 #[test]
 fn setup_sends_noos_names_to_the_node_past_a_global_dns_server() {
-    let Some(_machine) = Machine::take() else {
+    let Some(_machine) = Snapshot::machine() else {
         return;
     };
     let global = GlobalDns::start();
@@ -988,14 +942,9 @@ fn setup_sends_noos_names_to_the_node_past_a_global_dns_server() {
 
 #[test]
 fn setup_again_points_lookups_where_the_node_answers_now() {
-    let Some(machine) = Machine::take() else {
+    let Some((mut net, first, machine)) = shared::first_is_served_twice::<Snapshot>() else {
         return;
     };
-    let mut net = Network::start();
-    let first = Http::serve("before the restart");
-    net.this.quiet(&["expose", "first", &first.tcp()]);
-    net.this.setup();
-    net.this.setup();
     until_looked_up("first.reno.noos", FIRST);
     until_curl("http://first.reno.noos/", "before the restart");
 
@@ -1026,7 +975,7 @@ fn setup_while_the_node_cannot_answer_points_lookups_there_all_the_same() {
 
 #[test]
 fn setup_points_lookups_at_the_numeric_address_of_the_host() {
-    let Some(_machine) = Machine::take() else {
+    let Some(_machine) = Snapshot::machine() else {
         return;
     };
     let mut net = Network::start_with(|node| {
@@ -1130,29 +1079,18 @@ impl Drop for Sink {
 
 #[test]
 fn setup_sends_the_ports_where_no_other_program_listens() {
-    let Some(_machine) = Machine::take() else {
+    let Some(_machine) = Snapshot::machine() else {
         return;
     };
     let theirs = Sink::first_free(Ipv4Addr::UNSPECIFIED, 40_000);
-    let net = Network::start();
-    let server = Http::serve("not theirs");
-    net.this.quiet(&["expose", "next", &server.tcp()]);
-
-    net.this.setup();
-
-    net.this.until_dns(&listing(
-        &net.this.server(),
-        &[("next", FIRST, server.port, true)],
-    ));
-    for port in [server.port].into_iter().chain(other_ports()) {
-        until_curl(&format!("http://next.reno.noos:{port}/"), "not theirs");
-    }
+    let (_net, server, _expected) = shared::next_is_set_up("not theirs");
+    shared::next_at_every_port(&server, "not theirs");
     assert_eq!(theirs.got(), b"", "the other program was sent nothing");
 }
 
 #[test]
 fn listeners_of_other_programs_on_localhost_get_none_of_the_connections() {
-    let Some(_machine) = Machine::take() else {
+    let Some(_machine) = Snapshot::machine() else {
         return;
     };
     let mut others = vec![Sink::first_free(Ipv4Addr::LOCALHOST, 40_000)];
@@ -1161,24 +1099,7 @@ fn listeners_of_other_programs_on_localhost_get_none_of_the_connections() {
         Ipv4Addr::LOCALHOST,
         40_254.max(others[1].port + 1),
     ));
-    let net = Network::start();
-    let server = Http::serve("not theirs");
-    net.this.quiet(&["expose", "next", &server.tcp()]);
-    net.this.setup();
-
-    for restart in [false, true] {
-        if restart {
-            net.this.stop();
-            net.this.dns();
-        }
-        net.this.until_dns(&listing(
-            &net.this.server(),
-            &[("next", FIRST, server.port, true)],
-        ));
-        for port in [server.port].into_iter().chain(other_ports()) {
-            until_curl(&format!("http://next.reno.noos:{port}/"), "not theirs");
-        }
-    }
+    let _net = shared::listeners_reach_only_their_own_services();
     for other in &others {
         assert_eq!(other.got(), b"", "a listener on 127.0.0.1 was sent nothing");
     }
@@ -1186,12 +1107,9 @@ fn listeners_of_other_programs_on_localhost_get_none_of_the_connections() {
 
 #[test]
 fn remove_undoes_everything_setup_did() {
-    let Some(machine) = Machine::take() else {
+    let Some((net, gone, machine)) = shared::gone_exposed::<Snapshot>() else {
         return;
     };
-    let net = Network::start();
-    let gone = Http::serve("before the remove");
-    net.this.quiet(&["expose", "gone", &gone.tcp()]);
     let ports: Vec<u16> = [gone.port].into_iter().chain(other_ports()).collect();
     let reached: Vec<bool> = ports.iter().map(|port| reaches(at(FIRST, *port))).collect();
     assert!(
@@ -1238,18 +1156,12 @@ fn remove_undoes_everything_setup_did() {
 
 #[test]
 fn a_state_folder_that_was_there_stays_as_it_was() {
-    let Some(_machine) = Machine::take() else {
+    let Some(_machine) = Snapshot::machine() else {
         return;
     };
     let folder = Path::new("/var/lib/noos");
     assert!(sudo(&["mkdir", "-m", "711", "/var/lib/noos"]).0);
-    let net = Network::start();
-    let server = Http::serve("next");
-    net.this.quiet(&["expose", "next", &server.tcp()]);
-
-    net.this.setup();
-
-    until_curl("http://next.reno.noos:1/", "next");
+    let (net, _server) = shared::next_served("http://next.reno.noos:1/");
     let mode = |path: &Path| {
         std::fs::metadata(path)
             .map(|meta| meta.mode() & 0o7777)
@@ -1274,29 +1186,7 @@ fn a_state_folder_that_was_there_stays_as_it_was() {
 
 #[test]
 fn remove_on_a_device_that_is_not_set_up_does_nothing_at_all() {
-    let Some(machine) = Machine::take() else {
-        return;
-    };
-    let mut stopped = Node::new();
-    let sudo = SudoStub::new(Refusal::WrongPassword);
-    sudo.put_on(&mut stopped);
-    stopped.quiet(&["dns", "remove"]);
-    assert!(!sudo.ran(), "`noos dns remove` asked for no rights");
-    assert!(!stopped.noos_home().exists(), "no node started");
-
-    let net = Network::start();
-    let on = Http::serve("on by itself");
-    net.this.quiet(&["expose", "on", &on.tcp()]);
-    net.this.quiet(&["dns", "on"]);
-    net.this
-        .until_dns_first_line(&format!("on, answering on {}", net.this.server()));
-    net.this.quiet(&["dns", "remove"]);
-    assert_eq!(
-        net.this.dns().lines().next(),
-        Some(format!("on, answering on {}", net.this.server()).as_str()),
-        "`noos dns` is still on"
-    );
-    assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
+    shared::remove_when_no_setup_was_done_changes_nothing::<Snapshot>("the device is as it was");
 }
 
 #[test]
@@ -1308,53 +1198,11 @@ fn setup_without_administrator_rights_changes_nothing() {
 
 #[test]
 fn remove_without_administrator_rights_changes_nothing() {
-    let Some(machine) = Machine::take() else {
-        return;
-    };
-    for refusal in [Refusal::WrongPassword, Refusal::Cancelled] {
-        let mut net = Network::start();
-        let kept = Http::serve("still set up");
-        net.this.quiet(&["expose", "kept", &kept.tcp()]);
-        net.this.setup();
-        let expected = listing(&net.this.server(), &[("kept", FIRST, kept.port, true)]);
-        net.this.until_dns(&expected);
-        until_curl("http://kept.reno.noos/", "still set up");
-        let set_up = Snapshot::take();
-        let sudo = SudoStub::new(refusal);
-        sudo.put_on(&mut net.this);
-
-        net.this.fails(&["dns", "remove"], &needs_rights("remove"));
-
-        assert!(sudo.ran(), "{refusal:?}: `noos dns remove` asked sudo");
-        assert_eq!(net.this.dns(), expected, "{refusal:?}");
-        assert_eq!(
-            Snapshot::take(),
-            set_up,
-            "{refusal:?}: the device is still set up"
-        );
-        until_curl("http://kept.reno.noos:8080/", "still set up");
-
-        let mut fresh = Node::new();
-        let top = fresh.home.path().join("not");
-        let home = top.join("there").join("noos");
-        fresh.env("NOOS_HOME", &home.to_string_lossy());
-        let sudo = SudoStub::new(refusal);
-        sudo.put_on(&mut fresh);
-        fresh.fails(&["dns", "remove"], &needs_rights("remove"));
-        assert!(sudo.ran(), "{refusal:?}: `noos dns remove` asked sudo");
-        assert!(
-            !top.exists(),
-            "{refusal:?}: {} and the folders under it weren't made",
-            top.display()
-        );
-        assert_eq!(
-            Snapshot::take(),
-            set_up,
-            "{refusal:?}: the device is still set up"
-        );
-
-        clean(&machine.before);
-    }
+    shared::remove_without_administrator_rights_changes_nothing::<Snapshot>(
+        "the device is still set up",
+        true,
+        clean,
+    );
 }
 
 #[test]
@@ -1367,82 +1215,25 @@ fn ctrl_c_at_the_prompt_is_a_refusal() {
 
 #[test]
 fn a_failing_step_says_what_is_left_and_remove_undoes_it() {
-    let Some(machine) = Machine::take() else {
-        return;
-    };
-    let mut net = Network::start();
-    let server = Http::serve("half set up");
-    net.this.quiet(&["expose", "next", &server.tcp()]);
-    net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "unit");
-
-    net.this.fails(
-        &["dns", "setup"],
-        "noos: the unit step failed, as NOOS_TEST_DNS_SETUP_FAIL asks; this device is left \
-         partly set up; run `noos dns remove` to undo it\n",
-    );
-
-    assert_eq!(net.this.dns(), "off\n");
-    net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "");
-    net.this.quiet(&["dns", "remove"]);
-    assert_eq!(net.this.dns(), "off\n");
-    assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
+    shared::a_failing_step_says_what_is_left::<Snapshot>("unit", "device", |node| {
+        assert_eq!(node.dns(), "off\n");
+    });
 }
 
 #[test]
 fn setup_whose_node_cannot_start_says_so_and_runs_again() {
-    let Some(_machine) = Machine::take() else {
-        return;
-    };
-    let net = Network::start();
-    let server = Http::serve("after a retry");
-    net.this.quiet(&["expose", "next", &server.tcp()]);
-    net.this.stop();
-    let put_back = break_the_node(&net.this);
-
-    fails_to_start_the_node(
-        &net.this,
-        &["dns", "setup"],
-        "this device is set up, but noos dns isn't on; run `noos dns setup` again once the node \
-         starts, or `noos dns remove` to undo the setup",
-    );
-    assert_eq!(
-        unit_enabled(),
-        (true, "enabled\n".to_owned()),
-        "the device is set up"
-    );
-
-    put_back();
-    net.this.setup();
-    net.this.until_dns(&listing(
-        &net.this.server(),
-        &[("next", FIRST, server.port, true)],
-    ));
-    until_curl("http://next.reno.noos/", "after a retry");
+    shared::setup_whose_node_cannot_start::<Snapshot>("device", || {
+        assert_eq!(
+            unit_enabled(),
+            (true, "enabled\n".to_owned()),
+            "the device is set up"
+        );
+    });
 }
 
 #[test]
 fn remove_whose_node_cannot_start_says_so_and_runs_again() {
-    let Some(machine) = Machine::take() else {
-        return;
-    };
-    let net = Network::start();
-    let server = Http::serve("before a retry");
-    net.this.quiet(&["expose", "next", &server.tcp()]);
-    net.this.setup();
-    until_curl("http://next.reno.noos/", "before a retry");
-    net.this.stop();
-    let put_back = break_the_node(&net.this);
-
-    fails_to_start_the_node(
-        &net.this,
-        &["dns", "remove"],
-        "this device's setup is undone, but noos dns may still be on; run `noos dns remove` \
-         again once the node starts",
-    );
-    assert!(!unit_known(), "the device's setup is undone");
-
-    put_back();
-    net.this.quiet(&["dns", "remove"]);
-    assert_eq!(net.this.dns(), "off\n");
-    assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
+    shared::remove_whose_node_cannot_start::<Snapshot>("device", || {
+        assert!(!unit_known(), "the device's setup is undone");
+    });
 }

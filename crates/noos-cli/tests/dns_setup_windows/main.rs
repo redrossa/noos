@@ -4,8 +4,8 @@
 mod shared;
 
 use shared::{
-    Device, FIRST, Http, Machine, Node, WAIT, at, free_port, listing, machine_lock, needs_rights,
-    on_ci, run,
+    Device, FIRST, Http, Machine, Network, Node, WAIT, at, free_port, listing, machine_lock,
+    needs_rights, on_ci, run,
 };
 
 use std::{
@@ -319,12 +319,6 @@ impl Device for Snapshot {
     }
 }
 
-impl Machine<Snapshot> {
-    fn take() -> Option<Self> {
-        Snapshot::machine()
-    }
-}
-
 fn clean(before: &Snapshot) {
     for rule in nrpt_rules() {
         if rule.is_noos() && !before.rules.contains(&rule) {
@@ -512,7 +506,7 @@ enum Where {
 }
 
 fn setup_reaches_basalt(place: Where) {
-    let Some(machine) = Machine::take() else {
+    let Some(machine) = Snapshot::machine() else {
         return;
     };
     let net = Network::start();
@@ -544,19 +538,13 @@ fn setup_reaches_basalt_on_a_member_by_name() {
 
 #[test]
 fn next_is_reached_only_at_the_port_it_was_exposed_at() {
-    let Some(_machine) = Machine::take() else {
-        return;
-    };
     let port_80_taken = TcpStream::connect_timeout(&at(FIRST, 80), WAIT).is_ok();
     if port_80_taken {
         eprintln!("note: something outside noos listens on {}", at(FIRST, 80));
     }
-    let net = Network::start();
-    let server = Http::serve_on(3000, "next at 3000");
-    net.member.quiet(&["expose", "next", "tcp:127.0.0.1:3000"]);
-
-    net.this.setup();
-
+    let Some((net, server, _machine)) = shared::next_at_3000::<Snapshot>() else {
+        return;
+    };
     net.this
         .until_dns(&listing(SERVER, &[("next", FIRST, 3000, true)]));
     until_curl("http://next.reno.noos:3000/", "next at 3000");
@@ -579,7 +567,7 @@ fn next_is_reached_only_at_the_port_it_was_exposed_at() {
 
 #[test]
 fn names_not_ending_in_noos_resolve_as_before() {
-    let Some(_machine) = Machine::take() else {
+    let Some(_machine) = Snapshot::machine() else {
         return;
     };
     let host = std::env::var("COMPUTERNAME").expect("COMPUTERNAME");
@@ -617,7 +605,7 @@ fn names_not_ending_in_noos_resolve_as_before() {
 
 #[test]
 fn the_rule_is_kept_by_windows_with_the_node_stopped() {
-    let Some(machine) = Machine::take() else {
+    let Some(machine) = Snapshot::machine() else {
         return;
     };
     let net = Network::start();
@@ -642,17 +630,10 @@ fn the_rule_is_kept_by_windows_with_the_node_stopped() {
 
 #[test]
 fn setup_again_succeeds_and_changes_nothing() {
-    let Some(machine) = Machine::take() else {
+    let Some(machine) = Snapshot::machine() else {
         return;
     };
-    let net = Network::start();
-    let basalt = Http::serve_on(8080, "basalt");
-    net.member.quiet(&["expose", "basalt", &basalt.tcp()]);
-    net.this.setup();
-    let expected = listing(SERVER, &[("basalt", FIRST, 8080, true)]);
-    net.this.until_dns(&expected);
-    let set_up = Snapshot::take();
-    set_up.added_the_rule_to(&machine.before);
+    let (net, expected, set_up) = set_up_basalt(&machine);
 
     net.this.setup();
 
@@ -668,7 +649,7 @@ fn setup_again_succeeds_and_changes_nothing() {
 
 #[test]
 fn setup_fails_when_the_node_answers_on_another_port() {
-    let Some(machine) = Machine::take() else {
+    let Some(machine) = Snapshot::machine() else {
         return;
     };
     for address in [
@@ -730,13 +711,10 @@ fn setup_fails_when_the_node_answers_on_another_port() {
 
 #[test]
 fn remove_undoes_everything_setup_did() {
-    let Some(machine) = Machine::take() else {
+    let Some(machine) = Snapshot::machine() else {
         return;
     };
-    let net = Network::start();
-    let basalt = Http::serve_on(8080, "basalt");
-    net.member.quiet(&["expose", "basalt", &basalt.tcp()]);
-    net.this.setup();
+    let (net, _basalt) = basalt_is_set_up();
     until_resolved("basalt.reno.noos", FIRST);
 
     net.this.remove();
@@ -773,7 +751,7 @@ fn remove_undoes_everything_setup_did() {
 
 #[test]
 fn remove_on_a_device_that_is_not_set_up_changes_nothing() {
-    let Some(machine) = Machine::take() else {
+    let Some(machine) = Snapshot::machine() else {
         return;
     };
     let stopped = Node::new();
@@ -797,7 +775,7 @@ fn remove_on_a_device_that_is_not_set_up_changes_nothing() {
 
 #[test]
 fn setup_and_remove_without_administrator_rights_change_nothing() {
-    let Some(machine) = Machine::take() else {
+    let Some(machine) = Snapshot::machine() else {
         return;
     };
     let user = StandardUser::create();
@@ -824,17 +802,10 @@ fn setup_and_remove_without_administrator_rights_change_nothing() {
 
 #[test]
 fn remove_without_administrator_rights_leaves_the_setup() {
-    let Some(machine) = Machine::take() else {
+    let Some(machine) = Snapshot::machine() else {
         return;
     };
-    let net = Network::start();
-    let basalt = Http::serve_on(8080, "basalt");
-    net.member.quiet(&["expose", "basalt", &basalt.tcp()]);
-    net.this.setup();
-    let expected = listing(SERVER, &[("basalt", FIRST, 8080, true)]);
-    net.this.until_dns(&expected);
-    let set_up = Snapshot::take();
-    set_up.added_the_rule_to(&machine.before);
+    let (net, expected, set_up) = set_up_basalt(&machine);
     let user = StandardUser::create();
 
     user.needs_rights(&["dns", "remove"], &[]);
@@ -877,6 +848,57 @@ fn run_on(node: &Node, member: &Node, command: &[&str]) -> String {
     }
 }
 
+fn node_as_the_user() -> (Node, String) {
+    assert!(elevated(), "this test runs as an administrator");
+    let user = run_ok("whoami", &[]).trim().to_owned();
+    let this = Node::new();
+    (this, user)
+}
+
+fn accept_the_member(this: &Node) -> Node {
+    let member = Node::member();
+    this.invite(&member);
+    this.quiet(&["accept-runs", "add", &member.id()]);
+    member
+}
+
+fn waits_for_the_stop(this: &Node) {
+    this.stop();
+    let deadline = Instant::now() + WAIT;
+    while this.running() {
+        assert!(Instant::now() < deadline, "the node stopped");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn runs_as_the_user(this: &Node, member: &Node, user: &str, when: &str) {
+    assert_eq!(
+        run_on(this, member, &["whoami"]).trim(),
+        user,
+        "the node runs as this user"
+    );
+    not_an_administrator(&groups_of_the_node(this, member), when);
+}
+
+fn basalt_is_set_up() -> (Network, Http) {
+    let net = Network::start();
+    let basalt = Http::serve_on(8080, "basalt");
+    net.member.quiet(&["expose", "basalt", &basalt.tcp()]);
+
+    net.this.setup();
+
+    (net, basalt)
+}
+
+fn set_up_basalt(machine: &Machine<Snapshot>) -> (Network, String, Snapshot) {
+    let (net, _basalt) = basalt_is_set_up();
+    let expected = listing(SERVER, &[("basalt", FIRST, 8080, true)]);
+    net.this.until_dns(&expected);
+    let set_up = Snapshot::take();
+    set_up.added_the_rule_to(&machine.before);
+    (net, expected, set_up)
+}
+
 #[track_caller]
 fn not_an_administrator(groups: &[String], what: &str) {
     for line in groups {
@@ -903,74 +925,42 @@ fn not_an_administrator(groups: &[String], what: &str) {
 
 #[test]
 fn setup_and_remove_start_a_node_that_runs_as_the_user_not_as_an_administrator() {
-    let Some(_machine) = Machine::take() else {
+    let Some(_machine) = Snapshot::machine() else {
         return;
     };
-    assert!(elevated(), "this test runs as an administrator");
-    let user = run_ok("whoami", &[]).trim().to_owned();
-    let this = Node::new();
+    let (this, user) = node_as_the_user();
 
     this.setup();
 
     assert!(this.running(), "`noos dns setup` started the node");
     this.until_dns_first_line(&format!("on, answering on {SERVER}"));
-    let member = Node::member();
-    this.invite(&member);
-    this.quiet(&["accept-runs", "add", &member.id()]);
-    assert_eq!(
-        run_on(&this, &member, &["whoami"]).trim(),
-        user,
-        "the node runs as this user"
-    );
-    not_an_administrator(&groups_of_the_node(&this, &member), "after setup");
+    let member = accept_the_member(&this);
+    runs_as_the_user(&this, &member, &user, "after setup");
 
-    this.stop();
-    let deadline = Instant::now() + WAIT;
-    while this.running() {
-        assert!(Instant::now() < deadline, "the node stopped");
-        thread::sleep(Duration::from_millis(50));
-    }
+    waits_for_the_stop(&this);
 
     this.remove();
 
     assert!(this.running(), "`noos dns remove` started the node");
     assert_eq!(this.dns(), "off\n");
-    assert_eq!(
-        run_on(&this, &member, &["whoami"]).trim(),
-        user,
-        "the node runs as this user"
-    );
-    not_an_administrator(&groups_of_the_node(&this, &member), "after remove");
+    runs_as_the_user(&this, &member, &user, "after remove");
 }
 
 #[test]
 fn while_set_up_an_elevated_command_starts_the_node_as_the_user_not_as_an_administrator() {
-    let Some(_machine) = Machine::take() else {
+    let Some(_machine) = Snapshot::machine() else {
         return;
     };
-    assert!(elevated(), "this test runs as an administrator");
-    let user = run_ok("whoami", &[]).trim().to_owned();
-    let this = Node::new();
+    let (this, user) = node_as_the_user();
     this.setup();
-    let member = Node::member();
-    this.invite(&member);
-    this.quiet(&["accept-runs", "add", &member.id()]);
-    this.stop();
-    let deadline = Instant::now() + WAIT;
-    while this.running() {
-        assert!(Instant::now() < deadline, "the node stopped");
-        thread::sleep(Duration::from_millis(50));
-    }
+    let member = accept_the_member(&this);
+
+    waits_for_the_stop(&this);
 
     this.until_dns_first_line(&format!("on, answering on {SERVER}"));
 
     assert!(this.running(), "`noos dns` started the node");
-    assert_eq!(
-        run_on(&this, &member, &["whoami"]).trim(),
-        user,
-        "the node runs as this user"
-    );
-    not_an_administrator(&groups_of_the_node(&this, &member), "after `noos dns`");
+    runs_as_the_user(&this, &member, &user, "after `noos dns`");
 
     this.remove();
 
@@ -1018,35 +1008,20 @@ fn start_in_the_foreground(this: &Node) -> std::process::Child {
 
 #[test]
 fn an_elevated_foreground_start_runs_the_node_without_administrator_rights_while_set_up() {
-    let Some(machine) = Machine::take() else {
+    let Some(machine) = Snapshot::machine() else {
         return;
     };
-    assert!(elevated(), "this test runs as an administrator");
-    let user = run_ok("whoami", &[]).trim().to_owned();
-    let this = Node::new();
+    let (this, user) = node_as_the_user();
     this.setup();
-    let member = Node::member();
-    this.invite(&member);
-    this.quiet(&["accept-runs", "add", &member.id()]);
-    this.stop();
-    let deadline = Instant::now() + WAIT;
-    while this.running() {
-        assert!(Instant::now() < deadline, "the node stopped");
-        thread::sleep(Duration::from_millis(50));
-    }
+    let member = accept_the_member(&this);
+
+    waits_for_the_stop(&this);
 
     let mut foreground = start_in_the_foreground(&this);
 
     Snapshot::take().added_the_rule_to(&machine.before);
-    assert_eq!(
-        run_on(&this, &member, &["whoami"]).trim(),
-        user,
-        "the node runs as this user"
-    );
-    not_an_administrator(
-        &groups_of_the_node(&this, &member),
-        "`noos start --foreground`",
-    );
+    runs_as_the_user(&this, &member, &user, "`noos start --foreground`");
+
     stop_in_the_foreground(&this, &mut foreground);
 
     this.quiet(&["start"]);
@@ -1061,24 +1036,17 @@ fn an_elevated_foreground_start_runs_the_node_without_administrator_rights_while
 
 #[test]
 fn an_elevated_invite_then_setup_runs_the_node_as_the_user_not_as_an_administrator() {
-    let Some(machine) = Machine::take() else {
+    let Some(machine) = Snapshot::machine() else {
         return;
     };
-    assert!(elevated(), "this test runs as an administrator");
-    let user = run_ok("whoami", &[]).trim().to_owned();
-    let this = Node::new();
+    let (this, user) = node_as_the_user();
     let member = Node::member();
 
     this.invite(&member);
 
     assert!(this.running(), "`noos invite` started the node");
     this.quiet(&["accept-runs", "add", &member.id()]);
-    assert_eq!(
-        run_on(&this, &member, &["whoami"]).trim(),
-        user,
-        "the node runs as this user"
-    );
-    not_an_administrator(&groups_of_the_node(&this, &member), "after invite");
+    runs_as_the_user(&this, &member, &user, "after invite");
 
     this.remove();
 
@@ -1089,12 +1057,7 @@ fn an_elevated_invite_then_setup_runs_the_node_as_the_user_not_as_an_administrat
     this.setup();
 
     this.until_dns_first_line(&format!("on, answering on {SERVER}"));
-    assert_eq!(
-        run_on(&this, &member, &["whoami"]).trim(),
-        user,
-        "the node runs as this user"
-    );
-    not_an_administrator(&groups_of_the_node(&this, &member), "after setup");
+    runs_as_the_user(&this, &member, &user, "after setup");
 
     this.remove();
 
