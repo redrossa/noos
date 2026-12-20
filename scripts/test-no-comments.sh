@@ -100,6 +100,24 @@ src/a.rs:3: /// g" "" src/d.rs ./src/b/c.rs src/a.rs
 fresh
 literal "no files" 0 "" ""
 
+# CRLF line endings: the carriage return is part of no line's text and no token.
+
+fresh
+printf '#[\r\n    doc = "note"\r\n]\r\nfn f() {}\r\n' >"$work/case/src/a.rs"
+literal "a CRLF #[doc = ...] attribute over several lines" 1 "src/a.rs:1: #[" "" src/a.rs
+
+fresh
+printf '#![\r\n    doc\r\n    =\r\n    "the crate"\r\n]\r\nfn f() {}\r\n' >"$work/case/src/a.rs"
+literal "a CRLF #![doc = ...] attribute over several lines" 1 "src/a.rs:1: #![" "" src/a.rs
+
+fresh
+printf 'fn f() {}\r\nlet x = 1; // note\r\n// SAFETY: fine\r\n' >"$work/case/src/a.rs"
+literal "a CRLF // comment, and a CRLF // SAFETY: comment" 1 "src/a.rs:2: let x = 1; // note" "" src/a.rs
+
+fresh
+printf '#[\r\n    doc(hidden)\r\n]\r\nfn f() {}\r\n' >"$work/case/src/a.rs"
+literal "a CRLF #[doc(...)] attribute is no comment" 0 "" "" src/a.rs
+
 fresh
 literal "a file it can't read" 1 "" "no-comments: cannot read src/missing.rs" src/missing.rs
 
