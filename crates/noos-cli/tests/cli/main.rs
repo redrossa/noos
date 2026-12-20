@@ -10,6 +10,7 @@ mod dns;
 mod dns_lookups;
 #[cfg(target_os = "linux")]
 mod dns_setup;
+mod duplication;
 mod e2e;
 mod errors;
 mod expose;
@@ -23,6 +24,7 @@ mod install;
 mod interop;
 mod invite;
 mod join;
+mod kept_tests;
 mod leave;
 #[cfg(unix)]
 mod leftover;
