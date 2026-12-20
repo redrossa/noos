@@ -334,6 +334,11 @@ impl Drop for Running {
 }
 
 pub(crate) fn exit_code(status: std::process::ExitStatus) -> i32 {
+    exit_code_or(status, -1)
+}
+
+#[must_use]
+pub fn exit_code_or(status: std::process::ExitStatus, without: i32) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -341,7 +346,21 @@ pub(crate) fn exit_code(status: std::process::ExitStatus) -> i32 {
             return 128 + signal;
         }
     }
-    status.code().unwrap_or(-1)
+    status.code().unwrap_or(without)
+}
+
+#[must_use]
+pub fn arg_bytes(arg: impl AsRef<std::ffi::OsStr>) -> Vec<u8> {
+    let arg = arg.as_ref();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        arg.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
 async fn serve(

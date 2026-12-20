@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Write as _},
+    io,
     net::IpAddr,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -13,8 +13,8 @@ use tokio::runtime::Runtime;
 use noos_node::{DNS_SETUP_LINUX_PORT_FILE, DNS_SETUP_UNIT, DNS_SETUP_UNIT_FILE, DnsAddress};
 
 use crate::dns_setup_shared::{
-    Failure, SETTLE_LIMIT, Step, checked, fail_point, failed, pick_port, remove_file, report, run,
-    sudo,
+    Failure, SETTLE_LIMIT, StateLines, Step, checked, exit_if_boot_failed, fail_point, feed,
+    install_as_root, lock_at, pick_port, read_state, remove_file, report, write_with_mode,
 };
 
 pub const ENV_TEST_DNS_SETUP_SYSTEM: &str = "NOOS_TEST_DNS_SETUP_SYSTEM";
@@ -46,7 +46,10 @@ fn ip() -> &'static str {
 
 const SETUP_NET: &str = "127.77.0.0/16";
 
-const SETUP_LEFT: &str = "this device is left partly set up; run `noos dns remove` to undo it";
+pub const THIS: &str = "this device";
+
+pub(crate) const SETUP_LEFT: &str =
+    "this device is left partly set up; run `noos dns remove` to undo it";
 
 const REMOVE_LEFT: &str =
     "this device is left partly set up; run `noos dns remove` again to finish";
@@ -56,33 +59,10 @@ pub fn is_set_up() -> bool {
 }
 
 pub fn setup(runtime: &Runtime, address: &DnsAddress) -> io::Result<()> {
-    let at = address
-        .socket_addrs()
-        .into_iter()
-        .next()
-        .expect("a DnsAddress stands for an address");
-    let nameserver = at.ip().to_string();
-    let port = at.port().to_string();
-    run(
-        runtime,
-        sudo(&["dns", "setup", "--apply", &nameserver, &port])?,
-        "setup",
-    )?;
-    match std::fs::read_to_string(PORT_FILE) {
-        Ok(text) if text.trim().parse::<u16>().is_ok() => Ok(()),
-        Ok(text) => Err(io::Error::other(format!(
-            "{PORT_FILE} has no port: {:?}; {SETUP_LEFT}",
-            text.trim()
-        ))),
-        Err(err) => Err(io::Error::other(format!(
-            "{PORT_FILE}: {err}; {SETUP_LEFT}"
-        ))),
-    }
+    crate::dns_setup_shared::setup(runtime, address, PORT_FILE, SETUP_LEFT)
 }
 
-pub fn remove(runtime: &Runtime) -> io::Result<()> {
-    run(runtime, sudo(&["dns", "remove", "--apply"])?, "remove")
-}
+pub use crate::dns_setup_shared::remove;
 
 pub fn check_system() -> io::Result<()> {
     let (resolved, nft) = what_the_system_has()?;
@@ -128,43 +108,30 @@ fn parse_system(value: &str) -> Option<(bool, bool)> {
     Some((resolved, nft))
 }
 
-fn resolved_running() -> bool {
-    Command::new("systemctl")
-        .args(["is-active", "--quiet", "systemd-resolved.service"])
+fn quiet_status(program: &str, args: &[&str]) -> io::Result<std::process::ExitStatus> {
+    Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+}
+
+fn resolved_running() -> bool {
+    quiet_status(
+        "systemctl",
+        &["is-active", "--quiet", "systemd-resolved.service"],
+    )
+    .is_ok_and(|status| status.success())
 }
 
 fn nft_installed() -> bool {
-    ["nft", "/usr/sbin/nft", "/sbin/nft"].iter().any(|nft| {
-        Command::new(nft)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    })
+    ["nft", "/usr/sbin/nft", "/sbin/nft"]
+        .iter()
+        .any(|nft| quiet_status(nft, &["--version"]).is_ok_and(|status| status.success()))
 }
 
-pub fn apply(nameserver: Option<&str>, port: Option<u16>) {
-    report(&apply_work(nameserver, port), SETUP_LEFT);
-}
-
-fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure> {
-    let (Some(nameserver), Some(port)) = (nameserver, port) else {
-        return Err(io::Error::other(
-            "noos dns setup --apply takes a nameserver and a port",
-        ))
-        .at(false);
-    };
-    let nameserver: IpAddr = nameserver
-        .parse()
-        .map_err(|_| io::Error::other(format!("{nameserver} is not a numeric address")))
-        .at(false)?;
+pub(crate) fn apply_work(nameserver: IpAddr, port: u16) -> Result<(), Failure> {
     let had_state_dir = Path::new(STATE_DIR).exists();
     let lock = lock().at(false)?;
     let kept = State::read().at(false)?;
@@ -246,10 +213,7 @@ pub fn boot() {
             .ok_or_else(|| io::Error::other(format!("{STATE_FILE} has no DNS server")))?;
         set_up_link(&server)
     })();
-    if let Err(err) = result {
-        eprintln!("noos: noos dns setup --boot: {err}");
-        std::process::exit(1);
-    }
+    exit_if_boot_failed(result);
 }
 
 pub fn undo() {
@@ -303,40 +267,12 @@ struct State {
 
 impl State {
     fn read() -> io::Result<Option<State>> {
-        let text = match std::fs::read_to_string(STATE_FILE) {
-            Ok(text) => text,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        Ok(Some(State::from_text(&text)))
-    }
-
-    fn from_text(text: &str) -> State {
-        let mut state = State::default();
-        for line in text.lines() {
-            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-            match key {
-                "port" => state.port = value.parse().ok(),
-                "server" => state.server = Some(value.to_owned()).filter(|value| !value.is_empty()),
-                "made" => match value {
-                    "state-dir" => state.made_state_dir = true,
-                    "helper-dir" => state.made_helper_dir = true,
-                    "unit-dir" => state.made_unit_dir = true,
-                    _ => (),
-                },
-                _ => (),
-            }
-        }
-        state
+        read_state(Path::new(STATE_FILE), State::from_text)
     }
 
     fn write(&self) -> io::Result<()> {
-        let text = self.to_text();
         make_state_dir()?;
-        let temp = Path::new(STATE_FILE).with_extension("tmp");
-        std::fs::write(&temp, text)?;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::rename(&temp, STATE_FILE)
+        write_with_mode(Path::new(STATE_FILE), &self.to_text(), 0o600)
     }
 
     fn to_text(&self) -> String {
@@ -361,26 +297,24 @@ impl State {
     }
 }
 
-fn lock() -> io::Result<std::fs::File> {
-    use std::os::unix::fs::MetadataExt;
-    loop {
-        make_state_dir()?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(LOCK_FILE)?;
-        file.lock()?;
-        let held = file.metadata()?;
-        match std::fs::metadata(LOCK_FILE) {
-            Ok(there) if there.dev() == held.dev() && there.ino() == held.ino() => {
-                return Ok(file);
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+impl StateLines for State {
+    fn take(&mut self, key: &str, value: &str) {
+        match key {
+            "port" => self.port = value.parse().ok(),
+            "server" => self.server = Some(value.to_owned()).filter(|value| !value.is_empty()),
+            "made" => match value {
+                "state-dir" => self.made_state_dir = true,
+                "helper-dir" => self.made_helper_dir = true,
+                "unit-dir" => self.made_unit_dir = true,
+                _ => (),
+            },
+            _ => (),
         }
     }
+}
+
+fn lock() -> io::Result<std::fs::File> {
+    lock_at(Path::new(LOCK_FILE), make_state_dir)
 }
 
 fn remove_lock(lock: std::fs::File, made_dir: bool) {
@@ -425,16 +359,9 @@ fn server_text(nameserver: IpAddr, port: u16) -> String {
 }
 
 fn link_exists() -> io::Result<bool> {
-    match Command::new(ip())
-        .args(["link", "show", "dev", LINK])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) => Ok(status.success()),
-        Err(err) => Err(io::Error::other(format!("{}: {err}", ip()))),
-    }
+    quiet_status(ip(), &["link", "show", "dev", LINK])
+        .map(|status| status.success())
+        .map_err(|err| io::Error::other(format!("{}: {err}", ip())))
 }
 
 fn set_up_link(server: &str) -> io::Result<()> {
@@ -517,16 +444,9 @@ fn until_resolved(args: &[&str], shown: impl Fn(&str) -> bool, then: String) -> 
 }
 
 fn table_exists() -> io::Result<bool> {
-    match Command::new(NFT)
-        .args(["list", "table", "ip", "noos"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) => Ok(status.success()),
-        Err(err) => Err(io::Error::other(format!("{NFT}: {err}"))),
-    }
+    quiet_status(NFT, &["list", "table", "ip", "noos"])
+        .map(|status| status.success())
+        .map_err(|err| io::Error::other(format!("{NFT}: {err}")))
 }
 
 fn table_rules(port: u16) -> String {
@@ -537,46 +457,29 @@ fn table_rules(port: u16) -> String {
 }
 
 fn nft_load(rules: &str) -> io::Result<()> {
-    let mut child = Command::new(NFT)
-        .args(["-f", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .expect("a piped stdin")
-        .write_all(rules.as_bytes())?;
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(failed(NFT, &["-f", "-"], &output.stderr))
-    }
+    feed(NFT, &["-f", "-"], rules)
 }
 
 fn install_helper(state: &mut State) -> io::Result<()> {
     let exe = std::env::current_exe()?;
-    let dir = helper_dir();
-    if !dir.exists() {
-        std::fs::create_dir_all(&dir)?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+    if made_dir(&helper_dir())? {
         state.made_helper_dir = true;
         state.write()?;
     }
-    let temp = Path::new(HELPER).with_extension("new");
-    std::fs::copy(&exe, &temp)?;
-    std::os::unix::fs::chown(&temp, Some(0), Some(0))?;
-    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))?;
-    std::fs::rename(&temp, HELPER)
+    install_as_root(&exe, HELPER)
+}
+
+fn made_dir(dir: &Path) -> io::Result<bool> {
+    if dir.exists() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+    Ok(true)
 }
 
 fn write_unit(state: &mut State) -> io::Result<()> {
-    let dir = unit_dir();
-    if !dir.exists() {
-        std::fs::create_dir_all(&dir)?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+    if made_dir(&unit_dir())? {
         state.made_unit_dir = true;
         state.write()?;
     }
@@ -603,17 +506,14 @@ WantedBy=multi-user.target
 }
 
 fn write_port_file(port: u16) -> io::Result<()> {
-    let path = Path::new(PORT_FILE);
     make_state_dir()?;
-    let temp = path.with_extension("tmp");
-    std::fs::write(&temp, format!("{port}\n"))?;
-    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644))?;
-    std::fs::rename(&temp, path)
+    write_with_mode(Path::new(PORT_FILE), &format!("{port}\n"), 0o644)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{State, link_routes, parse_system};
+    use crate::dns_setup_shared::StateLines;
 
     #[test]
     fn the_system_variable_takes_the_two_in_any_order_and_none() {

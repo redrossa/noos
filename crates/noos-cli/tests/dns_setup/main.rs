@@ -60,14 +60,7 @@ fn loopback() -> BTreeSet<Ipv4Addr> {
 }
 
 fn job_settled(shown: &str) -> bool {
-    let field = |name: &str| {
-        shown
-            .lines()
-            .find_map(|line| line.trim().strip_prefix(name)?.strip_prefix(" = "))
-            .map(str::trim)
-    };
-    field("state") == Some("not running")
-        && field("runs").and_then(|runs| runs.parse::<u32>().ok()) >= Some(1)
+    noos_cli::job_ran(shown)
 }
 
 fn job() -> Option<String> {
@@ -82,20 +75,7 @@ fn job_path() -> Option<PathBuf> {
 }
 
 fn noos_resolver() -> Option<BTreeMap<String, String>> {
-    let shown = run("scutil", &["--dns"]).1;
-    let mut blocks: Vec<BTreeMap<String, String>> = Vec::new();
-    for line in shown.lines() {
-        let line = line.trim();
-        if line.starts_with("resolver #") {
-            blocks.push(BTreeMap::new());
-        } else if let (Some(block), Some((key, value))) = (blocks.last_mut(), line.split_once(':'))
-        {
-            block.insert(key.trim().to_owned(), value.trim().to_owned());
-        }
-    }
-    blocks
-        .into_iter()
-        .find(|block| block.get("domain").map(String::as_str) == Some("noos"))
+    noos_cli::noos_resolver_in(&run("scutil", &["--dns"]).1)
 }
 
 fn looked_up(name: &str) -> Vec<String> {

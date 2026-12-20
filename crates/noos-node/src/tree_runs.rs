@@ -333,13 +333,7 @@ impl Inner {
                     None => return Err(ENOSPC),
                     Some(Place::Here) => (self.this, here(&command)?),
                     Some(Place::Member(_)) => {
-                        let members: Vec<NodeId> = places
-                            .iter()
-                            .filter_map(|place| match place {
-                                Place::Member(node) => Some(*node),
-                                Place::Here => None,
-                            })
-                            .collect();
+                        let members = crate::placement::members(&places);
                         self.on_first_member(&members, command).await?
                     }
                 }

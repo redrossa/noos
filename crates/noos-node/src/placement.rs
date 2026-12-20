@@ -92,6 +92,17 @@ pub fn places(needs: &Needs, resources: &Resources) -> Vec<Place> {
 }
 
 #[must_use]
+pub fn members(places: &[Place]) -> Vec<NodeId> {
+    places
+        .iter()
+        .filter_map(|place| match place {
+            Place::Member(node) => Some(*node),
+            Place::Here => None,
+        })
+        .collect()
+}
+
+#[must_use]
 pub fn tries_next(err: &NodeError) -> bool {
     matches!(
         err,

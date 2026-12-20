@@ -70,8 +70,10 @@ pub use network_name::NetworkName;
 pub use node::Node;
 pub use node_id::NodeId;
 pub use node_name::{NamedNode, NodeName};
-pub use placement::{Needs, Place, fits, free_threads, parse_cpus, parse_size, places, tries_next};
-pub use run::{RunEvent, RunInput, RunOutput, RunStop};
+pub use placement::{
+    Needs, Place, fits, free_threads, members, parse_cpus, parse_size, places, tries_next,
+};
+pub use run::{RunEvent, RunInput, RunOutput, RunStop, arg_bytes, exit_code_or};
 pub use services::Service;
 pub use sockets::{Address, Exposed, SocketName, TcpAddress, absolute_path};
 pub use text::{
