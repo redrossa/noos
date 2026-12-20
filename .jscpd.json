@@ -1,6 +1,5 @@
 {
   "path": ["crates"],
   "format": ["rust"],
-  "ignore": ["crates/noos-sys/**"],
   "exitCode": 1
 }

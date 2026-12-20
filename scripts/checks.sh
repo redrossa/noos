@@ -14,6 +14,7 @@ checks='cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 sh scripts/no-clippy-allow.sh
 sh scripts/no-comments-in-crates.sh
+jscpd
 cargo deny check
 cargo machete crates
 rumdl check .
