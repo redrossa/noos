@@ -54,5 +54,16 @@ fn f() {}
 #[allow(clippy::b)]
 fn g() {}'
 
+# Outside a git repository, as in the gate container: every Rust file under crates/.
+total=$((total + 1))
+rm -rf "$work/plain" && mkdir -p "$work/plain/crates/a/src"
+printf '#[allow(clippy::x)]\nfn f() {}\n' >"$work/plain/crates/a/src/lib.rs"
+out=$(cd "$work/plain" && GIT_CEILING_DIRECTORIES="$work" sh "$root/scripts/no-clippy-allow.sh" 2>&1)
+status=$?
+if [ "$status" != 1 ] || [ "$out" != "crates/a/src/lib.rs:1: #[allow(clippy::x)]" ]; then
+    failures=$((failures + 1))
+    printf 'FAIL: outside a git repository\n  status: %s (expected 1)\n  stdout: %s\n' "$status" "$out"
+fi
+
 printf '%s checks, %s failed\n' "$total" "$failures"
 [ "$failures" -eq 0 ]
