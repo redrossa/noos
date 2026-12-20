@@ -1,45 +1,6 @@
-use std::process::Output;
-
-use crate::common::Noos;
 #[cfg(unix)]
 use crate::common::{Inviter, joined_node};
-
-fn run(noos: &mut Noos, args: &[&str]) -> Output {
-    noos.reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary")
-}
-
-fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-
-    String::from_utf8(output.stdout).expect("UTF-8 output")
-}
-
-fn fails_with(noos: &mut Noos, args: &[&str], error: &str) {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "`noos {}`: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, error, "`noos {}`", args.join(" "));
-    assert!(
-        output.stdout.is_empty(),
-        "`noos {}` printed",
-        args.join(" ")
-    );
-}
+use crate::common::{Noos, fails_with, stdout_of};
 
 #[cfg(unix)]
 fn listing(entries: &[(&str, &std::path::Path)]) -> String {

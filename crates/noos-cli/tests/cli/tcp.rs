@@ -13,10 +13,10 @@ use noos_node::NodeId;
 use tempfile::TempDir;
 
 use crate::common::{
-    Inviter, Noos, Running, STRANGER_HEX, joined_node, node_id, node_running, wait_until,
-    web_socket,
+    Inviter, Noos, Running, STRANGER_HEX, fails_with_code, joined_node, node_id, node_running, run,
+    stdout_of, wait_until,
 };
-use crate::serving::{Accepted, bind_tcp};
+use crate::support::serving::{Accepted, bind_tcp};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -181,42 +181,6 @@ fn stop(mut running: Running, signal: &str) {
     assert!(status.success(), "`noos forward` exited with {status}");
     assert_eq!(running.stdout_text(), "", "printed nothing");
     assert_eq!(running.stderr_text(), "", "said nothing");
-}
-
-fn run(noos: &mut Noos, args: &[&str]) -> std::process::Output {
-    noos.reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary")
-}
-
-fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-    String::from_utf8(output.stdout).expect("UTF-8 output")
-}
-
-fn fails_with(noos: &mut Noos, args: &[&str], code: i32, error: &str) {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(code),
-        "`noos {}`: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, error, "`noos {}`", args.join(" "));
-    assert!(
-        output.stdout.is_empty(),
-        "`noos {}` printed",
-        args.join(" ")
-    );
 }
 
 pub(crate) fn refused(running: &mut Running, mut stream: TcpStream, error: &str) {
@@ -520,7 +484,7 @@ fn forward_refuses_a_host_that_is_not_loopback() {
     ] {
         let mut noos = Noos::new();
         let address = format!("tcp:{host}:{}", free_port());
-        fails_with(&mut noos, &["forward", &target, &address], 2, NOT_LOOPBACK);
+        fails_with_code(&mut noos, &["forward", &target, &address], 2, NOT_LOOPBACK);
         assert!(
             !node_running(noos.config()),
             "`noos forward {address}` started no node"
@@ -540,13 +504,13 @@ fn forward_fails_when_it_cannot_listen() {
         format!("tcp:127.0.0.1:{port}"),
         format!("tcp:localhost:{port}"),
     ] {
-        fails_with(
+        fails_with_code(
             &mut run,
             &["forward", &format!("{this}:web"), &address],
             1,
             &format!("noos: could not listen on {address}\n"),
         );
-        fails_with(
+        fails_with_code(
             &mut run,
             &["forward", &format!("{STRANGER_HEX}:web"), &address],
             1,
@@ -668,7 +632,7 @@ fn a_signal_stops_listening_and_exits_zero() {
 #[cfg(unix)]
 #[test]
 fn a_unix_socket_is_forwarded_to_a_tcp_address() {
-    let (_sockets, exposed) = web_socket();
+    let (_sockets, exposed) = crate::common::web_socket();
     let listener = std::os::unix::net::UnixListener::bind(&exposed).expect("bind a socket");
     thread::spawn(move || {
         for stream in listener.incoming() {

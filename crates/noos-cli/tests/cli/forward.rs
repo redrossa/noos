@@ -16,7 +16,7 @@ use crate::common::{
     self, Inviter, Noos, NotListed, Running, STRANGER_HEX, assert_usage_error, impatient_node,
     joined_node, node_id, wait_until, web_socket,
 };
-use crate::serving::Accepted;
+use crate::support::serving::Accepted;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -114,8 +114,11 @@ impl TwoNodes {
         inviter
             .node()
             .expose("web", &sockets.path().join("web.sock"));
-        let common::TwoNodes { run, home, inviter } =
-            common::TwoNodes::joining(inviter, joined_node);
+        let common::TwoNodes {
+            run,
+            _home: home,
+            inviter,
+        } = common::TwoNodes::joining(inviter, joined_node);
 
         Self {
             run,

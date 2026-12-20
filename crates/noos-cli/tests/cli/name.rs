@@ -1,8 +1,9 @@
-use std::{process::Output, thread, time::Duration};
+use std::{thread, time::Duration};
 
 use noos_node::{ENV_TEST_HOSTNAME, NodeId, NodeName};
 use tempfile::TempDir;
 
+use crate::common::{fails_with_code, run, stdout_of};
 use crate::{
     common::{
         Inviter, LocalNode, Noos, help_section, listed, network, node_id, node_running, noos,
@@ -25,48 +26,6 @@ fn names_more_than_one(name: &str, nodes: &[NodeId]) -> String {
         "noos: '{name}' names more than one node: {}\n",
         nodes.join(", ")
     )
-}
-
-fn run(noos: &mut Noos, args: &[&str]) -> Output {
-    noos.reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary")
-}
-
-fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-    String::from_utf8(output.stdout).expect("UTF-8 output")
-}
-
-#[track_caller]
-fn fails(noos: &mut Noos, args: &[&str], code: i32, stderr: &str) {
-    let output = run(noos, args);
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        stderr,
-        "`noos {}`",
-        args.join(" ")
-    );
-    assert_eq!(
-        output.status.code(),
-        Some(code),
-        "`noos {}`",
-        args.join(" ")
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "",
-        "`noos {}` printed",
-        args.join(" ")
-    );
 }
 
 fn on_host(hostname: &str) -> Noos {
@@ -304,7 +263,7 @@ fn a_name_that_is_not_valid_is_a_usage_error() {
         let mut run = on_host("laptop");
         let mut args = vec!["name"];
         args.extend_from_slice(tokens);
-        fails(&mut run, &args, 2, &not_valid(name));
+        fails_with_code(&mut run, &args, 2, &not_valid(name));
 
         assert!(
             !node_running(run.config()),
@@ -325,7 +284,7 @@ fn a_name_that_is_not_valid_changes_nothing() {
     let mut run = on_host("laptop");
     stdout_of(&mut run, &["name", "studio"]);
 
-    fails(&mut run, &["name", "Studio"], 2, &not_valid("Studio"));
+    fails_with_code(&mut run, &["name", "Studio"], 2, &not_valid("Studio"));
 
     assert_eq!(stdout_of(&mut run, &["name"]), "studio\n");
 }
@@ -577,27 +536,27 @@ fn a_name_no_node_has_fails_as_an_unknown_node_id_does() {
     let not_member = "noos: ghost is not a member of this network\n";
     let local = format!("tcp:127.0.0.1:{}", free_port());
 
-    fails(&mut nodes.run, &["ping", "ghost"], 1, not_member);
-    fails(&mut nodes.run, &["remove", "ghost"], 1, not_member);
-    fails(
+    fails_with_code(&mut nodes.run, &["ping", "ghost"], 1, not_member);
+    fails_with_code(&mut nodes.run, &["remove", "ghost"], 1, not_member);
+    fails_with_code(
         &mut nodes.run,
         &["accept-runs", "add", "ghost"],
         1,
         not_member,
     );
-    fails(
+    fails_with_code(
         &mut nodes.run,
         &["accept-runs", "remove", "ghost"],
         1,
         "noos: ghost is not allowed to run commands on this node\n",
     );
-    fails(
+    fails_with_code(
         &mut nodes.run,
         &["run", "ghost", "--", &program, "exit", "0"],
         255,
         not_member,
     );
-    fails(
+    fails_with_code(
         &mut nodes.run,
         &["forward", "ghost:web", &local],
         1,
@@ -612,7 +571,7 @@ fn a_name_no_node_has_fails_as_an_unknown_node_id_does() {
 fn removing_a_name_with_no_network_says_there_is_no_network() {
     let mut run = on_host("laptop");
 
-    fails(
+    fails_with_code(
         &mut run,
         &["remove", "ghost"],
         1,
@@ -638,7 +597,7 @@ fn a_name_more_than_one_member_has_is_refused() {
         &["run", "desktop", "--", &program, "exit", "0"],
         &["forward", "desktop:web", &local],
     ] {
-        fails(&mut nodes.run, args, 1, &refused);
+        fails_with_code(&mut nodes.run, args, 1, &refused);
     }
 
     let members = listed(&network(nodes.run.config()));
@@ -655,7 +614,7 @@ fn a_name_this_node_and_a_member_have_is_refused() {
     stdout_of(&mut nodes.run, &["name", "desktop"]);
     let refused = names_more_than_one("desktop", &[nodes.this, nodes.member()]);
 
-    fails(&mut nodes.run, &["ping", "desktop"], 1, &refused);
+    fails_with_code(&mut nodes.run, &["ping", "desktop"], 1, &refused);
 }
 
 #[test]

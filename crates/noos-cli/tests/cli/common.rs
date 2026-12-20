@@ -1097,6 +1097,39 @@ pub fn live_args(spec: &Spec, inviter: &Inviter) -> Vec<String> {
         .collect()
 }
 
+pub fn run(noos: &mut Noos, args: &[&str]) -> std::process::Output {
+    noos.reset_args()
+        .args(args)
+        .output()
+        .expect("run the noos binary")
+}
+
+#[track_caller]
+pub fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
+    crate::support::outputs::quiet_success(run(noos, args), args)
+}
+
+#[track_caller]
+pub fn quiet(noos: &mut Noos, args: &[&str]) {
+    assert_eq!(
+        stdout_of(noos, args),
+        "",
+        "`noos {}` printed",
+        args.join(" ")
+    );
+}
+
+#[track_caller]
+pub fn fails_with(noos: &mut Noos, args: &[&str], stderr: &str) {
+    fails_with_code(noos, args, 1, stderr);
+}
+
+#[track_caller]
+pub fn fails_with_code(noos: &mut Noos, args: &[&str], code: i32, stderr: &str) {
+    crate::support::outputs::assert_failed_with(&run(noos, args), args, code, stderr);
+}
+
+#[cfg(unix)]
 pub fn web_socket() -> (TempDir, std::path::PathBuf) {
     let sockets = tempfile::tempdir().expect("a folder for sockets");
     let exposed = sockets.path().join("web.sock");
@@ -1148,7 +1181,7 @@ impl NotListed {
 
 pub struct TwoNodes {
     pub run: Noos,
-    pub home: TempDir,
+    pub _home: TempDir,
     pub inviter: Inviter,
 }
 
@@ -1160,7 +1193,11 @@ impl TwoNodes {
     pub fn joining(inviter: Inviter, join: impl FnOnce(&TempDir, &Inviter) -> Noos) -> Self {
         let home = tempfile::tempdir().expect("temp NOOS_HOME");
         let run = join(&home, &inviter);
-        Self { run, home, inviter }
+        Self {
+            run,
+            _home: home,
+            inviter,
+        }
     }
 
     pub fn this(&self) -> NodeId {

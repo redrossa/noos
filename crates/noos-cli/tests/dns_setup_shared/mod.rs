@@ -1,23 +1,26 @@
 #[cfg(windows)]
 use noos_node::{Client, Config};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     process::{Command, Output, Stdio},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU16, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
 use tempfile::TempDir;
+
+#[path = "../support/mod.rs"]
+#[allow(dead_code)]
+pub mod support;
+
+use support::outputs::{assert_failed, quiet_success};
+pub(crate) use support::serving::{Background, Serving};
 
 pub const WAIT: Duration = Duration::from_secs(10);
 
@@ -169,45 +172,8 @@ pub fn unreachable(addr: SocketAddr) {
 #[cfg(unix)]
 #[track_caller]
 pub fn interrupted_at_the_prompt(node: &Node, sudo: &SudoStub, args: &[&str], stderr: &str) {
-    let mut command = node.command(args);
-    command
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child = command.spawn().expect("run the noos binary");
-    let deadline = Instant::now() + WAIT;
-    while !sudo.ran() {
-        assert!(
-            Instant::now() < deadline,
-            "`noos {}` ran sudo",
-            args.join(" ")
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
-    thread::sleep(Duration::from_millis(500));
-    assert!(
-        run("kill", &["-s", "INT", "--", &format!("-{}", child.id())]).0,
-        "interrupt the group"
-    );
-    let output = child.wait_with_output().expect("wait for noos");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        stderr,
-        "`noos {}` said",
-        args.join(" ")
-    );
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "`noos {}` exit code",
-        args.join(" ")
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "",
-        "`noos {}` printed",
-        args.join(" ")
-    );
+    let output = sudo.interrupted(node.command(args), &args.join(" "));
+    assert_failed(&output, args, stderr);
 }
 
 #[cfg(unix)]
@@ -267,51 +233,12 @@ pub fn answer_ssh(mut stream: TcpStream, label: &str) {
 }
 
 #[cfg(unix)]
-#[derive(Debug, Clone, Copy)]
-pub enum Refusal {
-    WrongPassword,
-    Cancelled,
-    AtThePrompt,
-}
-
-#[cfg(unix)]
-pub struct SudoStub {
-    dir: TempDir,
-}
+pub use support::sudo::{Refusal, SudoStub};
 
 #[cfg(unix)]
 impl SudoStub {
-    pub fn new(refusal: Refusal) -> Self {
-        let dir = tempfile::tempdir().expect("a folder for the sudo stub");
-        let refuse = match refusal {
-            Refusal::WrongPassword => "exit 1",
-            Refusal::Cancelled => "kill -INT $$",
-            Refusal::AtThePrompt => "trap 'exit 1' INT\nwhile :; do sleep 0.1; done",
-        };
-        let script = dir.path().join("sudo");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\necho 'Sorry, try again.' >&2\necho 'sudo: 3 incorrect password attempts' >&2\n{refuse}\n",
-                dir.path().join("runs").display()
-            ),
-        )
-        .expect("write the sudo stub");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("make the sudo stub runnable");
-        Self { dir }
-    }
-
     pub fn put_on(&self, node: &mut Node) {
-        let path = std::env::join_paths(std::iter::once(self.dir.path().to_path_buf()).chain(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-        ))
-        .expect("a PATH");
-        node.env("PATH", &path.to_string_lossy());
-    }
-
-    pub fn ran(&self) -> bool {
-        self.dir.path().join("runs").exists()
+        node.env("PATH", &self.path().to_string_lossy());
     }
 }
 
@@ -453,15 +380,7 @@ impl Node {
 
     #[track_caller]
     pub fn stdout_of(&self, args: &[&str]) -> String {
-        let output = self.output(args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success(),
-            "`noos {}` failed: {stderr}",
-            args.join(" ")
-        );
-        assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-        String::from_utf8(output.stdout).expect("UTF-8 output")
+        quiet_success(self.output(args), args)
     }
 
     #[track_caller]
@@ -476,25 +395,7 @@ impl Node {
 
     #[track_caller]
     pub fn fails(&self, args: &[&str], stderr: &str) {
-        let output = self.output(args);
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            stderr,
-            "`noos {}` said",
-            args.join(" ")
-        );
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "`noos {}` exit code",
-            args.join(" ")
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "",
-            "`noos {}` printed",
-            args.join(" ")
-        );
+        assert_failed(&self.output(args), args, stderr);
     }
 
     pub fn dns(&self) -> String {
@@ -569,25 +470,7 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
-pub fn listing(server: &str, lines: &[(&str, Ipv4Addr, u16, bool)]) -> String {
-    use std::fmt::Write as _;
-    let width = lines.iter().map(|(name, ..)| name.len()).max().unwrap_or(0) + 2;
-    let addresses: Vec<String> = lines
-        .iter()
-        .map(|(_, address, port, _)| format!("{address}:{port}"))
-        .collect();
-    let address_width = addresses.iter().map(String::len).max().unwrap_or(0) + 2;
-    let mut text = format!("on, answering on {server}\n");
-    for ((name, _, _, listening), address) in lines.iter().zip(&addresses) {
-        let state = if *listening {
-            "listening"
-        } else {
-            "not listening"
-        };
-        let _ = writeln!(text, "{name:width$}{address:address_width$}{state}");
-    }
-    text
-}
+pub use support::outputs::dns_listing as listing;
 
 pub struct Network {
     pub this: Node,
@@ -623,8 +506,7 @@ impl Network {
 
 pub struct Http {
     pub port: u16,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    _serving: Serving,
 }
 
 impl Http {
@@ -640,42 +522,18 @@ impl Http {
     pub fn serve_with(port: u16, answer: fn(TcpStream, &str), label: &'static str) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .unwrap_or_else(|err| panic!("bind 127.0.0.1:{port}: {err}"));
-        listener
-            .set_nonblocking(true)
-            .expect("a listener that can be stopped");
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        thread::spawn(move || answer(stream, label));
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
+        let serving = Serving::start(listener, move |stream| {
+            thread::spawn(move || answer(stream, label));
+            true
         });
         Self {
             port,
-            stop,
-            thread: Some(thread),
+            _serving: serving,
         }
     }
 
     pub fn tcp(&self) -> String {
         format!("tcp:127.0.0.1:{}", self.port)
-    }
-}
-
-impl Drop for Http {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 

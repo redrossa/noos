@@ -1,7 +1,6 @@
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
-    process::Output,
     sync::atomic::{AtomicU16, Ordering},
     thread,
     time::{Duration, Instant},
@@ -10,7 +9,7 @@ use std::{
 use noos_node::ENV_DNS_ADDRESS;
 use tempfile::TempDir;
 
-use crate::common::{Inviter, Noos, node_running};
+use crate::common::{Inviter, Noos, node_running, quiet, stdout_of};
 use crate::services::{Member, services};
 use crate::tcp::{free_port, has_ipv6, v4, v6};
 
@@ -449,36 +448,6 @@ fn until_answers_nothing(server: SocketAddr) {
         );
         thread::sleep(Duration::from_millis(50));
     }
-}
-
-fn run(noos: &mut Noos, args: &[&str]) -> Output {
-    noos.reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary")
-}
-
-#[track_caller]
-fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-    String::from_utf8(output.stdout).expect("UTF-8 output")
-}
-
-#[track_caller]
-fn quiet(noos: &mut Noos, args: &[&str]) {
-    assert_eq!(
-        stdout_of(noos, args),
-        "",
-        "`noos {}` printed",
-        args.join(" ")
-    );
 }
 
 fn run_to_exit(noos: &mut Noos, args: &[&str]) -> (Option<i32>, String, String) {

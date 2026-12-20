@@ -8,11 +8,11 @@ use std::{
 
 use crate::common::{
     Inviter, Noos, NotListed, STRANGER_HEX, TwoNodes, assert_usage_error, impatient_node,
-    joined_node, node_id, node_running, web_socket,
+    joined_node, node_id, node_running, stdout_of,
 };
 use crate::services::{
-    GoneMember, WebOnBoth, listing, member_exposes_web, old_members_exposing_web, stdout_of, tcp,
-    this_node_alone_with_web, this_node_exposes_web, until_services,
+    GoneMember, WebOnBoth, member_exposes_web, old_members_exposing_web, tcp,
+    this_node_alone_with_web, this_node_exposes_web,
 };
 use crate::tcp::{Server, free_port, read_to_close, v4};
 
@@ -433,7 +433,7 @@ fn killed_after_stdin_ends_closes(
 #[cfg(unix)]
 #[test]
 fn a_member_closes_the_socket_when_connect_goes_away_after_stdin_ends() {
-    let (_sockets, exposed) = web_socket();
+    let (_sockets, exposed) = crate::common::web_socket();
     let listener = std::os::unix::net::UnixListener::bind(&exposed).expect("bind the socket");
     let mut nodes = TwoNodes::start();
     nodes.inviter.node().expose("web", &exposed);
@@ -444,7 +444,7 @@ fn a_member_closes_the_socket_when_connect_goes_away_after_stdin_ends() {
 #[cfg(unix)]
 #[test]
 fn this_node_closes_its_socket_when_connect_goes_away_after_stdin_ends() {
-    let (_sockets, exposed) = web_socket();
+    let (_sockets, exposed) = crate::common::web_socket();
     let listener = std::os::unix::net::UnixListener::bind(&exposed).expect("bind the socket");
     let mut run = Noos::new();
     let path = exposed.to_str().expect("a UTF-8 path");
@@ -674,7 +674,7 @@ fn a_target_that_is_not_a_node_id_and_a_name_is_a_usage_error() {
 #[cfg(unix)]
 #[test]
 fn bytes_pass_both_ways_through_a_unix_socket() {
-    let (_sockets, exposed) = web_socket();
+    let (_sockets, exposed) = crate::common::web_socket();
     let _server = crate::forward::Server::echo(&exposed);
     let mut nodes = TwoNodes::start();
     nodes.inviter.node().expose("web", &exposed);
@@ -858,9 +858,9 @@ fn ssh_logs_in_with_noos_connect_as_its_proxy_command() {
     inviter.node().expose_tcp("ssh", &tcp(sshd.port));
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = joined_node(&home, &inviter);
-    until_services(
+    crate::services::until_services(
         &mut run,
-        &listing(&[("ssh", Some(sshd.port), &[inviter.id()])]),
+        &crate::services::listing(&[("ssh", Some(sshd.port), &[inviter.id()])]),
     );
 
     let noos_dir = std::path::Path::new(env!("CARGO_BIN_EXE_noos"))

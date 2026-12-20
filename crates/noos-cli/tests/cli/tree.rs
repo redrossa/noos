@@ -7,7 +7,7 @@ use std::{
 #[cfg(unix)]
 use noos_node::{Config, NetworkId, NodeId};
 
-use crate::common::Noos;
+use crate::common::{Noos, stdout_of};
 #[cfg(unix)]
 use crate::{
     common::{
@@ -27,23 +27,6 @@ const ROOT: [&str; 6] = ["network", "nodes", "resources", "run", "self", "versio
 fn tree(config: &Config) -> Client {
     Client::connect(&config.tree_path())
         .unwrap_or_else(|err| panic!("no tree served on {}: {err}", config.tree_path().display()))
-}
-
-fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = noos
-        .reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-
-    String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
 fn started(dir: &tempfile::TempDir) -> Noos {

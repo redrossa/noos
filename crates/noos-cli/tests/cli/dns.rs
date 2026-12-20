@@ -4,11 +4,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::common::{Inviter, LocalNode, Noos, TwoNodes, node_running};
+use crate::common::stdout_of;
+use crate::common::{Inviter, LocalNode, Noos, TwoNodes, node_running, quiet};
 use crate::dns_lookups::{answer_on_a_port_of_its_own, dns_at, dns_port};
-use crate::services::stdout_of;
 use crate::services::{Member, listing as services_listing, until_services};
-use crate::serving::{Serving, label};
+use crate::support::serving::{Serving, label};
 use crate::tcp::{echoes, free_port, has_ipv6, read_to_close};
 
 const DNS_VAR: &str = "NOOS_TEST_DNS_ADDRESSES";
@@ -90,15 +90,6 @@ fn this_node() -> Noos {
     run
 }
 
-fn quiet(noos: &mut Noos, args: &[&str]) {
-    assert_eq!(
-        stdout_of(noos, args),
-        "",
-        "`noos {}` printed",
-        args.join(" ")
-    );
-}
-
 fn dns(noos: &mut Noos) -> String {
     stdout_of(noos, &["dns"])
 }
@@ -110,24 +101,7 @@ fn served(name: &str, k: u32, port: u16) -> Line<'_> {
 }
 
 fn listing(server: &str, lines: &[Line]) -> String {
-    use std::fmt::Write as _;
-    let width = lines.iter().map(|(name, ..)| name.len()).max().unwrap_or(0) + 2;
-    let addresses: Vec<String> = lines
-        .iter()
-        .map(|(_, address, port, _)| format!("{address}:{port}"))
-        .collect();
-    let address_width = addresses.iter().map(String::len).max().unwrap_or(0) + 2;
-
-    let mut text = format!("on, answering on {server}\n");
-    for ((name, _, _, listening), address) in lines.iter().zip(&addresses) {
-        let state = if *listening {
-            "listening"
-        } else {
-            "not listening"
-        };
-        let _ = writeln!(text, "{name:width$}{address:address_width$}{state}");
-    }
-    text
+    crate::support::outputs::dns_listing(server, lines)
 }
 
 fn until_dns(noos: &mut Noos, expected: &str) {

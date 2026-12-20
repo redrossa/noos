@@ -11,9 +11,9 @@ use tempfile::TempDir;
 
 use crate::common::{
     Inviter, LocalNode, Noos, Running, TwoNodes, block_on, impatient_node, listed, network,
-    node_id, node_running, wait_until,
+    node_id, node_running, run, stdout_of, wait_until,
 };
-use crate::serving::{Serving, label};
+use crate::support::serving::{Serving, label};
 use crate::tcp::{connect, echoes, first_connection, free_port, refused, stop_quietly, v4};
 
 const MEMBER_WAIT: Duration = Duration::from_secs(10);
@@ -34,25 +34,6 @@ impl Labelled {
 
 pub(crate) fn tcp(port: u16) -> String {
     format!("tcp:127.0.0.1:{port}")
-}
-
-pub(crate) fn run(noos: &mut Noos, args: &[&str]) -> std::process::Output {
-    noos.reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary")
-}
-
-pub(crate) fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-    String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
 pub(crate) fn services(noos: &mut Noos) -> String {

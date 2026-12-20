@@ -4,9 +4,9 @@
 mod shared;
 
 use shared::{
-    ATTEMPT, Device, FIRST, Http, Machine, Network, Node, Refusal, SudoStub, WAIT, at, free_port,
-    get, listing, machine_lock, needs_rights, on_ci, run, sudo, unreachable, until_answered,
-    until_curl,
+    ATTEMPT, Background, Device, FIRST, Http, Machine, Network, Node, Refusal, SudoStub, WAIT, at,
+    free_port, get, listing, machine_lock, needs_rights, on_ci, run, sudo, unreachable,
+    until_answered, until_curl,
 };
 
 use std::{
@@ -1231,8 +1231,7 @@ struct DnsServer {
     resolver: PathBuf,
     made: Option<u64>,
     asked: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    _background: Background,
 }
 
 impl DnsServer {
@@ -1256,12 +1255,9 @@ impl DnsServer {
         socket
             .set_read_timeout(Some(Duration::from_millis(50)))
             .expect("a socket that can be stopped");
-        let (asked, stop) = (
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicBool::new(false)),
-        );
-        let (counting, stopping) = (Arc::clone(&asked), Arc::clone(&stop));
-        let thread = thread::spawn(move || {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&asked);
+        let background = Background::spawn(move |stopping| {
             let mut buf = [0; 512];
             while !stopping.load(Ordering::SeqCst) {
                 let Ok((len, from)) = socket.recv_from(&mut buf) else {
@@ -1278,8 +1274,7 @@ impl DnsServer {
             resolver,
             made: None,
             asked,
-            stop,
-            thread: Some(thread),
+            _background: background,
         };
         assert!(sudo(&["mkdir", "-p", "/etc/resolver"]).0);
         let path = server.resolver.to_string_lossy().into_owned();
@@ -1314,10 +1309,6 @@ impl Drop for DnsServer {
             })
         {
             sudo(&["rm", "-f", &self.resolver.to_string_lossy()]);
-        }
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
         }
     }
 }
@@ -1483,15 +1474,12 @@ fn remove_after_an_early_failure_keeps_rules_another_program_loaded() {
 }
 
 struct Flood {
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    _background: Background,
 }
 
 impl Flood {
     fn start() -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
+        let background = Background::spawn(move |stopping| {
             let senders = Arc::new(AtomicUsize::new(0));
             let mut targets = vec![SocketAddr::from((LAST, 9))];
             for port in 40_000..40_010 {
@@ -1528,17 +1516,7 @@ impl Flood {
             }
         });
         Self {
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for Flood {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            _background: background,
         }
     }
 }

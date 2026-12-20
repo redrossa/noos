@@ -1,105 +1,29 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use std::{
-        os::unix::{fs::PermissionsExt, process::CommandExt},
-        process::{Command, Output, Stdio},
+        process::Stdio,
         thread,
         time::{Duration, Instant},
     };
 
     use crate::common::{Noos, node_running};
+    use crate::common::{run, stdout_of};
     use crate::dns_lookups::answer_on_a_port_of_its_own;
+    use crate::support::outputs::assert_failed;
+    use crate::support::sudo::{Refusal, SudoStub};
 
     const SYSTEM: &str = "NOOS_TEST_DNS_SETUP_SYSTEM";
 
     const WAIT: Duration = Duration::from_secs(10);
 
-    fn run(noos: &mut Noos, args: &[&str]) -> Output {
-        noos.reset_args()
-            .args(args)
-            .output()
-            .expect("run the noos binary")
-    }
-
-    #[track_caller]
-    fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-        let output = run(noos, args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success(),
-            "`noos {}` failed: {stderr}",
-            args.join(" ")
-        );
-        assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-        String::from_utf8(output.stdout).expect("UTF-8 output")
-    }
-
     #[track_caller]
     fn fails(noos: &mut Noos, args: &[&str], stderr: &str) {
-        let output = run(noos, args);
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            stderr,
-            "`noos {}` said",
-            args.join(" ")
-        );
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "`noos {}` exit code",
-            args.join(" ")
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "",
-            "`noos {}` printed",
-            args.join(" ")
-        );
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    enum Refusal {
-        WrongPassword,
-        Cancelled,
-        AtThePrompt,
-    }
-
-    struct SudoStub {
-        dir: tempfile::TempDir,
+        assert_failed(&run(noos, args), args, stderr);
     }
 
     impl SudoStub {
-        fn new(refusal: Refusal) -> Self {
-            let dir = tempfile::tempdir().expect("a folder for the sudo stub");
-            let refuse = match refusal {
-                Refusal::WrongPassword => "exit 1",
-                Refusal::Cancelled => "kill -INT $$",
-                Refusal::AtThePrompt => "trap 'exit 1' INT\nwhile :; do sleep 0.1; done",
-            };
-            let script = dir.path().join("sudo");
-            std::fs::write(
-                &script,
-                format!(
-                    "#!/bin/sh\necho \"$*\" >> '{}'\necho 'Sorry, try again.' >&2\necho 'sudo: 3 incorrect password attempts' >&2\n{refuse}\n",
-                    dir.path().join("runs").display()
-                ),
-            )
-            .expect("write the sudo stub");
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("make the sudo stub runnable");
-            Self { dir }
-        }
-
         fn put_on(&self, noos: &mut Noos) {
-            let path = std::env::join_paths(std::iter::once(self.dir.path().to_path_buf()).chain(
-                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-            ))
-            .expect("a PATH");
-            noos.env("PATH", path);
-        }
-
-        fn ran(&self) -> bool {
-            self.dir.path().join("runs").exists()
+            noos.env("PATH", self.path());
         }
     }
 
@@ -255,24 +179,8 @@ mod linux {
         let (mut noos, sudo) = with_system("systemd-resolved,nftables", Refusal::AtThePrompt);
         noos.reset_args().args(["dns", "setup"]);
         let mut command = noos.std_command();
-        command
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let child = command.spawn().expect("run the noos binary");
-        let deadline = Instant::now() + WAIT;
-        while !sudo.ran() {
-            assert!(Instant::now() < deadline, "`noos dns setup` ran sudo");
-            thread::sleep(Duration::from_millis(50));
-        }
-        thread::sleep(Duration::from_millis(500));
-        let interrupted = Command::new("kill")
-            .args(["-s", "INT", "--", &format!("-{}", child.id())])
-            .status()
-            .expect("run kill");
-        assert!(interrupted.success(), "interrupt the group");
-        let output = child.wait_with_output().expect("wait for noos");
+        command.stdin(Stdio::null());
+        let output = sudo.interrupted(command, "dns setup");
 
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),

@@ -13,8 +13,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::common::{
     Status, TestNode, bounded, entry_for, issue, member_ids, pair_joined_with, read_record,
-    record_entry, seeded_config, seeded_node, seeded_node_with, spawn_changing_config, temp_config,
-    until_held, write_record,
+    record_entry, seeded_node, seeded_node_with, spawn_changing_config, temp_config, until_held,
+    write_record,
 };
 
 const JOIN_ALPN: &[u8] = b"noos/join/2";
@@ -1571,7 +1571,7 @@ enum ForwardWire {
 
 #[cfg(unix)]
 async fn exposing_node(member: &Peer) -> (TestNode, NetworkId, tokio::net::UnixListener) {
-    let (config, network, dir) = seeded_config(&[member.addr()]);
+    let (config, network, dir) = crate::common::seeded_config(&[member.addr()]);
     let path = dir.path().join("web.sock");
     let listener = tokio::net::UnixListener::bind(&path).expect("bind the exposed socket");
     let node = TestNode::spawn_in(config, dir).await;

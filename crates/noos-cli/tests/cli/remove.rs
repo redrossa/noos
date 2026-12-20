@@ -4,7 +4,7 @@ use predicates::str::contains;
 
 use crate::common::{
     Inviter, LocalNode, Noos, STRANGER_HEX, block_on, help_section, joined_node, listed, network,
-    node_id, node_running, noos, wait_until,
+    node_id, node_running, noos, stdout_of, wait_until,
 };
 
 const NOT_IN_A_NETWORK: &str = "noos: this node is not in a network\n";
@@ -25,27 +25,6 @@ fn ping_from(config: &Config, node: NodeId) -> Result<(), NodeError> {
         let mut client = Client::connect(config).await?;
         client.ping(node).await.map(drop)
     })
-}
-
-fn stdout_of(run: &mut Noos, args: &[&str]) -> String {
-    let output = run
-        .reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert!(
-        stderr.is_empty(),
-        "`noos {}` said: {stderr}",
-        args.join(" ")
-    );
-
-    String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
 #[test]

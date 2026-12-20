@@ -7,7 +7,7 @@ use std::{
 use noos_sys::testing::elevated;
 
 use crate::{
-    common::{Noos, node_id, node_running, wait_for_client},
+    common::{Noos, node_id, node_running, stdout_of, wait_for_client},
     log_lifecycle::{assert_started_and_stopped, log, now, wait_for_lines},
     windows::{
         PseudoconsoleNode, can_administer, exits_0, foreground_in_own_console, run_helper,
@@ -22,19 +22,6 @@ const ELEVATED_LEVELS: [&str; 2] = ["\"S-1-16-12288\"", "\"S-1-16-16384\""];
 const USERS: &str = "\"S-1-5-32-545\"";
 
 const WAIT: Duration = Duration::from_secs(10);
-
-#[track_caller]
-fn stdout_of(run: &mut Noos, args: &[&str]) -> String {
-    let output = run.reset_args().args(args).output().expect("run noos");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said", args.join(" "));
-    String::from_utf8(output.stdout).expect("UTF-8 output")
-}
 
 #[track_caller]
 fn groups_of_the_node(this: &mut Noos) -> Vec<String> {

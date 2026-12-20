@@ -54,11 +54,13 @@ mod run_here;
 #[cfg(unix)]
 mod run_tree;
 mod services;
-mod serving;
 mod smoke;
 mod start;
 mod status;
 mod stop;
+#[path = "../support/mod.rs"]
+#[allow(dead_code)]
+mod support;
 mod tcp;
 mod tree;
 mod tree_tcp;

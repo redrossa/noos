@@ -71,9 +71,38 @@ impl Accepting for std::os::unix::net::UnixListener {
     }
 }
 
-pub(crate) struct Serving {
+pub(crate) struct Background {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Background {
+    pub(crate) fn spawn(work: impl FnOnce(Arc<AtomicBool>) + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let thread = thread::spawn(move || work(stopping));
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    pub(crate) fn stopped(stop: &AtomicBool) -> bool {
+        stop.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub(crate) struct Serving {
+    _background: Background,
 }
 
 impl Serving {
@@ -82,11 +111,8 @@ impl Serving {
         mut handle: impl FnMut(L::Stream) -> bool + Send + 'static,
     ) -> Self {
         listener.nonblocking();
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
+        let background = Background::spawn(move |stop| {
+            while !Background::stopped(&stop) {
                 match listener.take() {
                     Ok(stream) => {
                         if !handle(stream) {
@@ -102,8 +128,7 @@ impl Serving {
         });
 
         Self {
-            stop,
-            thread: Some(thread),
+            _background: background,
         }
     }
 
@@ -118,15 +143,6 @@ impl Serving {
             });
             true
         })
-    }
-}
-
-impl Drop for Serving {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 

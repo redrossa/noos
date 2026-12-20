@@ -162,12 +162,7 @@ fn named_log(printed: &str) -> PathBuf {
     PathBuf::from(rest[..end].replace("\\\\", "\\"))
 }
 
-#[test]
-fn an_assert_shows_the_log_of_a_node_that_failed_to_start() {
-    let printed = run_fixture("assert");
-    let shown = shown_output(&printed);
-
-    let log = named_log(&printed);
+fn assert_shows_log(shown: &str, log: &std::path::Path, printed: &str) {
     assert!(
         shown.contains(&format!(
             "noos failed to start a node; its log at {} reads:\n",
@@ -179,96 +174,59 @@ fn an_assert_shows_the_log_of_a_node_that_failed_to_start() {
         shown.contains(NODE_ERROR),
         "the failure shows the log's contents:\n{printed}",
     );
+}
+
+fn shows_the_log(fixture: &str) -> (String, PathBuf) {
+    let printed = run_fixture(fixture);
+    let log = named_log(&printed);
+    assert_shows_log(shown_output(&printed), &log, &printed);
+    (printed, log)
+}
+
+fn said_of_the_log(state: &str) {
+    let printed = run_fixture(state);
+    let shown = shown_output(&printed);
+
+    let log = named_log(&printed);
+    assert_eq!(
+        shown.trim(),
+        format!(
+            "noos failed to start a node; its log at {} is {state}",
+            log.display()
+        ),
+        "the failure says the log is {state}:\n{printed}",
+    );
+}
+
+#[test]
+fn an_assert_shows_the_log_of_a_node_that_failed_to_start() {
+    let (_printed, log) = shows_the_log("assert");
     assert!(!log.exists(), "the test's folder is gone, log and all");
 }
 
 #[test]
 fn an_output_shows_the_log_of_a_node_that_failed_to_start() {
-    let printed = run_fixture("output");
-    let shown = shown_output(&printed);
-
-    let log = named_log(&printed);
-    assert!(
-        shown.contains(&format!(
-            "noos failed to start a node; its log at {} reads:\n",
-            log.display()
-        )),
-        "the failure names the log:\n{printed}",
-    );
-    assert!(
-        shown.contains(NODE_ERROR),
-        "the failure shows the log's contents:\n{printed}",
-    );
+    let (_printed, _log) = shows_the_log("output");
 }
 
 #[test]
 fn a_direct_command_shows_the_log_of_a_node_that_failed_to_start() {
-    let printed = run_fixture("command");
-    let shown = shown_output(&printed);
-
-    let log = named_log(&printed);
-    assert!(
-        shown.contains(&format!(
-            "noos failed to start a node; its log at {} reads:\n",
-            log.display()
-        )),
-        "the failure names the log:\n{printed}",
-    );
-    assert!(
-        shown.contains(NODE_ERROR),
-        "the failure shows the log's contents:\n{printed}",
-    );
+    let (_printed, _log) = shows_the_log("command");
 }
 
 #[test]
 fn a_spawn_shows_the_log_of_a_node_that_failed_to_start() {
-    let printed = run_fixture("spawn");
-    let shown = shown_output(&printed);
-
-    let log = named_log(&printed);
-    assert!(
-        shown.contains(&format!(
-            "noos failed to start a node; its log at {} reads:\n",
-            log.display()
-        )),
-        "the failure names the log:\n{printed}",
-    );
-    assert!(
-        shown.contains(NODE_ERROR),
-        "the failure shows the log's contents:\n{printed}",
-    );
+    let (_printed, _log) = shows_the_log("spawn");
 }
 
 #[test]
 fn a_missing_log_is_said_to_be_missing() {
-    let printed = run_fixture("missing");
-    let shown = shown_output(&printed);
-
-    let log = named_log(&printed);
-    assert_eq!(
-        shown.trim(),
-        format!(
-            "noos failed to start a node; its log at {} is missing",
-            log.display()
-        ),
-        "the failure says the log is missing:\n{printed}",
-    );
+    said_of_the_log("missing");
 }
 
 #[test]
 fn an_empty_log_is_said_to_be_empty() {
-    let printed = run_fixture("empty");
-    let shown = shown_output(&printed);
-
-    let log = named_log(&printed);
-    assert_eq!(
-        shown.trim(),
-        format!(
-            "noos failed to start a node; its log at {} is empty",
-            log.display()
-        ),
-        "the failure says the log is empty:\n{printed}",
-    );
+    said_of_the_log("empty");
 }
 
 #[test]
@@ -288,17 +246,7 @@ fn a_stderr_file_shows_the_log_of_a_node_that_failed_to_start() {
     let shown = whole_output(&printed);
 
     let log = reported_log(shown);
-    assert!(
-        shown.contains(&format!(
-            "noos failed to start a node; its log at {} reads:\n",
-            log.display()
-        )),
-        "the failure names the log:\n{printed}",
-    );
-    assert!(
-        shown.contains(NODE_ERROR),
-        "the failure shows the log's contents:\n{printed}",
-    );
+    assert_shows_log(shown, &log, &printed);
     assert!(!log.exists(), "the test's folder is gone, log and all");
 }
 
@@ -313,15 +261,5 @@ fn a_console_s_noos_start_shows_the_log_of_a_node_that_failed_to_start() {
         "the fixture timed out waiting:\n{printed}",
     );
     let log = reported_log(shown);
-    assert!(
-        shown.contains(&format!(
-            "noos failed to start a node; its log at {} reads:\n",
-            log.display()
-        )),
-        "the failure names the log:\n{printed}",
-    );
-    assert!(
-        shown.contains(NODE_ERROR),
-        "the failure shows the log's contents:\n{printed}",
-    );
+    assert_shows_log(shown, &log, &printed);
 }

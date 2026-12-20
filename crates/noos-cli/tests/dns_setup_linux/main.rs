@@ -4,9 +4,9 @@
 mod shared;
 
 use shared::{
-    ATTEMPT, Device, FIRST, Http, Machine, Network, WAIT, answer_ssh, at, closed_without_any_bytes,
-    free_port, get, listing, machine_lock, on_ci, run, sudo, unreachable, until_answered,
-    until_curl,
+    ATTEMPT, Background, Device, FIRST, Http, Machine, Network, WAIT, answer_ssh, at,
+    closed_without_any_bytes, free_port, get, listing, machine_lock, on_ci, run, sudo, unreachable,
+    until_answered, until_curl,
 };
 
 use std::{
@@ -16,10 +16,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -806,8 +803,7 @@ const ORDINARY: Ipv4Addr = Ipv4Addr::new(127, 78, 9, 9);
 struct GlobalDns {
     file: PathBuf,
     made_dir: bool,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    _background: Background,
 }
 
 impl GlobalDns {
@@ -817,11 +813,9 @@ impl GlobalDns {
             .set_read_timeout(Some(Duration::from_millis(100)))
             .expect("a DNS socket that can be stopped");
         let port = socket.local_addr().expect("its address").port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
+        let background = Background::spawn(move |stopping| {
             let mut query = [0; 1500];
-            while !stopping.load(Ordering::SeqCst) {
+            while !Background::stopped(&stopping) {
                 if let Ok((len, from)) = socket.recv_from(&mut query)
                     && let Some(answer) = global_answer(&query[..len])
                 {
@@ -846,8 +840,7 @@ impl GlobalDns {
         let global = Self {
             file,
             made_dir,
-            stop,
-            thread: Some(thread),
+            _background: background,
         };
         assert!(restart_resolved(), "restart systemd-resolved");
         until_looked_up("ordinary.example", ORDINARY);
@@ -862,10 +855,6 @@ impl Drop for GlobalDns {
             sudo(&["rmdir", "/etc/systemd/resolved.conf.d"]);
         }
         restart_resolved();
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -1011,8 +1000,7 @@ fn setup_with_a_restrictive_umask_reaches_a_service_at_any_port() {
 struct Sink {
     port: u16,
     got: Arc<Mutex<Vec<u8>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    _background: Background,
 }
 
 impl Sink {
@@ -1027,13 +1015,10 @@ impl Sink {
         listener
             .set_nonblocking(true)
             .expect("a listener that can be stopped");
-        let (got, stop) = (
-            Arc::new(Mutex::new(Vec::new())),
-            Arc::new(AtomicBool::new(false)),
-        );
-        let (keeping, stopping) = (Arc::clone(&got), Arc::clone(&stop));
-        let thread = thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let keeping = Arc::clone(&got);
+        let background = Background::spawn(move |stopping| {
+            while !Background::stopped(&stopping) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let keeping = Arc::clone(&keeping);
@@ -1055,8 +1040,7 @@ impl Sink {
         Ok(Self {
             port: addr.port(),
             got,
-            stop,
-            thread: Some(thread),
+            _background: background,
         })
     }
 
@@ -1065,15 +1049,6 @@ impl Sink {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-}
-
-impl Drop for Sink {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 

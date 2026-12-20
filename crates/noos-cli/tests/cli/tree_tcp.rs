@@ -1,10 +1,8 @@
-use std::{
-    net::{SocketAddr, TcpListener, TcpStream},
-    process::Output,
-};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 
 use noos_node::{Config, ENV_9P_ADDRESS};
 
+use crate::common::{run, stdout_of};
 use crate::{
     common::{Inviter, Noos, joined_node, node_id, node_running},
     ninep::{Client, EACCES, EBADF, ENOENT, Error, O_RDWR, O_WRONLY},
@@ -17,25 +15,6 @@ fn invalid(value: &str) -> String {
     format!(
         "noos: NOOS_9P_ADDRESS is '{value}'; it takes a loopback address such as 127.0.0.1:5640\n"
     )
-}
-
-fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-    String::from_utf8(output.stdout).expect("UTF-8 output")
-}
-
-fn run(noos: &mut Noos, args: &[&str]) -> Output {
-    noos.reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary")
 }
 
 fn run_to_exit(noos: &mut Noos, args: &[&str]) -> (Option<i32>, String, String) {
