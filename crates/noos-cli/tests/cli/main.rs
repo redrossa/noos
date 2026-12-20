@@ -54,6 +54,7 @@ mod run_here;
 #[cfg(unix)]
 mod run_tree;
 mod services;
+mod serving;
 mod smoke;
 mod start;
 mod status;

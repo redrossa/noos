@@ -3,8 +3,7 @@ use std::{
     net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU16, Ordering},
-        mpsc,
+        atomic::{AtomicU16, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -15,7 +14,9 @@ use tempfile::TempDir;
 
 use crate::common::{
     Inviter, Noos, Running, STRANGER_HEX, joined_node, node_id, node_running, wait_until,
+    web_socket,
 };
+use crate::serving::{Accepted, bind_tcp};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -91,88 +92,19 @@ pub(crate) fn v6(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv6Addr::LOCALHOST, port))
 }
 
-pub(crate) struct Server {
-    accepted: mpsc::Receiver<TcpStream>,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
-}
+pub(crate) struct Server(Accepted<TcpListener>);
 
 impl Server {
     pub(crate) fn bind(addr: SocketAddr) -> Self {
-        Self::serve(addr, false)
+        Self(Accepted::serve(bind_tcp(addr), false))
     }
 
     pub(crate) fn echo(addr: SocketAddr) -> Self {
-        Self::serve(addr, true)
-    }
-
-    fn serve(addr: SocketAddr, echo: bool) -> Self {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let listener = loop {
-            match TcpListener::bind(addr) {
-                Ok(listener) => break listener,
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::AddrInUse
-                        && std::time::Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => panic!("bind {addr}: {err}"),
-            }
-        };
-        listener
-            .set_nonblocking(true)
-            .expect("a listener that can be stopped");
-        let (tx, accepted) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        stream.set_nonblocking(false).expect("a blocking stream");
-                        if echo {
-                            thread::spawn(move || {
-                                let mut reader = stream.try_clone().expect("clone the stream");
-                                let mut writer = stream;
-                                let _ = std::io::copy(&mut reader, &mut writer);
-                            });
-                        } else if tx.send(stream).is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        Self {
-            accepted,
-            stop,
-            thread: Some(thread),
-        }
+        Self(Accepted::serve(bind_tcp(addr), true))
     }
 
     pub(crate) fn next(&self) -> TcpStream {
-        let stream = self
-            .accepted
-            .recv_timeout(WAIT)
-            .expect("a connection to the exposed address");
-        stream.set_read_timeout(Some(WAIT)).expect("a read timeout");
-        stream
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.0.next("address")
     }
 }
 
@@ -736,8 +668,7 @@ fn a_signal_stops_listening_and_exits_zero() {
 #[cfg(unix)]
 #[test]
 fn a_unix_socket_is_forwarded_to_a_tcp_address() {
-    let sockets = tempfile::tempdir().expect("a folder for sockets");
-    let exposed = sockets.path().join("web.sock");
+    let (_sockets, exposed) = web_socket();
     let listener = std::os::unix::net::UnixListener::bind(&exposed).expect("bind a socket");
     thread::spawn(move || {
         for stream in listener.incoming() {

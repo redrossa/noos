@@ -889,7 +889,7 @@ pub(crate) fn exits_0(node: &mut Child) {
 
 #[test]
 fn ctrl_c_is_logged_for_a_foreground_node() {
-    use crate::log_lifecycle::{assert_started, assert_stopped, lines, log, now};
+    use crate::log_lifecycle::{assert_started_and_stopped, log, now};
 
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = Noos::in_dir(&dir);
@@ -901,11 +901,7 @@ fn ctrl_c_is_logged_for_a_foreground_node() {
     exits_0(&mut node);
     let to = now();
 
-    let text = log(run.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "Ctrl+C", stopping, to);
+    assert_started_and_stopped(&log(run.config()), from, stopping, "Ctrl+C", to);
 }
 
 pub(crate) struct PseudoconsoleNode {
@@ -1032,7 +1028,7 @@ pub(crate) fn wait_for_stopped_line(
 
 #[test]
 fn ctrl_break_is_logged_for_a_foreground_node() {
-    use crate::log_lifecycle::{assert_started, assert_stopped, lines, now};
+    use crate::log_lifecycle::{assert_started_and_stopped, now};
 
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = Noos::in_dir(&dir);
@@ -1056,17 +1052,14 @@ fn ctrl_break_is_logged_for_a_foreground_node() {
     };
     node.end();
 
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "Ctrl+Break", stopping, to);
+    assert_started_and_stopped(&text, from, stopping, "Ctrl+Break", to);
     let status = status.expect("the node exits within 10 seconds of Ctrl+Break");
     assert_eq!(status.exit_code(), 0, "it exits 0");
 }
 
 #[test]
 fn a_console_closing_is_logged_for_a_foreground_node() {
-    use crate::log_lifecycle::{assert_started, assert_stopped, lines, now};
+    use crate::log_lifecycle::{assert_started_and_stopped, now};
 
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = Noos::in_dir(&dir);
@@ -1083,10 +1076,7 @@ fn a_console_closing_is_logged_for_a_foreground_node() {
     );
     let _ = portable_pty::ChildKiller::kill(&mut *node);
 
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "the console closing", stopping, to);
+    assert_started_and_stopped(&text, from, stopping, "the console closing", to);
 }
 
 #[test]

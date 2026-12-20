@@ -1,20 +1,14 @@
 use std::{
-    io::{Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     thread,
     time::{Duration, Instant},
 };
 
-use noos_node::NodeId;
-use tempfile::TempDir;
-
-use crate::common::{Inviter, LocalNode, Noos, node_id, node_running};
+use crate::common::{Inviter, LocalNode, Noos, TwoNodes, node_running};
 use crate::dns_lookups::{answer_on_a_port_of_its_own, dns_at, dns_port};
+use crate::services::stdout_of;
 use crate::services::{Member, listing as services_listing, until_services};
+use crate::serving::{Serving, label};
 use crate::tcp::{echoes, free_port, has_ipv6, read_to_close};
 
 const DNS_VAR: &str = "NOOS_TEST_DNS_ADDRESSES";
@@ -54,66 +48,15 @@ fn tcp(port: u16) -> String {
 
 struct Backend {
     port: u16,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    _serving: Serving,
 }
 
 impl Backend {
     fn serve(label: &'static str) -> Self {
         let port = free_port();
-        let addr = SocketAddr::new(BACKEND_HOST, port);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let listener = loop {
-            match TcpListener::bind(addr) {
-                Ok(listener) => break listener,
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => panic!("bind {addr}: {err}"),
-            }
-        };
-        listener
-            .set_nonblocking(true)
-            .expect("a listener that can be stopped");
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        stream.set_nonblocking(false).expect("a blocking stream");
-                        thread::spawn(move || {
-                            let mut writer = stream.try_clone().expect("clone the stream");
-                            let mut reader = stream;
-                            if writer.write_all(format!("{label}\n").as_bytes()).is_ok() {
-                                let _ = std::io::copy(&mut reader, &mut writer);
-                            }
-                        });
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
         Self {
             port,
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for Backend {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            _serving: Serving::labelled(SocketAddr::new(BACKEND_HOST, port), label),
         }
     }
 }
@@ -123,21 +66,6 @@ fn connect(addr: SocketAddr) -> TcpStream {
         .unwrap_or_else(|err| panic!("connect {addr}: {err}"));
     stream.set_read_timeout(Some(WAIT)).expect("a read timeout");
     stream
-}
-
-fn label(stream: &mut TcpStream) -> String {
-    let mut line = Vec::new();
-    let mut byte = [0];
-    loop {
-        match stream.read(&mut byte) {
-            Ok(0) => panic!("the connection closed before a label: {line:?}"),
-            Ok(_) if byte[0] == b'\n' => break,
-            Ok(_) => line.push(byte[0]),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => (),
-            Err(err) => panic!("no label within {WAIT:?}: {err}"),
-        }
-    }
-    String::from_utf8(line).expect("a UTF-8 label")
 }
 
 fn listens(addr: SocketAddr) -> bool {
@@ -160,25 +88,6 @@ fn this_node() -> Noos {
     run.env(DNS_VAR, FIRST.to_string());
     answer_on_a_port_of_its_own(&mut run);
     run
-}
-
-fn run(noos: &mut Noos, args: &[&str]) -> std::process::Output {
-    noos.reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary")
-}
-
-fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-    String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
 fn quiet(noos: &mut Noos, args: &[&str]) {
@@ -236,30 +145,14 @@ fn until_dns(noos: &mut Noos, expected: &str) {
     }
 }
 
-struct TwoNodes {
-    run: Noos,
-    _home: TempDir,
-    inviter: Inviter,
-}
-
-impl TwoNodes {
-    fn start() -> Self {
-        let inviter = Inviter::spawn();
-        let home = tempfile::tempdir().expect("temp NOOS_HOME");
-        let mut run = Noos::in_dir(&home);
+fn two_nodes() -> TwoNodes {
+    TwoNodes::joining(Inviter::spawn(), |home, inviter| {
+        let mut run = Noos::in_dir(home);
         run.env(DNS_VAR, FIRST.to_string());
         answer_on_a_port_of_its_own(&mut run);
         quiet(&mut run, &["join", &inviter.invite().to_string()]);
-        Self {
-            run,
-            _home: home,
-            inviter,
-        }
-    }
-
-    fn this(&self) -> NodeId {
-        node_id(self.run.config())
-    }
+        run
+    })
 }
 
 #[test]
@@ -432,7 +325,7 @@ fn names_take_addresses_in_the_order_the_node_learns_them() {
 
 #[test]
 fn a_name_with_no_port_takes_an_address_and_has_no_line() {
-    let mut nodes = TwoNodes::start();
+    let mut nodes = two_nodes();
     let server = dns_at(&nodes.run);
     let old = Member::join_with(&nodes.inviter, |config| {
         config.withhold(noos_node::Shared::ExposureTimes);
@@ -493,7 +386,7 @@ fn a_name_keeps_its_address_while_unexposed_and_across_restarts() {
 
 #[test]
 fn connections_go_to_the_node_that_exposes_the_name_and_follow_its_port() {
-    let mut nodes = TwoNodes::start();
+    let mut nodes = two_nodes();
     let server = dns_at(&nodes.run);
     let this = nodes.this();
     let member = nodes.inviter.id();

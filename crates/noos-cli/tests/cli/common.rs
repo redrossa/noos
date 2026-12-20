@@ -1097,6 +1097,77 @@ pub fn live_args(spec: &Spec, inviter: &Inviter) -> Vec<String> {
         .collect()
 }
 
+pub fn web_socket() -> (TempDir, std::path::PathBuf) {
+    let sockets = tempfile::tempdir().expect("a folder for sockets");
+    let exposed = sockets.path().join("web.sock");
+    (sockets, exposed)
+}
+
+pub fn impatient_node(home: &TempDir, inviter: &Inviter) -> (LocalNode, Noos) {
+    let node = LocalNode::in_dir_with(home, |config| {
+        config.ping_limit = std::time::Duration::from_secs(2);
+    });
+    node.join(inviter);
+    (node, Noos::in_dir(home))
+}
+
+pub fn assert_usage_error(output: &std::process::Output, target: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{target}: {stderr}");
+    assert!(stderr.starts_with("error: invalid value"), "{stderr}");
+}
+
+pub struct NotListed {
+    pub member: LocalNode,
+    pub run: Noos,
+    _member_home: TempDir,
+    _home: TempDir,
+    _node: LocalNode,
+}
+
+impl NotListed {
+    pub fn exposing(expose: impl FnOnce(&LocalNode)) -> Self {
+        let network = NetworkId::generate();
+        let member_home = tempfile::tempdir().expect("the member's NOOS_HOME");
+        seed_network_in(&member_home, network, &[]);
+        let member = LocalNode::in_dir(&member_home);
+        expose(&member);
+        let home = tempfile::tempdir().expect("temp NOOS_HOME");
+        seed_network_in(&home, network, &[member.addr()]);
+        let node = LocalNode::in_dir(&home);
+        let run = Noos::in_dir(&home);
+        Self {
+            member,
+            run,
+            _member_home: member_home,
+            _home: home,
+            _node: node,
+        }
+    }
+}
+
+pub struct TwoNodes {
+    pub run: Noos,
+    pub home: TempDir,
+    pub inviter: Inviter,
+}
+
+impl TwoNodes {
+    pub fn start() -> Self {
+        Self::joining(Inviter::spawn(), joined_node)
+    }
+
+    pub fn joining(inviter: Inviter, join: impl FnOnce(&TempDir, &Inviter) -> Noos) -> Self {
+        let home = tempfile::tempdir().expect("temp NOOS_HOME");
+        let run = join(&home, &inviter);
+        Self { run, home, inviter }
+    }
+
+    pub fn this(&self) -> NodeId {
+        node_id(self.run.config())
+    }
+}
+
 pub fn joined_node(dir: &TempDir, inviter: &Inviter) -> Noos {
     let mut noos = Noos::in_dir(dir);
     noos.args(["join", &inviter.invite().to_string()])

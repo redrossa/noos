@@ -6,14 +6,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use noos_node::{NetworkId, NodeId};
-use tempfile::TempDir;
-
 use crate::common::{
-    Inviter, LocalNode, Noos, STRANGER_HEX, joined_node, node_id, node_running, seed_network_in,
+    Inviter, Noos, NotListed, STRANGER_HEX, TwoNodes, assert_usage_error, impatient_node,
+    joined_node, node_id, node_running, web_socket,
 };
 use crate::services::{
-    Labelled, Member, listing, reach, services, tcp, until_member, until_services,
+    GoneMember, WebOnBoth, listing, member_exposes_web, old_members_exposing_web, stdout_of, tcp,
+    this_node_alone_with_web, this_node_exposes_web, until_services,
 };
 use crate::tcp::{Server, free_port, read_to_close, v4};
 
@@ -239,40 +238,25 @@ fn fails_with(noos: &mut Noos, target: &str, error: &str) {
     );
 }
 
-fn succeeds(noos: &mut Noos, args: &[&str]) {
-    let output = noos
-        .reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary");
-    assert!(
-        output.status.success() && output.stderr.is_empty(),
-        "`noos {}`: {output:?}",
-        args.join(" ")
-    );
+fn connect_to_member_web(
+    server: impl FnOnce(std::net::SocketAddr) -> Server,
+) -> (TwoNodes, Server, Connect) {
+    let mut nodes = TwoNodes::start();
+    let port = free_port();
+    let server = server(v4(port));
+    nodes.inviter.node().expose_tcp("web", &tcp(port));
+
+    let connect = Connect::start(&mut nodes.run, &on(&nodes.inviter, "web"));
+    (nodes, server, connect)
 }
 
-struct TwoNodes {
-    run: Noos,
-    _home: TempDir,
-    inviter: Inviter,
-}
-
-impl TwoNodes {
-    fn start() -> Self {
-        let inviter = Inviter::spawn();
-        let home = tempfile::tempdir().expect("temp NOOS_HOME");
-        let run = joined_node(&home, &inviter);
-        Self {
-            run,
-            _home: home,
-            inviter,
-        }
-    }
-
-    fn this(&self) -> NodeId {
-        node_id(self.run.config())
-    }
+fn sent_hi(server: &Server, connect: &mut Connect) -> std::net::TcpStream {
+    connect.write(b"hi");
+    let mut far = server.next();
+    let mut arrived = [0; 2];
+    far.read_exact(&mut arrived).expect("read standard input");
+    assert_eq!(&arrived, b"hi");
+    far
 }
 
 fn on(inviter: &Inviter, name: &str) -> String {
@@ -281,12 +265,7 @@ fn on(inviter: &Inviter, name: &str) -> String {
 
 #[test]
 fn bytes_pass_both_ways_unchanged() {
-    let mut nodes = TwoNodes::start();
-    let port = free_port();
-    let _server = Server::echo(v4(port));
-    nodes.inviter.node().expose_tcp("web", &tcp(port));
-
-    let mut connect = Connect::start(&mut nodes.run, &on(&nodes.inviter, "web"));
+    let (_nodes, _server, mut connect) = connect_to_member_web(Server::echo);
 
     connect.echoes(b"hello");
     connect.echoes(&every_byte());
@@ -299,12 +278,7 @@ fn bytes_pass_both_ways_unchanged() {
 
 #[test]
 fn the_exposed_end_sees_exactly_what_was_written() {
-    let mut nodes = TwoNodes::start();
-    let port = free_port();
-    let server = Server::bind(v4(port));
-    nodes.inviter.node().expose_tcp("web", &tcp(port));
-
-    let mut connect = Connect::start(&mut nodes.run, &on(&nodes.inviter, "web"));
+    let (_nodes, server, mut connect) = connect_to_member_web(Server::bind);
     let sent = every_byte();
     connect.write(&sent);
     let mut far = server.next();
@@ -327,12 +301,7 @@ fn the_exposed_end_sees_exactly_what_was_written() {
 
 #[test]
 fn after_stdin_ends_what_the_socket_sends_is_still_written() {
-    let mut nodes = TwoNodes::start();
-    let port = free_port();
-    let server = Server::bind(v4(port));
-    nodes.inviter.node().expose_tcp("web", &tcp(port));
-
-    let mut connect = Connect::start(&mut nodes.run, &on(&nodes.inviter, "web"));
+    let (_nodes, server, mut connect) = connect_to_member_web(Server::bind);
     connect.write(b"the question");
     connect.end_stdin();
 
@@ -348,17 +317,8 @@ fn after_stdin_ends_what_the_socket_sends_is_still_written() {
 
 #[test]
 fn when_the_socket_closes_first_everything_it_sent_is_written() {
-    let mut nodes = TwoNodes::start();
-    let port = free_port();
-    let server = Server::bind(v4(port));
-    nodes.inviter.node().expose_tcp("web", &tcp(port));
-
-    let mut connect = Connect::start(&mut nodes.run, &on(&nodes.inviter, "web"));
-    connect.write(b"hi");
-    let mut far = server.next();
-    let mut arrived = [0; 2];
-    far.read_exact(&mut arrived).expect("read standard input");
-    assert_eq!(&arrived, b"hi");
+    let (_nodes, server, mut connect) = connect_to_member_web(Server::bind);
+    let mut far = sent_hi(&server, &mut connect);
 
     let goodbye = megabyte();
     far.write_all(&goodbye).expect("write from the exposed end");
@@ -381,16 +341,8 @@ fn reset(stream: std::net::TcpStream) {
 
 #[test]
 fn when_a_members_socket_resets_the_connection_it_exits_0() {
-    let mut nodes = TwoNodes::start();
-    let port = free_port();
-    let server = Server::bind(v4(port));
-    nodes.inviter.node().expose_tcp("web", &tcp(port));
-
-    let mut connect = Connect::start(&mut nodes.run, &on(&nodes.inviter, "web"));
-    connect.write(b"hi");
-    let mut far = server.next();
-    let mut arrived = [0; 2];
-    far.read_exact(&mut arrived).expect("read standard input");
+    let (_nodes, server, mut connect) = connect_to_member_web(Server::bind);
+    let far = sent_hi(&server, &mut connect);
     reset(far);
 
     exits_0(&mut connect, b"");
@@ -401,13 +353,10 @@ fn when_this_nodes_own_socket_resets_the_connection_it_exits_0() {
     let port = free_port();
     let server = Server::bind(v4(port));
     let mut run = Noos::new();
-    succeeds(&mut run, &["expose", "web", &tcp(port)]);
+    stdout_of(&mut run, &["expose", "web", &tcp(port)]);
 
     let mut connect = Connect::start(&mut run, "web");
-    connect.write(b"hi");
-    let mut far = server.next();
-    let mut arrived = [0; 2];
-    far.read_exact(&mut arrived).expect("read standard input");
+    let far = sent_hi(&server, &mut connect);
     reset(far);
 
     exits_0(&mut connect, b"");
@@ -484,8 +433,7 @@ fn killed_after_stdin_ends_closes(
 #[cfg(unix)]
 #[test]
 fn a_member_closes_the_socket_when_connect_goes_away_after_stdin_ends() {
-    let sockets = tempfile::tempdir().expect("a folder for sockets");
-    let exposed = sockets.path().join("web.sock");
+    let (_sockets, exposed) = web_socket();
     let listener = std::os::unix::net::UnixListener::bind(&exposed).expect("bind the socket");
     let mut nodes = TwoNodes::start();
     nodes.inviter.node().expose("web", &exposed);
@@ -496,12 +444,11 @@ fn a_member_closes_the_socket_when_connect_goes_away_after_stdin_ends() {
 #[cfg(unix)]
 #[test]
 fn this_node_closes_its_socket_when_connect_goes_away_after_stdin_ends() {
-    let sockets = tempfile::tempdir().expect("a folder for sockets");
-    let exposed = sockets.path().join("web.sock");
+    let (_sockets, exposed) = web_socket();
     let listener = std::os::unix::net::UnixListener::bind(&exposed).expect("bind the socket");
     let mut run = Noos::new();
     let path = exposed.to_str().expect("a UTF-8 path");
-    succeeds(&mut run, &["expose", "web", path]);
+    stdout_of(&mut run, &["expose", "web", path]);
 
     killed_after_stdin_ends_closes(&mut run, "web", &listener);
 }
@@ -511,7 +458,7 @@ fn this_nodes_own_socket_is_connected_outside_a_network() {
     let port = free_port();
     let _server = Server::echo(v4(port));
     let mut run = Noos::new();
-    succeeds(&mut run, &["expose", "web", &tcp(port)]);
+    stdout_of(&mut run, &["expose", "web", &tcp(port)]);
     let this = node_id(run.config());
 
     let mut connect = Connect::start(&mut run, &format!("{this}:web"));
@@ -522,14 +469,11 @@ fn this_nodes_own_socket_is_connected_outside_a_network() {
 
 #[test]
 fn connect_starts_the_node() {
-    let port = free_port();
-    let _server = Labelled::serve(port, "this node");
-    let mut run = Noos::new();
-    succeeds(&mut run, &["expose", "web", &tcp(port)]);
+    let (mut run, _server) = this_node_alone_with_web();
     let this = node_id(run.config());
 
     for target in [format!("{this}:web"), "web".to_owned()] {
-        succeeds(&mut run, &["stop"]);
+        stdout_of(&mut run, &["stop"]);
         assert!(!node_running(run.config()));
 
         let mut connect = Connect::start(&mut run, &target);
@@ -558,10 +502,7 @@ fn reaches(noos: &mut Noos, name: &str, label: &str) {
 
 #[test]
 fn by_name_uses_this_node_outside_a_network() {
-    let port = free_port();
-    let _server = Labelled::serve(port, "this node");
-    let mut run = Noos::new();
-    succeeds(&mut run, &["expose", "web", &tcp(port)]);
+    let (mut run, _server) = this_node_alone_with_web();
 
     reaches(&mut run, "web", "this node");
 }
@@ -569,49 +510,22 @@ fn by_name_uses_this_node_outside_a_network() {
 #[test]
 fn by_name_uses_the_node_that_exposed_the_name_last() {
     let mut nodes = TwoNodes::start();
-    let this = nodes.this();
-    let (ours, theirs) = (free_port(), free_port());
-    let _ours = Labelled::serve(ours, "this node");
-    let _theirs = Labelled::serve(theirs, "member");
-    nodes.inviter.node().expose_tcp("web", &tcp(theirs));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(theirs), &[nodes.inviter.id()])]),
-    );
-    succeeds(&mut nodes.run, &["expose", "web", &tcp(ours)]);
-    until_services(&mut nodes.run, &listing(&[("web", Some(ours), &[this])]));
+    let web = WebOnBoth::serve();
+    member_exposes_web(&mut nodes, web.theirs);
+    this_node_exposes_web(&mut nodes, web.ours);
 
     reaches(&mut nodes.run, "web", "this node");
 
-    nodes.inviter.node().expose_tcp("web", &tcp(theirs));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(theirs), &[nodes.inviter.id()])]),
-    );
+    member_exposes_web(&mut nodes, web.theirs);
 
     reaches(&mut nodes.run, "web", "member");
 }
 
 #[test]
 fn by_name_reports_the_node_that_exposes_it_when_it_cannot_be_reached() {
-    let inviter = Inviter::spawn();
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    let node = LocalNode::in_dir_with(&home, |config| {
-        config.ping_limit = Duration::from_secs(2);
-    });
-    node.join(&inviter);
-    let mut run = Noos::in_dir(&home);
-    let member = Member::join(&inviter);
-    let port = free_port();
-    let _server = Labelled::serve(port, "member");
-    member.node.expose_tcp("web", &tcp(port));
-    let gone = member.id();
-    until_services(&mut run, &listing(&[("web", Some(port), &[gone])]));
+    let mut gone = GoneMember::listed();
 
-    drop(member);
-    assert_eq!(services(&mut run), listing(&[("web", Some(port), &[gone])]));
-
-    fails_with(&mut run, "web", "noos: no node serves web\n");
+    fails_with(&mut gone.run, "web", "noos: no node serves web\n");
 }
 
 #[test]
@@ -626,25 +540,7 @@ fn a_name_no_node_exposes_is_reported() {
 #[test]
 fn by_name_tries_each_previous_release_member_in_turn() {
     let mut nodes = TwoNodes::start();
-    let old = |inviter: &Inviter| {
-        Member::join_with(inviter, |config| {
-            config.withhold(noos_node::Shared::ExposureTimes);
-        })
-    };
-    reach(&mut nodes.run, nodes.inviter.id());
-    let mut members = [old(&nodes.inviter), old(&nodes.inviter)];
-    members.sort_by_key(Member::id);
-    for member in &members {
-        until_member(&nodes.run, member.id());
-    }
-    let port = free_port();
-    let _server = Labelled::serve(port, "second");
-    members[0].node.expose_tcp("web", &tcp(free_port()));
-    members[1].node.expose_tcp("web", &tcp(port));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", None, &[members[0].id(), members[1].id()])]),
-    );
+    let _old = old_members_exposing_web(&mut nodes);
 
     reaches(&mut nodes.run, "web", "second");
 }
@@ -652,15 +548,8 @@ fn by_name_tries_each_previous_release_member_in_turn() {
 #[test]
 fn a_name_no_node_accepts_is_reported() {
     let mut nodes = TwoNodes::start();
-    let this = nodes.this();
-    let (theirs, ours) = (free_port(), free_port());
-    nodes.inviter.node().expose_tcp("web", &tcp(theirs));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(theirs), &[nodes.inviter.id()])]),
-    );
-    succeeds(&mut nodes.run, &["expose", "web", &tcp(ours)]);
-    until_services(&mut nodes.run, &listing(&[("web", Some(ours), &[this])]));
+    member_exposes_web(&mut nodes, free_port());
+    this_node_exposes_web(&mut nodes, free_port());
 
     fails_with(&mut nodes.run, "web", "noos: no node serves web\n");
 }
@@ -693,11 +582,7 @@ fn a_member_that_cannot_be_reached_is_reported() {
     inviter.node().expose_tcp("web", &tcp(port));
     let member = inviter.id();
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    let node = LocalNode::in_dir_with(&home, |config| {
-        config.ping_limit = Duration::from_secs(2);
-    });
-    node.join(&inviter);
-    let mut run = Noos::in_dir(&home);
+    let (_node, mut run) = impatient_node(&home, &inviter);
     let target = format!("{member}:web");
     let mut connect = Connect::start(&mut run, &target);
     connect.echoes(b"while it is there");
@@ -758,20 +643,13 @@ fn nothing_at_the_exposed_address_is_reported() {
 fn a_member_that_does_not_list_this_node_is_reported() {
     let port = free_port();
     let _server = Server::echo(v4(port));
-    let network = NetworkId::generate();
-    let member_home = tempfile::tempdir().expect("the member's NOOS_HOME");
-    seed_network_in(&member_home, network, &[]);
-    let member = LocalNode::in_dir(&member_home);
-    member.expose_tcp("web", &tcp(port));
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    seed_network_in(&home, network, &[member.addr()]);
-    let _node = LocalNode::in_dir(&home);
-    let mut run = Noos::in_dir(&home);
+    let mut not_listed = NotListed::exposing(|member| member.expose_tcp("web", &tcp(port)));
+    let member = not_listed.member.id();
 
     fails_with(
-        &mut run,
-        &format!("{}:web", member.id()),
-        &format!("noos: {} is not a member of this network\n", member.id()),
+        &mut not_listed.run,
+        &format!("{member}:web"),
+        &format!("noos: {member} is not a member of this network\n"),
     );
 }
 
@@ -787,9 +665,7 @@ fn a_target_that_is_not_a_node_id_and_a_name_is_a_usage_error() {
     ] {
         let mut noos = Noos::new();
         let output = noos.args(["connect", &target]).output().expect("run noos");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(2), "{target}: {stderr}");
-        assert!(stderr.starts_with("error: invalid value"), "{stderr}");
+        assert_usage_error(&output, &target);
         assert_eq!(output.stdout, b"");
         assert!(!node_running(noos.config()), "{target}: started no node");
     }
@@ -798,8 +674,7 @@ fn a_target_that_is_not_a_node_id_and_a_name_is_a_usage_error() {
 #[cfg(unix)]
 #[test]
 fn bytes_pass_both_ways_through_a_unix_socket() {
-    let sockets = tempfile::tempdir().expect("a folder for sockets");
-    let exposed = sockets.path().join("web.sock");
+    let (_sockets, exposed) = web_socket();
     let _server = crate::forward::Server::echo(&exposed);
     let mut nodes = TwoNodes::start();
     nodes.inviter.node().expose("web", &exposed);

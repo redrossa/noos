@@ -8,7 +8,7 @@ use noos_sys::testing::elevated;
 
 use crate::{
     common::{Noos, node_id, node_running, wait_for_client},
-    log_lifecycle::{assert_started, assert_stopped, lines, log, now, wait_for_lines},
+    log_lifecycle::{assert_started_and_stopped, log, now, wait_for_lines},
     windows::{
         PseudoconsoleNode, can_administer, exits_0, foreground_in_own_console, run_helper,
         wait_for_stopped_line,
@@ -152,11 +152,7 @@ fn ctrl_c_is_logged_for_an_elevated_foreground_node() {
     exits_0(&mut node);
     let to = now();
 
-    let text = log(this.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "Ctrl+C", stopping, to);
+    assert_started_and_stopped(&log(this.config()), from, stopping, "Ctrl+C", to);
 }
 
 #[test]
@@ -185,10 +181,7 @@ fn ctrl_break_is_logged_for_an_elevated_foreground_node() {
     };
     node.end();
 
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "Ctrl+Break", stopping, to);
+    assert_started_and_stopped(&text, from, stopping, "Ctrl+Break", to);
     let status = status.expect("`noos start --foreground` exits within 10 seconds of Ctrl+Break");
     assert_eq!(status.exit_code(), 0, "it exits 0");
 }
@@ -212,10 +205,7 @@ fn a_console_closing_is_logged_for_an_elevated_foreground_node() {
     );
     let _ = portable_pty::ChildKiller::kill(&mut *node);
 
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "the console closing", stopping, to);
+    assert_started_and_stopped(&text, from, stopping, "the console closing", to);
 }
 
 #[test]
@@ -232,11 +222,7 @@ fn noos_stop_is_logged_for_an_elevated_foreground_node() {
     exits_0(&mut node);
     let to = now();
 
-    let text = log(this.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "noos stop", stopping, to);
+    assert_started_and_stopped(&log(this.config()), from, stopping, "noos stop", to);
 }
 
 fn system32(name: &str) -> PathBuf {
@@ -336,11 +322,7 @@ fn a_foreground_node_started_from_a_shell_that_is_not_elevated_runs_as_on_main()
     stop(&mut this);
     assert_eq!(node.exit_code(), 0, "`noos start --foreground` exits 0");
     let to = now();
-    let text = log(this.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "noos stop", stopping, to);
+    assert_started_and_stopped(&log(this.config()), from, stopping, "noos stop", to);
 }
 
 #[test]

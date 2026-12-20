@@ -5,30 +5,22 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
     thread,
     time::Duration,
 };
 
-use noos_node::{NetworkId, NodeId};
+use noos_node::NodeId;
 use tempfile::TempDir;
 
 use crate::common::{
-    Inviter, LocalNode, Noos, Running, STRANGER_HEX, joined_node, node_id, seed_network_in,
-    wait_until,
+    self, Inviter, Noos, NotListed, Running, STRANGER_HEX, assert_usage_error, impatient_node,
+    joined_node, node_id, wait_until, web_socket,
 };
+use crate::serving::Accepted;
 
 const WAIT: Duration = Duration::from_secs(10);
 
-pub(crate) struct Server {
-    accepted: mpsc::Receiver<UnixStream>,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
-}
+pub(crate) struct Server(Accepted<UnixListener>);
 
 impl Server {
     fn bind(path: &Path) -> Self {
@@ -42,59 +34,11 @@ impl Server {
     fn serve(path: &Path, echo: bool) -> Self {
         let listener =
             UnixListener::bind(path).unwrap_or_else(|err| panic!("bind {}: {err}", path.display()));
-        listener
-            .set_nonblocking(true)
-            .expect("a listener that can be stopped");
-        let (tx, accepted) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        stream.set_nonblocking(false).expect("a blocking stream");
-                        if echo {
-                            thread::spawn(move || {
-                                let mut reader = stream.try_clone().expect("clone the stream");
-                                let mut writer = stream;
-                                let _ = std::io::copy(&mut reader, &mut writer);
-                            });
-                        } else if tx.send(stream).is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        Self {
-            accepted,
-            stop,
-            thread: Some(thread),
-        }
+        Self(Accepted::serve(listener, echo))
     }
 
     fn next(&self) -> UnixStream {
-        let stream = self
-            .accepted
-            .recv_timeout(WAIT)
-            .expect("a connection to the exposed socket");
-        let _ = stream.set_read_timeout(Some(WAIT));
-        stream
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.0.next("socket")
     }
 }
 
@@ -170,8 +114,8 @@ impl TwoNodes {
         inviter
             .node()
             .expose("web", &sockets.path().join("web.sock"));
-        let home = tempfile::tempdir().expect("temp NOOS_HOME");
-        let run = joined_node(&home, &inviter);
+        let common::TwoNodes { run, home, inviter } =
+            common::TwoNodes::joining(inviter, joined_node);
 
         Self {
             run,
@@ -211,8 +155,7 @@ fn bytes_pass_both_ways_unchanged() {
 
 #[test]
 fn closing_the_local_end_closes_the_exposed_end_after_its_bytes() {
-    let sockets = sockets();
-    let exposed = sockets.path().join("web.sock");
+    let (sockets, exposed) = web_socket();
     let server = Server::bind(&exposed);
     let inviter = Inviter::spawn();
     inviter.node().expose("web", &exposed);
@@ -233,8 +176,7 @@ fn closing_the_local_end_closes_the_exposed_end_after_its_bytes() {
 
 #[test]
 fn closing_the_exposed_end_closes_the_local_end_after_its_bytes() {
-    let sockets = sockets();
-    let exposed = sockets.path().join("web.sock");
+    let (sockets, exposed) = web_socket();
     let server = Server::bind(&exposed);
     let inviter = Inviter::spawn();
     inviter.node().expose("web", &exposed);
@@ -271,8 +213,7 @@ fn the_socket_is_private_to_its_user() {
 
 #[test]
 fn this_nodes_own_socket_is_forwarded_outside_a_network() {
-    let sockets = sockets();
-    let exposed = sockets.path().join("web.sock");
+    let (sockets, exposed) = web_socket();
     let _server = Server::echo(&exposed);
     let mut run = Noos::new();
     run.args(["expose", "web"]).arg(&exposed).assert().success();
@@ -470,9 +411,7 @@ fn a_target_that_is_not_a_node_id_and_a_name_is_a_usage_error() {
             .arg(&local)
             .output()
             .expect("run noos");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(2), "{target}: {stderr}");
-        assert!(stderr.starts_with("error: invalid value"), "{stderr}");
+        assert_usage_error(&output, &target);
         assert!(
             std::fs::symlink_metadata(&local).is_err(),
             "created nothing"
@@ -489,18 +428,13 @@ fn refused(running: &mut Running, local: &Path, error: &str) {
 
 #[test]
 fn a_member_that_cannot_be_reached_is_reported() {
-    let sockets = sockets();
-    let exposed = sockets.path().join("web.sock");
+    let (sockets, exposed) = web_socket();
     let _server = Server::echo(&exposed);
     let inviter = Inviter::spawn();
     inviter.node().expose("web", &exposed);
     let member = inviter.id();
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    let node = LocalNode::in_dir_with(&home, |config| {
-        config.ping_limit = Duration::from_secs(2);
-    });
-    node.join(&inviter);
-    let mut run = Noos::in_dir(&home);
+    let (_node, mut run) = impatient_node(&home, &inviter);
     let local = sockets.path().join("local.sock");
     let mut running = forward(&mut run, member, "web", &local);
     echoes(&mut connect(&local), b"while it is there");
@@ -532,8 +466,7 @@ fn a_name_the_member_does_not_expose_is_reported() {
 
 #[test]
 fn a_member_on_an_older_release_does_not_expose_anything() {
-    let sockets = sockets();
-    let exposed = sockets.path().join("web.sock");
+    let (sockets, exposed) = web_socket();
     let _server = Server::echo(&exposed);
     let inviter = Inviter::spawn_with(|config| config.withhold(noos_node::Shared::Sockets));
     inviter.node().expose("web", &exposed);
@@ -572,25 +505,17 @@ fn nothing_at_the_exposed_path_is_reported() {
 
 #[test]
 fn a_member_that_does_not_list_this_node_is_reported() {
-    let sockets = sockets();
-    let exposed = sockets.path().join("web.sock");
+    let (sockets, exposed) = web_socket();
     let _server = Server::echo(&exposed);
-    let network = NetworkId::generate();
-    let member_home = tempfile::tempdir().expect("the member's NOOS_HOME");
-    seed_network_in(&member_home, network, &[]);
-    let member = LocalNode::in_dir(&member_home);
-    member.expose("web", &exposed);
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    seed_network_in(&home, network, &[member.addr()]);
-    let _node = LocalNode::in_dir(&home);
-    let mut run = Noos::in_dir(&home);
+    let mut not_listed = NotListed::exposing(|member| member.expose("web", &exposed));
+    let member = not_listed.member.id();
     let local = sockets.path().join("local.sock");
-    let mut running = forward(&mut run, member.id(), "web", &local);
+    let mut running = forward(&mut not_listed.run, member, "web", &local);
 
     refused(
         &mut running,
         &local,
-        &format!("noos: {} is not a member of this network", member.id()),
+        &format!("noos: {member} is not a member of this network"),
     );
     stop(running, "TERM");
 }
@@ -678,8 +603,7 @@ fn a_connection_stays_open_after_its_name_is_unexposed() {
 
 #[test]
 fn a_forward_whose_node_stops_keeps_running() {
-    let sockets = sockets();
-    let exposed = sockets.path().join("web.sock");
+    let (sockets, exposed) = web_socket();
     let _server = Server::echo(&exposed);
     let mut run = Noos::new();
     run.args(["expose", "web"]).arg(&exposed).assert().success();
@@ -706,8 +630,7 @@ fn a_forward_whose_node_stops_keeps_running() {
 
 #[test]
 fn a_signal_as_soon_as_the_socket_appears_still_removes_it() {
-    let sockets = sockets();
-    let exposed = sockets.path().join("web.sock");
+    let (sockets, exposed) = web_socket();
     let _server = Server::echo(&exposed);
     let mut run = Noos::new();
     run.args(["expose", "web"]).arg(&exposed).assert().success();
