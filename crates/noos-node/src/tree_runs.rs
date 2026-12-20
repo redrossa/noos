@@ -5,7 +5,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncWriteExt},
     process::ChildStdin,
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
@@ -621,15 +621,11 @@ async fn collect<R: AsyncRead + Unpin>(run: &Run, from: Option<R>, file: RunFile
     let Some(mut from) = from else {
         return;
     };
-    let mut chunk = vec![0; CHUNK];
-    loop {
-        let read = match from.read(&mut chunk).await {
-            Ok(0) | Err(_) => return,
-            Ok(read) => read,
-        };
+    let mut chunks = crate::frame::Chunks::new(&mut from, CHUNK);
+    while let Some(bytes) = chunks.next().await {
         run.change(|state| match file {
-            RunFile::Stderr => state.stderr.extend_from_slice(&chunk[..read]),
-            _ => state.stdout.extend_from_slice(&chunk[..read]),
+            RunFile::Stderr => state.stderr.extend_from_slice(bytes),
+            _ => state.stdout.extend_from_slice(bytes),
         });
     }
 }

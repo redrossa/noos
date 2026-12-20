@@ -1,8 +1,4 @@
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use noos_node::{Client, Hardware, NodeId, Resources};
 use serde::{Deserialize, Serialize};
@@ -131,9 +127,7 @@ async fn a_slow_tool_does_not_hold_up_a_node_starting() {
     bounded(async {
         let machine = Machine::new("Slow CPU");
         for tool in ["nvidia-smi", "system_profiler"] {
-            let at = machine.bin().join(tool);
-            fs::write(&at, "#!/bin/sh\n/bin/sleep 6\n").expect("write a slow tool");
-            fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).expect("make it runnable");
+            machine.tool(tool, "/bin/sleep 6");
         }
 
         let started = Instant::now();

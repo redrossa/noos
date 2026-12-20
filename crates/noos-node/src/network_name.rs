@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     fmt,
     str::FromStr,
     sync::{Arc, Mutex, MutexGuard},
@@ -34,21 +33,11 @@ impl FromStr for NetworkName {
     type Err = Error;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let invalid = || Error::InvalidNetworkName {
-            input: input.to_owned(),
-        };
-        let len = input.chars().count();
-        if input.is_empty()
-            || len > Self::MAX_LEN
-            || !input
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-            || input.starts_with('-')
-            || input.ends_with('-')
-        {
-            return Err(invalid());
-        }
-        Ok(NetworkName(input.to_owned()))
+        crate::text::label(input, Self::MAX_LEN)
+            .map(NetworkName)
+            .ok_or_else(|| Error::InvalidNetworkName {
+                input: input.to_owned(),
+            })
     }
 }
 
@@ -222,10 +211,6 @@ impl Exchanged for NetworkNameStore {
 
     fn notify(&self) -> &Notify {
         &self.changed
-    }
-
-    fn prune(&self, _network: &NetworkStore, members: &HashMap<NodeId, Change>) {
-        self.lock().gens.keep_members(members);
     }
 
     fn gens<R>(&self, read: impl FnOnce(&mut Gens) -> R) -> R {

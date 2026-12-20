@@ -1118,58 +1118,32 @@ mod macos_tests {
 #[cfg(all(test, unix))]
 mod tests {
 
-    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
-
-    use tempfile::TempDir;
+    use std::{fs, path::Path};
 
     use super::*;
+    use crate::fake_machine::{FakeMachine, write_tool};
     use crate::{Cpu, Disk, Gpu, GpuMemory};
 
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
 
-    struct Machine {
-        dir: TempDir,
+    struct Machine(FakeMachine);
+
+    impl std::ops::Deref for Machine {
+        type Target = FakeMachine;
+
+        fn deref(&self) -> &FakeMachine {
+            &self.0
+        }
     }
 
     impl Machine {
         fn new() -> Machine {
-            let dir = tempfile::tempdir().expect("a temp dir for a machine");
-            fs::create_dir_all(dir.path().join("root")).expect("a test root");
-            fs::create_dir_all(dir.path().join("bin")).expect("a tools dir");
-            Machine { dir }
-        }
-
-        fn root(&self) -> PathBuf {
-            self.dir.path().join("root")
-        }
-
-        fn bin(&self) -> PathBuf {
-            self.dir.path().join("bin")
-        }
-
-        fn file(&self, path: &str, contents: &str) {
-            let at = self.inside(path);
-            fs::create_dir_all(at.parent().expect("a parent")).expect("the file's directory");
-            fs::write(at, contents).expect("write a system file");
-        }
-
-        fn dir_at(&self, path: &str) {
-            fs::create_dir_all(self.inside(path)).expect("a directory in the root");
-        }
-
-        fn inside(&self, path: &str) -> PathBuf {
-            self.root().join(path.trim_start_matches('/'))
-        }
-
-        fn tool(&self, name: &str, script: &str) {
-            let at = self.bin().join(name);
-            fs::write(&at, format!("#!/bin/sh\n{script}\n")).expect("write a tool");
-            fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).expect("make it runnable");
+            Machine(FakeMachine::new())
         }
 
         fn log(&self, name: &str) -> PathBuf {
-            self.dir.path().join(name)
+            self.outside(name)
         }
 
         async fn hardware(&self, os: Os) -> Hardware {
@@ -1185,24 +1159,6 @@ mod tests {
     }
 
     const THREADS: u32 = 4;
-
-    #[cfg(target_os = "linux")]
-    fn process_affinity() -> u32 {
-        let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
-        let list = status
-            .lines()
-            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
-            .expect("a Cpus_allowed_list line")
-            .trim();
-        list.split(',')
-            .map(|part| match part.split_once('-') {
-                Some((from, to)) => {
-                    to.parse::<u32>().expect("a cpu") - from.parse::<u32>().expect("a cpu") + 1
-                }
-                None => 1,
-            })
-            .sum()
-    }
 
     fn prints(lines: &[&str]) -> String {
         use std::fmt::Write as _;
@@ -1304,8 +1260,15 @@ mod tests {
     }
 
     fn two_core_topology(machine: &Machine) {
+        topology(
+            machine,
+            &[(0, 0, 0), (1, 0, 0), (2, 0, 1), (3, 0, 1), (4, 1, 9)],
+        );
+    }
+
+    fn topology(machine: &Machine, cpus: &[(u32, u32, u32)]) {
         machine.file("/sys/devices/system/cpu/online", "0-3\n");
-        for (cpu, package, core) in [(0, 0, 0), (1, 0, 0), (2, 0, 1), (3, 0, 1), (4, 1, 9)] {
+        for (cpu, package, core) in cpus {
             let dir = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
             machine.file(
                 &format!("{dir}/physical_package_id"),
@@ -1341,15 +1304,7 @@ mod tests {
     async fn linux_cores_count_distinct_package_and_core_pairs() {
         let machine = Machine::new();
         machine.file("/proc/cpuinfo", CPUINFO);
-        machine.file("/sys/devices/system/cpu/online", "0-3\n");
-        for (cpu, package, core) in [(0, 0, 0), (1, 0, 5), (2, 1, 0), (3, 1, 0)] {
-            let dir = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
-            machine.file(
-                &format!("{dir}/physical_package_id"),
-                &format!("{package}\n"),
-            );
-            machine.file(&format!("{dir}/core_id"), &format!("{core}\n"));
-        }
+        topology(&machine, &[(0, 0, 0), (1, 0, 5), (2, 1, 0), (3, 1, 0)]);
 
         let cpu = machine
             .hardware_on(Os::Linux, vec![0, 2, 3])
@@ -1968,13 +1923,11 @@ mod tests {
     #[tokio::test]
     async fn tools_are_the_ones_found_first_in_the_path_when_the_probe_is_made() {
         let machine = Machine::new();
-        let first = machine.dir.path().join("first");
+        let first = machine.outside("first");
         let second = machine.bin();
-        fs::create_dir_all(&first).expect("a second tools dir");
         machine.tool("uname", "echo x86_64");
+        write_tool(&first, "uname", "echo aarch64");
         let at = first.join("uname");
-        fs::write(&at, "#!/bin/sh\necho aarch64\n").expect("write a tool");
-        fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).expect("runnable");
 
         let path = std::env::join_paths([&first, &second]).expect("a search path");
         let probe = Probe::new(Os::Linux, Some(machine.root()), Some(path));
@@ -2007,7 +1960,7 @@ mod tests {
         let probe = Probe::new(Os::Linux, None, Some(OsString::new()));
 
         let count = probe.affinity.map(|cpus| cpus.len());
-        assert_eq!(count, Some(process_affinity() as usize));
+        assert_eq!(count, Some(crate::fake_machine::allowed_cpus() as usize));
     }
 
     #[tokio::test]
@@ -2026,6 +1979,17 @@ mod tests {
         .await;
 
         assert_eq!(hardware.cpu, None);
+    }
+
+    fn cgroup_memory(machine: &Machine, group: &str, max: u64, current: u64) {
+        machine.file(
+            &format!("/sys/fs/cgroup/{group}/memory.max"),
+            &format!("{max}\n"),
+        );
+        machine.file(
+            &format!("/sys/fs/cgroup/{group}/memory.current"),
+            &format!("{current}\n"),
+        );
     }
 
     async fn usage_after(
@@ -2321,8 +2285,7 @@ mod tests {
     #[tokio::test]
     async fn usage_linux_free_is_memavailable_when_it_is_below_every_limit() {
         let machine = available("0::/a\n");
-        machine.file("/sys/fs/cgroup/a/memory.max", &format!("{}\n", 64 * GIB));
-        machine.file("/sys/fs/cgroup/a/memory.current", &format!("{GIB}\n"));
+        cgroup_memory(&machine, "a", 64 * GIB, GIB);
 
         let usage = usage_after(&machine, Os::Linux, vec![0], |_| {}).await;
 
@@ -2370,8 +2333,7 @@ mod tests {
         let machine = available("0::/a/b\n");
         machine.file("/sys/fs/cgroup/a/b/memory.max", &format!("{GIB}\n"));
         machine.file("/sys/fs/cgroup/a/b/memory.current", "lots\n");
-        machine.file("/sys/fs/cgroup/a/memory.max", &format!("{}\n", 4 * GIB));
-        machine.file("/sys/fs/cgroup/a/memory.current", &format!("{GIB}\n"));
+        cgroup_memory(&machine, "a", 4 * GIB, GIB);
 
         let usage = usage_after(&machine, Os::Linux, vec![0], |_| {}).await;
 

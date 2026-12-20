@@ -12,6 +12,7 @@ use crate::{
     Hardware, NetworkId, NodeId, Result,
     exchange::{
         Claim, Exchanged, Exchanger, Gens, Joined, StoredJoin, accept_first, keep_joined, refuse,
+        stored_members,
     },
     frame, fs,
     membership::Change,
@@ -183,7 +184,6 @@ impl Exchanged for HardwareStore {
 
     fn prune(&self, _network: &NetworkStore, members: &HashMap<NodeId, Change>) {
         let mut kept = self.lock();
-        kept.exchanged.keep_members(members);
         if keep_joined(&mut kept.received, members) {
             self.save(&kept);
         }
@@ -300,14 +300,11 @@ fn write_file(path: &Path, received: &BTreeMap<NodeId, Received>) -> Result<()> 
 
     let stored = StoredFile {
         version: FILE_VERSION,
-        members: received
-            .iter()
-            .map(|(node, received)| StoredMember {
-                id: (*node).into(),
-                join: StoredJoin::of(received.join),
-                hardware: received.hardware.clone(),
-            })
-            .collect(),
+        members: stored_members(received, |id, join, received| StoredMember {
+            id,
+            join,
+            hardware: received.hardware.clone(),
+        }),
     };
     fs::write_json(path, &stored)
 }

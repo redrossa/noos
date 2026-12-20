@@ -155,9 +155,7 @@ impl Exchanged for NamesStore {
     }
 
     fn prune(&self, _network: &NetworkStore, members: &HashMap<NodeId, Change>) {
-        let mut kept = self.lock();
-        keep_joined(&mut kept.received, members);
-        kept.gens.keep_members(members);
+        keep_joined(&mut self.lock().received, members);
     }
 
     fn gens<R>(&self, read: impl FnOnce(&mut Gens) -> R) -> R {

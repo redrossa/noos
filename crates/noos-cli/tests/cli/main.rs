@@ -14,6 +14,10 @@ mod duplication;
 mod e2e;
 mod errors;
 mod expose;
+#[cfg(target_os = "linux")]
+#[path = "../../../noos-node/tests/support/fake_machine.rs"]
+#[allow(dead_code)]
+mod fake_machine;
 mod foreground;
 #[cfg(unix)]
 mod forward;

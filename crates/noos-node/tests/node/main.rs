@@ -3,6 +3,10 @@ mod config;
 mod connect;
 mod connections;
 mod dnsd;
+#[cfg(unix)]
+#[path = "../support/fake_machine.rs"]
+#[allow(dead_code)]
+mod fake_machine;
 mod ids;
 mod invite;
 mod join;

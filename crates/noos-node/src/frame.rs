@@ -9,6 +9,40 @@ const MAX_FRAME_LEN: u32 = 64 * 1024;
 
 pub(crate) const MAX_PAYLOAD: usize = MAX_FRAME_LEN as usize - 16;
 
+pub(crate) struct Chunks<'a, R> {
+    from: &'a mut R,
+    chunk: Vec<u8>,
+}
+
+impl<'a, R: AsyncRead + Unpin> Chunks<'a, R> {
+    pub(crate) fn new(from: &'a mut R, size: usize) -> Self {
+        Self {
+            from,
+            chunk: vec![0; size],
+        }
+    }
+
+    pub(crate) async fn next(&mut self) -> Option<&[u8]> {
+        match self.from.read(&mut self.chunk).await {
+            Ok(0) | Err(_) => None,
+            Ok(read) => Some(&self.chunk[..read]),
+        }
+    }
+}
+
+pub(crate) async fn copy<R, W>(from: &mut R, to: &mut W, size: usize)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut chunks = Chunks::new(from, size);
+    while let Some(bytes) = chunks.next().await {
+        if to.write_all(bytes).await.is_err() {
+            return;
+        }
+    }
+}
+
 pub(crate) async fn send<W, M>(writer: &mut W, message: &M) -> Result<()>
 where
     W: AsyncWrite + Unpin,

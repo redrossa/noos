@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeSet,
-    io::{self, Write},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
@@ -8,7 +7,7 @@ use std::{
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, NodeId, Result, fs, network_store::NetworkStore};
+use crate::{NodeId, Result, fs, network_store::NetworkStore};
 
 const FILE_VERSION: u32 = 1;
 
@@ -32,7 +31,7 @@ pub(crate) struct AcceptRuns {
 
 impl AcceptRuns {
     pub(crate) fn open(path: PathBuf, network: &NetworkStore) -> Result<std::sync::Arc<Self>> {
-        fs::remove_if_present(&temp_path(&path))?;
+        fs::remove_if_present(&fs::temp_path(&path))?;
         let nodes = read_file(&path)?;
         let store = std::sync::Arc::new(AcceptRuns {
             path,
@@ -103,61 +102,23 @@ impl AcceptRuns {
 }
 
 fn read_file(path: &Path) -> Result<BTreeSet<NodeId>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(err) => return Err(Error::Io(err)),
+    let Some(stored) =
+        fs::read_known_json(path, FILE_VERSION, |stored: &StoredFile| stored.version)?
+    else {
+        return Ok(BTreeSet::new());
     };
-    let unreadable = |why: String| {
-        Error::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{} could not be read: {why}", path.display()),
-        ))
-    };
-
-    let stored: StoredFile =
-        serde_json::from_str(&text).map_err(|err| unreadable(err.to_string()))?;
-    if stored.version != FILE_VERSION {
-        return Err(unreadable(format!(
-            "version {} is not one this build knows",
-            stored.version
-        )));
-    }
 
     Ok(stored.nodes.into_iter().map(NodeId::from).collect())
 }
 
 fn write_file(path: &Path, nodes: &BTreeSet<NodeId>) -> Result<()> {
     if nodes.is_empty() {
-        fs::remove_if_present(path)?;
-    } else {
-        let stored = StoredFile {
-            version: FILE_VERSION,
-            nodes: nodes.iter().map(|node| EndpointId::from(*node)).collect(),
-        };
-        let bytes = serde_json::to_vec_pretty(&stored).map_err(|err| {
-            Error::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{} could not be encoded: {err}", path.display()),
-            ))
-        })?;
-
-        let temp = temp_path(path);
-        fs::remove_if_present(&temp)?;
-        let mut file = fs::create_private_file(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-
-        std::fs::rename(&temp, path)?;
+        return fs::remove_synced(path);
     }
 
-    if let Some(dir) = path.parent() {
-        fs::sync_dir(dir)?;
-    }
-    Ok(())
-}
-
-fn temp_path(path: &Path) -> PathBuf {
-    path.with_extension("json.tmp")
+    let stored = StoredFile {
+        version: FILE_VERSION,
+        nodes: nodes.iter().map(|node| EndpointId::from(*node)).collect(),
+    };
+    fs::write_json(path, &stored)
 }

@@ -8,7 +8,7 @@ use std::{
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
-    endpoint::{Connection, RecvStream, SendStream, VarInt},
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt},
     protocol::{AcceptError, ProtocolHandler},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -39,6 +39,49 @@ pub(crate) const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 
 pub(crate) fn refuse(connection: &Connection) {
     connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+}
+
+pub(crate) fn joined_in(
+    network: &NetworkStore,
+    remote: NodeId,
+    claimed: [u8; NetworkId::LEN],
+) -> Option<Change> {
+    let same_network = network.network_id() == Some(NetworkId::from_bytes(claimed));
+    network.membership(remote).filter(|_| same_network)
+}
+
+pub(crate) async fn first_message<M: DeserializeOwned>(
+    connection: &Connection,
+    limit: Duration,
+) -> Option<(SendStream, RecvStream, M)> {
+    timeout(limit, async {
+        let (send, mut recv) = connection.accept_bi().await.ok()?;
+        let message = frame::recv(&mut recv).await.ok()??;
+        Some((send, recv, message))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub(crate) async fn ask<M: Serialize, A: DeserializeOwned>(
+    connection: &Connection,
+    message: &M,
+) -> Option<(SendStream, RecvStream, A)> {
+    let (mut send, mut recv) = connection.open_bi().await.ok()?;
+    frame::send(&mut send, message).await.ok()?;
+    let answer = frame::recv(&mut recv).await.ok()??;
+    Some((send, recv, answer))
+}
+
+pub(crate) async fn refusal(connection: &Connection, wait: Duration) -> Option<String> {
+    let closed = timeout(wait, connection.closed()).await.ok()?;
+    match closed {
+        ConnectionError::ApplicationClosed(close) if close.error_code == CLOSE_NOT_MEMBER => {
+            Some(String::from_utf8_lossy(close.reason.as_ref()).into_owned())
+        }
+        _ => None,
+    }
 }
 
 pub(crate) trait Claim {
@@ -200,8 +243,7 @@ impl Accepted {
         let join = message
             .as_ref()
             .and_then(Claim::claimed)
-            .filter(|claimed| network.network_id() == Some(NetworkId::from_bytes(*claimed)))
-            .and_then(|_| network.membership(self.remote));
+            .and_then(|claimed| joined_in(network, self.remote, claimed));
         let admitted = message.zip(join);
         if admitted.is_none() {
             refuse(connection);
@@ -210,16 +252,67 @@ impl Accepted {
     }
 }
 
+pub(crate) fn stored_members<R: Joined, M>(
+    received: &BTreeMap<NodeId, R>,
+    member: impl Fn(EndpointId, StoredJoin, &R) -> M,
+) -> Vec<M> {
+    received
+        .iter()
+        .map(|(node, received)| member((*node).into(), StoredJoin::of(received.join()), received))
+        .collect()
+}
+
 pub(crate) async fn accept_first(connection: &Connection) -> Option<Accepted> {
     let remote = NodeId::from(connection.remote_id());
     let (send, recv) = connection.accept_bi().await.ok()?;
     Some(Accepted { remote, send, recv })
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct Dialling {
+    attempts: JoinSet<(NodeId, bool)>,
+    nodes: HashSet<NodeId>,
+}
+
+impl Dialling {
+    pub(crate) fn finished(&mut self) -> Vec<(NodeId, bool)> {
+        let mut finished = Vec::new();
+        while let Some(done) = self.attempts.try_join_next() {
+            match done {
+                Ok((node, exchanged)) => {
+                    self.nodes.remove(&node);
+                    finished.push((node, exchanged));
+                }
+                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                Err(_) => {}
+            }
+        }
+        finished
+    }
+
+    pub(crate) fn has(&self, node: NodeId) -> bool {
+        self.nodes.contains(&node)
+    }
+
+    pub(crate) fn dial(
+        &mut self,
+        node: NodeId,
+        exchange: impl Future<Output = bool> + Send + 'static,
+    ) {
+        self.nodes.insert(node);
+        self.attempts.spawn(async move {
+            let exchanged = timeout(EXCHANGE_LIMIT, exchange)
+                .await
+                .is_ok_and(|done| done);
+            (node, exchanged)
+        });
+    }
+}
+
 pub(crate) trait Exchanged: fmt::Debug + Send + Sync + Sized + 'static {
     const ALPN: &'static [u8];
 
-    fn prune(&self, network: &NetworkStore, members: &HashMap<NodeId, Change>);
+    fn prune(&self, _network: &NetworkStore, _members: &HashMap<NodeId, Change>) {}
 
     fn gens<R>(&self, read: impl FnOnce(&mut Gens) -> R) -> R;
 
@@ -287,21 +380,13 @@ impl<S: Exchanged> Exchanger<S> {
     }
 
     pub(crate) async fn share(self) {
-        let mut attempts: JoinSet<(NodeId, bool)> = JoinSet::new();
-        let mut dialling: HashSet<NodeId> = HashSet::new();
+        let mut dialling = Dialling::default();
         let mut not_before: HashMap<NodeId, Instant> = HashMap::new();
 
         loop {
-            while let Some(done) = attempts.try_join_next() {
-                match done {
-                    Ok((node, exchanged)) => {
-                        dialling.remove(&node);
-                        if !exchanged {
-                            not_before.insert(node, Instant::now() + RETRY);
-                        }
-                    }
-                    Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-                    Err(_) => {}
+            for (node, exchanged) in dialling.finished() {
+                if !exchanged {
+                    not_before.insert(node, Instant::now() + RETRY);
                 }
             }
 
@@ -310,6 +395,7 @@ impl<S: Exchanged> Exchanger<S> {
                 .iter()
                 .map(|(addr, join)| (NodeId::from(addr.id), *join))
                 .collect();
+            self.store.gens(|gens| gens.keep_members(&joins));
             self.store.prune(&self.network, &joins);
             not_before.retain(|node, _| joins.contains_key(node));
 
@@ -318,18 +404,12 @@ impl<S: Exchanged> Exchanger<S> {
             for (addr, join) in members {
                 let node = NodeId::from(addr.id);
                 let waiting = not_before.get(&node).is_some_and(|at| *at > now);
-                if waiting || dialling.contains(&node) || given(node, join) {
+                if waiting || dialling.has(node) || given(node, join) {
                     continue;
                 }
 
-                dialling.insert(node);
                 let me = self.clone();
-                attempts.spawn(async move {
-                    let exchanged = timeout(EXCHANGE_LIMIT, me.exchange(addr, join))
-                        .await
-                        .is_ok_and(|done| done.is_some());
-                    (node, exchanged)
-                });
+                dialling.dial(node, async move { me.exchange(addr, join).await.is_some() });
             }
 
             tokio::select! {

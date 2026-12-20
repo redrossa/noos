@@ -78,12 +78,16 @@ pub(crate) fn open_private_append(path: &Path) -> Result<File> {
     noos_sys::windows::append(path).map_err(Error::Io)
 }
 
-pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
+fn absent_is_fine(result: std::io::Result<()>) -> Result<()> {
+    match result {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(Error::Io(err)),
     }
+}
+
+pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
+    absent_is_fine(std::fs::remove_file(path))
 }
 
 #[cfg(unix)]
@@ -91,8 +95,7 @@ pub(crate) fn clear_socket_path(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir(path).map_err(Error::Io),
         Ok(_) => remove_if_present(path),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(Error::Io(err)),
+        Err(err) => absent_is_fine(Err(err)),
     }
 }
 
@@ -108,6 +111,48 @@ pub(crate) fn sync_dir(path: &Path) -> Result<()> {
 
 pub(crate) fn temp_path(path: &Path) -> PathBuf {
     path.with_extension("json.tmp")
+}
+
+pub(crate) fn remove_synced(path: &Path) -> Result<()> {
+    remove_if_present(path)?;
+    if let Some(dir) = path.parent() {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn unreadable(path: &Path, why: impl std::fmt::Display) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("{} could not be read: {why}", path.display()),
+    ))
+}
+
+pub(crate) fn read_if_present(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(Error::Io(err)),
+    }
+}
+
+pub(crate) fn read_known_json<T: DeserializeOwned>(
+    path: &Path,
+    known: u32,
+    version: impl FnOnce(&T) -> u32,
+) -> Result<Option<T>> {
+    let Some(text) = read_if_present(path)? else {
+        return Ok(None);
+    };
+    let stored: T = serde_json::from_str(&text).map_err(|err| unreadable(path, err))?;
+    let found = version(&stored);
+    if found != known {
+        return Err(unreadable(
+            path,
+            format!("version {found} is not one this build knows"),
+        ));
+    }
+    Ok(Some(stored))
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {

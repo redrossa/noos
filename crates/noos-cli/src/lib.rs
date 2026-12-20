@@ -2192,24 +2192,10 @@ impl LocalListener {
 }
 
 async fn bind_tcp(address: &TcpAddress) -> io::Result<Vec<tokio::net::TcpListener>> {
-    let could_not_listen = || io::Error::other(format!("could not listen on {address}"));
-    let mut listeners = Vec::new();
-
-    for (at, addr) in address.socket_addrs().into_iter().enumerate() {
-        match tokio::net::TcpListener::bind(addr).await {
-            Ok(listener) => listeners.push(listener),
-            Err(err)
-                if address.is_localhost()
-                    && at > 0
-                    && !matches!(
-                        err.kind(),
-                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-                    ) => {}
-            Err(_) => return Err(could_not_listen()),
-        }
-    }
-
-    Ok(listeners)
+    address
+        .bind_listeners()
+        .await
+        .map_err(|_| io::Error::other(format!("could not listen on {address}")))
 }
 
 #[cfg(unix)]

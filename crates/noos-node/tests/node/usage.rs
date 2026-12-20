@@ -47,7 +47,7 @@ const GIB_KIB: u64 = 1 << 20;
 
 fn machine_with_free(model: &str, free: u64) -> Machine {
     let machine = Machine::new(model);
-    let vm_stat = machine.file("vm_stat.txt");
+    let vm_stat = machine.outside("vm_stat.txt");
     machine.tool("vm_stat", &format!("cat '{}'", vm_stat.display()));
     set_free(&machine, free);
     machine
@@ -60,7 +60,7 @@ fn set_free(machine: &Machine, free: u64) {
     )
     .expect("write a meminfo");
     fs::write(
-        machine.file("vm_stat.txt"),
+        machine.outside("vm_stat.txt"),
         format!(
             "Mach Virtual Memory Statistics: (page size of 4096 bytes)\n\
              Pages free:                               {}.\n\

@@ -6,6 +6,10 @@ mod dns;
 mod dnsd;
 mod error;
 mod exchange;
+#[cfg(all(test, unix))]
+#[path = "../tests/support/fake_machine.rs"]
+#[allow(dead_code)]
+mod fake_machine;
 mod folder;
 mod forward;
 mod frame;

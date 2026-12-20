@@ -24,6 +24,24 @@ use crate::{
     protocol::Failure,
 };
 
+fn sync_message(counter: Stamp, entries: &[Entry], own: EndpointAddr) -> MemberMessage {
+    MemberMessage::Sync {
+        counter,
+        entries: entries.iter().map(WireEntry::from).collect(),
+        addr: own,
+    }
+}
+
+async fn wait_for_all<T: 'static>(mut waiting: JoinSet<T>) {
+    while let Some(done) = waiting.join_next().await {
+        if let Err(err) = done
+            && err.is_panic()
+        {
+            std::panic::resume_unwind(err.into_panic());
+        }
+    }
+}
+
 pub(crate) const JOIN_ALPN: &[u8] = b"noos/join/2";
 
 pub(crate) const MEMBER_ALPN: &[u8] = b"noos/member/2";
@@ -309,13 +327,7 @@ impl JoinHandler {
                 .spawn(async move { member.announce(&endpoint, &target, &joiner, within).await });
         }
 
-        while let Some(done) = waiting.join_next().await {
-            if let Err(err) = done
-                && err.is_panic()
-            {
-                std::panic::resume_unwind(err.into_panic());
-            }
-        }
+        wait_for_all(waiting).await;
     }
 }
 
@@ -530,13 +542,7 @@ impl MemberHandler {
             });
         }
 
-        while let Some(done) = waiting.join_next().await {
-            if let Err(err) = done
-                && err.is_panic()
-            {
-                std::panic::resume_unwind(err.into_panic());
-            }
-        }
+        wait_for_all(waiting).await;
     }
 
     pub(crate) async fn ping(
@@ -620,13 +626,7 @@ impl MemberHandler {
             waiting.spawn(async move { me.leaving(&endpoint, &target, &left, within).await });
         }
 
-        while let Some(done) = waiting.join_next().await {
-            if let Err(err) = done
-                && err.is_panic()
-            {
-                std::panic::resume_unwind(err.into_panic());
-            }
-        }
+        wait_for_all(waiting).await;
     }
 
     async fn deliver(
@@ -793,11 +793,7 @@ impl MemberHandler {
             None => return Err(lost()),
         }
 
-        let sync = MemberMessage::Sync {
-            counter,
-            entries: entries.iter().map(WireEntry::from).collect(),
-            addr: own,
-        };
+        let sync = sync_message(counter, &entries, own);
         frame::send(&mut send, &sync).await.map_err(|_| lost())?;
         send.finish().map_err(|_| lost())?;
 
@@ -894,11 +890,7 @@ impl MemberHandler {
             return Ok(false);
         };
 
-        let sync = MemberMessage::Sync {
-            counter,
-            entries: entries.iter().map(WireEntry::from).collect(),
-            addr: own,
-        };
+        let sync = sync_message(counter, &entries, own);
         frame::send(&mut send, &sync)
             .await
             .map_err(AcceptError::from_err)?;

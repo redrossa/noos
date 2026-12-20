@@ -10,18 +10,14 @@ use iroh::{
     protocol::{AcceptError, ProtocolHandler},
 };
 use serde::{Deserialize, Serialize};
-use tokio::{
-    sync::Notify,
-    task::JoinSet,
-    time::{Instant, timeout},
-};
+use tokio::{sync::Notify, time::Instant};
 
 use crate::{
     NetworkId, NodeId, Result,
     connections::Connections,
     exchange::{
-        CLOSE_DONE, CLOSE_NOT_MEMBER, EXCHANGE_LIMIT, NOT_MEMBER_REASON, RETRY, TICK, accept_first,
-        answer_within, refuse,
+        CLOSE_DONE, CLOSE_NOT_MEMBER, Dialling, EXCHANGE_LIMIT, NOT_MEMBER_REASON, RETRY, TICK,
+        accept_first, answer_within, refuse,
     },
     frame,
     key_exchange::{self, Dialled},
@@ -122,26 +118,18 @@ impl RemovalsHandler {
     }
 
     pub(crate) async fn share(self) {
-        let mut attempts: JoinSet<(NodeId, bool)> = JoinSet::new();
-        let mut dialling: HashSet<NodeId> = HashSet::new();
+        let mut dialling = Dialling::default();
         let mut retry: HashMap<NodeId, (Instant, Duration)> = HashMap::new();
 
         loop {
-            while let Some(done) = attempts.try_join_next() {
-                match done {
-                    Ok((node, exchanged)) => {
-                        dialling.remove(&node);
-                        if exchanged {
-                            retry.remove(&node);
-                        } else {
-                            let wait = retry
-                                .get(&node)
-                                .map_or(RETRY, |(_, waited)| (*waited * 2).min(RETRY_LIMIT));
-                            retry.insert(node, (Instant::now() + wait, wait));
-                        }
-                    }
-                    Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-                    Err(_) => {}
+            for (node, exchanged) in dialling.finished() {
+                if exchanged {
+                    retry.remove(&node);
+                } else {
+                    let wait = retry
+                        .get(&node)
+                        .map_or(RETRY, |(_, waited)| (*waited * 2).min(RETRY_LIMIT));
+                    retry.insert(node, (Instant::now() + wait, wait));
                 }
             }
 
@@ -158,18 +146,12 @@ impl RemovalsHandler {
                     let node = NodeId::from(addr.id);
                     let waiting = retry.get(&node).is_some_and(|(at, _)| *at > now);
                     let given = self.lock().sets.get(&node) == Some(&(network, removed.len()));
-                    if waiting || given || dialling.contains(&node) {
+                    if waiting || given || dialling.has(node) {
                         continue;
                     }
 
-                    dialling.insert(node);
                     let me = self.clone();
-                    attempts.spawn(async move {
-                        let exchanged = timeout(EXCHANGE_LIMIT, me.exchange(addr))
-                            .await
-                            .is_ok_and(|done| done);
-                        (node, exchanged)
-                    });
+                    dialling.dial(node, async move { me.exchange(addr).await });
                 }
             }
 

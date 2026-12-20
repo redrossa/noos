@@ -1,58 +1,36 @@
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use noos_node::{Client, Config, NetworkId, NodeId, Resources, Shared};
-use tempfile::TempDir;
 
 use crate::common::{
     Status, TRIO_ANNOUNCE_LIMIT, TestNode, record_entry, seeded_node_with, spawn_changing_config,
     temp_config, until_network, write_record,
 };
+use crate::fake_machine::FakeMachine;
 use crate::protocols::Peer;
 
-pub struct Machine {
-    dir: TempDir,
+pub struct Machine(FakeMachine);
+
+impl std::ops::Deref for Machine {
+    type Target = FakeMachine;
+
+    fn deref(&self) -> &FakeMachine {
+        &self.0
+    }
 }
 
 impl Machine {
     pub fn new(model: &str) -> Machine {
-        let dir = tempfile::tempdir().expect("a temp dir for a machine");
-        let machine = Machine { dir };
-        fs::create_dir_all(machine.bin()).expect("a tools dir");
+        let machine = Machine(FakeMachine::new());
         machine.set_model(model);
         machine
     }
 
-    pub fn root(&self) -> PathBuf {
-        self.dir.path().join("root")
-    }
-
-    pub fn bin(&self) -> PathBuf {
-        self.dir.path().join("bin")
-    }
-
-    pub fn file(&self, name: &str) -> PathBuf {
-        self.dir.path().join(name)
-    }
-
-    pub fn tool(&self, name: &str, script: &str) {
-        let at = self.bin().join(name);
-        fs::write(&at, format!("#!/bin/sh\n{script}\n")).expect("write a tool");
-        fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).expect("make it runnable");
-    }
-
     pub fn set_model(&self, model: &str) {
-        let proc = self.root().join("proc");
-        fs::create_dir_all(&proc).expect("a proc dir in the root");
-        fs::write(
-            proc.join("cpuinfo"),
-            format!("processor\t: 0\nmodel name\t: {model}\n"),
-        )
-        .expect("write a cpuinfo");
+        self.file(
+            "/proc/cpuinfo",
+            &format!("processor\t: 0\nmodel name\t: {model}\n"),
+        );
 
         let quoted = model.replace('\'', "'\\''");
         self.tool(
@@ -96,7 +74,7 @@ pub fn config_with_a_left_node(
     machine: &Machine,
     left: &Peer,
     member: &Peer,
-) -> (Config, NetworkId, TempDir) {
+) -> (Config, NetworkId, tempfile::TempDir) {
     let (mut config, dir) = temp_config();
     machine.host(&mut config);
     let network = NetworkId::generate();

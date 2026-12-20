@@ -12,7 +12,7 @@ use crate::{
     NetworkId, NodeId, Result, SocketName,
     exchange::{
         Claim, Exchanged, Exchanger, Gens, Joined, StoredJoin, accept_first, keep_joined,
-        still_joined,
+        still_joined, stored_members,
     },
     frame, fs,
     membership::Change,
@@ -380,7 +380,6 @@ impl Exchanged for ServicesStore {
 
     fn prune(&self, network: &NetworkStore, members: &HashMap<NodeId, Change>) {
         let mut kept = self.lock();
-        kept.gens.keep_members(members);
         if keep_joined(&mut kept.received, members) {
             self.save(&kept);
         }
@@ -509,15 +508,12 @@ fn write_file(
 
     let stored = StoredFile {
         version: FILE_VERSION,
-        members: received
-            .iter()
-            .map(|(node, received)| StoredMember {
-                id: (*node).into(),
-                join: StoredJoin::of(received.join),
-                names: received.names.iter().map(SocketName::to_string).collect(),
-                stamped: received.stamped,
-            })
-            .collect(),
+        members: stored_members(received, |id, join, received| StoredMember {
+            id,
+            join,
+            names: received.names.iter().map(SocketName::to_string).collect(),
+            stamped: received.stamped,
+        }),
         events: events
             .iter()
             .map(|(name, event)| StoredEvent {

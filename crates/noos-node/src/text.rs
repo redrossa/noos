@@ -4,6 +4,20 @@ use crate::{Exposed, GpuMemory, Hardware, NodeId, Pong, Resources, Route, Usage}
 
 const RESOURCE_LABEL: usize = 8;
 
+pub(crate) fn label(input: &str, max_len: usize) -> Option<String> {
+    is_label(input, max_len).then(|| input.to_owned())
+}
+
+fn is_label(input: &str, max_len: usize) -> bool {
+    !input.is_empty()
+        && input.chars().count() <= max_len
+        && input
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && !input.starts_with('-')
+        && !input.ends_with('-')
+}
+
 #[must_use]
 pub fn format_rtt(rtt: Duration) -> String {
     format!("{:.1} ms", rtt.as_secs_f64() * 1000.0)

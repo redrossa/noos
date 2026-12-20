@@ -1,32 +1,34 @@
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use noos_cli::format_size;
 use noos_node::{Config, ENV_TEST_ROOT, NodeId};
-use tempfile::TempDir;
 
 use crate::common::{
     Inviter, Noos, SilentMember, help_section, node_id, node_running, noos, seed_network,
 };
+pub(crate) use crate::fake_machine::allowed_cpus;
+use crate::fake_machine::{FakeMachine, allowed_cpu_list, write_tool};
 
 const MODEL: &str = "Intel(R) Core(TM) i7-8850H CPU @ 2.60GHz";
 
 const WITHIN: Duration = Duration::from_secs(12);
 
-pub(crate) struct Machine {
-    dir: TempDir,
+pub(crate) struct Machine(FakeMachine);
+
+impl std::ops::Deref for Machine {
+    type Target = FakeMachine;
+
+    fn deref(&self) -> &FakeMachine {
+        &self.0
+    }
 }
 
 impl Machine {
     fn bare() -> Machine {
-        let dir = tempfile::tempdir().expect("a temp dir for a machine");
-        fs::create_dir_all(dir.path().join("root")).expect("a test root");
-        fs::create_dir_all(dir.path().join("bin")).expect("a tools dir");
-        Machine { dir }
+        Machine(FakeMachine::new())
     }
 
     pub(crate) fn full(model: &str) -> Machine {
@@ -111,28 +113,6 @@ impl Machine {
         );
     }
 
-    fn root(&self) -> PathBuf {
-        self.dir.path().join("root")
-    }
-
-    fn bin(&self) -> PathBuf {
-        self.dir.path().join("bin")
-    }
-
-    pub(crate) fn file(&self, path: &str, contents: &str) {
-        let at = self.root().join(path.trim_start_matches('/'));
-        fs::create_dir_all(at.parent().expect("a parent")).expect("the file's directory");
-        fs::write(at, contents).expect("write a system file");
-    }
-
-    fn dir_at(&self, path: &str) {
-        fs::create_dir_all(self.root().join(path.trim_start_matches('/'))).expect("a dir");
-    }
-
-    fn tool(&self, name: &str, script: &str) {
-        write_tool(&self.bin(), name, script);
-    }
-
     fn df(&self, sizes: &[(&str, u64)]) {
         use std::fmt::Write as _;
         let mut script = String::from("[ \"$1\" = -B1 ] || exit 9\ncase \"$2\" in\n");
@@ -156,36 +136,6 @@ impl Machine {
         config.tool_path = Some(self.bin().into_os_string());
         config.announce_timeout = Duration::from_secs(1);
     }
-}
-
-fn write_tool(dir: &Path, name: &str, script: &str) {
-    fs::create_dir_all(dir).expect("a tools dir");
-    let at = dir.join(name);
-    fs::write(&at, format!("#!/bin/sh\n{script}\n")).expect("write a tool");
-    fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).expect("make it runnable");
-}
-
-fn allowed_cpu_list() -> Vec<u32> {
-    let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
-    let list = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
-        .expect("a Cpus_allowed_list line")
-        .trim();
-    list.split(',')
-        .flat_map(|part| {
-            if let Some((from, to)) = part.split_once('-') {
-                from.parse::<u32>().expect("a cpu")..=to.parse::<u32>().expect("a cpu")
-            } else {
-                let cpu = part.parse::<u32>().expect("a cpu");
-                cpu..=cpu
-            }
-        })
-        .collect()
-}
-
-pub(crate) fn allowed_cpus() -> u32 {
-    u32::try_from(allowed_cpu_list().len()).expect("a CPU count")
 }
 
 fn allowed_cores() -> usize {
@@ -603,7 +553,7 @@ fn a_gpu_whose_memory_is_not_a_number_shows_unknown_memory() {
 #[test]
 fn tools_are_the_ones_found_first_in_the_nodes_path_when_it_starts() {
     let machine = Machine::full(MODEL);
-    let first = machine.dir.path().join("first");
+    let first = machine.outside("first");
     write_tool(&first, "uname", "echo aarch64");
     let path = std::env::join_paths([&first, &machine.bin()]).expect("a PATH");
     let mut run = noos();

@@ -2,7 +2,8 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     fmt,
-    net::{Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
+    ops::Deref,
     path::{Path, PathBuf},
     str::FromStr,
     time::Duration,
@@ -199,43 +200,57 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DnsAddress {
+struct LocalTcp {
     text: String,
     tcp: TcpAddress,
 }
 
-impl FromStr for DnsAddress {
-    type Err = Error;
-
-    fn from_str(value: &str) -> Result<Self> {
-        let invalid = || Error::InvalidDnsAddress {
-            value: value.to_owned(),
-        };
+impl LocalTcp {
+    fn parse(value: &str) -> Option<LocalTcp> {
         if !["127.0.0.1:", "[::1]:", "localhost:"]
             .iter()
             .any(|host| value.starts_with(host))
         {
-            return Err(invalid());
+            return None;
         }
-        let tcp = format!("tcp:{value}").parse().map_err(|_| invalid())?;
-        Ok(DnsAddress {
+        let tcp = format!("tcp:{value}").parse().ok()?;
+        Some(LocalTcp {
             text: value.to_owned(),
             tcp,
         })
     }
 }
 
+impl fmt::Display for LocalTcp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsAddress(LocalTcp);
+
+impl FromStr for DnsAddress {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        LocalTcp::parse(value)
+            .map(DnsAddress)
+            .ok_or_else(|| Error::InvalidDnsAddress {
+                value: value.to_owned(),
+            })
+    }
+}
+
+impl Deref for DnsAddress {
+    type Target = TcpAddress;
+
+    fn deref(&self) -> &TcpAddress {
+        &self.0.tcp
+    }
+}
+
 impl DnsAddress {
-    #[must_use]
-    pub fn socket_addrs(&self) -> Vec<SocketAddr> {
-        self.tcp.socket_addrs()
-    }
-
-    #[must_use]
-    pub fn is_localhost(&self) -> bool {
-        self.tcp.is_localhost()
-    }
-
     #[must_use]
     pub fn default_on(platform: Platform) -> DnsAddress {
         let text = match platform {
@@ -254,52 +269,36 @@ impl Default for DnsAddress {
 
 impl fmt::Display for DnsAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.text)
+        self.0.fmt(f)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TreeAddress {
-    text: String,
-    tcp: TcpAddress,
-}
+pub struct TreeAddress(LocalTcp);
 
 impl FromStr for TreeAddress {
     type Err = Error;
 
     fn from_str(value: &str) -> Result<Self> {
-        let invalid = || Error::InvalidTreeAddress {
-            value: value.to_owned(),
-        };
-        if !["127.0.0.1:", "[::1]:", "localhost:"]
-            .iter()
-            .any(|host| value.starts_with(host))
-        {
-            return Err(invalid());
-        }
-        let tcp = format!("tcp:{value}").parse().map_err(|_| invalid())?;
-        Ok(TreeAddress {
-            text: value.to_owned(),
-            tcp,
-        })
+        LocalTcp::parse(value)
+            .map(TreeAddress)
+            .ok_or_else(|| Error::InvalidTreeAddress {
+                value: value.to_owned(),
+            })
     }
 }
 
-impl TreeAddress {
-    #[must_use]
-    pub fn socket_addrs(&self) -> Vec<SocketAddr> {
-        self.tcp.socket_addrs()
-    }
+impl Deref for TreeAddress {
+    type Target = TcpAddress;
 
-    #[must_use]
-    pub fn is_localhost(&self) -> bool {
-        self.tcp.is_localhost()
+    fn deref(&self) -> &TcpAddress {
+        &self.0.tcp
     }
 }
 
 impl fmt::Display for TreeAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.text)
+        self.0.fmt(f)
     }
 }
 

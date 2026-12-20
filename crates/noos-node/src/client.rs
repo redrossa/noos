@@ -103,10 +103,7 @@ impl Client {
         .await?
         {
             Reply::Joined => Ok(()),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered Join with {reply:?}"
-            ))),
+            reply => not_expected("Join", reply),
         }
     }
 
@@ -120,10 +117,7 @@ impl Client {
         .await?
         {
             Reply::Left => Ok(()),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered Leave with {reply:?}"
-            ))),
+            reply => not_expected("Leave", reply),
         }
     }
 
@@ -139,10 +133,7 @@ impl Client {
         };
         match request(&mut self.stream, &self.socket_path, asked).await? {
             Reply::Removed => Ok(()),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered Remove with {reply:?}"
-            ))),
+            reply => not_expected("Remove", reply),
         }
     }
 
@@ -277,10 +268,7 @@ impl Client {
                 route,
                 post_quantum,
             }),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered Ping with {reply:?}"
-            ))),
+            reply => not_expected("Ping", reply),
         }
     }
 }
@@ -303,10 +291,7 @@ impl Client {
 
         match request(&mut self.stream, &self.socket_path, asked).await? {
             Reply::Exposed => Ok(()),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered Expose with {reply:?}"
-            ))),
+            reply => not_expected("Expose", reply),
         }
     }
 
@@ -319,10 +304,7 @@ impl Client {
         };
         match request(&mut self.stream, &self.socket_path, asked).await? {
             Reply::Exposed => Ok(()),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered ExposeTcp with {reply:?}"
-            ))),
+            reply => not_expected("ExposeTcp", reply),
         }
     }
 
@@ -334,10 +316,7 @@ impl Client {
         };
         match request(&mut self.stream, &self.socket_path, asked).await? {
             Reply::Unexposed => Ok(()),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered Unexpose with {reply:?}"
-            ))),
+            reply => not_expected("Unexpose", reply),
         }
     }
 
@@ -374,6 +353,11 @@ impl Client {
             node: *EndpointId::from(node).as_bytes(),
             name: name.to_string(),
         };
+        self.ask_to_forward(asked, "Forward").await?;
+        Ok(self.stream)
+    }
+
+    async fn ask_to_forward(&mut self, asked: Request, what: &str) -> Result<()> {
         match request_within(
             &mut self.stream,
             &self.socket_path,
@@ -382,11 +366,8 @@ impl Client {
         )
         .await?
         {
-            Reply::Forwarding => Ok(self.stream),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered Forward with {reply:?}"
-            ))),
+            Reply::Forwarding => Ok(()),
+            reply => not_expected(what, reply),
         }
     }
 
@@ -401,23 +382,9 @@ impl Client {
             node: *EndpointId::from(node).as_bytes(),
             name: name.to_string(),
         };
-        match request_within(
-            &mut self.stream,
-            &self.socket_path,
-            asked,
-            PING_REQUEST_TIMEOUT,
-        )
-        .await?
-        {
-            Reply::Forwarding => {
-                let (reader, writer) = tokio::io::split(self.stream);
-                Ok((ConnectInput { writer }, ConnectOutput { reader }))
-            }
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered Forwarding with {reply:?}"
-            ))),
-        }
+        self.ask_to_forward(asked, "Forwarding").await?;
+        let (reader, writer) = tokio::io::split(self.stream);
+        Ok((ConnectInput { writer }, ConnectOutput { reader }))
     }
 
     pub async fn run(
@@ -440,10 +407,7 @@ impl Client {
         .await?
         {
             Reply::Running => Ok(crate::run::halves(self.stream, None)),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered Run with {reply:?}"
-            ))),
+            reply => not_expected("Run", reply),
         }
     }
 
@@ -502,10 +466,7 @@ impl Client {
                 );
                 Ok(crate::run::halves(self.stream, Some(here)))
             }
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered RunHere with {reply:?}"
-            ))),
+            reply => not_expected("RunHere", reply),
         }
     }
 
@@ -527,19 +488,20 @@ impl Client {
             .collect()
     }
 
+    async fn change_accepted_runs(&mut self, asked: Request, what: &str) -> Result<()> {
+        match request(&mut self.stream, &self.socket_path, asked).await? {
+            Reply::AcceptRunsChanged => Ok(()),
+            reply => not_expected(what, reply),
+        }
+    }
+
     pub async fn accept_runs_add(&mut self, node: NodeId) -> Result<()> {
         self.speaks(RUNS_PROTOCOL)?;
 
         let asked = Request::AcceptRunsAdd {
             node: *EndpointId::from(node).as_bytes(),
         };
-        match request(&mut self.stream, &self.socket_path, asked).await? {
-            Reply::AcceptRunsChanged => Ok(()),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered AcceptRunsAdd with {reply:?}"
-            ))),
-        }
+        self.change_accepted_runs(asked, "AcceptRunsAdd").await
     }
 
     pub async fn accept_runs_remove(&mut self, node: NodeId) -> Result<()> {
@@ -548,13 +510,7 @@ impl Client {
         let asked = Request::AcceptRunsRemove {
             node: *EndpointId::from(node).as_bytes(),
         };
-        match request(&mut self.stream, &self.socket_path, asked).await? {
-            Reply::AcceptRunsChanged => Ok(()),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered AcceptRunsRemove with {reply:?}"
-            ))),
-        }
+        self.change_accepted_runs(asked, "AcceptRunsRemove").await
     }
 
     pub async fn services(&mut self) -> Result<Vec<Service>> {
@@ -630,10 +586,7 @@ impl Client {
 
         match request(&mut self.stream, &self.socket_path, Request::SetDns { on }).await? {
             Reply::DnsSet => Ok(()),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered SetDns with {reply:?}"
-            ))),
+            reply => not_expected("SetDns", reply),
         }
     }
 
@@ -654,10 +607,7 @@ impl Client {
         };
         match request(&mut self.stream, &self.socket_path, asked).await? {
             Reply::NameSet => Ok(()),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered SetName with {reply:?}"
-            ))),
+            reply => not_expected("SetName", reply),
         }
     }
 
@@ -696,10 +646,7 @@ impl Client {
                 None => Ok(None),
             },
             Reply::Failed(Failure::NotInNetwork) => Err(Error::NotInNetwork),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered NetworkName with {reply:?}"
-            ))),
+            reply => not_expected("NetworkName", reply),
         }
     }
 
@@ -711,10 +658,7 @@ impl Client {
         };
         match request(&mut self.stream, &self.socket_path, asked).await? {
             Reply::NetworkNameSet => Ok(()),
-            Reply::Failed(failure) => Err(failure_error(failure)?),
-            reply => Err(invalid_answer_str(format!(
-                "the node answered SetNetworkName with {reply:?}"
-            ))),
+            reply => not_expected("SetNetworkName", reply),
         }
     }
 
@@ -894,6 +838,15 @@ fn socket_name(name: &str) -> Result<SocketName> {
 
 fn invalid_answer(err: iroh::KeyParsingError) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn not_expected<T>(asked: &str, reply: Reply) -> Result<T> {
+    match reply {
+        Reply::Failed(failure) => Err(failure_error(failure)?),
+        reply => Err(invalid_answer_str(format!(
+            "the node answered {asked} with {reply:?}"
+        ))),
+    }
 }
 
 fn invalid_answer_str(message: String) -> Error {

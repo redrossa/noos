@@ -245,6 +245,15 @@ pub(crate) enum Failure {
     NotAllowedToRun { node: [u8; 32] },
 }
 
+impl Failure {
+    pub(crate) fn unreachable(node: [u8; 32], reason: &str) -> Failure {
+        Failure::Unreachable {
+            node,
+            reason: reason.to_owned(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

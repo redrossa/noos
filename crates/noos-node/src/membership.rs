@@ -250,14 +250,19 @@ mod tests {
         assert_eq!(merge(&[new.clone()], &[old])[0].addr, new.addr);
     }
 
-    #[test]
-    fn the_address_and_the_change_are_merged_apart() {
+    fn moved_entry() -> (NodeId, Entry) {
         let (a, c) = (node(1), node(3));
         let mut moved = entry(c, Status::Joined, 2, a);
         moved.addr = addr(c, 2000, 7);
+        (c, moved)
+    }
+
+    #[test]
+    fn the_address_and_the_change_are_merged_apart() {
+        let (c, moved) = moved_entry();
         let left = entry(c, Status::Left, 5, c);
 
-        let merged = merge(&[moved.clone()], std::slice::from_ref(&left));
+        let merged = merge(std::slice::from_ref(&moved), std::slice::from_ref(&left));
 
         assert_eq!(merged[0].change, left.change, "the leave is newer");
         assert_eq!(merged[0].addr, moved.addr, "the address is newer");
@@ -265,9 +270,7 @@ mod tests {
 
     #[test]
     fn an_entry_reports_its_newest_stamp() {
-        let (a, c) = (node(1), node(3));
-        let mut moved = entry(c, Status::Joined, 2, a);
-        moved.addr = addr(c, 2000, 7);
+        let (c, moved) = moved_entry();
 
         assert_eq!(moved.newest_stamp(), 7);
         assert_eq!(entry(c, Status::Left, 5, c).newest_stamp(), 5);
