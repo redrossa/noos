@@ -13,6 +13,7 @@ set -u
 checks='cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 sh scripts/no-clippy-allow.sh
+sh scripts/no-comments-in-crates.sh
 cargo deny check
 cargo machete crates
 rumdl check .
@@ -23,7 +24,8 @@ sh scripts/test-install.sh
 sh scripts/test-checks.sh
 sh scripts/test-gate-inputs.sh
 sh scripts/test-flaky.sh
-sh scripts/test-no-clippy-allow.sh'
+sh scripts/test-no-clippy-allow.sh
+sh scripts/test-rust-files.sh'
 
 passed=0
 failed=0
