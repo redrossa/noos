@@ -800,13 +800,13 @@ mod tests {
         net::{Ipv4Addr, SocketAddr},
     };
 
-    use iroh::{EndpointAddr, SecretKey, TransportAddr};
+    use iroh::{EndpointAddr, TransportAddr};
     use tempfile::TempDir;
 
     use super::*;
 
     fn node(seed: u8) -> NodeId {
-        NodeId::from(SecretKey::from_bytes(&[seed; 32]).public())
+        NodeId::seeded(seed)
     }
 
     fn me() -> NodeId {

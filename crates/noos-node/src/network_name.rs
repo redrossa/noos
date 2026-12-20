@@ -1,26 +1,19 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt,
     str::FromStr,
     sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-use iroh::{
-    Endpoint, EndpointAddr, EndpointId,
-    endpoint::{Connection, VarInt},
-    protocol::{AcceptError, ProtocolHandler},
-};
+use iroh::{EndpointId, endpoint::Connection, protocol::AcceptError};
 use serde::{Deserialize, Serialize};
-use tokio::{
-    sync::Notify,
-    task::JoinSet,
-    time::{Instant, timeout},
-};
+use tokio::sync::Notify;
 
 use crate::{
-    Error, NetworkId, NodeId, Result, frame,
-    key_exchange::{self, Dialled},
+    Error, NetworkId, NodeId, Result,
+    exchange::{Claim, Exchanged, Exchanger, Gens, accept_first},
+    frame,
     membership::Change,
     network_store::NetworkStore,
 };
@@ -95,17 +88,7 @@ pub(crate) fn now_ms() -> u64 {
 
 pub(crate) const NETWORK_NAME_ALPN: &[u8] = b"noos/netname/1";
 
-const TICK: Duration = Duration::from_secs(1);
-
-const RETRY: Duration = Duration::from_secs(2);
-
-const EXCHANGE_LIMIT: Duration = Duration::from_secs(4);
-
-const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
-
-const NOT_MEMBER_REASON: &[u8] = b"not a member of this node's network";
-
-const CLOSE_DONE: VarInt = VarInt::from_u32(0);
+pub(crate) type NetworkNameHandler = Exchanger<NetworkNameStore>;
 
 #[derive(Debug, Serialize, Deserialize)]
 enum NetworkNameMessage {
@@ -116,6 +99,15 @@ enum NetworkNameMessage {
     Answer {
         change: Option<WireChange>,
     },
+}
+
+impl Claim for NetworkNameMessage {
+    fn claimed(&self) -> Option<[u8; NetworkId::LEN]> {
+        match self {
+            NetworkNameMessage::NetworkName { network, .. } => Some(*network),
+            NetworkNameMessage::Answer { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,8 +151,7 @@ pub(crate) struct NetworkNameStore {
 
 #[derive(Debug, Default)]
 struct Kept {
-    given: HashMap<(NodeId, Change), u64>,
-    generation: u64,
+    gens: Gens,
 }
 
 impl NetworkNameStore {
@@ -213,28 +204,12 @@ impl NetworkNameStore {
     }
 
     fn bump(&self) {
-        self.lock().generation += 1;
+        self.lock().gens.bump();
         self.changed.notify_one();
     }
 
     fn generation(&self) -> u64 {
-        self.lock().generation
-    }
-
-    fn given(&self, node: NodeId, join: Change, generation: u64) -> bool {
-        self.lock().given.get(&(node, join)) == Some(&generation)
-    }
-
-    fn mark_given(&self, node: NodeId, join: Change, generation: u64) {
-        let mut kept = self.lock();
-        let given = kept.given.entry((node, join)).or_default();
-        *given = (*given).max(generation);
-    }
-
-    fn prune(&self, members: &HashMap<NodeId, Change>) {
-        self.lock()
-            .given
-            .retain(|(node, join), _| members.get(node) == Some(join));
+        self.lock().gens.generation()
     }
 
     fn lock(&self) -> MutexGuard<'_, Kept> {
@@ -242,104 +217,30 @@ impl NetworkNameStore {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct NetworkNameHandler {
-    network: Arc<NetworkStore>,
-    names: Arc<NetworkNameStore>,
-    endpoint: Endpoint,
-    dialled: Dialled,
-}
+impl Exchanged for NetworkNameStore {
+    const ALPN: &'static [u8] = NETWORK_NAME_ALPN;
 
-impl NetworkNameHandler {
-    pub(crate) fn new(
-        network: Arc<NetworkStore>,
-        names: Arc<NetworkNameStore>,
-        endpoint: Endpoint,
-        dialled: Dialled,
-    ) -> Self {
-        Self {
-            network,
-            names,
-            endpoint,
-            dialled,
-        }
+    fn notify(&self) -> &Notify {
+        &self.changed
     }
 
-    pub(crate) async fn share(self) {
-        let mut attempts: JoinSet<(NodeId, bool)> = JoinSet::new();
-        let mut dialling: HashSet<NodeId> = HashSet::new();
-        let mut not_before: HashMap<NodeId, Instant> = HashMap::new();
-
-        loop {
-            while let Some(done) = attempts.try_join_next() {
-                match done {
-                    Ok((node, exchanged)) => {
-                        dialling.remove(&node);
-                        if !exchanged {
-                            not_before.insert(node, Instant::now() + RETRY);
-                        }
-                    }
-                    Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-                    Err(_) => {}
-                }
-            }
-
-            let members = self.network.members_with_joins();
-            let joins: HashMap<NodeId, Change> = members
-                .iter()
-                .map(|(addr, join)| (NodeId::from(addr.id), *join))
-                .collect();
-            self.names.prune(&joins);
-            not_before.retain(|node, _| joins.contains_key(node));
-
-            let now = Instant::now();
-            let generation = self.names.generation();
-            for (addr, join) in members {
-                let node = NodeId::from(addr.id);
-                let waiting = not_before.get(&node).is_some_and(|at| *at > now);
-                if waiting || dialling.contains(&node) || self.names.given(node, join, generation) {
-                    continue;
-                }
-
-                dialling.insert(node);
-                let me = self.clone();
-                attempts.spawn(async move {
-                    let exchanged = timeout(EXCHANGE_LIMIT, me.exchange(addr, join))
-                        .await
-                        .is_ok_and(|done| done.is_some());
-                    (node, exchanged)
-                });
-            }
-
-            tokio::select! {
-                () = tokio::time::sleep(TICK) => (),
-                () = self.names.changed.notified() => (),
-            }
-        }
+    fn prune(&self, _network: &NetworkStore, members: &HashMap<NodeId, Change>) {
+        self.lock().gens.keep_members(members);
     }
 
-    async fn exchange(&self, member: EndpointAddr, join: Change) -> Option<()> {
-        let node = NodeId::from(member.id);
-        let network = self.network.network_id()?;
-
-        let connection =
-            key_exchange::connect(&self.endpoint, &self.dialled, member, NETWORK_NAME_ALPN)
-                .await
-                .ok()?;
-        let done = self.give(&connection, node, network, join).await;
-        connection.close(CLOSE_DONE, b"done");
-
-        done
+    fn gens<R>(&self, read: impl FnOnce(&mut Gens) -> R) -> R {
+        read(&mut self.lock().gens)
     }
 
     async fn give(
-        &self,
+        handler: &NetworkNameHandler,
         connection: &Connection,
         node: NodeId,
         network: NetworkId,
         join: Change,
     ) -> Option<()> {
-        let held = self.names.held_for(network);
+        let names = &handler.store;
+        let held = names.held_for(network);
         let (mut send, mut recv) = connection.open_bi().await.ok()?;
         let message = NetworkNameMessage::NetworkName {
             network: *network.as_bytes(),
@@ -353,66 +254,47 @@ impl NetworkNameHandler {
         };
         let theirs = change.and_then(WireChange::read);
 
-        self.names.take(network, node, join, theirs.clone());
-        let generation = self.names.generation();
-        if theirs == self.names.held_for(network) {
-            self.names.mark_given(node, join, generation);
+        names.take(network, node, join, theirs.clone());
+        let generation = names.generation();
+        if theirs == names.held_for(network) {
+            names.mark_given(node, join, generation);
         }
 
         Some(())
     }
 
-    async fn answer(&self, connection: &Connection) -> Result<(), AcceptError> {
-        let remote = NodeId::from(connection.remote_id());
-
-        let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+    async fn answer(
+        handler: &NetworkNameHandler,
+        connection: &Connection,
+    ) -> Result<(), AcceptError> {
+        let Some(mut accepted) = accept_first(connection).await else {
             return Ok(());
         };
-        let message = frame::recv(&mut recv)
-            .await
-            .map_err(AcceptError::from_err)?;
-        let Some(NetworkNameMessage::NetworkName { network, change }) = message else {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+        let Some((NetworkNameMessage::NetworkName { network, change }, join)) =
+            accepted.admitted(&handler.network, connection).await?
+        else {
             return Ok(());
         };
-
+        let remote = accepted.remote;
+        let names = &handler.store;
         let network = NetworkId::from_bytes(network);
-        let same_network = self.network.network_id() == Some(network);
-        let join = self.network.membership(remote).filter(|_| same_network);
-        let Some(join) = join else {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
-            return Ok(());
-        };
         let theirs = change.and_then(WireChange::read);
-        self.names.take(network, remote, join, theirs.clone());
+        names.take(network, remote, join, theirs.clone());
 
-        let generation = self.names.generation();
-        let held = self.names.held_for(network);
+        let generation = names.generation();
+        let held = names.held_for(network);
         frame::send(
-            &mut send,
+            &mut accepted.send,
             &NetworkNameMessage::Answer {
                 change: held.as_ref().map(WireChange::from),
             },
         )
         .await
         .map_err(AcceptError::from_err)?;
-        send.finish()?;
+        accepted.send.finish()?;
         if theirs == held {
-            self.names.mark_given(remote, join, generation);
+            names.mark_given(remote, join, generation);
         }
-
-        Ok(())
-    }
-}
-
-impl ProtocolHandler for NetworkNameHandler {
-    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let answered = timeout(EXCHANGE_LIMIT, self.answer(&connection)).await;
-        if let Ok(Err(err)) = answered {
-            return Err(err);
-        }
-
-        let _ = timeout(EXCHANGE_LIMIT, connection.closed()).await;
 
         Ok(())
     }
@@ -423,7 +305,7 @@ mod tests {
     use super::*;
 
     fn node(seed: u8) -> NodeId {
-        NodeId::from(iroh::SecretKey::from_bytes(&[seed; 32]).public())
+        NodeId::seeded(seed)
     }
 
     fn change(name: Option<&str>, stamp: u64, by: NodeId) -> NameChange {

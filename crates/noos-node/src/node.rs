@@ -39,7 +39,7 @@ use crate::{
     },
     remote::{self, JoinBudget, JoinHandler},
     removals::{REMOVALS_ALPN, RemovalsHandler},
-    resources::{HardwareStore, RESOURCES_ALPN, ResourcesHandler},
+    resources::{self, HardwareStore, RESOURCES_ALPN, ResourcesHandler},
     run::{RUN_ALPN, RunHandler},
     runs_log::RunsLog,
     services::{SERVICES_ALPN, ServicesHandler, ServicesStore},
@@ -621,7 +621,7 @@ impl Node {
             probing: probed.probing,
             sharing: handlers
                 .resources
-                .map(|resources| tokio::spawn(resources.share())),
+                .map(|resources| tokio::spawn(resources::share(resources))),
             removing: shares_removals.then(|| tokio::spawn(handlers.removals.share())),
             measuring: handlers
                 .usage

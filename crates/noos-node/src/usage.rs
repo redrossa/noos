@@ -6,7 +6,7 @@ use std::{
 
 use iroh::{
     Endpoint, EndpointAddr,
-    endpoint::{Connection, VarInt},
+    endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
 };
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,9 @@ use tokio::{
 };
 
 use crate::{
-    NetworkId, NodeId, Usage, frame,
+    NetworkId, NodeId, Usage,
+    exchange::{CLOSE_DONE, Claim, accept_first, answer_within},
+    frame,
     key_exchange::{self, Dialled},
     network_store::NetworkStore,
     probe::Meter,
@@ -30,12 +32,6 @@ const KEPT_FOR: Duration = Duration::from_secs(30);
 
 const GIVE_LIMIT: Duration = Duration::from_secs(4);
 
-const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
-
-const NOT_MEMBER_REASON: &[u8] = b"not a member of this node's network";
-
-const CLOSE_DONE: VarInt = VarInt::from_u32(0);
-
 #[derive(Debug, Serialize, Deserialize)]
 enum UsageMessage {
     Usage {
@@ -43,6 +39,15 @@ enum UsageMessage {
         usage: Usage,
     },
     Ack,
+}
+
+impl Claim for UsageMessage {
+    fn claimed(&self) -> Option<[u8; NetworkId::LEN]> {
+        match self {
+            UsageMessage::Usage { network, .. } => Some(*network),
+            UsageMessage::Ack => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -191,30 +196,20 @@ impl UsageHandler {
     }
 
     async fn answer(&self, connection: &Connection) -> Result<(), AcceptError> {
-        let remote = NodeId::from(connection.remote_id());
-
-        let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+        let Some(mut accepted) = accept_first(connection).await else {
             return Ok(());
         };
-        let message = frame::recv(&mut recv)
-            .await
-            .map_err(AcceptError::from_err)?;
-        let Some(UsageMessage::Usage { network, usage }) = message else {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+        let Some((UsageMessage::Usage { usage, .. }, _)) =
+            accepted.admitted(&self.network, connection).await?
+        else {
             return Ok(());
         };
+        self.usage.receive(accepted.remote, usage);
 
-        let same_network = self.network.network_id() == Some(NetworkId::from_bytes(network));
-        if !same_network || self.network.membership(remote).is_none() {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
-            return Ok(());
-        }
-        self.usage.receive(remote, usage);
-
-        frame::send(&mut send, &UsageMessage::Ack)
+        frame::send(&mut accepted.send, &UsageMessage::Ack)
             .await
             .map_err(AcceptError::from_err)?;
-        send.finish()?;
+        accepted.send.finish()?;
 
         Ok(())
     }
@@ -222,13 +217,6 @@ impl UsageHandler {
 
 impl ProtocolHandler for UsageHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let answered = timeout(GIVE_LIMIT, self.answer(&connection)).await;
-        if let Ok(Err(err)) = answered {
-            return Err(err);
-        }
-
-        let _ = timeout(GIVE_LIMIT, connection.closed()).await;
-
-        Ok(())
+        answer_within(GIVE_LIMIT, &connection, self.answer(&connection)).await
     }
 }

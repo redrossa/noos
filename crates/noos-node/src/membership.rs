@@ -19,6 +19,17 @@ pub(crate) struct Change {
     pub(crate) status: Status,
 }
 
+#[cfg(test)]
+impl Change {
+    pub(crate) fn joined_by(by: NodeId) -> Change {
+        Change {
+            stamp: 1,
+            by,
+            status: Status::Joined,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Addr {
     pub(crate) stamp: Stamp,
@@ -82,12 +93,12 @@ pub(crate) fn merge(ours: &[Entry], theirs: &[Entry]) -> Vec<Entry> {
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
-    use iroh::{SecretKey, TransportAddr};
+    use iroh::TransportAddr;
 
     use super::*;
 
     fn node(seed: u8) -> NodeId {
-        NodeId::from(SecretKey::from_bytes(&[seed; 32]).public())
+        NodeId::seeded(seed)
     }
 
     fn addr(node: NodeId, port: u16, stamp: Stamp) -> Addr {

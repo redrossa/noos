@@ -1,4 +1,10 @@
-use std::{fs::File, path::Path};
+use std::{
+    fs::File,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{Error, Result};
 
@@ -98,4 +104,36 @@ pub(crate) fn sync_dir(path: &Path) -> Result<()> {
         .map_err(Error::Io)?
         .sync_all()
         .map_err(Error::Io)
+}
+
+pub(crate) fn temp_path(path: &Path) -> PathBuf {
+    path.with_extension("json.tmp")
+}
+
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} could not be encoded: {err}", path.display()),
+        ))
+    })?;
+
+    let temp = temp_path(path);
+    remove_if_present(&temp)?;
+    let mut file = create_private_file(&temp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    std::fs::rename(&temp, path)?;
+    if let Some(dir) = path.parent() {
+        sync_dir(dir)?;
+    }
+
+    Ok(())
 }

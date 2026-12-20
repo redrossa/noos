@@ -15,6 +15,11 @@ impl NodeId {
     pub fn fmt_short(&self) -> impl Display + Copy + 'static {
         self.0.fmt_short()
     }
+
+    #[cfg(test)]
+    pub(crate) fn seeded(seed: u8) -> NodeId {
+        NodeId::from(iroh::SecretKey::from_bytes(&[seed; 32]).public())
+    }
 }
 
 impl Display for NodeId {

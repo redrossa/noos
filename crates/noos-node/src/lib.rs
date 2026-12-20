@@ -5,6 +5,7 @@ mod connections;
 mod dns;
 mod dnsd;
 mod error;
+mod exchange;
 mod folder;
 mod forward;
 mod frame;
