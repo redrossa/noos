@@ -21,6 +21,8 @@
 # a `'/'`, `'*'`, `b'/'` or `b'*'` character literal, and a `'"'` character literal or a lifetime
 # such as `'a` starts no string.
 #
+# A line ending in a carriage return, as with CRLF line endings, is read without it.
+#
 # A file it can't read prints `no-comments: cannot read <FILE>` on stderr, and the script exits 1.
 # Nothing else is printed on stderr.
 
@@ -90,6 +92,7 @@ function token(t) {
 {
     lineno = FNR
     line = $0
+    sub(/\r$/, "", line)
     n = length(line)
     i = 1
     while (i <= n) {
