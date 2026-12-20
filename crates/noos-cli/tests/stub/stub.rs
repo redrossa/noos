@@ -1,6 +1,20 @@
+// A stub noos, which the tests of install.ps1 install in place of the real one. Cargo builds it
+// as two programs, `noos-test-stub-old` from `old.rs` and `noos-test-stub-new` from `new.rs`,
+// which each set its `VERSION` and include this file. Being built by cargo, like noos itself,
+// keeps the tests from writing any program of their own while they run, which antivirus may
+// remove.
+//
+// - `--version` prints `noos <version>`.
+// - `status`, `stop` and `start` read and write `running` or `not running` in the file
+//   `STUB_NOOS_STATE` names, and print some noise on stderr, and `stop` and `start` on stdout
+//   too, which the installer must not show.
+// - A command named in `STUB_NOOS_FAIL` as `<version>:<command>` fails, exiting 1.
+// - Every run appends `<version> <command> <its path> <NOOS_HOME>` to `STUB_NOOS_LOG`.
+// - Any other command exits 2.
 
 use std::{env, fs, io::Write, process::ExitCode};
 
+/// A variable's value, or an empty one when it is unset.
 fn var(name: &str) -> String {
     env::var(name).unwrap_or_default()
 }

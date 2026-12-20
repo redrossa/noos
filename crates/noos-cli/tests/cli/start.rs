@@ -1,8 +1,16 @@
+//! `noos start`: a node in the background, started once and then left alone.
+//!
+//! Each test runs the real binary in a `NOOS_HOME` of its own, and checks the node from
+//! outside: the command that started it has exited by the time anything is asked.
+
 use crate::common::{Noos, data_dir_is_taken, node_id, node_running};
 
+/// How long a node signalled with its session must keep running to count as having survived:
+/// one that SIGTERM stops is gone well before then.
 #[cfg(unix)]
 const SURVIVE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// `noos start` starts a node, says nothing, and returns while the node keeps running.
 #[test]
 fn start_starts_a_node_and_returns() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -22,6 +30,8 @@ fn start_starts_a_node_and_returns() {
     );
 }
 
+/// A second `noos start` finds the node running and leaves it be: silent, exit 0, and
+/// still that one node.
 #[test]
 fn a_second_start_leaves_the_running_node_alone() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -40,6 +50,8 @@ fn a_second_start_leaves_the_running_node_alone() {
     }
 }
 
+/// A node stopped with `noos stop` starts again with `noos start`, as the same node: its
+/// key stayed on disk.
 #[test]
 fn start_after_stop_is_the_same_node() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -60,6 +72,9 @@ fn start_after_stop_is_the_same_node() {
     assert_eq!(node_id(run.config()), id, "a restart keeps the stored key");
 }
 
+/// A node `noos start` started in the background keeps running when SIGHUP and then SIGTERM are
+/// sent to every process of the session `noos start` ran in, as a terminal such as a herdr pane
+/// does when it closes.
 #[cfg(unix)]
 #[test]
 fn a_background_node_survives_its_session_getting_hup_and_term() {
@@ -94,6 +109,7 @@ fn a_background_node_survives_its_session_getting_hup_and_term() {
         .stderr("");
 }
 
+/// SIGTERM sent to the process of a node `noos start` started in the background still stops it.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_background_node_stops_on_sigterm_to_its_process() {

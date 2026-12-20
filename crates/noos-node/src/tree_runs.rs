@@ -1,3 +1,61 @@
+//! Commands run through a node's file tree: the root's `run/`, where the node chooses where the
+//! command runs as `noos run` without a node ID does, and each member's `nodes/<NODE_ID>/run/`,
+//! which runs it on that member as `noos run <NODE_ID>` does.
+//!
+//! # The problem
+//!
+//! An agent that only reads and writes files wants to run `nvidia-smi` wherever there is a GPU,
+//! see what it prints, and how it ended. It has no terminal to give `noos run`, so a run is files:
+//!
+//! ```text
+//! exec 3<> run/new                       open `new` to read and write
+//! echo '{"command":["nvidia-smi"]}' >&3  one JSON line starts the run
+//! read n <&3                             the same open then reads its number: 1
+//! cat run/1/stdout                       everything it wrote, waiting at the end until it ends
+//! cat run/1/status                       waits until it ends, then its exit code
+//! ```
+//!
+//! # A run's files
+//!
+//! - `node`: the ID of the node it runs on.
+//! - `stdin`: writes go to the command's stdin, and once the last handle opened to write to it is
+//!   closed, the command's stdin is closed. A write after that, or after the command ended, fails
+//!   with `EPIPE`.
+//! - `stdout` and `stderr`: everything the command wrote there, kept in memory from its start. A
+//!   read at the end waits until more arrives or the command ends.
+//! - `status`: a read waits until the command ends, then gives the code `noos run` would exit
+//!   with: the command's own, 128 + `N` for one ended by signal `N`, and 255 when the run is lost,
+//!   as when the member's node stops.
+//!
+//! # How a run starts
+//!
+//! The line is a JSON object: `command`, an array of one or more strings, and in the root's
+//! `run/new` also `cpus`, a whole number from 1, and `memory` and `gpu_memory`, sizes as `noos
+//! run` takes them, such as `"16GiB"`. Anything else, another key or one of those three in a
+//! member's `run/new` included, is `EINVAL`, and so is a second line written to the same open.
+//!
+//! The root's run goes where [`places`] says, from what this node holds as `noos resources` does:
+//! this node when it fits, which starts the command itself, and otherwise the members that fit in
+//! turn, passing over one that can't be reached or doesn't accept it while there is another. A
+//! member's run goes to that member. A member's run is asked of this node on its own socket, as
+//! `noos run <NODE_ID>` asks it, so it travels on `noos/run/1` and is in the member's `runs.log`.
+//! Either way the command runs in the home folder of the user the node that runs it runs as, with
+//! that node's environment: a 9P client has no current folder to copy.
+//!
+//! A run that can't start fails the write: `ENOSPC` when no node has room, `EHOSTUNREACH` when the
+//! member can't be reached, `EACCES` when it doesn't accept `noos run` from this node, and `EIO`
+//! otherwise, a command that can't be started included.
+//!
+//! A run started through the root's `run/` is only there, not in its member's `run/`. Runs are
+//! numbered from 1 in each `run/`, from when the node started.
+//!
+//! # When a run goes
+//!
+//! Closing every handle to a run's files doesn't stop its command. Once the command has ended
+//! and none of the run's files is open, its directory stays for [`Config::run_keep`], 60 seconds,
+//! and then goes, with everything it kept. A node that stops stops the commands it runs, and its
+//! members stop theirs once it hangs up.
+
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, Weak},
@@ -19,16 +77,23 @@ use crate::{
     tries_next,
 };
 
+/// The code `noos run` exits with for a failure of its own: what `status` gives for a run that
+/// was lost.
 const RUN_FAILURE: i32 = 255;
 
+/// How much of a command's output is read at once.
 const CHUNK: usize = 32 * 1024;
 
+/// Which `run/` a run was started through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Scope {
+    /// The root's, where noos chooses the node.
     Anywhere,
+    /// A member's, which runs on that member.
     Member(NodeId),
 }
 
+/// A file in a run's directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunFile {
     Node,
@@ -39,6 +104,7 @@ pub(crate) enum RunFile {
 }
 
 impl RunFile {
+    /// Every file in a run's directory, in the order it lists them: by name.
     pub(crate) const ALL: [RunFile; 5] = [
         RunFile::Node,
         RunFile::Status,
@@ -61,6 +127,7 @@ impl RunFile {
         RunFile::ALL.into_iter().find(|file| file.name() == name)
     }
 
+    /// Its permission bits: `stdin` takes writes and can't be read, and the rest are read-only.
     pub(crate) fn mode(self) -> u32 {
         match self {
             RunFile::Stdin => 0o222,
@@ -69,12 +136,17 @@ impl RunFile {
     }
 }
 
+/// What a line written to a `run/new` asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Request {
+    /// The program and its arguments.
     pub(crate) command: Vec<String>,
+    /// What it needs of the node it runs on, from the root's `run/new` only.
     pub(crate) needs: Needs,
 }
 
+/// The request in `bytes`, written to the `run/new` of `scope`: one line, with or without its
+/// newline, holding a JSON object. Anything else is `EINVAL`: see [the module](self).
 pub(crate) fn parse_request(bytes: &[u8], scope: Scope) -> Result<Request, u32> {
     let text = std::str::from_utf8(bytes).map_err(|_| EINVAL)?;
     let line = text.strip_suffix('\n').unwrap_or(text);
@@ -115,11 +187,13 @@ pub(crate) fn parse_request(bytes: &[u8], scope: Scope) -> Result<Request, u32> 
     })
 }
 
+/// A size, as `noos run --memory` takes it, in bytes.
 fn size(value: &serde_json::Value) -> Result<u64, u32> {
     let text = value.as_str().ok_or(EINVAL)?;
     parse_size(text).map_err(|_| EINVAL)
 }
 
+/// The errno a run that `err` stopped from starting fails the write with.
 fn start_errno(err: &Error) -> u32 {
     match err {
         Error::Unreachable { .. } | Error::Timeout { .. } => EHOSTUNREACH,
@@ -128,28 +202,38 @@ fn start_errno(err: &Error) -> u32 {
     }
 }
 
+/// The runs started through a node's file tree, by the `run/` they were started through.
 pub(crate) struct TreeRuns {
     inner: Arc<Inner>,
 }
 
 struct Inner {
+    /// The node's own config: what a member's run is asked of the node on.
     config: Config,
+    /// This node.
     this: NodeId,
+    /// How long a run's directory stays once its command ended and nothing in it is open.
     keep: Duration,
     dirs: Mutex<HashMap<Scope, Dir>>,
 }
 
+/// One `run/`: the number of the last run it started, and its runs still there.
 #[derive(Default)]
 struct Dir {
     last: u64,
     runs: BTreeMap<u64, Arc<Run>>,
 }
 
+/// One run.
 pub(crate) struct Run {
+    /// The node it runs on.
     node: NodeId,
     state: Mutex<State>,
+    /// Bumped whenever `state` changes, for the reads that wait.
     changed: watch::Sender<u64>,
+    /// What is written to `stdin`, to the task that carries the run.
     stdin: mpsc::UnboundedSender<Stdin>,
+    /// The task that carries the run, stopped when the node stops.
     driver: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -157,47 +241,65 @@ pub(crate) struct Run {
 struct State {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    /// The code `status` gives, once the command ended.
     code: Option<i32>,
+    /// How many handles to the run's files are open.
     open: usize,
+    /// How many of them are `stdin`, opened to write.
     writers: usize,
+    /// Whether the command's stdin was closed.
     stdin_closed: bool,
+    /// Since when the command has ended with nothing open: the directory goes `keep` after.
     idle_since: Option<Instant>,
 }
 
+/// What `stdin` passes on to the command.
 enum Stdin {
+    /// Bytes, and what to say once they are passed on, or not.
     Bytes(Vec<u8>, oneshot::Sender<bool>),
+    /// The end of the command's stdin.
     End,
 }
 
+/// How a run that started is carried.
 enum Started {
+    /// This node runs the command itself. Each variant is boxed, since what it holds differs in
+    /// size by hundreds of bytes from one platform to another.
     Here(Box<Running>),
+    /// A member runs it, through this node.
     Member(Box<(RunInput, RunOutput)>),
 }
 
+/// What an open `run/new` holds: the `run/` it is in, and the number of the run it started.
 pub(crate) struct NewHandle {
     scope: Scope,
     started: tokio::sync::Mutex<Option<u64>>,
 }
 
+/// An open file of a run: while it is, the run's directory stays.
 pub(crate) struct FileHandle {
     run: Arc<Run>,
     file: RunFile,
+    /// Whether it is `stdin`, opened to write.
     writer: bool,
     runs: Weak<Inner>,
 }
 
+/// What an open file in a `run/` holds.
 pub(crate) enum Handle {
     New(NewHandle),
     File(FileHandle),
 }
 
 impl NewHandle {
+    /// The `run/` this `new` is in.
     pub(crate) fn scope(&self) -> Scope {
         self.scope
     }
 }
 
 impl TreeRuns {
+    /// No runs yet, for the node `this` started with `config`.
     pub(crate) fn new(config: Config, this: NodeId) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -209,6 +311,7 @@ impl TreeRuns {
         }
     }
 
+    /// The numbers of the runs in `scope`'s `run/`, in order.
     pub(crate) fn numbers(&self, scope: Scope) -> Vec<u64> {
         self.inner.prune();
         let dirs = self.inner.dirs.lock().expect("runs lock");
@@ -216,16 +319,19 @@ impl TreeRuns {
             .map_or_default(|dir| dir.runs.keys().copied().collect())
     }
 
+    /// Run `number` of `scope`'s `run/`, if it is there.
     fn run(&self, scope: Scope, number: u64) -> Option<Arc<Run>> {
         self.inner.prune();
         let dirs = self.inner.dirs.lock().expect("runs lock");
         dirs.get(&scope)?.runs.get(&number).cloned()
     }
 
+    /// Whether run `number` of `scope`'s `run/` is there.
     pub(crate) fn contains(&self, scope: Scope, number: u64) -> bool {
         self.run(scope, number).is_some()
     }
 
+    /// Open `scope`'s `run/new`.
     pub(crate) fn open_new(scope: Scope) -> Handle {
         Handle::New(NewHandle {
             scope,
@@ -233,6 +339,7 @@ impl TreeRuns {
         })
     }
 
+    /// Open `file` of run `number` in `scope`'s `run/` for `access`, if the run is there.
     pub(crate) fn open_file(
         &self,
         scope: Scope,
@@ -258,11 +365,13 @@ impl TreeRuns {
         }))
     }
 
+    /// The size of `file` of run `number` in `scope`'s `run/` now.
     pub(crate) fn len(&self, scope: Scope, number: u64, file: RunFile) -> Option<u64> {
         let run = self.run(scope, number)?;
         Some(run.len(file))
     }
 
+    /// The size of the open file `handle` now.
     pub(crate) fn size(handle: &Handle) -> u64 {
         match handle {
             Handle::New(_) => 0,
@@ -270,6 +379,8 @@ impl TreeRuns {
         }
     }
 
+    /// Read at most `count` bytes of the open file `handle` from `offset`: see
+    /// [the module](self#a-runs-files).
     pub(crate) async fn read(&self, handle: &Handle, offset: u64, count: u32) -> Vec<u8> {
         let text = match handle {
             Handle::New(new) => match *new.started.lock().await {
@@ -281,6 +392,8 @@ impl TreeRuns {
         slice(&text, offset, count)
     }
 
+    /// Write `data` to the open file `handle`: start a run, for `run/new`, with `resources` for
+    /// the root's, or pass it on to the command, for `stdin`.
     pub(crate) async fn write(
         &self,
         handle: &Handle,
@@ -307,6 +420,7 @@ impl TreeRuns {
 }
 
 impl Inner {
+    /// Start `request` through `scope`'s `run/`, and its number there.
     async fn start(
         self: Arc<Self>,
         scope: Scope,
@@ -348,6 +462,8 @@ impl Inner {
         Ok(self.register(scope, node, started))
     }
 
+    /// Start `command` on the first of `members` that takes it, as `noos run` without a node ID
+    /// does: one that can't be reached or doesn't accept it is passed over while there is another.
     async fn on_first_member(
         &self,
         members: &[NodeId],
@@ -363,12 +479,16 @@ impl Inner {
         Err(ENOSPC)
     }
 
+    /// Start `command` on the member `node`, asking this node on its own socket, as `noos run
+    /// <NODE_ID>` does.
     async fn on_member(&self, node: NodeId, command: Vec<Vec<u8>>) -> Result<Started, Error> {
         let client = Client::connect(&self.config).await?;
         let (input, output) = client.run(node, command).await?;
         Ok(Started::Member(Box::new((input, output))))
     }
 
+    /// Keep a run that started on `node` in `scope`'s `run/`, start carrying it, and return its
+    /// number there.
     fn register(self: &Arc<Self>, scope: Scope, node: NodeId, started: Started) -> u64 {
         let (stdin, fed) = mpsc::unbounded_channel();
         let run = Arc::new(Run {
@@ -388,6 +508,7 @@ impl Inner {
         dir.last
     }
 
+    /// Let the runs go whose command ended and whose files have all been closed for `keep`.
     fn prune(&self) {
         let mut dirs = self.dirs.lock().expect("runs lock");
         for dir in dirs.values_mut() {
@@ -402,6 +523,7 @@ impl Inner {
 }
 
 impl Drop for Inner {
+    /// The node stops: so do the commands it carries.
     fn drop(&mut self) {
         let dirs = self.dirs.get_mut().expect("runs lock");
         for dir in dirs.values() {
@@ -414,11 +536,13 @@ impl Drop for Inner {
     }
 }
 
+/// Start `command` on this node, in the home folder of the user it runs as, with its environment.
 fn here(command: &[Vec<u8>]) -> Result<Started, u32> {
     let child = crate::run::start(command, None).ok_or(EIO)?;
     Ok(Started::Here(Box::new(Running::new(child, None))))
 }
 
+/// At most `count` bytes of `bytes` from `offset`.
 fn slice(bytes: &[u8], offset: u64, count: u32) -> Vec<u8> {
     let start = usize::try_from(offset)
         .unwrap_or(usize::MAX)
@@ -428,6 +552,8 @@ fn slice(bytes: &[u8], offset: u64, count: u32) -> Vec<u8> {
 }
 
 impl Run {
+    /// What the short `file`, `node`, `status` or `stdin`, reads, from `state`; nothing for
+    /// `stdout` and `stderr`, which are never copied whole: see [`Run::len`] and [`Run::read`].
     fn short(node: NodeId, state: &State, file: RunFile) -> Vec<u8> {
         match file {
             RunFile::Node => format!("{node}\n").into_bytes(),
@@ -438,6 +564,7 @@ impl Run {
         }
     }
 
+    /// The size of `file` now.
     fn len(&self, file: RunFile) -> u64 {
         let state = self.state.lock().expect("run lock");
         match file {
@@ -447,6 +574,8 @@ impl Run {
         }
     }
 
+    /// Read `file` from `offset`: `stdout` and `stderr` wait at their end until more arrives or
+    /// the command ends, and `status` until the command ends.
     async fn read(&self, file: RunFile, offset: u64, count: u32) -> Vec<u8> {
         let mut changed = self.changed.subscribe();
         loop {
@@ -459,6 +588,8 @@ impl Run {
                     RunFile::Status => state.code.is_some(),
                     RunFile::Node | RunFile::Stdin => true,
                 };
+                // Only what is asked for is copied, so reading a long output a piece at a time
+                // costs what it reads.
                 if ready {
                     return match file {
                         RunFile::Stdout => slice(&state.stdout, offset, count),
@@ -473,6 +604,8 @@ impl Run {
         }
     }
 
+    /// Pass `data` on to the command's stdin, once it has been: `EPIPE` once that is closed or
+    /// the command ended.
     async fn write_stdin(&self, data: Vec<u8>) -> Result<u32, u32> {
         if self.state.lock().expect("run lock").stdin_closed {
             return Err(EPIPE);
@@ -491,11 +624,13 @@ impl Run {
         }
     }
 
+    /// Change the state, and wake the reads that wait.
     fn change(&self, change: impl FnOnce(&mut State)) {
         change(&mut self.state.lock().expect("run lock"));
         self.changed.send_modify(|count| *count += 1);
     }
 
+    /// The command ended, with `code`: its directory goes `keep` after nothing in it is open.
     fn ended(&self, code: i32, runs: &Weak<Inner>) {
         let mut idle = false;
         self.change(|state| {
@@ -511,6 +646,7 @@ impl Run {
     }
 }
 
+/// Let the runs that are due go once `keep` has passed, if the node still runs.
 fn prune_later(runs: &Weak<Inner>) {
     let Some(keep) = runs.upgrade().map(|runs| runs.keep) else {
         return;
@@ -528,6 +664,8 @@ fn prune_later(runs: &Weak<Inner>) {
 }
 
 impl Drop for FileHandle {
+    /// Closed: the last `stdin` closed closes the command's stdin, and the last file closed after
+    /// the command ended starts the wait before the directory goes.
     fn drop(&mut self) {
         let mut idle = false;
         let mut end_stdin = false;
@@ -554,6 +692,7 @@ impl Drop for FileHandle {
     }
 }
 
+/// Carry a run until its command ends, then say how it ended.
 async fn drive(
     run: Arc<Run>,
     started: Started,
@@ -570,6 +709,8 @@ async fn drive(
     run.ended(code, &runs);
 }
 
+/// Carry a command this node runs: its stdin from `fed`, its output into `run`, until it ends and
+/// all its output is read. Its exit code, as `noos run` gives it.
 async fn drive_here(
     run: &Run,
     mut running: Running,
@@ -613,10 +754,12 @@ async fn drive_here(
     }
 }
 
+/// Write all of `bytes` to the command's stdin, and whether that worked.
 async fn write_pipe(pipe: &mut ChildStdin, bytes: &[u8]) -> bool {
     pipe.write_all(bytes).await.is_ok() && pipe.flush().await.is_ok()
 }
 
+/// Keep what `from` gives as `file` of `run`, until it ends.
 async fn collect<R: AsyncRead + Unpin>(run: &Run, from: Option<R>, file: RunFile) {
     let Some(mut from) = from else {
         return;
@@ -634,6 +777,8 @@ async fn collect<R: AsyncRead + Unpin>(run: &Run, from: Option<R>, file: RunFile
     }
 }
 
+/// Carry a command a member runs: its stdin from `fed`, its output into `run`, until it ends. Its
+/// exit code, or [`RUN_FAILURE`] when the run is lost.
 async fn drive_member(
     run: &Run,
     mut input: RunInput,
@@ -654,6 +799,7 @@ async fn drive_member(
                 }
             }
         }
+        // Kept until the run is over: both halves gone is a run stopped.
         std::future::pending::<()>().await;
     };
     let reading = async {

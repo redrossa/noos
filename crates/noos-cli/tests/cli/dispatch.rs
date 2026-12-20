@@ -1,3 +1,8 @@
+//! Parsed commands reach their own handler with the right arguments.
+//!
+//! Runs [`noos_cli::run`] in-process with a recording handler, so this checks routing
+//! and argument parsing without depending on what handlers print.
+
 use std::io::{self, Write};
 
 use clap::Parser;
@@ -12,6 +17,7 @@ use noos_cli::{
 
 use crate::common::{OTHER_HEX, SAMPLE_INVITE, SPECS, STRANGER_HEX, sample_code_with_addr};
 
+/// A handler call, with the arguments it received.
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
     AcceptRuns(AcceptRunsArgs),
@@ -64,6 +70,7 @@ impl Call {
     }
 }
 
+/// Records every call and writes nothing.
 #[derive(Default)]
 struct Recorder {
     calls: Vec<Call>,
@@ -176,6 +183,7 @@ impl Handler for Recorder {
     }
 }
 
+/// Parses `noos <args>` and runs it against a fresh recorder.
 fn calls_for(args: &[&str]) -> Vec<Call> {
     let cli = Cli::try_parse_from(std::iter::once("noos").chain(args.iter().copied()))
         .unwrap_or_else(|err| panic!("`noos {}` should parse: {err}", args.join(" ")));
@@ -184,6 +192,7 @@ fn calls_for(args: &[&str]) -> Vec<Call> {
     recorder.calls
 }
 
+/// The call `noos join <code>` should make, with the code parsed the way clap parses it.
 fn join(code: &str) -> Call {
     Call::Join(JoinArgs {
         invite: code.parse().expect("a sample invite code"),
@@ -213,6 +222,7 @@ fn forward(node_id: &str, name: &str, path: &str) -> Call {
     })
 }
 
+/// The call `noos connect <target>` should make: `node` is `None` for a name alone.
 fn connect(node_id: Option<&str>, name: &str) -> Call {
     Call::Connect(ConnectArgs {
         target: ForwardTarget {
@@ -228,6 +238,7 @@ fn unexpose(name: &str) -> Call {
     })
 }
 
+/// The call `noos accept-runs [add|remove <node_id>]` should make.
 fn accept_runs(action: Option<(&str, &str)>) -> Call {
     let action = action.map(|(action, node_id)| {
         let node = AcceptRunsNode {
@@ -242,6 +253,7 @@ fn accept_runs(action: Option<(&str, &str)>) -> Call {
     Call::AcceptRuns(AcceptRunsArgs { action })
 }
 
+/// The call `noos run <node_id> -- <command...>` should make.
 fn run_call(node_id: &str, command: &[&str]) -> Call {
     Call::Run(RunArgs {
         node_id: Some(node_id.parse().expect("a node id")),
@@ -253,6 +265,7 @@ fn run_call(node_id: &str, command: &[&str]) -> Call {
     })
 }
 
+/// The call `noos run --here <node_id> -- <command...>` should make.
 fn run_here_call(node_id: &str, command: &[&str]) -> Call {
     Call::Run(RunArgs {
         node_id: Some(node_id.parse().expect("a node id")),
@@ -264,6 +277,8 @@ fn run_here_call(node_id: &str, command: &[&str]) -> Call {
     })
 }
 
+/// The call `noos run [--cpus <cpus>] [--memory <memory>] [--gpu-memory <gpu_memory>] --
+/// <command...>` should make, with the sizes in bytes.
 fn run_anywhere_call(
     cpus: Option<u64>,
     memory: Option<u64>,
@@ -280,6 +295,7 @@ fn run_anywhere_call(
     })
 }
 
+/// The call `noos name [<name>] [--clear]` should make.
 fn name_call(name: Option<&str>, clear: bool) -> Call {
     Call::Name(NameArgs {
         name: name.map(str::to_owned),
@@ -287,6 +303,7 @@ fn name_call(name: Option<&str>, clear: bool) -> Call {
     })
 }
 
+/// The call `noos net name [<name>] [--clear]` should make.
 fn net_name_call(name: Option<&str>, clear: bool) -> Call {
     Call::NetName(NetNameArgs {
         name: name.map(str::to_owned),
@@ -348,6 +365,7 @@ fn every_command_runs_its_own_handler() {
     }
 }
 
+/// `noos dns on` and `noos dns off` reach the `noos dns` handler with their action.
 #[test]
 fn dns_receives_on_and_off() {
     assert_eq!(
@@ -364,6 +382,7 @@ fn dns_receives_on_and_off() {
     );
 }
 
+/// `--foreground` reaches the same handler as `noos start`, with the flag set.
 #[test]
 fn start_receives_the_foreground_flag() {
     assert_eq!(
@@ -376,6 +395,8 @@ fn start_receives_the_foreground_flag() {
     );
 }
 
+/// `--detach`, the hidden flag of the node `noos start` starts in the background, reaches the
+/// handler with `--foreground`, and is a usage error without it.
 #[test]
 fn start_receives_the_detach_flag_only_with_foreground() {
     assert_eq!(
@@ -392,6 +413,9 @@ fn start_receives_the_detach_flag_only_with_foreground() {
     );
 }
 
+/// `--unelevated`, the hidden flag of the node `noos start --foreground` starts again without
+/// administrator rights from an elevated shell on Windows, reaches the handler with
+/// `--foreground`, and is a usage error without it.
 #[test]
 fn start_receives_the_unelevated_flag_only_with_foreground() {
     assert_eq!(
@@ -408,6 +432,8 @@ fn start_receives_the_unelevated_flag_only_with_foreground() {
     );
 }
 
+/// Values that are easy to mangle: whitespace, non-ASCII, and values that look like
+/// flags (only passable after `--`).
 const TRICKY_VALUES: &[&[&str]] = &[
     &["abc123"],
     &["with space"],
@@ -416,10 +442,13 @@ const TRICKY_VALUES: &[&[&str]] = &[
     &["--", "--looks-like-a-flag"],
 ];
 
+/// The value a positional should receive: the last token, after any `--`.
 fn value_of(tokens: &[&str]) -> String {
     tokens.last().unwrap().to_string()
 }
 
+/// Codes clap has to accept: one with no addresses behind it, one with a direct address,
+/// the two shapes a real `noos invite` output can have.
 fn sample_codes() -> Vec<String> {
     vec![
         SAMPLE_INVITE.to_owned(),
@@ -433,6 +462,8 @@ fn join_receives_the_invite_it_was_given() {
         let calls = calls_for(&["join", &code]);
         assert_eq!(calls, [join(&code)], "`noos join {code}`");
 
+        // What the handler holds prints back as what was typed, so a code can be copied out
+        // of `noos invite` and pasted into `noos join` untouched.
         let Call::Join(args) = &calls[0] else {
             panic!("join should reach the join handler: {calls:?}");
         };
@@ -440,6 +471,11 @@ fn join_receives_the_invite_it_was_given() {
     }
 }
 
+/// clap's refusal of a positional whose value the command's own parser rejects: exit 2, clap's own
+/// words, and the refused value named in them.
+///
+/// `noos join` and `noos ping` each parse their argument into a type of its own, so both refuse a
+/// value that way, before a handler or a node is involved anywhere.
 fn assert_value_refused(command: &str, tokens: &[&str]) {
     let args: Vec<_> = std::iter::once(command)
         .chain(tokens.iter().copied())
@@ -460,8 +496,11 @@ fn assert_value_refused(command: &str, tokens: &[&str]) {
     assert_eq!(err.exit_code(), USAGE_ERROR, "`noos {}`", args.join(" "));
 }
 
+/// clap's exit code for usage errors.
 const USAGE_ERROR: i32 = 2;
 
+/// An argument that is not an invite never reaches a handler, which is where `join.rs`'s exit code
+/// 2 comes from.
 #[test]
 fn join_refuses_a_value_that_is_not_an_invite() {
     for tokens in TRICKY_VALUES {
@@ -469,6 +508,8 @@ fn join_refuses_a_value_that_is_not_an_invite() {
     }
 }
 
+/// Node IDs clap has to accept, both printed the way `noos net` prints them and both belonging to
+/// no node these tests run.
 fn sample_ids() -> Vec<String> {
     vec![STRANGER_HEX.to_owned(), OTHER_HEX.to_owned()]
 }
@@ -479,6 +520,8 @@ fn ping_receives_the_node_id_it_was_given() {
         let calls = calls_for(&["ping", &id]);
         assert_eq!(calls, [ping(&id)], "`noos ping {id}`");
 
+        // What the handler holds prints back as what was typed, which is what lets the ID a person
+        // read off `noos net` be pasted into `noos ping`.
         let Call::Ping(args) = &calls[0] else {
             panic!("ping should reach the ping handler: {calls:?}");
         };
@@ -486,6 +529,8 @@ fn ping_receives_the_node_id_it_was_given() {
     }
 }
 
+/// Values that are neither a full node ID nor a node's name: not 1 to 32 lowercase letters, digits
+/// and `-`, or starting or ending with `-`, and not 64 lowercase hex characters either.
 const NOT_NODES: &[&[&str]] = &[
     &[""],
     &["with space"],
@@ -495,12 +540,17 @@ const NOT_NODES: &[&[&str]] = &[
     &["forge.local"],
     &["forge-"],
     &["forge:web"],
+    // 33 characters: too long for a name, too short for an ID.
     &["abcdefghijklmnopqrstuvwxyz0123456"],
+    // 64 characters, hex, and in capitals.
     &["AE58FF8833241AC82D6FF7611046ED67B5072D142C588D0063E942D9A75502B6"],
     &["--", "-starts-with-dash"],
     &["--", "--looks-like-a-flag"],
 ];
 
+/// Names a node may have, which every command that takes a `<NODE_ID>` takes too: 1 to 32
+/// lowercase letters, digits and `-`, not starting or ending with `-`. A prefix of a node ID is a
+/// name like any other, not a prefix.
 const NODE_NAMES: &[&str] = &[
     "a",
     "0",
@@ -509,9 +559,12 @@ const NODE_NAMES: &[&str] = &[
     "a--b",
     "abc123",
     "ae58ff8833",
+    // 32 characters, the most a name may have.
     "abcdefghijklmnopqrstuvwxyz012345",
 ];
 
+/// Something that is neither a node ID nor a name is refused the same way an invite that is not one
+/// is, because `noos ping` takes its argument as a node rather than as a string to pass on.
 #[test]
 fn ping_refuses_a_value_that_is_not_a_node_id_or_a_name() {
     for tokens in NOT_NODES {
@@ -519,6 +572,7 @@ fn ping_refuses_a_value_that_is_not_a_node_id_or_a_name() {
     }
 }
 
+/// `noos ping <NAME>` reaches the ping handler with the name, which reads back as it was given.
 #[test]
 fn ping_receives_the_name_it_was_given() {
     for name in NODE_NAMES {
@@ -537,6 +591,7 @@ fn ping_receives_the_name_it_was_given() {
     }
 }
 
+/// A full node ID is a node ID, never a name, and anything shorter is a name, never an ID.
 #[test]
 fn a_full_node_id_is_an_id_and_a_name_is_a_name() {
     let id: NodeArg = STRANGER_HEX.parse().expect("a node ID");
@@ -562,6 +617,8 @@ fn remove_receives_the_node_id_it_was_given() {
     }
 }
 
+/// `noos remove` takes a full node ID or a name, as `noos net` prints them, the way `noos ping`
+/// does: anything else is a usage error before a handler or a node is involved.
 #[test]
 fn remove_refuses_a_value_that_is_not_a_node_id_or_a_name() {
     for tokens in NOT_NODES {
@@ -569,6 +626,7 @@ fn remove_refuses_a_value_that_is_not_a_node_id_or_a_name() {
     }
 }
 
+/// `noos remove <NAME>` reaches the remove handler with the name.
 #[test]
 fn remove_receives_the_name_it_was_given() {
     for name in NODE_NAMES {
@@ -582,16 +640,22 @@ fn remove_receives_the_name_it_was_given() {
     }
 }
 
+/// Names a socket may have: 1 to 32 lowercase ASCII letters, digits and `-`, starting with a
+/// letter.
 const GOOD_NAMES: &[&str] = &[
     "a",
     "web",
     "postgres-2",
     "z-",
+    // 32 characters, the most a name may have.
     "abcdefghijklmnopqrstuvwxyz012345",
 ];
 
+/// Names a socket may not have: empty, too long, not starting with a letter, or with a
+/// character other than a lowercase ASCII letter, a digit or `-`.
 const BAD_NAMES: &[&[&str]] = &[
     &[""],
+    // 33 characters.
     &["abcdefghijklmnopqrstuvwxyz0123456"],
     &["1web"],
     &["--", "-web"],
@@ -616,6 +680,8 @@ fn expose_receives_the_name_and_path_it_was_given() {
     }
 }
 
+/// A name that isn't one is a usage error, exit 2, for every command that takes one, before a
+/// handler or a node is involved.
 #[test]
 fn a_name_that_is_not_valid_is_refused() {
     for tokens in BAD_NAMES {
@@ -654,6 +720,8 @@ fn forward_receives_the_node_name_and_path_it_was_given() {
     }
 }
 
+/// `noos forward <NODE>:<NAME> <PATH>` takes a node's name where it takes its ID, and still tells
+/// the node from the socket's name by the `:`.
 #[test]
 fn forward_receives_a_node_name_and_a_socket_name() {
     for node in NODE_NAMES {
@@ -672,6 +740,9 @@ fn forward_receives_a_node_name_and_a_socket_name() {
     }
 }
 
+/// A target with a `:` that isn't a full node ID or a node's name, as `noos net` prints them, then
+/// `:`, then a valid name, is a usage error, exit 2, and so is one without a `:` that isn't a valid
+/// name.
 #[test]
 fn forward_refuses_a_target_that_is_not_a_node_id_and_a_name() {
     let upper = STRANGER_HEX.to_uppercase();
@@ -696,6 +767,7 @@ fn forward_refuses_a_target_that_is_not_a_node_id_and_a_name() {
     }
 }
 
+/// `noos forward <NAME> <PATH>`, with no node ID, reaches the forward handler with the name alone.
 #[test]
 fn forward_receives_a_name_without_a_node_id() {
     for name in GOOD_NAMES {
@@ -714,10 +786,12 @@ fn forward_receives_a_name_without_a_node_id() {
     }
 }
 
+/// A name alone that isn't a valid name is a usage error, exit 2, naming what it refused.
 #[test]
 fn forward_refuses_a_name_alone_that_is_not_valid() {
     for tokens in BAD_NAMES {
         let name = value_of(tokens);
+        // Text with a `:` is a node ID and a name, which the test above covers.
         if name.contains(':') {
             continue;
         }
@@ -727,6 +801,8 @@ fn forward_refuses_a_name_alone_that_is_not_valid() {
     }
 }
 
+/// `noos connect <NODE_ID>:<NAME>` reaches the connect handler with the node and the name, as
+/// `noos forward` takes them.
 #[test]
 fn connect_receives_the_node_and_name_it_was_given() {
     for id in sample_ids() {
@@ -741,6 +817,7 @@ fn connect_receives_the_node_and_name_it_was_given() {
     }
 }
 
+/// `noos connect <NAME>`, with no node ID, reaches the connect handler with the name alone.
 #[test]
 fn connect_receives_a_name_without_a_node_id() {
     for name in GOOD_NAMES {
@@ -752,6 +829,9 @@ fn connect_receives_a_name_without_a_node_id() {
     }
 }
 
+/// A target `noos forward` refuses, `noos connect` refuses too, as a usage error, exit 2, naming
+/// it: with a `:`, anything but a full node ID, as `noos net` prints it, or a node's name, then
+/// `:`, then a valid name; without one, anything but a valid name.
 #[test]
 fn connect_refuses_a_target_that_is_not_a_node_id_and_a_name() {
     let upper = STRANGER_HEX.to_uppercase();
@@ -780,6 +860,7 @@ fn connect_refuses_a_target_that_is_not_a_node_id_and_a_name() {
     }
 }
 
+/// [`assert_value_refused`] for a value that isn't the last argument.
 fn assert_value_refused_named(command: &str, tokens: &[&str], value: &str) {
     let args: Vec<_> = std::iter::once(command)
         .chain(tokens.iter().copied())
@@ -800,6 +881,9 @@ fn assert_value_refused_named(command: &str, tokens: &[&str], value: &str) {
     assert_eq!(err.exit_code(), USAGE_ERROR, "`noos {}`", args.join(" "));
 }
 
+/// TCP addresses `noos expose` and `noos forward` take: `tcp:`, then an IPv4 address, an IPv6
+/// address in brackets, or `localhost`, then `:` and a port from 1 to 65535. Whether `noos forward`
+/// may listen there is its handler's to say, not the parser's.
 const GOOD_TCP: &[&str] = &[
     "tcp:127.0.0.1:1",
     "tcp:127.0.0.1:65535",
@@ -811,6 +895,9 @@ const GOOD_TCP: &[&str] = &[
     "tcp:localhost:11434",
 ];
 
+/// Text starting with `tcp:` that isn't of that form: a missing or bad host, a missing port, a
+/// port of 0, above 65535 or with a leading zero or sign, an IPv6 address without brackets, a
+/// hostname other than `localhost`, or anything more.
 const BAD_TCP: &[&str] = &[
     "tcp:",
     "tcp::80",
@@ -840,6 +927,7 @@ const BAD_TCP: &[&str] = &[
     "tcp:localhost :80",
 ];
 
+/// The call `noos expose web <address>` should make, with a TCP address.
 fn expose_tcp(address: &str) -> Call {
     Call::Expose(ExposeArgs {
         name: "web".parse().expect("a name"),
@@ -847,6 +935,7 @@ fn expose_tcp(address: &str) -> Call {
     })
 }
 
+/// `noos expose` takes a TCP address where it takes a path, and keeps it as it was given.
 #[test]
 fn expose_receives_a_tcp_address_as_given() {
     for address in GOOD_TCP {
@@ -860,6 +949,7 @@ fn expose_receives_a_tcp_address_as_given() {
     }
 }
 
+/// `noos forward` takes a TCP address where it takes a path, and keeps it as it was given.
 #[test]
 fn forward_receives_a_tcp_address_as_given() {
     let target = format!("{STRANGER_HEX}:web");
@@ -881,6 +971,8 @@ fn forward_receives_a_tcp_address_as_given() {
     }
 }
 
+/// Text starting with `tcp:` that isn't a TCP address of the stated form is a usage error, exit 2,
+/// for both commands, rather than a path.
 #[test]
 fn text_starting_with_tcp_that_is_not_an_address_is_refused() {
     let target = format!("{STRANGER_HEX}:web");
@@ -890,6 +982,7 @@ fn text_starting_with_tcp_that_is_not_an_address_is_refused() {
     }
 }
 
+/// Text that only looks like the start of a TCP address is still a path.
 #[test]
 fn text_not_starting_with_tcp_is_a_path() {
     let target = format!("{STRANGER_HEX}:web");
@@ -902,6 +995,9 @@ fn text_not_starting_with_tcp_is_a_path() {
     }
 }
 
+/// `noos run` hands its handler the member's ID and, after `--`, the command and its arguments
+/// exactly as given: spaces, quotes, globs, variables, empty arguments and what looks like a flag
+/// are the command's, not a shell's or noos's own.
 #[test]
 fn run_receives_the_node_id_and_the_command_as_given() {
     for id in sample_ids() {
@@ -933,6 +1029,8 @@ fn run_receives_the_node_id_and_the_command_as_given() {
     }
 }
 
+/// `noos run --here` tells its handler to run in a copy of the current folder, wherever the flag is
+/// before `--`; after `--`, `--here` is the command's own.
 #[test]
 fn run_receives_here_before_the_command() {
     for id in sample_ids() {
@@ -951,6 +1049,8 @@ fn run_receives_here_before_the_command() {
     }
 }
 
+/// `noos run <NAME> -- <COMMAND>` reaches the run handler with the member's name, with or without
+/// `--here`.
 #[test]
 fn run_receives_a_node_name_and_the_command() {
     for name in NODE_NAMES {
@@ -982,6 +1082,8 @@ fn run_receives_a_node_name_and_the_command() {
     }
 }
 
+/// `noos run` takes the member's full ID or name, as `noos net` prints them, and a command after
+/// `--`: anything else is a usage error before a handler or a node is involved.
 #[test]
 fn run_refuses_what_is_not_a_full_node_id_and_a_command() {
     let upper = STRANGER_HEX.to_uppercase();
@@ -1010,6 +1112,8 @@ fn run_refuses_what_is_not_a_full_node_id_and_a_command() {
     }
 }
 
+/// `noos run` without a node ID hands its handler the requirements given, sizes in bytes, and the
+/// command, wherever the options are before `--`; after `--`, they are the command's own.
 #[test]
 fn run_without_a_node_id_receives_its_requirements_and_the_command() {
     const GIB: u64 = 1 << 30;
@@ -1056,6 +1160,9 @@ fn run_without_a_node_id_receives_its_requirements_and_the_command() {
     );
 }
 
+/// `--cpus` takes a whole number from 1, and `--memory` and `--gpu-memory` a whole number and a
+/// unit; they go only without a node ID, and `--here` only with one. Anything else is a usage
+/// error, before a handler or a node is involved.
 #[test]
 fn run_refuses_requirements_that_are_not_valid_or_go_with_a_node_id() {
     let refused: &[&[&str]] = &[
@@ -1092,6 +1199,7 @@ fn run_refuses_requirements_that_are_not_valid_or_go_with_a_node_id() {
     }
 }
 
+/// `noos accept-runs` lists, `add` and `remove` each take one full node ID or name.
 #[test]
 fn accept_runs_receives_its_action_and_node_id() {
     let names = NODE_NAMES.iter().map(std::string::ToString::to_string);
@@ -1107,6 +1215,8 @@ fn accept_runs_receives_its_action_and_node_id() {
     }
 }
 
+/// Anything else given to `noos accept-runs` is a usage error, exit 2, before a handler or a node
+/// is involved.
 #[test]
 fn accept_runs_refuses_anything_else() {
     let upper = STRANGER_HEX.to_uppercase();
@@ -1135,6 +1245,9 @@ fn accept_runs_refuses_anything_else() {
     }
 }
 
+/// `noos name` reaches its handler with no name, with the name as it was given, or with
+/// `--clear`. Whether a name is valid is the handler's to say, in its own words, so a name that
+/// isn't valid reaches it too.
 #[test]
 fn name_receives_the_name_or_clear() {
     assert_eq!(calls_for(&["name"]), [name_call(None, false)]);
@@ -1152,6 +1265,7 @@ fn name_receives_the_name_or_clear() {
     );
 }
 
+/// A name and `--clear` together, or two names, are clap's usage error, exit 2.
 #[test]
 fn name_refuses_a_name_with_clear_or_two_names() {
     for args in [
@@ -1171,6 +1285,9 @@ fn name_refuses_a_name_with_clear_or_two_names() {
     }
 }
 
+/// `noos net` alone shows the network, as before, and `noos net name` reaches its own handler: with
+/// no name, with a name, and with `--clear`. The name is passed as it was given, so that the
+/// handler, not clap, refuses one that isn't valid, in the words `noos net name` has for it.
 #[test]
 fn net_name_runs_its_own_handler() {
     assert_eq!(calls_for(&["net"]), [Call::Net]);
@@ -1196,6 +1313,9 @@ fn net_name_runs_its_own_handler() {
     );
 }
 
+/// Anything else given to `noos net` or `noos net name` is clap's usage error, exit 2, before a
+/// handler or a node is involved: a word that isn't a command of `noos net`, `noos net help`, a
+/// name with `--clear`, and a second name.
 #[test]
 fn anything_else_given_to_net_is_a_usage_error() {
     for args in [

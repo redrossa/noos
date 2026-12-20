@@ -1,3 +1,9 @@
+//! End-to-end: the real `noos` binary, real handlers, real stdout.
+//!
+//! Only the commands whose whole answer is one line live here. What `noos net` prints row by row,
+//! and what `noos ping` prints when a member answers, are sets of tests of their own in `net.rs`
+//! and `ping.rs`.
+
 use predicates::prelude::*;
 
 use crate::common::{Inviter, joined_node, noos};
@@ -16,6 +22,8 @@ fn invite_prints_a_code() {
         .stderr("");
 }
 
+/// What a successful join prints: nothing at all. `join.rs` is where the join itself, and
+/// every way a join can be refused, is checked.
 #[test]
 fn join_prints_nothing() {
     let inviter = Inviter::spawn();
@@ -28,6 +36,8 @@ fn join_prints_nothing() {
         .stderr("");
 }
 
+/// What a successful leave prints: nothing at all. `leave.rs` checks the leave itself, and
+/// what a node in no network is told.
 #[test]
 fn leave_prints_nothing() {
     let inviter = Inviter::spawn();

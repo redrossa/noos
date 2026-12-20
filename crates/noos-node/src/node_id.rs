@@ -1,3 +1,5 @@
+//! The ID of a node: its iroh public key.
+
 use std::{
     fmt::{self, Display},
     str::FromStr,
@@ -7,10 +9,21 @@ use iroh::EndpointId;
 
 use crate::Error;
 
+/// A node's ID, which is its iroh [`EndpointId`]: an ed25519 public key.
+///
+/// Node IDs are how nodes address each other; iroh encrypts every connection to one, so
+/// an ID is both the address and the key that proves identity.
+///
+/// [`Display`] writes 64 lowercase hex characters. [`FromStr`] reads that form,
+/// and also the equivalent base32 form iroh accepts, and rejects anything else
+/// with [`Error::InvalidNodeId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(EndpointId);
 
 impl NodeId {
+    /// Short friendly form of this ID, for logs and terminal output.
+    ///
+    /// Not a stable identifier: use [`Display`] for anything that must round-trip.
     #[must_use]
     pub fn fmt_short(&self) -> impl Display + Copy + 'static {
         self.0.fmt_short()

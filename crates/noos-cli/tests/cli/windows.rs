@@ -1,3 +1,20 @@
+//! What only Windows has: `%LOCALAPPDATA%`, Windows paths, consoles, `taskkill`, Windows
+//! Firewall, and other accounts on the same PC.
+//!
+//! Every other module runs here too, which is what holds each command to the output, errors
+//! and exit codes it has on Linux. These are the Windows-only cases on top of that.
+//!
+//! The firewall and account tests change the machine: they add a firewall rule and a local
+//! user, and remove them again when they finish, so they need an administrator, which the Gate
+//! workflow's Windows runner is. Run by a standard user, they say so on stderr and check
+//! nothing, except on CI (`CI` set, as GitHub Actions sets it), where they fail instead, so
+//! the Gate workflow's run is the one that proves them.
+//!
+//! A console can only be driven from a process attached to it, and the test process is
+//! attached to its own. So the tests that press Ctrl+C in a node's console, close a console, or
+//! ask whether a node has one at all run this test binary again, with no console of its own, as
+//! [`console_helper`], and have it attach to the console they mean.
+
 use std::{
     fs::File,
     io,
@@ -22,14 +39,23 @@ use crate::common::{
     noos, wait_for_client, wait_until,
 };
 
+/// The variable [`console_helper`] reads its job from: `<action> <pid>`.
 const HELPER_JOB: &str = "NOOS_CLI_TEST_CONSOLE_HELPER";
 
+/// What [`console_helper`] exits with when the process it was pointed at has no console.
 const NO_CONSOLE: i32 = 11;
 
+/// What it exits with when that process has one.
 const HAS_CONSOLE: i32 = 10;
 
+/// The message every command that needs a data directory prints without one.
 const NO_DATA_DIR: &str = "noos: no data directory: set NOOS_HOME, or LOCALAPPDATA for a default\n";
 
+/// Not a test of its own: the process [`run_helper`] starts, which does one thing to another
+/// process's console and exits. Run with the rest of the tests, it has no job and does nothing.
+///
+/// It has to be a process of its own because a process is attached to at most one console, and
+/// the tests' own process already is.
 #[test]
 fn console_helper() {
     let Ok(job) = std::env::var(HELPER_JOB) else {
@@ -52,6 +78,7 @@ fn console_helper() {
         },
         "press-ctrl-c" => {
             let console = console.unwrap_or_else(|err| panic!("attach to {pid}'s console: {err}"));
+            // Ctrl+C reaches every process on a console, this one included, which ignores it.
             let pressed = console.press_ctrl_c();
             drop(console);
             pressed.unwrap_or_else(|err| panic!("press Ctrl+C: {err}"));
@@ -59,6 +86,7 @@ fn console_helper() {
         }
         "close-console" => {
             let console = console.unwrap_or_else(|err| panic!("attach to {pid}'s console: {err}"));
+            // What clicking the window's close button sends it.
             let closed = console.close_window();
             drop(console);
             closed.unwrap_or_else(|err| panic!("close {pid}'s console: {err}"));
@@ -68,6 +96,8 @@ fn console_helper() {
     }
 }
 
+/// Run [`console_helper`] with no console of its own, to do `action` to `pid`'s console, and
+/// return its exit code.
 pub(crate) fn run_helper(action: &str, pid: u32) -> i32 {
     let output = StdCommand::new(std::env::current_exe().expect("this test binary"))
         .args(["--exact", "windows::console_helper", "--nocapture"])
@@ -85,6 +115,7 @@ pub(crate) fn run_helper(action: &str, pid: u32) -> i32 {
     })
 }
 
+/// The ID of the process serving `config`'s node: the server end of its named pipe.
 pub(crate) fn node_pid(config: &Config) -> u32 {
     wait_for_client(config);
 
@@ -96,6 +127,7 @@ pub(crate) fn node_pid(config: &Config) -> u32 {
             .open(&config.socket_path)
         {
             Ok(pipe) => break pipe,
+            // Every instance is busy for a moment; the node makes another one.
             Err(err) if Instant::now() < deadline => {
                 let _ = err;
                 std::thread::sleep(Duration::from_millis(20));
@@ -107,6 +139,7 @@ pub(crate) fn node_pid(config: &Config) -> u32 {
     pipe_server_pid(&pipe).unwrap_or_else(|err| panic!("ask the pipe for its server: {err}"))
 }
 
+/// Run a Windows tool and insist it worked.
 fn run_ok(program: &str, args: &[&str]) {
     let output = StdCommand::new(program)
         .args(args)
@@ -120,6 +153,7 @@ fn run_ok(program: &str, args: &[&str]) {
     );
 }
 
+/// A short random suffix, so names a test creates on the machine cannot clash.
 fn suffix() -> String {
     use std::fmt::Write as _;
     let dir = tempfile::tempdir().expect("a temp dir to name things after");
@@ -131,6 +165,10 @@ fn suffix() -> String {
     hex.chars().rev().take(8).collect()
 }
 
+/// Whether a test that needs an administrator can run, saying on stderr why not if it can't.
+///
+/// On CI it has to: a runner there that is not an administrator fails the test rather than
+/// letting it pass without checking anything.
 pub(crate) fn can_administer(what: &str) -> bool {
     if elevated() {
         return true;
@@ -144,6 +182,12 @@ pub(crate) fn can_administer(what: &str) -> bool {
     false
 }
 
+/// End process `pid` as `taskkill /F /PID <pid>` does: at once, with no chance to clean up.
+///
+/// `taskkill` finds the process through WMI, which refuses some accounts, such as a standard
+/// user logged on over SSH, so it can't end even a process of their own. On such an account
+/// this makes the call `taskkill /F` makes, `TerminateProcess`, which is the same ending. On CI,
+/// where `taskkill` works, it has to be `taskkill`.
 fn force_kill(pid: u32) {
     let output = StdCommand::new("taskkill")
         .args(["/F", "/PID", &pid.to_string()])
@@ -172,6 +216,7 @@ fn messages_show_the_data_dir_as_a_windows_path() {
     let mut first = Noos::with_data_dir(&data_dir);
     first.arg("start").assert().success();
 
+    // The same folder, written with forward slashes and a trailing one.
     let slashed = format!("{}/", data_dir.display().to_string().replace('\\', "/"));
     let mut second = Noos::with_data_dir(&data_dir);
     second
@@ -250,6 +295,7 @@ fn every_command_needs_noos_home_or_localappdata() {
     ];
 
     for args in commands {
+        // Unset, and set to nothing, which counts as unset.
         let mut unset = noos();
         unset
             .env_remove(ENV_HOME)
@@ -272,6 +318,7 @@ fn every_command_needs_noos_home_or_localappdata() {
     }
 }
 
+/// A Windows node reads none of its hardware yet, so it reports its system and nothing else.
 #[test]
 fn resources_on_windows_shows_the_system_and_unknown_hardware() {
     let mut run = noos();
@@ -289,6 +336,8 @@ fn resources_on_windows_shows_the_system_and_unknown_hardware() {
         .stderr("");
 }
 
+/// Nor does it measure its usage: once it has measured, 10 seconds after it starts, busy and
+/// free are still unknown.
 #[test]
 fn resources_on_windows_shows_busy_and_free_unknown_once_measured() {
     let mut run = noos();
@@ -325,6 +374,11 @@ fn start_returns_within_five_seconds_and_its_node_owns_no_window() {
     );
 }
 
+/// Open a console of its own, as a person's console window is, running `run`'s `noos start` at
+/// its prompt and staying open after it.
+///
+/// The window is the console's, so what `noos start` prints there is out of the test's reach:
+/// its stderr goes to `stderr` instead, which shows the log of a node it failed to start.
 pub fn start_in_own_console(run: &Noos, stderr: &StderrFile) -> Child {
     let noos = run.std_command();
     let mut shell = StdCommand::new("cmd.exe");
@@ -378,6 +432,9 @@ fn ctrl_c_stops_a_foreground_node_within_two_seconds() {
     let mut run = Noos::in_dir(&dir);
     run.args(["start", "--foreground"]);
 
+    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone. Its
+    // stderr is dropped: a foreground node is the node itself, started by nothing that could
+    // fail to start it, so it never says a node failed to start.
     let mut node = run
         .std_command()
         .creation_flags(CREATE_NEW_CONSOLE)
@@ -410,12 +467,16 @@ fn ctrl_c_stops_a_foreground_node_within_two_seconds() {
         .stdout("not running\n");
 }
 
+/// Ctrl+C in its console stops a `noos forward` that listens on a TCP address: it stops listening
+/// and exits 0. Windows has no SIGTERM, so Ctrl+C is the one to test here.
 #[test]
 fn ctrl_c_stops_a_tcp_forward() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = Noos::in_dir(&dir);
     run.arg("exposed").assert().success();
     let this = node_id(run.config());
+    // A free port below the ones Windows hands out for outgoing connections, from 49152 up, so
+    // no connection takes it between here and `noos forward` listening on it.
     let port = (20_000..32_000)
         .map(|port| port + (std::process::id() % 1000) as u16)
         .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
@@ -427,6 +488,8 @@ fn ctrl_c_stops_a_tcp_forward() {
         &format!("tcp:127.0.0.1:{port}"),
     ]);
 
+    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone. Its
+    // stderr goes to a file, which shows the log of a node it failed to start.
     let stderr = StderrFile::new();
     let mut forward = run
         .std_command()
@@ -490,12 +553,16 @@ fn a_node_ended_with_taskkill_is_not_running_and_starts_again_as_the_same_node()
     assert_eq!(node_id(run.config()), id, "a restart keeps the stored key");
 }
 
+/// A Windows Firewall rule that blocks all inbound traffic for one `noos.exe`, removed when
+/// dropped.
 struct BlockInbound {
     name: String,
 }
 
 impl BlockInbound {
     fn program(program: &Path) -> Self {
+        // The rule matches the path Windows runs the program from, so it is the full one: a
+        // temp folder may be named with a short `RUNNER~1` part, which no running program has.
         let full = std::fs::canonicalize(program).expect("the program's full path");
         let full = full.display().to_string();
         let program = full.strip_prefix(r"\\?\").unwrap_or(&full);
@@ -534,6 +601,7 @@ fn a_node_whose_inbound_traffic_is_blocked_still_joins_and_pings() {
 
     let inviter = Inviter::spawn();
 
+    // A `noos.exe` of its own, so the rule blocks the node under test and not the inviter.
     let bin = tempfile::tempdir().expect("temp dir for a blocked noos.exe");
     let program = bin.path().join("noos.exe");
     std::fs::copy(assert_cmd::cargo::cargo_bin!("noos"), &program).expect("copy noos.exe");
@@ -577,6 +645,7 @@ fn a_node_whose_inbound_traffic_is_blocked_still_joins_and_pings() {
     );
 }
 
+/// A standard local account, removed when dropped, logged on so a test can act as it.
 struct OtherUser {
     name: String,
     logged_on: LoggedOnUser,
@@ -593,6 +662,7 @@ impl OtherUser {
         Self { name, logged_on }
     }
 
+    /// Open `path` for reading as this user.
     fn open(&self, path: &Path) -> io::Result<File> {
         self.logged_on.open(path)
     }
@@ -615,6 +685,8 @@ fn another_user_cannot_open_the_node_s_private_files() {
     let other = OtherUser::create();
     let inviter = Inviter::spawn();
 
+    // A folder any user can read, outside every user's profile, so only the files' own
+    // permissions can keep the other user out.
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
     let shared = tempfile::Builder::new()
         .prefix("noos-shared-")
@@ -634,6 +706,7 @@ fn another_user_cannot_open_the_node_s_private_files() {
         .open(&readable)
         .expect("the other user can read what is in the shared folder");
 
+    // NOOS_HOME as the readable folder itself, and as a new folder inside it.
     for data_dir in [shared.path().to_owned(), shared.path().join("noos")] {
         let mut run = Noos::with_data_dir(&data_dir);
         run.args(["join", &inviter.invite().to_string()])
@@ -656,6 +729,8 @@ fn another_user_cannot_open_the_node_s_private_files() {
     }
 }
 
+/// Ctrl+C in its console stops a `noos run`: the command on the member is stopped, and `noos run`
+/// exits 130. Windows has no SIGTERM, so Ctrl+C is the one to test here.
 #[test]
 fn ctrl_c_stops_a_run_and_exits_130() {
     let mut pair = crate::run::Pair::start();
@@ -665,6 +740,7 @@ fn ctrl_c_stops_a_run_and_exits_130() {
         .run_command(&["pid", &file_arg, "sleep", "60"])
         .std_command();
 
+    // Its own console, as in a person's console window, so Ctrl+C there reaches it alone.
     let mut run = command
         .creation_flags(CREATE_NEW_CONSOLE)
         .stdin(Stdio::null())
@@ -711,6 +787,7 @@ fn another_user_cannot_open_the_runs_log() {
     let other = OtherUser::create();
     let inviter = Inviter::spawn();
 
+    // A folder any user can read, as in `another_user_cannot_open_the_node_s_private_files`.
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
     let shared = tempfile::Builder::new()
         .prefix("noos-shared-")
@@ -725,6 +802,7 @@ fn another_user_cannot_open_the_runs_log() {
         ],
     );
 
+    // A member that keeps its state there, and lets the inviter run a command on it.
     let mut member = Noos::with_data_dir(shared.path());
     member
         .args(["join", &inviter.invite().to_string()])
@@ -764,6 +842,8 @@ fn another_user_cannot_open_the_runs_log() {
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
 }
 
+/// The token a client attaches to the tree on a TCP address with, `9p-token`, is private to the
+/// user the node runs as, even in a data folder other users can read.
 #[test]
 fn another_user_cannot_open_the_9p_token() {
     if !can_administer("adding a local user") {
@@ -772,6 +852,7 @@ fn another_user_cannot_open_the_9p_token() {
 
     let other = OtherUser::create();
 
+    // A folder any user can read, as in `another_user_cannot_open_the_node_s_private_files`.
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
     let shared = tempfile::Builder::new()
         .prefix("noos-shared-")
@@ -801,6 +882,8 @@ fn another_user_cannot_open_the_9p_token() {
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
 }
 
+/// The copy `noos run --here` runs a command in is private to the user the member's node runs as,
+/// even in a data folder other users can read.
 #[test]
 fn another_user_cannot_open_a_runs_copy_of_a_folder() {
     if !can_administer("adding a local user") {
@@ -809,6 +892,7 @@ fn another_user_cannot_open_a_runs_copy_of_a_folder() {
 
     let other = OtherUser::create();
 
+    // A folder any user can read, as in `another_user_cannot_open_the_node_s_private_files`.
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
     let shared = tempfile::Builder::new()
         .prefix("noos-shared-")
@@ -823,6 +907,7 @@ fn another_user_cannot_open_a_runs_copy_of_a_folder() {
         ],
     );
 
+    // A member that keeps its state there, and lets the other node run commands on it.
     let mut member = Noos::with_data_dir(shared.path());
     let invite = member.arg("invite").output().expect("run noos invite");
     assert!(invite.status.success(), "`noos invite` failed");
@@ -863,6 +948,9 @@ fn another_user_cannot_open_a_runs_copy_of_a_folder() {
     assert_eq!(running.wait().code(), Some(0));
 }
 
+/// Start `run`'s foreground node in a console of its own, as in a person's console window, so a
+/// console event there reaches it alone, and wait until it has written its `started` line. Its
+/// output is dropped: a foreground node prints nothing, which `log_lifecycle` checks.
 pub(crate) fn foreground_in_own_console(run: &mut Noos) -> Child {
     run.args(["start", "--foreground"]);
     let node = run
@@ -878,6 +966,7 @@ pub(crate) fn foreground_in_own_console(run: &mut Noos) -> Child {
     node
 }
 
+/// Wait up to 10 seconds for `node` to exit, and check it exited 0.
 pub(crate) fn exits_0(node: &mut Child) {
     assert!(
         wait_for_exit(node.id(), Duration::from_secs(10)),
@@ -887,6 +976,7 @@ pub(crate) fn exits_0(node: &mut Child) {
     assert_eq!(status.code(), Some(0), "it exits 0");
 }
 
+/// Ctrl+C in its console stops a foreground node, which logs it as `Ctrl+C`.
 #[test]
 fn ctrl_c_is_logged_for_a_foreground_node() {
     use crate::log_lifecycle::{assert_started, assert_stopped, lines, log, now};
@@ -908,13 +998,19 @@ fn ctrl_c_is_logged_for_a_foreground_node() {
     assert_stopped(lines[1], "Ctrl+C", stopping, to);
 }
 
+/// A foreground node running in a pseudoconsole, the kind of console Windows Terminal gives each
+/// of its tabs, with this test as its terminal: what the test types reaches the console as a
+/// person's keys would, and dropping `console` closes it as closing the tab does.
 pub(crate) struct PseudoconsoleNode {
     console: portable_pty::PtyPair,
     pub(crate) node: Box<dyn portable_pty::Child + Send + Sync>,
+    /// The console's input, shared with the thread that answers what it asks the terminal.
     input: std::sync::Arc<std::sync::Mutex<Box<dyn io::Write + Send>>>,
 }
 
 impl PseudoconsoleNode {
+    /// Start `run`'s foreground node in a pseudoconsole of its own, and wait until it has written
+    /// its `started` line.
     pub(crate) fn start(run: &mut Noos) -> PseudoconsoleNode {
         use std::{
             io::Read,
@@ -942,6 +1038,8 @@ impl PseudoconsoleNode {
             .spawn_command(command)
             .expect("start a foreground node in it");
 
+        // A thread is the terminal's screen: the console asks it where its cursor is, and waits
+        // for the answer, and it can't close until what it wrote has been read.
         let mut output = console.master.try_clone_reader().expect("read the console");
         let input = Arc::new(Mutex::new(
             console.master.take_writer().expect("write to the console"),
@@ -972,6 +1070,7 @@ impl PseudoconsoleNode {
         }
     }
 
+    /// Type `keys` into the console.
     pub(crate) fn type_keys(&self, keys: &[u8]) {
         let mut input = self
             .input
@@ -981,18 +1080,24 @@ impl PseudoconsoleNode {
         io::Write::flush(&mut *input).expect("type into the console");
     }
 
+    /// Close the console, on a thread the test doesn't wait for, since closing a pseudoconsole
+    /// may wait for its processes to exit, and return the node's process, which the test ends.
     pub(crate) fn close(self) -> Box<dyn portable_pty::Child + Send + Sync> {
         let console = self.console;
         std::thread::spawn(move || drop(console));
         self.node
     }
 
+    /// End the node's process, if it is still there, and close the console.
     pub(crate) fn end(mut self) {
         let _ = portable_pty::ChildKiller::kill(&mut *self.node);
         drop(self.close());
     }
 }
 
+/// Wait up to 10 seconds for `config`'s log to have its `stopped` line, and return the log. When
+/// it doesn't come, fail saying what `node` was doing instead: whether its process ended, and
+/// with what, and whether it still answered on its pipe, which it stops doing as it shuts down.
 pub(crate) fn wait_for_stopped_line(
     config: &Config,
     node: &mut (dyn portable_pty::Child + Send + Sync),
@@ -1030,6 +1135,11 @@ pub(crate) fn wait_for_stopped_line(
     text
 }
 
+/// Ctrl+Break in its console stops a foreground node, which logs it as `Ctrl+Break`.
+///
+/// The test types it as Windows Terminal does, as a win32-input-mode key: Ctrl held with
+/// `VK_CANCEL`, the key Ctrl+Break makes, down and then up. That is a key the console reads, as
+/// it reads a person's, so it raises the Ctrl+Break event itself.
 #[test]
 fn ctrl_break_is_logged_for_a_foreground_node() {
     use crate::log_lifecycle::{assert_started, assert_stopped, lines, now};
@@ -1039,6 +1149,8 @@ fn ctrl_break_is_logged_for_a_foreground_node() {
     let from = now();
     let mut node = PseudoconsoleNode::start(&mut run);
 
+    // `ESC [ Vk ; Sc ; Uc ; Kd ; Cs ; Rc _`: VK_CANCEL (3), the scan code of Break (70), no
+    // character, key down then up, LEFT_CTRL_PRESSED (8), once.
     let stopping = now();
     node.type_keys(b"\x1b[3;70;0;1;8;1_\x1b[3;70;0;0;8;1_");
     let text = wait_for_stopped_line(run.config(), &mut *node.node);
@@ -1064,6 +1176,16 @@ fn ctrl_break_is_logged_for_a_foreground_node() {
     assert_eq!(status.exit_code(), 0, "it exits 0");
 }
 
+/// Closing its console stops a foreground node, which logs it as `the console closing` once it
+/// has shut down.
+///
+/// The test closes a pseudoconsole as closing a Windows Terminal tab does, which sends the node
+/// the same event as a console window's close button. That button can't be pressed on the Gate
+/// workflow's Windows runner: the message that presses it there reached no node, which went on
+/// answering on its pipe.
+///
+/// The test waits for the line, not for the process to exit: once a console has closed, Windows
+/// ends what is left of its processes on a timeout of its own, so the test ends it itself.
 #[test]
 fn a_console_closing_is_logged_for_a_foreground_node() {
     use crate::log_lifecycle::{assert_started, assert_stopped, lines, now};
@@ -1089,6 +1211,8 @@ fn a_console_closing_is_logged_for_a_foreground_node() {
     assert_stopped(lines[1], "the console closing", stopping, to);
 }
 
+/// The log a foreground node creates in a folder other users can read keeps the access list a
+/// background node's gets: no other user can open it.
 #[test]
 fn another_user_cannot_open_a_foreground_node_s_log() {
     if !can_administer("adding a local user") {
@@ -1097,6 +1221,7 @@ fn another_user_cannot_open_a_foreground_node_s_log() {
 
     let other = OtherUser::create();
 
+    // A folder any user can read, as in `another_user_cannot_open_the_node_s_private_files`.
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
     let shared = tempfile::Builder::new()
         .prefix("noos-shared-")
@@ -1126,6 +1251,11 @@ fn another_user_cannot_open_a_foreground_node_s_log() {
     assert!(running.wait().success(), "the node exits 0");
 }
 
+/// `noos --start-as-user <FILE>`, the hidden form a command run from an elevated shell starts,
+/// through `runas`, to start the node as the user: it starts the node with the environment in
+/// `FILE`, NUL-separated names and values, and none of its own, and deletes the file. Its
+/// `NOOS_HOME` is the file's, so the node runs there and not where the command's own points.
+/// Run as an administrator, the test runs it through `runas` as a basic user, as noos does.
 #[test]
 fn start_as_user_starts_the_node_with_the_environment_of_its_file() {
     use std::fmt::Write as _;
@@ -1148,6 +1278,8 @@ fn start_as_user_starts_the_node_with_the_environment_of_its_file() {
     std::fs::write(&file, text).expect("write the file");
 
     if elevated() {
+        // As an administrator, as on CI, it runs as `runas` runs it, as a basic user, which is
+        // the only way noos runs it: run as an administrator itself, it would start a node as one.
         let exe = other.std_command().get_program().to_owned();
         run_ok(
             r"C:\Windows\System32\runas.exe",

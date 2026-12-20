@@ -1,7 +1,17 @@
+//! `noos invite`: the code it prints, and the node it prints it from.
+//!
+//! `noos invite` answers and exits: one line on stdout, nothing on stderr. How long the
+//! code stays valid, and what replaces it, is the node's business, which `noos-node`'s own
+//! tests cover.
+
 use noos_node::Invite;
 
 use crate::common::{Noos, data_dir_is_taken, node_id, node_running};
 
+/// Run `noos invite` and take the one code it printed as an [`Invite`].
+///
+/// Exiting 0, saying nothing on stderr, and printing exactly one line that parses is all
+/// the command promises, so every test here checks it the same way.
 fn invite_code(noos: &mut Noos) -> Invite {
     let output = noos.arg("invite").output().expect("run the noos binary");
 
@@ -38,6 +48,7 @@ fn invite_prints_one_code_and_exits() {
 
     let ticket = invite_code(&mut noos);
 
+    // It names the node running in this data directory, which is the node to dial.
     assert_eq!(
         ticket.node_id(),
         node_id(noos.config()),
@@ -57,6 +68,8 @@ fn invite_starts_the_node_it_needs_without_saying_so() {
 
     let ticket = invite_code(&mut noos);
 
+    // A node was started for it, silently: a directory exists because a daemon needed a
+    // place for its state and its log, and the socket answers.
     assert!(
         noos.config().data_dir.exists(),
         "`noos invite` should create {:?}",
@@ -95,6 +108,8 @@ fn two_invites_print_different_codes_against_one_node() {
         "so the two codes differ too",
     );
 
+    // And one node answered both: a daemon that cannot take the data directory exits, so
+    // a directory still held by a node means exactly one node is running in it.
     assert_eq!(
         node_id(second.config()),
         id,
@@ -107,6 +122,8 @@ fn two_invites_print_different_codes_against_one_node() {
     );
 }
 
+/// Two commands that both find no node may both start one, but only one daemon is left
+/// running, and each command still printed its own code.
 #[test]
 fn two_invite_processes_started_together_leave_exactly_one_daemon() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");

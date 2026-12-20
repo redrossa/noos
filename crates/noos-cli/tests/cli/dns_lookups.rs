@@ -1,3 +1,40 @@
+//! DNS lookups of the network's services by name: while `noos dns` is on, the node answers DNS
+//! queries over UDP and TCP on `127.0.0.1:53` on Windows and `127.0.0.1:5380` elsewhere, or on the
+//! loopback address and port in `NOOS_DNS_ADDRESS`, and a query of type A for
+//! `<SERVICE>.<NETWORK>.noos` is answered with the address `noos dns` shows for `<SERVICE>`.
+//!
+//! This node is the `noos` binary's; the members are nodes inside the test ([`Inviter`],
+//! [`Member`]). The queries are DNS messages of the test's own ([`Message`]), sent over UDP, and
+//! over TCP with the two-byte length before each message, as RFC 1035 has them. Every lookup a test
+//! expects is made over both, and both must give the same answer. Every address is a TCP or UDP
+//! address on loopback, so the tests run on Linux, macOS and Windows alike.
+//!
+//! Each node answers on `127.0.0.1` at a port of its own ([`dns_port`]), so that no two tests'
+//! nodes take the same one; only [`the_default_address_is_port_53_on_windows_and_5380_elsewhere`]
+//! uses the default.
+//!
+//! A name in a DNS message is a list of labels; the final `.` a person writes, as in
+//! `web.reno.noos.`, is how the empty root label at its end is written, so `web.reno.noos` and
+//! `web.reno.noos.` are the same query on the wire. The tests ask both all the same.
+//!
+//! Choices the issue leaves open, made here:
+//!
+//! - Every answer copies the query's ID, its question as asked, letters' case included, and its
+//!   RD (recursion desired) bit, and has QR set, opcode 0, TC, RA and the Z bits clear, and no
+//!   records in the authority or additional sections. An answer for a name ending in `.noos` has
+//!   AA (authoritative answer) set, the A record's name being the question's as asked; a `REFUSED`
+//!   one doesn't.
+//! - `noos`, alone, doesn't end in `.noos`, so it is `REFUSED`, like the root name.
+//! - A name `NOOS_DNS_ADDRESS` names more than one address for, `localhost`, is answered on each,
+//!   127.0.0.1 and, where this machine has it, `::1`.
+//! - When the node can listen on only some of what it answers on, such as on TCP but not UDP, or
+//!   on `::1` but not 127.0.0.1, it answers on those, and `noos dns` says `not answering` until it
+//!   listens on all of them.
+//! - A port in use doesn't stop the node from starting, unlike `NOOS_9P_ADDRESS`'s: `noos dns` says
+//!   `not answering` until it is free.
+//! - An invalid `NOOS_DNS_ADDRESS` fails every command, as an invalid `NOOS_9P_ADDRESS` does, also
+//!   while DNS is off and when a node is already running.
+
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
@@ -14,16 +51,22 @@ use crate::common::{Inviter, Noos, node_running};
 use crate::services::{Member, services};
 use crate::tcp::{free_port, has_ipv6, v4, v6};
 
+/// How long a test waits for something the node does within 10 seconds, and for an answer.
 const WAIT: Duration = Duration::from_secs(10);
 
+/// How long one attempt of a lookup that is retried may take, a fraction of [`WAIT`]: a query
+/// lost before the node listens, which the system may not report, costs little, and the next
+/// attempt follows, until the deadline passes.
 const PROBE: Duration = Duration::from_secs(1);
 
+/// What a command prints for a value of `NOOS_DNS_ADDRESS` it doesn't take.
 fn invalid(value: &str) -> String {
     format!(
         "noos: NOOS_DNS_ADDRESS is '{value}'; it takes a loopback address such as 127.0.0.1:5380\n"
     )
 }
 
+// Record types, from RFC 1035 and the RFCs that added the others.
 const A: u16 = 1;
 const NS: u16 = 2;
 const CNAME: u16 = 5;
@@ -35,16 +78,21 @@ const SRV: u16 = 33;
 const HTTPS: u16 = 65;
 const ANY: u16 = 255;
 
+/// The class every query here asks in: the Internet.
 const IN: u16 = 1;
 
+// The header's flags.
 const QR: u16 = 0x8000;
 const AA: u16 = 0x0400;
 const RD: u16 = 0x0100;
 
+// Response codes.
 const NOERROR: u16 = 0;
 const NXDOMAIN: u16 = 3;
 const REFUSED: u16 = 5;
 
+/// A port nothing listens on right now, over TCP and UDP, on 127.0.0.1 and, where this machine
+/// has it, on `::1`: where a test's node answers DNS queries.
 pub(crate) fn dns_port() -> u16 {
     loop {
         let port = free_port();
@@ -56,12 +104,15 @@ pub(crate) fn dns_port() -> u16 {
     }
 }
 
+/// Have `run`'s node answer DNS queries on `127.0.0.1` at a [`dns_port`] of its own, and return
+/// that address as `noos dns` shows it.
 pub(crate) fn answer_on_a_port_of_its_own(run: &mut Noos) -> String {
     let address = format!("127.0.0.1:{}", dns_port());
     run.env(ENV_DNS_ADDRESS, &address);
     address
 }
 
+/// The `NOOS_DNS_ADDRESS` `run` gives its node, as `noos dns` shows it.
 pub(crate) fn dns_at(run: &Noos) -> String {
     run.std_command()
         .get_envs()
@@ -72,15 +123,20 @@ pub(crate) fn dns_at(run: &Noos) -> String {
         .expect("the run has a NOOS_DNS_ADDRESS")
 }
 
+/// One question of a DNS message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Question {
+    /// The name, its labels joined by `.`, letters' case kept, with no final `.`: the root is
+    /// empty.
     name: String,
     qtype: u16,
     class: u16,
 }
 
+/// One record of a DNS message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Record {
+    /// As [`Question::name`].
     name: String,
     rtype: u16,
     class: u16,
@@ -88,9 +144,11 @@ struct Record {
     data: Vec<u8>,
 }
 
+/// A DNS message, as RFC 1035 lays it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Message {
     id: u16,
+    /// The header's second 16 bits: QR, opcode, AA, TC, RD, RA, Z and the response code.
     flags: u16,
     questions: Vec<Question>,
     answers: Vec<Record>,
@@ -98,6 +156,7 @@ struct Message {
     additionals: Vec<Record>,
 }
 
+/// A query for `name`, as a person writes it, of type `qtype`, with RD set when `rd`.
 fn query(name: &str, qtype: u16, rd: bool) -> Message {
     static NEXT_ID: AtomicU16 = AtomicU16::new(0x4e00);
     Message {
@@ -114,6 +173,7 @@ fn query(name: &str, qtype: u16, rd: bool) -> Message {
     }
 }
 
+/// `name` in the wire's form: each label after its length, then the empty root label.
 fn encode_name(name: &str, bytes: &mut Vec<u8>) {
     if !name.is_empty() {
         for label in name.split('.') {
@@ -124,6 +184,7 @@ fn encode_name(name: &str, bytes: &mut Vec<u8>) {
     bytes.push(0);
 }
 
+/// `message` as bytes, with no compression.
 fn encode(message: &Message) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
@@ -149,6 +210,7 @@ fn encode(message: &Message) -> Vec<u8> {
     bytes
 }
 
+/// Reads a DNS message, compression pointers and all.
 struct Decoder<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -175,6 +237,7 @@ impl Decoder<'_> {
         Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
+    /// The name at the current position, following pointers, at most 255 bytes of it.
     fn name(&mut self) -> Result<String, String> {
         let mut labels: Vec<String> = Vec::new();
         let mut at = self.at;
@@ -237,6 +300,7 @@ impl Decoder<'_> {
     }
 }
 
+/// The message `bytes` holds, all of them.
 fn decode(bytes: &[u8]) -> Result<Message, String> {
     let mut decoder = Decoder { bytes, at: 0 };
     let id = decoder.u16()?;
@@ -277,14 +341,18 @@ fn decode(bytes: &[u8]) -> Result<Message, String> {
     })
 }
 
+/// How a query is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transport {
     Udp,
     Tcp,
 }
 
+/// Both of them.
 const BOTH: [Transport; 2] = [Transport::Udp, Transport::Tcp];
 
+/// Send `message` to `server` over `transport`, and read the message that answers it, waiting up
+/// to `timeout` to connect and as long for each read.
 fn exchange(
     transport: Transport,
     server: SocketAddr,
@@ -340,14 +408,20 @@ fn exchange(
     decode(&answer).map_err(|err| format!("{answer:?} is not a DNS message: {err}"))
 }
 
+/// What a lookup is answered with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
+    /// One A record with this address and a TTL of 10 seconds, and no error.
     A(Ipv4Addr),
+    /// No records and no error.
     NoRecords,
+    /// `NXDOMAIN`, with no records.
     NxDomain,
+    /// `REFUSED`, with no records.
     Refused,
 }
 
+/// The answer to `query` that `outcome` is: see the module's documentation.
 fn expected(query: &Message, outcome: Outcome) -> Message {
     let question = query.questions[0].clone();
     let (authoritative, rcode) = match outcome {
@@ -375,6 +449,9 @@ fn expected(query: &Message, outcome: Outcome) -> Message {
     }
 }
 
+/// Look `name` up at `server`, as type `qtype`, with RD set when `rd`, over each of `transports`,
+/// and say how an answer differs from `outcome`, if one does. Each exchange waits up to
+/// `timeout`.
 fn check(
     server: SocketAddr,
     transports: &[Transport],
@@ -401,6 +478,8 @@ fn check(
     Ok(())
 }
 
+/// Expect a lookup of `name` at `server`, as type `qtype`, to be answered with `outcome` now, over
+/// UDP and TCP.
 #[track_caller]
 fn assert_lookup(server: SocketAddr, name: &str, qtype: u16, outcome: Outcome) {
     if let Err(err) = check(server, &BOTH, name, qtype, true, outcome, WAIT) {
@@ -408,6 +487,10 @@ fn assert_lookup(server: SocketAddr, name: &str, qtype: u16, outcome: Outcome) {
     }
 }
 
+/// Wait up to 10 seconds for a lookup of `name` at `server`, as type `qtype`, to be answered with
+/// `outcome` over each of `transports`, and fail with how the last answer differed if it never is.
+/// Each attempt waits up to [`PROBE`] or the time left, whichever is less, so a query lost before
+/// the node listens is asked again within the 10 seconds.
 #[track_caller]
 fn until_lookup_over(
     server: SocketAddr,
@@ -430,15 +513,19 @@ fn until_lookup_over(
     }
 }
 
+/// [`until_lookup_over`] UDP and TCP.
 #[track_caller]
 fn until_lookup(server: SocketAddr, name: &str, qtype: u16, outcome: Outcome) {
     until_lookup_over(server, &BOTH, name, qtype, outcome);
 }
 
+/// Whether nothing answers at `server`: a test can bind its UDP port, and nothing accepts a TCP
+/// connection there.
 fn answers_nothing(server: SocketAddr) -> bool {
     UdpSocket::bind(server).is_ok() && TcpStream::connect_timeout(&server, WAIT).is_err()
 }
 
+/// Wait up to 10 seconds for nothing to answer at `server`.
 #[track_caller]
 fn until_answers_nothing(server: SocketAddr) {
     let deadline = Instant::now() + WAIT;
@@ -451,6 +538,7 @@ fn until_answers_nothing(server: SocketAddr) {
     }
 }
 
+/// What `noos <args>` exited with, printed and said.
 fn run(noos: &mut Noos, args: &[&str]) -> Output {
     noos.reset_args()
         .args(args)
@@ -458,6 +546,7 @@ fn run(noos: &mut Noos, args: &[&str]) -> Output {
         .expect("run the noos binary")
 }
 
+/// Run `noos <args>` and expect it to exit 0 and say nothing on stderr. Returns its stdout.
 #[track_caller]
 fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
     let output = run(noos, args);
@@ -471,6 +560,7 @@ fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
+/// Run `noos <args>` and expect it to exit 0 and print nothing anywhere.
 #[track_caller]
 fn quiet(noos: &mut Noos, args: &[&str]) {
     assert_eq!(
@@ -481,6 +571,8 @@ fn quiet(noos: &mut Noos, args: &[&str]) {
     );
 }
 
+/// Run `noos <args>`, which must exit within a minute, as a node that fails to start does rather
+/// than run: its exit code, stdout and stderr.
 fn run_to_exit(noos: &mut Noos, args: &[&str]) -> (Option<i32>, String, String) {
     let mut running = noos.reset_args().args(args).spawn();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -498,6 +590,7 @@ fn run_to_exit(noos: &mut Noos, args: &[&str]) -> (Option<i32>, String, String) 
     (status.code(), running.stdout_text(), running.stderr_text())
 }
 
+/// The first line `noos dns` prints, without its newline.
 fn first_line(noos: &mut Noos) -> String {
     stdout_of(noos, &["dns"])
         .lines()
@@ -506,6 +599,7 @@ fn first_line(noos: &mut Noos) -> String {
         .to_owned()
 }
 
+/// Wait up to 10 seconds for `noos dns` to print `expected` as its first line.
 #[track_caller]
 fn until_first_line(noos: &mut Noos, expected: &str) {
     let deadline = Instant::now() + WAIT;
@@ -522,6 +616,7 @@ fn until_first_line(noos: &mut Noos, expected: &str) {
     }
 }
 
+/// The address `noos dns` shows for `name`, or `None` when it has no line for it.
 fn shown_address(noos: &mut Noos, name: &str) -> Option<Ipv4Addr> {
     stdout_of(noos, &["dns"]).lines().skip(1).find_map(|line| {
         let mut columns = line.split_whitespace();
@@ -534,6 +629,7 @@ fn shown_address(noos: &mut Noos, name: &str) -> Option<Ipv4Addr> {
     })
 }
 
+/// Wait up to 10 seconds for `noos dns` to have a line for `name`, and return the address it shows.
 #[track_caller]
 fn until_listed(noos: &mut Noos, name: &str) -> Ipv4Addr {
     let deadline = Instant::now() + WAIT;
@@ -549,6 +645,7 @@ fn until_listed(noos: &mut Noos, name: &str) -> Ipv4Addr {
     }
 }
 
+/// Wait up to 10 seconds for `noos dns` to have no line for `name`.
 #[track_caller]
 fn until_unlisted(noos: &mut Noos, name: &str) {
     let deadline = Instant::now() + WAIT;
@@ -561,6 +658,7 @@ fn until_unlisted(noos: &mut Noos, name: &str) {
     }
 }
 
+/// Wait up to 10 seconds for `noos services` to list `name` with no port.
 #[track_caller]
 fn until_listed_without_a_port(noos: &mut Noos, name: &str) {
     let deadline = Instant::now() + WAIT;
@@ -581,6 +679,7 @@ fn until_listed_without_a_port(noos: &mut Noos, name: &str) {
     }
 }
 
+/// Wait up to 10 seconds for `noos net name` to print `expected`.
 #[track_caller]
 fn until_network_name(noos: &mut Noos, expected: &str) {
     let deadline = Instant::now() + WAIT;
@@ -597,18 +696,26 @@ fn until_network_name(noos: &mut Noos, expected: &str) {
     }
 }
 
+/// `tcp:127.0.0.1:<port>`, at a port nothing listens on: an address to expose a name at. Lookups
+/// never connect to it.
 fn somewhere() -> String {
     format!("tcp:127.0.0.1:{}", free_port())
 }
 
+/// This node, run by the `noos` binary, in a network with an inviter, answering DNS queries on
+/// `127.0.0.1` at a [`dns_port`] of its own, with DNS on, and answering.
+///
+/// Its fields go in the order they stop: this node before its `NOOS_HOME`.
 struct Joined {
     run: Noos,
     _home: TempDir,
     inviter: Inviter,
+    /// Where it answers DNS queries.
     server: SocketAddr,
 }
 
 impl Joined {
+    /// The network has no name.
     fn start() -> Self {
         let inviter = Inviter::spawn();
         let home = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -625,6 +732,7 @@ impl Joined {
         }
     }
 
+    /// The network is named `reno`, by this node.
     fn named() -> Self {
         let mut joined = Self::start();
         quiet(&mut joined.run, &["net", "name", "reno"]);
@@ -632,6 +740,10 @@ impl Joined {
     }
 }
 
+/// A lookup of type A for `<SERVICE>.<NETWORK>.noos` is answered, over UDP and TCP, with one A
+/// record: the address `noos dns` shows for the service, with a TTL of 10 seconds. That holds for
+/// this node's services and for a member's alike. The answer copies the query's RD bit, set or
+/// not.
 #[test]
 fn a_services_name_is_answered_with_its_address() {
     let mut nodes = Joined::named();
@@ -659,6 +771,8 @@ fn a_services_name_is_answered_with_its_address() {
     }
 }
 
+/// A name is looked up in any letter case, and with or without a final `.`: the answer's
+/// question and A record have the name as it was asked.
 #[test]
 fn a_name_in_any_case_and_with_a_final_dot_is_answered() {
     let mut nodes = Joined::named();
@@ -685,6 +799,7 @@ fn a_name_in_any_case_and_with_a_final_dot_is_answered() {
     }
 }
 
+/// A query of any other type for a service's name is answered with no records and no error.
 #[test]
 fn other_types_for_a_services_name_have_no_records() {
     let mut nodes = Joined::named();
@@ -698,6 +813,9 @@ fn other_types_for_a_services_name_have_no_records() {
     }
 }
 
+/// Every other name ending in `.noos` is `NXDOMAIN`, whatever its type: a name `noos dns` doesn't
+/// list, one under another network's name, the network's own name, and names with more or fewer
+/// labels.
 #[test]
 fn other_names_ending_in_noos_are_nxdomain() {
     let mut nodes = Joined::named();
@@ -723,6 +841,8 @@ fn other_names_ending_in_noos_are_nxdomain() {
     }
 }
 
+/// A name that doesn't end in `.noos` is `REFUSED`, whatever its type: `noos` alone and the root
+/// name included.
 #[test]
 fn names_not_ending_in_noos_are_refused() {
     let mut nodes = Joined::named();
@@ -748,6 +868,8 @@ fn names_not_ending_in_noos_are_refused() {
     }
 }
 
+/// While the network has no name, every name ending in `.noos` is `NXDOMAIN`, and the others are
+/// still `REFUSED`.
 #[test]
 fn a_network_with_no_name_has_no_names_under_noos() {
     let mut nodes = Joined::start();
@@ -762,6 +884,8 @@ fn a_network_with_no_name_has_no_names_under_noos() {
     assert_lookup(nodes.server, "example.com", A, Outcome::Refused);
 }
 
+/// A node in no network has no network's name, so it too answers every name ending in `.noos`
+/// with `NXDOMAIN`, though it lists its own services.
 #[test]
 fn a_node_in_no_network_has_no_names_under_noos() {
     let mut run = Noos::new();
@@ -778,6 +902,8 @@ fn a_node_in_no_network_has_no_names_under_noos() {
     assert_lookup(server, "example.com", A, Outcome::Refused);
 }
 
+/// Within 10 seconds of the network's name changing, by this node or a member, lookups give the
+/// new name's answers, and the old name's are `NXDOMAIN`; once the name is cleared, all are.
 #[test]
 fn lookups_follow_the_networks_name() {
     let mut nodes = Joined::named();
@@ -799,6 +925,9 @@ fn lookups_follow_the_networks_name() {
     assert_lookup(nodes.server, "web.noos", A, Outcome::NxDomain);
 }
 
+/// Within 10 seconds of a service being exposed or unexposed, here or on a member, lookups give
+/// the new answer. A name kept with no port, as only a member on the previous release gives, has
+/// no line in `noos dns` and is `NXDOMAIN`, until it has a port.
 #[test]
 fn lookups_follow_the_services_and_their_ports() {
     let mut nodes = Joined::named();
@@ -830,6 +959,9 @@ fn lookups_follow_the_services_and_their_ports() {
     until_lookup(nodes.server, "old.reno.noos", A, Outcome::A(listed));
 }
 
+/// With `NOOS_DNS_ADDRESS` at `127.0.0.1`, `[::1]` or `localhost`, `noos dns` prints `on,
+/// answering on <ADDRESS>:<PORT>` first, the address as it was given, and the node answers there,
+/// on every address the host stands for, over UDP and TCP.
 #[test]
 fn the_node_answers_on_each_loopback_host() {
     let mut hosts = vec![("127.0.0.1", vec![v4 as fn(u16) -> SocketAddr])];
@@ -859,8 +991,16 @@ fn the_node_answers_on_each_loopback_host() {
     }
 }
 
+/// The port a node answers DNS queries on without `NOOS_DNS_ADDRESS`, on `127.0.0.1`: 53 on
+/// Windows, which sends lookups to port 53 only, and 5380 elsewhere.
 const DEFAULT_PORT: u16 = if cfg!(windows) { 53 } else { 5380 };
 
+/// Without `NOOS_DNS_ADDRESS`, or with it empty, the node answers on `127.0.0.1:53` on Windows,
+/// and on `127.0.0.1:5380` elsewhere.
+///
+/// The one test that uses that port. Something else on this machine may hold it, such as the
+/// owner's own node: then the test node can't listen there, and the test checks that `noos dns`
+/// says so, at the default address, rather than that it answers.
 #[test]
 fn the_default_address_is_port_53_on_windows_and_5380_elsewhere() {
     let server = v4(DEFAULT_PORT);
@@ -885,11 +1025,15 @@ fn the_default_address_is_port_53_on_windows_and_5380_elsewhere() {
     }
 }
 
+/// Whether a test can listen on the default address, [`DEFAULT_PORT`] on `127.0.0.1`, over both
+/// UDP and TCP right now.
 fn default_port_is_free() -> bool {
     let server = v4(DEFAULT_PORT);
     UdpSocket::bind(server).is_ok() && TcpListener::bind(server).is_ok()
 }
 
+/// The node reads `NOOS_DNS_ADDRESS` when it starts: a command run with another value talks to
+/// the node as it is, and the node answers on the new one once it starts again.
 #[test]
 fn the_address_is_the_one_the_node_started_with() {
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -914,6 +1058,8 @@ fn the_address_is_the_one_the_node_started_with() {
     until_answers_nothing(v4(first));
 }
 
+/// Until `noos dns on`, nothing answers at the address, and within 10 seconds of `noos dns off`,
+/// nothing does again; `noos dns` prints `off` alone.
 #[test]
 fn while_off_nothing_answers() {
     let mut run = Noos::new();
@@ -936,6 +1082,10 @@ fn while_off_nothing_answers() {
     assert!(answers_nothing(server), "something answers after a restart");
 }
 
+/// While something else holds the port, over UDP and TCP, `noos dns` prints
+/// `on, not answering on <ADDRESS>:<PORT>` first, and the node runs all the same, `noos start` included; within 10
+/// seconds of the port being free, it answers there. For `localhost`, 127.0.0.1 held is enough,
+/// and the node answers on `::1` meanwhile.
 #[test]
 fn a_port_in_use_is_not_answering_until_it_is_free() {
     for host in ["127.0.0.1", "localhost"] {
@@ -960,6 +1110,8 @@ fn a_port_in_use_is_not_answering_until_it_is_free() {
     }
 }
 
+/// When only one of UDP and TCP can be listened on, the node answers on that one, and `noos dns`
+/// prints `on, not answering on <ADDRESS>:<PORT>` until it can listen on both.
 #[test]
 fn one_transport_in_use_still_answers_on_the_other() {
     for held in BOTH {
@@ -991,6 +1143,8 @@ fn one_transport_in_use_still_answers_on_the_other() {
     }
 }
 
+/// Any other `NOOS_DNS_ADDRESS` fails every command that would start the node, with the same line
+/// as an invalid `NOOS_9P_ADDRESS`, exit 1, and starts none; as it does with a node running.
 #[test]
 fn an_invalid_address_starts_no_node() {
     let values = [

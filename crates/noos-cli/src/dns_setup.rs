@@ -1,3 +1,68 @@
+//! What `noos dns setup` and `noos dns remove` change on a Mac, and how.
+//!
+//! # The problem
+//!
+//! `noos dns` serves the network's services on `127.77.0.x` addresses, but a Mac has only
+//! `127.0.0.1` until more loopback addresses are added, and a program reaches a service at the
+//! port the service is exposed at. Reaching a service by name, at any port, in any program, needs
+//! the Mac itself set up: the lookups of `.noos` names sent to where the node answers DNS queries,
+//! the addresses on `lo0`, and the connections to any port of them reaching the node, now and at
+//! every boot.
+//!
+//! # What the commands do
+//!
+//! `noos dns setup` asks for administrator rights with one `sudo`, the one first on `PATH`, before
+//! it starts a node or writes anything of its own, so a refusal changes nothing. `sudo` prompts on
+//! the terminal as it does; what it says on stderr, such as `Sorry, try again.`, is left out, as
+//! is any output of the commands it runs. Under it runs this same program as root, `noos dns
+//! setup --apply <NAMESERVER> <PORT>`, the machine work:
+//!
+//! 1. it keeps what it needs to undo the setup in `/Library/Application Support/noos`: the
+//!    `127.77.0.x` addresses `lo0` had already, a copy of a `/etc/resolver/noos` that was there
+//!    already, the firewall's enable reference the setup holds, and the port it picks, the first
+//!    from [`DNS_SETUP_FIRST_PORT`] that no program listens on, on any address, which it keeps
+//!    bound itself, without listening, until step 5;
+//! 2. it writes `/etc/resolver/noos`, with the numeric address the node answers DNS queries on,
+//!    `127.0.0.1` for `localhost` and `::1` for `[::1]`;
+//! 3. it adds `127.77.0.1` to `127.77.0.254` to `lo0`, and loads the firewall rules for their
+//!    ports, holding pf on with an enable reference of its own;
+//! 4. it copies itself to `/Library/PrivilegedHelperTools/com.github.redrossa.noos.loopback`,
+//!    owned by root, and installs the launchd job `com.github.redrossa.noos.loopback`, which runs
+//!    that copy's `dns setup --boot` at every boot to add the addresses and load the rules again;
+//! 5. it checks that a connection to a port of a setup address reaches it at the port it picked,
+//!    then writes that port in [`DNS_SETUP_PORT_FILE`] for the node, and checks that the system
+//!    shows the resolver it wrote.
+//!
+//! Then `noos dns setup` starts the node when none is running and turns DNS on. `noos dns remove`
+//! does the same in reverse, puts back what was there before, and turns DNS off; on a Mac that
+//! isn't set up it does nothing at all, not even asking for administrator rights.
+//!
+//! The machine work reports how it ended on its stdout, as one line the user's command reads:
+//! that it's done, or the error of the step that failed, with what is left and what to run to
+//! recover. A `sudo` that fails without such a line, by exiting non-zero or being killed, is a
+//! refusal of administrator rights.
+//!
+//! # The firewall rules
+//!
+//! Service ports change at runtime while the rules are fixed at boot. So the rules send a
+//! connection to any TCP port on `127.77.0.N` to the same address at the port the setup picked,
+//! where the node listens for the name with that address while DNS is on, serving it as a
+//! connection to the name's own port. Those addresses are the `noos dns` range's, so no other
+//! program's listener on `127.0.0.1` gets them; and the port is one no program listened on, on
+//! any address, when the setup ran, so a program listening on every address at a port, such as a
+//! system service of root's that the node couldn't listen beside, gets none of them either.
+//!
+//! The rules go in a pf anchor of their own, `com.apple/noos`, which the main ruleset
+//! `/etc/pf.conf` loads evaluates through `nat-anchor "com.apple/*"` and `rdr-anchor
+//! "com.apple/*"`, so every other rule stays as it was. pf is held on with `pfctl -E`, whose
+//! reference is kept and released with `pfctl -X`: pf goes off again only when no one else holds
+//! it on.
+//!
+//! The machinery the two platforms' machine work shares — reporting how it ended, `sudo` and its
+//! refusal, the failing step of `ENV_TEST_DNS_SETUP_FAIL`, running the system's tools, and the
+//! port the rules pick — is in the `dns_setup_shared` module, which this and the Linux's module,
+//! `dns_setup_linux`, both take it from.
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write as _},
@@ -21,20 +86,28 @@ use crate::dns_setup_shared::{
     pick_port, remove_file, report, run, sudo,
 };
 
+/// Where `noos dns setup` sends the lookups of names ending in `.noos`.
 const RESOLVER: &str = "/etc/resolver/noos";
 
+/// The copy of this program the launchd job runs at every boot, owned by root.
 const HELPER: &str = "/Library/PrivilegedHelperTools/com.github.redrossa.noos.loopback";
 
+/// The firewall's settings at boot.
 const PF_CONF: &str = "/etc/pf.conf";
 
+/// The pf anchor the rules for the ports are in: see the module's documentation.
 const ANCHOR: &str = "com.apple/noos";
 
+/// The rules of the main ruleset that evaluate [`ANCHOR`]'s, as `pfctl -s nat` shows them.
 const ANCHOR_HOOKS: [&str; 2] = ["nat-anchor \"com.apple/*\"", "rdr-anchor \"com.apple/*\""];
 
+/// The addresses the `nat` rule of [`ANCHOR`] covers, the setup addresses among them.
 const SETUP_NET: &str = "127.77.0.0/24";
 
+/// The folder the state the setup keeps is in, for `noos dns remove` to undo it.
 const STATE_DIR: &str = "/Library/Application Support/noos";
 
+/// The system's tools, at their own paths, so nothing on `PATH` stands in for them as root.
 const IFCONFIG: &str = "/sbin/ifconfig";
 const PFCTL: &str = "/sbin/pfctl";
 const LAUNCHCTL: &str = "/bin/launchctl";
@@ -43,16 +116,27 @@ const KILLALL: &str = "/usr/bin/killall";
 const SCUTIL: &str = "/usr/sbin/scutil";
 const SYSCTL: &str = "/usr/sbin/sysctl";
 
+/// How long the work at boot waits for the main ruleset to have [`ANCHOR_HOOKS`], which macOS
+/// loads from `/etc/pf.conf` as it boots.
 const BOOT_LIMIT: Duration = Duration::from_secs(60);
 
+/// What a failed setup leaves, and what to run.
 const SETUP_LEFT: &str = "this Mac is left partly set up; run `noos dns remove` to undo it";
 
+/// What a failed removal leaves, and what to run.
 const REMOVE_LEFT: &str = "this Mac is left partly set up; run `noos dns remove` again to finish";
 
+// --- What the user's commands run ----------------------------------------------------------------
+
+/// Whether this Mac is set up, as far as a user can tell: the state the setup keeps, or the plist
+/// of its job, is there.
 pub fn is_set_up() -> bool {
     state_path().exists() || Path::new(DNS_SETUP_PLIST).exists()
 }
 
+/// `noos dns setup`'s machine work, through one `sudo`, with `/etc/resolver/noos` sending lookups
+/// to `address`, the address the node answers DNS queries on: its first numeric address, as the
+/// node listens there first.
 pub fn setup(runtime: &Runtime, address: &DnsAddress) -> io::Result<()> {
     let at = address
         .socket_addrs()
@@ -66,6 +150,8 @@ pub fn setup(runtime: &Runtime, address: &DnsAddress) -> io::Result<()> {
         sudo(&["dns", "setup", "--apply", &nameserver, &port])?,
         "setup",
     )?;
+    // The node reads the port the rules send the connections to as this user, whatever umask
+    // the machine work ran with: a port it can't read is one it never listens on.
     match std::fs::read_to_string(DNS_SETUP_PORT_FILE) {
         Ok(text) if text.trim().parse::<u16>().is_ok() => Ok(()),
         Ok(text) => Err(io::Error::other(format!(
@@ -78,10 +164,14 @@ pub fn setup(runtime: &Runtime, address: &DnsAddress) -> io::Result<()> {
     }
 }
 
+/// `noos dns remove`'s machine work, through one `sudo`.
 pub fn remove(runtime: &Runtime) -> io::Result<()> {
     run(runtime, sudo(&["dns", "remove", "--apply"])?, "remove")
 }
 
+// --- The machine work, as root --------------------------------------------------------------------
+
+/// `noos dns setup --apply <NAMESERVER> <PORT>`: set the Mac up, as the module says.
 pub fn apply(nameserver: Option<&str>, port: Option<u16>) {
     report(&apply_work(nameserver, port), SETUP_LEFT);
 }
@@ -99,6 +189,8 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
         .at(false)?;
     let lock = lock().at(false)?;
     let kept = State::read().at(false)?;
+    // Rules another program loaded into the anchor stay as they are: the setup doesn't start, and
+    // on a Mac that wasn't set up, it leaves nothing, not even its lock file.
     if !kept.as_ref().is_some_and(|state| state.owns_anchor)
         && let Err(err) = refuse_their_anchor()
     {
@@ -108,6 +200,8 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
         return Err(err).at(false);
     }
 
+    // What undoes the setup is kept before anything changes, so `noos dns remove` can undo a
+    // setup that fails halfway. A setup over a setup keeps what the first one kept.
     let mut state = if let Some(state) = kept {
         state
     } else {
@@ -116,6 +210,8 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
         state
     };
 
+    // The port the rules send the connections to, held until the check, so nothing else takes it
+    // before then.
     let (setup_port, held) = pick_port().at(true)?;
     state.port = Some(setup_port);
     state.write().at(true)?;
@@ -128,6 +224,7 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
     install_job().at(true)?;
     fail_point("check").at(true)?;
     check_redirect(held, setup_port).at(true)?;
+    // Only now does the node listen there: until the check let go of the port, nothing else could.
     write_port_file(setup_port).at(true)?;
     flush();
     until_resolver(|resolver| {
@@ -143,12 +240,19 @@ fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure
         ))
     })
     .at(true)?;
+    // Loading the job ran it, and its run waits on the lock: the setup returns once that run has
+    // ended, so nothing of it changes the Mac afterwards, such as adding back an address taken away
+    // after the setup.
     drop(lock);
     until_job_ran().at(true)
 }
 
+/// `noos dns setup --boot`: the work the launchd job runs at every boot: the loopback addresses
+/// and the firewall rules for their ports, on a Mac that is set up. It says what failed on stderr,
+/// which launchd keeps, and exits 1.
 pub fn boot() {
     let result = (|| {
+        // A Mac that isn't set up has nothing to do at boot, and gets no lock file either.
         if !state_path().exists() {
             return Ok(());
         }
@@ -164,6 +268,9 @@ pub fn boot() {
     }
 }
 
+/// `noos dns remove --apply`: undo everything `noos dns setup` did, and put back what was there
+/// before it. The state the setup kept goes last, once everything else is undone, so a removal
+/// that fails can be run again.
 pub fn undo() {
     report(&undo_work(), REMOVE_LEFT);
 }
@@ -174,11 +281,13 @@ fn undo_work() -> Result<(), Failure> {
     }
     let lock = lock().at(false)?;
     let state = State::read().at(false)?;
+    // The job goes first, so it doesn't run again while its work is undone.
     bootout_job().at(true)?;
     remove_file(Path::new(DNS_SETUP_PLIST)).at(true)?;
     remove_file(Path::new(DNS_SETUP_PORT_FILE)).at(true)?;
     remove_file(Path::new(HELPER)).at(true)?;
     fail_point("resolver").at(true)?;
+    // A resolver put back from before the setup is the system's to show.
     let put_back = backup_path().exists();
     restore_resolver().at(true)?;
     fail_point("addresses").at(true)?;
@@ -193,18 +302,25 @@ fn undo_work() -> Result<(), Failure> {
         .at(true)?;
     remove_file(&backup_path()).at(true)?;
     remove_file(&state_path()).at(true)?;
+    // The lock file goes while it is held, so whoever waits on it opens the path again.
     remove_file(&lock_path()).at(true)?;
     drop(lock);
+    // The folder goes too once it's empty, as it is unless something else was put in it.
     let _ = std::fs::remove_dir(STATE_DIR);
     Ok(())
 }
 
+/// Take the lock file away while `lock` holds it, so whoever waits on it opens the path again,
+/// and its folder once it's empty, on a Mac that isn't set up.
 fn remove_lock(lock: std::fs::File) {
     let _ = remove_file(&lock_path());
     drop(lock);
     let _ = std::fs::remove_dir(STATE_DIR);
 }
 
+/// The work the launchd job runs at every boot, which is also what the setup does now: the
+/// loopback addresses and the firewall rules for their ports. At boot, it waits for macOS to load
+/// `/etc/pf.conf`.
 fn loopback(state: &mut State, at_boot: bool) -> io::Result<()> {
     fail_point("addresses")?;
     add_addresses()?;
@@ -212,18 +328,34 @@ fn loopback(state: &mut State, at_boot: bool) -> io::Result<()> {
     load_rules(state, at_boot)
 }
 
+// --- What the setup keeps ------------------------------------------------------------------------
+
+/// What `noos dns setup` keeps to undo itself, in [`state_path`].
 #[derive(Debug, Default)]
 struct State {
+    /// The `127.77.0.x` addresses of the setup's range `lo0` had before it, which stay.
     had_addresses: BTreeSet<Ipv4Addr>,
+    /// The boot the enable reference is from, as `sysctl kern.bootsessionuuid` shows it: a reference
+    /// from an earlier boot is gone.
     boot: String,
+    /// The pf enable reference the setup holds, from `pfctl -E`.
     token: Option<String>,
+    /// What the main ruleset was after the setup loaded `/etc/pf.conf` into it, when it had no
+    /// rules before: it is emptied again when it still is that, in the same boot.
     loaded_main: Option<String>,
+    /// The boot the setup loaded the main ruleset in. After a restart, the main ruleset is what
+    /// macOS loaded, even when its rules are the same, so it is no longer the setup's to empty.
     main_boot: String,
+    /// The port the rules send every TCP port of the setup addresses to, which the setup picked.
     port: Option<u16>,
+    /// Whether the rules in [`ANCHOR`] are the setup's: it found the anchor without rules, and
+    /// loads its own there. Only then does the removal take them away.
     owns_anchor: bool,
 }
 
 impl State {
+    /// The state of a Mac that isn't set up yet, before anything changes, with a copy of a
+    /// `/etc/resolver/noos` that is there already.
     fn now() -> io::Result<State> {
         let had_addresses = lo0_addresses()?
             .into_iter()
@@ -241,15 +373,21 @@ impl State {
         })
     }
 
+    /// Whether the main ruleset is still the one the setup loaded: it loaded one in `boot`, the
+    /// boot this is.
     fn owns_main(&self, boot: &str) -> bool {
         self.loaded_main.is_some() && !boot.is_empty() && self.main_boot == boot
     }
 
+    /// Keep that the setup loaded the main ruleset, which is `main` now, in `boot`.
     fn loaded_main_in(&mut self, boot: &str, main: String) {
         self.loaded_main = Some(main);
         boot.clone_into(&mut self.main_boot);
     }
 
+    /// Forget a main ruleset the setup loaded in a boot other than `boot`: it went with that
+    /// boot, and what is there now is what macOS loaded, the same rules or not. Returns whether
+    /// it forgot one.
     fn forget_main_of_another_boot(&mut self, boot: &str) -> bool {
         if self.loaded_main.is_none() || self.owns_main(boot) {
             return false;
@@ -259,10 +397,13 @@ impl State {
         true
     }
 
+    /// Whether the removal, in `boot`, empties the main ruleset, which is `main` now: only when
+    /// the setup loaded it in this same boot and it is still what the setup loaded.
     fn empties_main(&self, boot: &str, main: &str) -> bool {
         self.owns_main(boot) && self.loaded_main.as_deref() == Some(main)
     }
 
+    /// The state the setup kept, or `None` when there is none.
     fn read() -> io::Result<Option<State>> {
         let text = match std::fs::read_to_string(state_path()) {
             Ok(text) => text,
@@ -272,6 +413,7 @@ impl State {
         Ok(Some(State::from_text(&text)))
     }
 
+    /// The state kept as `text`, which [`State::to_text`] makes.
     fn from_text(text: &str) -> State {
         let mut state = State::default();
         for line in text.lines() {
@@ -294,6 +436,7 @@ impl State {
         state
     }
 
+    /// Keep this state, in a file that replaces the one before it at once.
     fn write(&self) -> io::Result<()> {
         let text = self.to_text();
         make_state_dir()?;
@@ -303,6 +446,7 @@ impl State {
         std::fs::rename(&temp, state_path())
     }
 
+    /// This state as the text it is kept as.
     fn to_text(&self) -> String {
         use std::fmt::Write as _;
         let mut text = String::new();
@@ -327,6 +471,17 @@ impl State {
     }
 }
 
+/// Take the lock of the machine work, waiting for whoever holds it, and hold it until the file
+/// this returns is dropped.
+///
+/// The setup, its job at boot and the removal each read the state, change the Mac, and write the
+/// state again: without the lock, the job that loading it starts runs alongside the setup, or a
+/// second setup, or the removal, and one of them takes a pf enable reference the state then loses,
+/// which keeps pf on for good.
+///
+/// The removal deletes the lock file while it holds it. One who waited on that file then holds a
+/// file no one else can find, so it opens the one at the path again until the file it holds is
+/// that one.
 fn lock() -> io::Result<std::fs::File> {
     use std::os::unix::fs::MetadataExt;
     loop {
@@ -349,23 +504,33 @@ fn lock() -> io::Result<std::fs::File> {
     }
 }
 
+/// Make [`STATE_DIR`], which every user may pass through and read, whatever umask the machine
+/// work runs with: the node reads [`DNS_SETUP_PORT_FILE`] in it as its own user. Only root writes
+/// in it, and what the setup keeps to undo itself in it is root's alone to read.
 fn make_state_dir() -> io::Result<()> {
     std::fs::create_dir_all(STATE_DIR)?;
     std::fs::set_permissions(STATE_DIR, std::fs::Permissions::from_mode(0o755))
 }
 
+/// Where the lock of the machine work is.
 fn lock_path() -> PathBuf {
     Path::new(STATE_DIR).join("dns-setup.lock")
 }
 
+/// Where the state the setup keeps is.
 fn state_path() -> PathBuf {
     Path::new(STATE_DIR).join("dns-setup.state")
 }
 
+/// Where the copy of a `/etc/resolver/noos` that was there before the setup is.
 fn backup_path() -> PathBuf {
     Path::new(STATE_DIR).join("resolver-noos")
 }
 
+// --- The loopback addresses ---------------------------------------------------------------------
+
+/// Add the loopback addresses `noos dns setup` sets up, `127.77.0.1` to `127.77.0.254`, to `lo0`,
+/// the ones `lo0` doesn't have yet.
 fn add_addresses() -> io::Result<()> {
     let have = lo0_addresses()?;
     for address in setup_addresses() {
@@ -376,6 +541,8 @@ fn add_addresses() -> io::Result<()> {
     Ok(())
 }
 
+/// Take the loopback addresses `noos dns setup` added away from `lo0`: those of its range `lo0`
+/// has, but for the ones in `had`, which it had before.
 fn remove_addresses(had: &BTreeSet<Ipv4Addr>) -> io::Result<()> {
     for address in lo0_addresses()?
         .into_iter()
@@ -388,14 +555,17 @@ fn remove_addresses(had: &BTreeSet<Ipv4Addr>) -> io::Result<()> {
     Ok(())
 }
 
+/// `127.77.0.1` to `127.77.0.254`.
 fn setup_addresses() -> impl DoubleEndedIterator<Item = Ipv4Addr> {
     (u32::from(DNS_SETUP_FIRST_ADDRESS)..=u32::from(DNS_SETUP_LAST_ADDRESS)).map(Ipv4Addr::from)
 }
 
+/// Whether `address` is one `noos dns setup` adds: `127.77.0.1` to `127.77.0.254`.
 fn in_setup_range(address: Ipv4Addr) -> bool {
     (DNS_SETUP_FIRST_ADDRESS..=DNS_SETUP_LAST_ADDRESS).contains(&address)
 }
 
+/// The IPv4 addresses `lo0` has, from `ifconfig lo0`.
 fn lo0_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
     let shown = checked(IFCONFIG, &["lo0"])?;
     Ok(shown
@@ -405,6 +575,14 @@ fn lo0_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
         .collect())
 }
 
+// --- The firewall --------------------------------------------------------------------------------
+
+/// Load the firewall rules for the ports into [`ANCHOR`], and hold pf on, as the module says.
+///
+/// When the main ruleset has no rules at all, as when nothing has loaded `/etc/pf.conf` yet, the
+/// setup loads it, replacing nothing, for the anchor to be evaluated; at boot, the work waits for
+/// macOS to load it instead. A main ruleset with rules but without [`ANCHOR_HOOKS`] is left as it
+/// is, and the setup fails.
 fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
     use std::fmt::Write as _;
     if state.forget_main_of_another_boot(&boot_id()) {
@@ -438,7 +616,14 @@ fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
         }
     }
 
+    // A program connecting to a setup address sends from that same address, so the answer that
+    // comes back to it, after the redirect puts the address back as its source, is headed for a
+    // setup address too, and would be redirected again when it enters `lo0`. Sending from
+    // `127.0.0.1` instead keeps the answer clear of the redirect: the state of this translation
+    // takes it back to the program before any rule sees it.
     let setup_port = state.port.unwrap_or(DNS_SETUP_FIRST_PORT);
+    // For tests, `redirect` makes rules that send the ports where nothing listens, which the
+    // setup's check of its rules must catch.
     let to_port = if fails("redirect") { 9 } else { setup_port };
     let mut rules =
         format!("nat pass on lo0 inet proto tcp from {SETUP_NET} to {SETUP_NET} -> 127.0.0.1\n");
@@ -458,6 +643,8 @@ fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
     hold_pf_on(state)
 }
 
+/// Hold pf on with a new enable reference, and release the one the setup held before, when it is
+/// from this boot: the setup holds one reference, whatever ran it.
 fn hold_pf_on(state: &mut State) -> io::Result<()> {
     let enabled = checked_stderr(PFCTL, &["-E"])?;
     let token = enabled.lines().find_map(|line| {
@@ -469,6 +656,7 @@ fn hold_pf_on(state: &mut State) -> io::Result<()> {
         .token
         .take()
         .filter(|old| state.boot == boot && token.as_ref() != Some(old));
+    // The new reference is kept before the old one goes, so neither is ever lost.
     state.token = token;
     state.boot = boot;
     state.write()?;
@@ -478,6 +666,8 @@ fn hold_pf_on(state: &mut State) -> io::Result<()> {
     }
 }
 
+/// Release the pf enable reference `token`. One pf doesn't hold any more, as after `pfctl -d`,
+/// which drops them all, is released already; any other failure is the error.
 fn release(token: &str) -> io::Result<()> {
     let Err(err) = checked(PFCTL, &["-X", token]) else {
         return Ok(());
@@ -490,10 +680,19 @@ fn release(token: &str) -> io::Result<()> {
     }
 }
 
+/// Put the firewall back as the setup found it: [`ANCHOR`] without rules when the rules there are
+/// the setup's, the main ruleset without
+/// rules when the setup loaded it in this boot and it is still what the setup loaded, and the
+/// setup's enable
+/// reference released, so pf goes off when no one else holds it on.
+///
+/// A reading of the rules that fails is the error, rather than taken for no rules: the removal
+/// then keeps its state, and can be run again.
 fn restore_firewall(state: Option<&State>) -> io::Result<()> {
     let Some(state) = state else {
         return Ok(());
     };
+    // Rules in the anchor that the setup didn't load are another program's, and stay.
     if state.owns_anchor && !anchor_rules()?.is_empty() {
         checked(PFCTL, &["-a", ANCHOR, "-F", "nat"])?;
     }
@@ -501,6 +700,7 @@ fn restore_firewall(state: Option<&State>) -> io::Result<()> {
     if state.owns_main(&boot) && state.empties_main(&boot, &main_rules()?.join("\n")) {
         pf_load(None, "")?;
     }
+    // A reference from an earlier boot went with it.
     if let Some(token) = &state.token
         && state.boot == boot_id()
     {
@@ -509,6 +709,7 @@ fn restore_firewall(state: Option<&State>) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether the main ruleset has [`ANCHOR_HOOKS`].
 fn has_hooks() -> io::Result<bool> {
     let nat = pf_rules(None, "nat")?;
     Ok(ANCHOR_HOOKS
@@ -516,12 +717,15 @@ fn has_hooks() -> io::Result<bool> {
         .all(|hook| nat.iter().any(|rule| rule.trim().starts_with(hook))))
 }
 
+/// The rules of the main ruleset, translation then filter, as `pfctl -s` shows them.
 fn main_rules() -> io::Result<Vec<String>> {
     let mut rules = pf_rules(None, "nat")?;
     rules.extend(pf_rules(None, "rules")?);
     Ok(rules)
 }
 
+/// The rules of [`ANCHOR`], translation then filter: none when pf has no such anchor, as `pfctl
+/// -s Anchors` shows, such as before the setup loaded its rules.
 fn anchor_rules() -> io::Result<Vec<String>> {
     let anchors = pf_show(&["-s", "Anchors", "-v"])?;
     if !anchors.lines().any(|line| line.trim() == ANCHOR) {
@@ -532,6 +736,8 @@ fn anchor_rules() -> io::Result<Vec<String>> {
     Ok(rules)
 }
 
+/// Fail when [`ANCHOR`] has rules, which, where the setup didn't load them, are another
+/// program's: the setup would replace them.
 fn refuse_their_anchor() -> io::Result<()> {
     if anchor_rules()?.is_empty() {
         Ok(())
@@ -542,6 +748,7 @@ fn refuse_their_anchor() -> io::Result<()> {
     }
 }
 
+/// Load `rules` as the ruleset of `anchor`, or of the main ruleset for `None`, from stdin.
 fn pf_load(anchor: Option<&str>, rules: &str) -> io::Result<()> {
     let mut args = Vec::new();
     if let Some(anchor) = anchor {
@@ -567,6 +774,9 @@ fn pf_load(anchor: Option<&str>, rules: &str) -> io::Result<()> {
     }
 }
 
+/// The rules of `anchor`, or of the main ruleset for `None`, of the kind `pfctl -s` shows them
+/// under, `nat` or `rules`, one line each. A pfctl that can't show them is the error: no rules
+/// are only what it shows.
 fn pf_rules(anchor: Option<&str>, kind: &str) -> io::Result<Vec<String>> {
     let mut args = Vec::new();
     if let Some(anchor) = anchor {
@@ -580,11 +790,14 @@ fn pf_rules(anchor: Option<&str>, kind: &str) -> io::Result<Vec<String>> {
         .collect())
 }
 
+/// What `pfctl <args>` shows of the firewall, or its error.
 fn pf_show(args: &[&str]) -> io::Result<String> {
     fail_point("pf-show")?;
     checked(PFCTL, args)
 }
 
+/// This boot, as `sysctl -n kern.bootsessionuuid` shows it, which no change of the clock or the
+/// time zone changes, or empty when it can't.
 fn boot_id() -> String {
     if let Some(boot) = std::env::var(ENV_TEST_DNS_SETUP_BOOT)
         .ok()
@@ -596,10 +809,20 @@ fn boot_id() -> String {
         .map_or_else(|_| String::new(), |shown| shown.trim().to_owned())
 }
 
+/// How many bytes the check's own connection sends first, which no other program can guess.
 const NONCE_LEN: usize = 16;
 
+/// Check that a connection to a port of a setup address reaches that address at `port`, which
+/// `reserved`, bound on every address, holds: no other program can take it there.
+///
+/// The check listens on the setup address alone, and its connection sends a nonce first: a
+/// connection another program makes to that address, before or during the check, is closed once
+/// its first bytes aren't the nonce, so it can't pass the check for a redirect that doesn't work.
+/// Each connection gets at most [`NONCE_LEN`] bytes read from it, within a second, and the whole
+/// check ends within [`SETTLE_LIMIT`].
 fn check_redirect(reserved: tokio::net::TcpSocket, port: u16) -> io::Result<()> {
     let address = DNS_SETUP_LAST_ADDRESS;
+    // `std`'s listener sets `SO_REUSEADDR`, so it can bind the address beside `reserved`.
     let listener = TcpListener::bind(SocketAddr::from((address, port)))?;
     listener.set_nonblocking(true)?;
     let nonce = nonce();
@@ -639,6 +862,7 @@ fn check_redirect(reserved: tokio::net::TcpSocket, port: u16) -> io::Result<()> 
     )))
 }
 
+/// [`NONCE_LEN`] bytes no other program can guess, from the standard library's random hash keys.
 fn nonce() -> [u8; NONCE_LEN] {
     use std::hash::{BuildHasher as _, RandomState};
     let mut nonce = [0; NONCE_LEN];
@@ -649,6 +873,8 @@ fn nonce() -> [u8; NONCE_LEN] {
     nonce
 }
 
+/// Whether `accepted` sends `nonce` first: it reads no more than that, for no more than a second,
+/// and not past `deadline`.
 fn sent_first(accepted: &TcpStream, nonce: &[u8; NONCE_LEN], deadline: Instant) -> bool {
     let until = deadline.min(Instant::now() + Duration::from_secs(1));
     if accepted.set_nonblocking(false).is_err() {
@@ -670,6 +896,8 @@ fn sent_first(accepted: &TcpStream, nonce: &[u8; NONCE_LEN], deadline: Instant) 
     &got == nonce
 }
 
+/// Tell the node the port the rules send the connections to, in [`DNS_SETUP_PORT_FILE`], which
+/// everyone can read.
 fn write_port_file(port: u16) -> io::Result<()> {
     let path = Path::new(DNS_SETUP_PORT_FILE);
     make_state_dir()?;
@@ -679,6 +907,11 @@ fn write_port_file(port: u16) -> io::Result<()> {
     std::fs::rename(&temp, path)
 }
 
+/// Close the check's connection from its client's end first, and the end this took last, once the
+/// client's close arrives, waiting no more than a second for it. The end that closes first waits
+/// out `TIME_WAIT` on its address and port, and on macOS that keeps anything else from listening
+/// there: the end this took is at a setup address's port the setup picked, where the node listens
+/// next for the name with that address.
 fn close_from_the_client(client: TcpStream, accepted: &TcpStream) {
     drop(client);
     let until = Instant::now() + Duration::from_secs(1);
@@ -696,6 +929,10 @@ fn close_from_the_client(client: TcpStream, accepted: &TcpStream) {
     }
 }
 
+// --- The resolver and the DNS cache ---------------------------------------------------------------
+
+/// Send every lookup of a name ending in `.noos` to `nameserver` at `port`, in
+/// `/etc/resolver/noos`.
 fn write_resolver(nameserver: IpAddr, port: u16) -> io::Result<()> {
     let dir = Path::new(RESOLVER).parent().expect("a path with a parent");
     if !dir.exists() {
@@ -706,6 +943,10 @@ fn write_resolver(nameserver: IpAddr, port: u16) -> io::Result<()> {
     std::fs::set_permissions(RESOLVER, std::fs::Permissions::from_mode(0o644))
 }
 
+/// Put back the `/etc/resolver/noos` that was there before the setup, or remove the setup's.
+///
+/// The copy stays until the removal is done, so a removal that fails after this and is run again
+/// puts it back again rather than taking it away.
 fn restore_resolver() -> io::Result<()> {
     if backup_path().exists() {
         std::fs::copy(backup_path(), RESOLVER).map(|_| ())
@@ -714,11 +955,14 @@ fn restore_resolver() -> io::Result<()> {
     }
 }
 
+/// Clear the system's DNS cache, so the lookups go to the resolver that is there now.
 fn flush() {
     let _ = checked(DSCACHEUTIL, &["-flushcache"]);
     let _ = checked(KILLALL, &["-HUP", "mDNSResponder"]);
 }
 
+/// Wait up to [`SETTLE_LIMIT`] for what `scutil --dns` shows of the resolver of `.noos` to be what
+/// `shown` takes.
 fn until_resolver(shown: impl Fn(Option<&BTreeMap<String, String>>) -> bool) -> Result<(), ()> {
     let deadline = Instant::now() + SETTLE_LIMIT;
     loop {
@@ -732,6 +976,8 @@ fn until_resolver(shown: impl Fn(Option<&BTreeMap<String, String>>) -> bool) -> 
     }
 }
 
+/// The settings `scutil --dns` shows for the resolver of the domain `noos`, as `(key, value)`, or
+/// `None` when the system has no resolver for it.
 fn noos_resolver() -> Option<BTreeMap<String, String>> {
     let shown = checked(SCUTIL, &["--dns"]).ok()?;
     let mut blocks: Vec<BTreeMap<String, String>> = Vec::new();
@@ -749,10 +995,15 @@ fn noos_resolver() -> Option<BTreeMap<String, String>> {
         .find(|block| block.get("domain").map(String::as_str) == Some("noos"))
 }
 
+// --- The launchd job ------------------------------------------------------------------------------
+
+/// Copy this program to [`HELPER`], owned by root and writable by no one else, for the job to run
+/// at every boot whatever happens to the program the user runs.
 fn install_helper() -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let dir = Path::new(HELPER).parent().expect("a path with a parent");
     std::fs::create_dir_all(dir)?;
+    // A new file, renamed into place, so a copy the job is running isn't written over.
     let temp = Path::new(HELPER).with_extension("new");
     std::fs::copy(&exe, &temp)?;
     std::os::unix::fs::chown(&temp, Some(0), Some(0))?;
@@ -760,20 +1011,26 @@ fn install_helper() -> io::Result<()> {
     std::fs::rename(&temp, HELPER)
 }
 
+/// Install the launchd job, which adds the addresses and loads the rules at every boot, and load
+/// it, which runs it now.
 fn install_job() -> io::Result<()> {
     let plist = Path::new(DNS_SETUP_PLIST);
     std::fs::create_dir_all(plist.parent().expect("a path with a parent"))?;
     std::fs::write(plist, plist_text())?;
     std::os::unix::fs::chown(plist, Some(0), Some(0))?;
     std::fs::set_permissions(plist, std::fs::Permissions::from_mode(0o644))?;
+    // A job already loaded is taken out first, so the new one loads in its place.
     bootout_job()?;
     let path = plist.to_string_lossy();
+    // `bootstrap` is how launchd loads a job now; where it refuses, the older `load` does the
+    // same.
     if checked(LAUNCHCTL, &["bootstrap", "system", &path]).is_ok() {
         return Ok(());
     }
     checked(LAUNCHCTL, &["load", "-w", &path]).map(|_| ())
 }
 
+/// Take the job out of launchd, when it is loaded.
 fn bootout_job() -> io::Result<()> {
     if !job_loaded() {
         return Ok(());
@@ -788,7 +1045,9 @@ fn bootout_job() -> io::Result<()> {
     Ok(())
 }
 
+/// Wait until launchd's job has run at least once and isn't running, as `launchctl print` shows.
 fn until_job_ran() -> io::Result<()> {
+    // The run waits for the main ruleset as a boot's does, which the setup loaded already.
     let deadline = Instant::now() + BOOT_LIMIT + SETTLE_LIMIT;
     loop {
         let shown = checked(LAUNCHCTL, &["print", &format!("system/{DNS_SETUP_JOB}")])?;
@@ -804,6 +1063,7 @@ fn until_job_ran() -> io::Result<()> {
     }
 }
 
+/// Whether `launchctl print`'s output shows a job that has run and isn't running now.
 fn job_ran(shown: &str) -> bool {
     let field = |name: &str| {
         shown
@@ -815,10 +1075,13 @@ fn job_ran(shown: &str) -> bool {
         && field("runs").and_then(|runs| runs.parse::<u32>().ok()) >= Some(1)
 }
 
+/// Whether launchd has the job loaded, from `launchctl print` showing it.
 fn job_loaded() -> bool {
     checked(LAUNCHCTL, &["print", &format!("system/{DNS_SETUP_JOB}")]).is_ok()
 }
 
+/// The job's plist: launchd runs [`HELPER`]'s `dns setup --boot` as root when it loads the job,
+/// which is at every boot, as `RunAtLoad` has it.
 fn plist_text() -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -842,6 +1105,10 @@ fn plist_text() -> String {
     )
 }
 
+// --- Running the system's tools --------------------------------------------------------------------
+
+/// [`checked`](crate::dns_setup_shared::checked), returning what `program` said on stderr, where
+/// `pfctl -E` says its reference.
 fn checked_stderr(program: &str, args: &[&str]) -> io::Result<String> {
     let output = Command::new(program)
         .args(args)
@@ -858,8 +1125,10 @@ fn checked_stderr(program: &str, args: &[&str]) -> io::Result<String> {
 mod tests {
     use super::State;
 
+    /// The main ruleset `/etc/pf.conf` gives, as `pfctl -s` shows it.
     const MAIN: &str = "nat-anchor \"com.apple/*\" all\nrdr-anchor \"com.apple/*\" all";
 
+    /// The state of a setup that loaded [`MAIN`] in the boot `before`, as kept and read again.
     fn loaded_before() -> State {
         let mut state = State::default();
         state.loaded_main_in("before", MAIN.to_owned());

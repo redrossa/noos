@@ -1,3 +1,16 @@
+//! install.sh on Linux and macOS, run the way the README tells a node owner to:
+//! `curl -fsSL https://raw.githubusercontent.com/redrossa/noos/main/install.sh | sh`, which is
+//! `sh -s -- ARGS` with the script on stdin.
+//!
+//! Each case runs it in an empty environment whose PATH holds a few base tools and stubs:
+//! `uname` answers the platform a case asks for, `curl` answers from a folder of fake GitHub
+//! replies, keyed by URL, and `gh`, when a case has it, answers like a logged-in or logged-out
+//! gh. Every stub logs how it was run, so a case can tell which URLs were fetched and that gh
+//! never ran. No case touches the network or the user's PATH.
+//!
+//! The release archives are made here, once, with a stub `noos` inside: it prints its version,
+//! answers `status` as the case asks, and logs every run.
+
 use std::{
     ffi::OsString,
     fs,
@@ -23,6 +36,7 @@ const DOWNLOADS: &str = "https://github.com/redrossa/noos/releases/download";
 const TOKEN: &str = "github_pat_11TESTTOKEN_never_send_me";
 const LOCAL: &str = "(from the local archive)";
 
+/// The platforms install.sh supports, as `uname -s`, `uname -m` and the release target.
 const PLATFORMS: [(&str, &str, &str); 5] = [
     ("Linux", "x86_64", "x86_64-unknown-linux-musl"),
     ("Linux", "aarch64", "aarch64-unknown-linux-musl"),
@@ -38,6 +52,8 @@ const TARGETS: [&str; 4] = [
     "x86_64-apple-darwin",
 ];
 
+/// What install.sh may use besides the stubs: tools every Linux and macOS has. `sh` is the
+/// system's own.
 const BASE_TOOLS: [&str; 15] = [
     "awk",
     "cat",
@@ -56,6 +72,7 @@ const BASE_TOOLS: [&str; 15] = [
     "shasum",
 ];
 
+/// The `--help` text, all of it.
 const HELP: &str = "\
 Install noos from the latest release of redrossa/noos.
 
@@ -102,6 +119,7 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+/// A tool from this machine's PATH.
 fn host_tool(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|path| {
         std::env::split_paths(&path)
@@ -109,6 +127,8 @@ fn host_tool(name: &str) -> Option<PathBuf> {
             .find(|tool| tool.is_file())
     })
 }
+
+// --- Stubs -----------------------------------------------------------------------------------
 
 const UNAME: &str = r#"#!/bin/sh
 case $1 in
@@ -118,6 +138,8 @@ case $1 in
 esac
 "#;
 
+/// gh: logs every run. `auth status` answers `STUB_GH_AUTH` (0 is logged in), and anything else
+/// fails, so an installer that leaned on gh would behave differently with it.
 const GH: &str = r#"#!/bin/sh
 printf 'gh %s\n' "$*" >>"$STUB_LOG"
 case "$1 $2" in
@@ -127,6 +149,10 @@ case "$1 $2" in
 esac
 "#;
 
+/// curl: logs its arguments, and any config it reads on stdin, then answers the URL from
+/// `STUB_WEB`/<url without https://>. A file there is a 200 with that body, a `.status` file
+/// beside it is that HTTP status, and anything else is a 404. `STUB_OFFLINE` fails as with no
+/// network. `-f` turns an HTTP error into exit 22, and `-w` prints `%{http_code}` as curl does.
 const CURL: &str = r#"#!/bin/sh
 {
     printf curl
@@ -174,6 +200,8 @@ if [ -n "$write" ]; then
 fi
 "#;
 
+/// The noos in each archive: says its version and logs every run. `status` answers `STUB_NODE`:
+/// `running`, `fail` to fail, and anything else is `not running`.
 fn noos_stub(version: &str, target: &str) -> String {
     format!(
         r#"#!/bin/sh
@@ -195,6 +223,7 @@ esac
     )
 }
 
+/// The fake web, made once: GitHub's API answers about two releases, and their assets.
 fn web() -> &'static Path {
     static WEB: OnceLock<TempDir> = OnceLock::new();
     WEB.get_or_init(|| {
@@ -255,6 +284,8 @@ fn web() -> &'static Path {
             }
             let release = json!({
                 "id": 1,
+                // Free text that names an asset itself, which only a reader of JSON paths
+                // tells apart from the assets.
                 "body": format!("Not fields: \"name\": \"{ARCHIVE}\", \"tag_name\": \"v6.6.6\" }}"),
                 "tag_name": tag,
                 "name": tag,
@@ -271,6 +302,9 @@ fn web() -> &'static Path {
     .path()
 }
 
+// --- Cases -----------------------------------------------------------------------------------
+
+/// How install.sh ended.
 struct Run {
     code: Option<i32>,
     stderr: String,
@@ -286,6 +320,7 @@ impl Run {
         assert_eq!(self.code, Some(code), "exit code; stderr:\n{}", self.stderr);
     }
 
+    /// Fails with `message` as the last line.
     fn assert_fails_with(&self, message: &str) {
         assert_eq!(
             self.lines().last().map(String::as_str),
@@ -297,6 +332,7 @@ impl Run {
     }
 }
 
+/// One run's world: a PATH of base tools and stubs, a home, a TMPDIR, and the fake web.
 struct Case {
     dir: TempDir,
     env: Vec<(String, OsString)>,
@@ -304,6 +340,7 @@ struct Case {
 }
 
 impl Case {
+    /// Linux on `x86_64`, no gh, no `GITHUB_TOKEN`, the default install folder off the PATH.
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("a temp folder");
         let root = dir.path();
@@ -348,6 +385,7 @@ impl Case {
         self
     }
 
+    /// Leaves `key`, such as HOME, out of the environment.
     fn unset(&mut self, key: &str) -> &mut Self {
         self.env.retain(|(name, _)| name != key);
         self.removed.push(key.to_owned());
@@ -362,18 +400,21 @@ impl Case {
         fs::remove_file(self.root().join("bin").join(tool)).expect("remove a tool");
     }
 
+    /// gh on the PATH, logged in or not.
     fn with_gh(&mut self, logged_in: bool) -> &mut Self {
         write_exe(&self.root().join("bin/gh"), GH);
         self.env("STUB_GH_AUTH", if logged_in { "0" } else { "1" })
             .env("STUB_GH_TOKEN", TOKEN)
     }
 
+    /// The fake web's file for `url`.
     fn web(&self, url: &str) -> PathBuf {
         self.root()
             .join("web")
             .join(url.strip_prefix("https://").expect("an https URL"))
     }
 
+    /// Makes `url` answer with an HTTP `status`.
     fn status(&self, url: &str, status: u16) {
         let file = self.web(url);
         fs::create_dir_all(file.parent().expect("a parent")).expect("create a web folder");
@@ -387,12 +428,14 @@ impl Case {
         .expect("write a status");
     }
 
+    /// Rewrites the API's answer at `url`.
     fn edit(&self, url: &str, edit: impl FnOnce(String) -> String) {
         let file = self.web(url);
         let text = fs::read_to_string(&file).expect("read an answer");
         fs::write(&file, edit(text)).expect("write an answer");
     }
 
+    /// Removes the asset `name` from the release's list of assets.
     fn drop_asset(&self, url: &str, name: &str) {
         let file = self.web(url);
         let mut release: serde_json::Value =
@@ -409,6 +452,7 @@ impl Case {
         fs::read_to_string(self.root().join("log")).expect("read the log")
     }
 
+    /// The URLs curl was asked for, in order.
     fn urls(&self) -> Vec<String> {
         self.log()
             .lines()
@@ -437,6 +481,7 @@ impl Case {
             .stdin(Stdio::from(
                 fs::File::open(install_sh()).expect("open install.sh"),
             ));
+        // install.sh passes on what `noos start` prints when it restarts a node.
         let output = output_showing_node_log(&mut command).expect("run install.sh");
         let run = Run {
             code: output.status.code(),
@@ -455,6 +500,7 @@ impl Case {
         run
     }
 
+    /// The version and target of the noos installed in `dir`, the only file there.
     fn installed_in(dir: &Path) -> (String, String) {
         let names: Vec<_> = fs::read_dir(dir)
             .expect("read the install folder")
@@ -489,6 +535,7 @@ impl Case {
         assert!(!self.home().join(".local").exists(), "created ~/.local");
     }
 
+    /// The lines of a plain install of `tag` into the default folder, off the PATH.
     fn installed_lines(&self, tag: &str, target: &str) -> Vec<String> {
         let dir = self.install_dir();
         vec![
@@ -522,6 +569,7 @@ fn latest_download(name: &str) -> String {
     format!("{DOWNLOADS}/{LATEST}/{name}")
 }
 
+/// A failure that leaves an installed noos as it was and creates nothing.
 fn assert_fails_changing_nothing(setup: impl Fn(&mut Case), args: &[&str], message: &str) {
     let mut case = Case::new();
     setup(&mut case);
@@ -547,6 +595,8 @@ fn assert_fails_changing_nothing(setup: impl Fn(&mut Case), args: &[&str], messa
     );
     assert!(!case.log().contains("noos status"), "no node was asked");
 }
+
+// --- 2. One command, no login ------------------------------------------------------------------
 
 #[test]
 fn install_sh_installs_the_latest_release_with_only_curl() {
@@ -580,6 +630,8 @@ fn install_sh_installs_the_release_named_by_noos_version() {
     run.assert(0, &case.installed_lines(OLDER, TARGET));
     assert_eq!(case.installed(), ("1.0.0".to_owned(), TARGET.to_owned()));
 }
+
+// --- 3. Never gh, never GITHUB_TOKEN -------------------------------------------------------------
 
 #[test]
 fn install_sh_behaves_the_same_whatever_gh_and_github_token_are() {
@@ -621,6 +673,8 @@ fn install_sh_ignores_github_token_when_github_refuses() {
     assert!(!case.log().contains("gh "), "gh ran");
 }
 
+// --- 4. The download URLs --------------------------------------------------------------------------
+
 #[test]
 fn install_sh_downloads_both_assets_from_the_release_download_url() {
     for (tag, version) in [(LATEST, None), (OLDER, Some(OLDER))] {
@@ -646,6 +700,8 @@ fn install_sh_downloads_both_assets_from_the_release_download_url() {
         assert_eq!(urls.len(), 3, "one lookup and two downloads: {urls:?}");
     }
 }
+
+// --- 5. Order ----------------------------------------------------------------------------------------
 
 #[test]
 fn install_sh_checks_its_arguments_first() {
@@ -757,6 +813,8 @@ fn install_sh_with_a_test_archive_needs_no_curl_or_lookup() {
     assert_eq!(case.installed(), ("1.2.3".to_owned(), TARGET.to_owned()));
 }
 
+// --- 6. Failures that change nothing ---------------------------------------------------------------
+
 #[test]
 fn install_sh_without_curl_fails_changing_nothing() {
     assert_fails_changing_nothing(
@@ -854,6 +912,7 @@ fn install_sh_with_a_release_missing_an_asset_fails() {
             &format!("release {LATEST} of redrossa/noos has no {name}"),
         );
     }
+    // The release's body names the archive too, which is not an asset.
     assert_fails_changing_nothing(
         |case| {
             case.env("NOOS_VERSION", OLDER);
@@ -876,6 +935,8 @@ fn install_sh_failing_to_download_an_asset_fails() {
         }
     }
 }
+
+// --- 7. Dry run --------------------------------------------------------------------------------------
 
 #[test]
 fn install_sh_dry_run_prints_the_release_and_changes_nothing() {
@@ -932,6 +993,8 @@ fn install_sh_dry_run_of_a_test_archive_prints_its_path() {
     }
 }
 
+// --- 8. Help ----------------------------------------------------------------------------------------
+
 #[test]
 fn install_sh_help_describes_the_dry_run_and_no_token() {
     for arg in ["--help", "-h"] {
@@ -967,6 +1030,8 @@ fn install_sh_header_gives_the_readme_command() {
         );
     }
 }
+
+// --- 9. Everything else as before -------------------------------------------------------------------
 
 #[test]
 fn install_sh_installs_into_noos_install_dir() {

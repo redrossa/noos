@@ -1,3 +1,11 @@
+//! `noos net name`: the name every member of a network shares, which `noos net name` prints, sets
+//! and clears, and which `noos net` ends its `network` row with.
+//!
+//! This node is the `noos` binary's; the members are nodes inside the test ([`Inviter`],
+//! [`LocalNode`]). A member with [`noos_node::Shared::NetworkName`] withheld stands in for a
+//! node on noos 0.1.40, which has no network names. Every address here is a TCP address or none,
+//! so the tests run on Windows too.
+
 use std::{process::Output, thread, time::Duration};
 
 use tempfile::TempDir;
@@ -6,8 +14,11 @@ use crate::common::{
     Inviter, LocalNode, Noos, help_section, listed, network, node_id, node_running, wait_until,
 };
 
+/// How long a test watches a node to see that a name does *not* reach it: past the time a name
+/// takes to travel between two members that reach each other.
 const QUIET: Duration = Duration::from_secs(3);
 
+/// What `noos net name <NAME>` says, on stderr, for a name that isn't valid.
 fn not_valid(name: &str) -> String {
     format!(
         "noos: '{name}' is not a valid name; it takes 1 to 32 lowercase letters, digits and -, \
@@ -15,8 +26,10 @@ fn not_valid(name: &str) -> String {
     )
 }
 
+/// What a command says, on stderr, on a node in no network.
 const NOT_IN_A_NETWORK: &str = "noos: this node is not in a network\n";
 
+/// What `noos <args>` exited with, printed and said.
 fn run(noos: &mut Noos, args: &[&str]) -> Output {
     noos.reset_args()
         .args(args)
@@ -24,6 +37,7 @@ fn run(noos: &mut Noos, args: &[&str]) -> Output {
         .expect("run the noos binary")
 }
 
+/// Run `noos <args>` and expect it to exit 0 and say nothing on stderr. Returns its stdout.
 #[track_caller]
 fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
     let output = run(noos, args);
@@ -37,6 +51,7 @@ fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
+/// Expect `noos <args>` to exit with `code`, print nothing, and say exactly `stderr`.
 #[track_caller]
 fn fails(noos: &mut Noos, args: &[&str], code: i32, stderr: &str) {
     let output = run(noos, args);
@@ -60,10 +75,12 @@ fn fails(noos: &mut Noos, args: &[&str], code: i32, stderr: &str) {
     );
 }
 
+/// What `noos net name` prints on `noos`'s node.
 fn net_name(noos: &mut Noos) -> String {
     stdout_of(noos, &["net", "name"])
 }
 
+/// The `network` row of `noos net`.
 fn network_row(noos: &mut Noos) -> String {
     stdout_of(noos, &["net"])
         .lines()
@@ -72,6 +89,7 @@ fn network_row(noos: &mut Noos) -> String {
         .to_owned()
 }
 
+/// Wait up to 10 seconds for `noos net name` on `noos` to print `expected`.
 fn until_prints(noos: &mut Noos, expected: &str) {
     let mut printed = String::new();
     wait_until(&format!("`noos net name` to print {expected:?}"), || {
@@ -80,6 +98,7 @@ fn until_prints(noos: &mut Noos, expected: &str) {
     });
 }
 
+/// Wait up to 10 seconds for `node` to have `expected` as its network's name.
 fn until_known(node: &LocalNode, expected: Option<&str>) {
     wait_until(
         &format!("{} to have the network name {expected:?}", node.id()),
@@ -87,6 +106,9 @@ fn until_known(node: &LocalNode, expected: Option<&str>) {
     );
 }
 
+/// This node, run by the `noos` binary, in a network with an inviter inside the test.
+///
+/// Its fields go in the order they stop: this node before its `NOOS_HOME`.
 struct Joined {
     run: Noos,
     _home: TempDir,
@@ -108,6 +130,8 @@ impl Joined {
     }
 }
 
+/// A network of two nodes inside the test, named `name`: an inviter, which hands out codes, and a
+/// member it invited, which named it.
 struct Named {
     inviter: Inviter,
     member: LocalNode,
@@ -131,6 +155,8 @@ impl Named {
     }
 }
 
+/// The rows of the `Options:` section of a command's help, as `(flag, description)`, whichever
+/// layout clap chose for them.
 fn option_rows(help: &str) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
 
@@ -157,6 +183,9 @@ fn option_rows(help: &str) -> Vec<(String, String)> {
     rows
 }
 
+/// `noos net name`, with or without a name, starts the node when none is running, as `noos name`
+/// does, and on a node in no network fails with `this node is not in a network`, exit 1, leaving
+/// the node running.
 #[test]
 fn net_name_in_no_network_starts_the_node_and_says_so() {
     for args in [
@@ -176,6 +205,7 @@ fn net_name_in_no_network_starts_the_node_and_says_so() {
     }
 }
 
+/// A network has no name until a member sets one: `noos net name` prints nothing.
 #[test]
 fn a_new_network_has_no_name() {
     let mut nodes = Joined::start();
@@ -184,6 +214,9 @@ fn a_new_network_has_no_name() {
     assert_eq!(nodes.inviter.node().network_name(), None);
 }
 
+/// `noos net name <NAME>` sets the name and prints nothing, after which `noos net name` prints the
+/// name and a newline; `noos net name --clear` removes it and prints nothing, after which `noos
+/// net name` prints nothing. Clearing a network with no name is no failure.
 #[test]
 fn net_name_sets_and_clears_the_name() {
     let mut nodes = Joined::start();
@@ -202,6 +235,7 @@ fn net_name_sets_and_clears_the_name() {
     assert_eq!(net_name(run), "");
 }
 
+/// The names at the edges of what a name may be are taken.
 #[test]
 fn names_at_the_limits_are_taken() {
     let mut nodes = Joined::start();
@@ -212,6 +246,8 @@ fn names_at_the_limits_are_taken() {
     }
 }
 
+/// A name that isn't valid fails with what a name takes, exit 2, before a node is started or
+/// anything is created, though the node would be in no network.
 #[test]
 fn a_name_that_is_not_valid_is_a_usage_error() {
     let cases: &[(&[&str], &str)] = &[
@@ -251,6 +287,7 @@ fn a_name_that_is_not_valid_is_a_usage_error() {
     }
 }
 
+/// A name that isn't valid changes nothing on a node that is running and in a network.
 #[test]
 fn a_name_that_is_not_valid_changes_nothing() {
     let mut nodes = Joined::start();
@@ -266,6 +303,8 @@ fn a_name_that_is_not_valid_changes_nothing() {
     assert_eq!(net_name(&mut nodes.run), "reno\n");
 }
 
+/// A name and `--clear` together are clap's usage error, exit 2, in clap's format, before a node
+/// is started.
 #[test]
 fn a_name_with_clear_is_a_usage_error() {
     for args in [
@@ -287,6 +326,8 @@ fn a_name_with_clear_is_a_usage_error() {
     }
 }
 
+/// A name set or cleared with `noos net name` reaches a member within 10 seconds, and a name a
+/// member sets or clears reaches `noos net name` within 10 seconds: any member may change it.
 #[test]
 fn members_learn_the_name_and_its_changes_within_10_seconds() {
     let mut nodes = Joined::start();
@@ -308,6 +349,7 @@ fn members_learn_the_name_and_its_changes_within_10_seconds() {
     until_prints(&mut nodes.run, "");
 }
 
+/// A node that joins a network with a name learns it within 10 seconds.
 #[test]
 fn a_node_that_joins_learns_the_name() {
     let named = Named::start("reno");
@@ -318,6 +360,8 @@ fn a_node_that_joins_learns_the_name() {
     until_prints(&mut run, "reno\n");
 }
 
+/// `noos net` ends its `network` row with two spaces and the network's name, or `-` when it has
+/// none; the other rows are as they were.
 #[test]
 fn net_ends_the_network_row_with_the_name() {
     let mut nodes = Joined::start();
@@ -342,6 +386,8 @@ fn net_ends_the_network_row_with_the_name() {
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
     assert_eq!(network_row(&mut nodes.run), format!("network  {id}  reno"));
 
+    // The inviter renames it after it learned "reno", so its rename supersedes it whatever the
+    // two clocks read.
     until_known(nodes.inviter.node(), Some("reno"));
     nodes.inviter.node().set_network_name(Some("home"));
     let expected = format!("network  {id}  home");
@@ -356,6 +402,7 @@ fn net_ends_the_network_row_with_the_name() {
     });
 }
 
+/// The name is kept across restarts, with no member there to give it back, and so is a clear.
 #[test]
 fn the_name_is_kept_across_restarts() {
     let mut nodes = Joined::start();
@@ -376,6 +423,8 @@ fn the_name_is_kept_across_restarts() {
     assert_eq!(net_name(&mut run), "", "the clear, after a restart");
 }
 
+/// `noos leave` forgets the name, across a restart too, and a node that then joins a network with
+/// no name has none, shows `-` in `noos net`, and gives the name it had to nobody.
 #[test]
 fn leave_forgets_the_name() {
     let mut nodes = Joined::start();
@@ -410,6 +459,7 @@ fn leave_forgets_the_name() {
     );
 }
 
+/// A node that leaves and joins another network takes that network's name.
 #[test]
 fn a_node_that_joins_another_network_takes_its_name() {
     let mut nodes = Joined::start();
@@ -430,6 +480,8 @@ fn a_node_that_joins_another_network_takes_its_name() {
     assert_eq!(named.member.network_name().as_deref(), Some("home"));
 }
 
+/// `noos net --help` lists `name` with its one line, and `noos net name --help` says what it does,
+/// what it takes, and its usage.
 #[test]
 fn help_lists_and_describes_net_name() {
     let mut run = Noos::new();
@@ -486,6 +538,9 @@ fn help_lists_and_describes_net_name() {
     assert!(!node_running(run.config()), "help started a node");
 }
 
+/// A member on the previous release, 0.1.40, which has no network names, still joins a named
+/// network with a code `noos invite` printed, is listed by `noos net`, and pings and is pinged;
+/// the name still reaches the members on this release.
 #[test]
 fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
     let mut nodes = Joined::start();

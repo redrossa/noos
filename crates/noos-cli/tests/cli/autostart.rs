@@ -1,12 +1,32 @@
+//! Auto-start: the commands that need a node start one in the background, say nothing
+//! about it, and reuse the node that is already running.
+//!
+//! Every test here checks the node from outside the command that started it, which is
+//! the point: the node is not its parent's child any more.
+
 use crate::common::{Inviter, Noos, STRANGER_HEX, data_dir_is_taken, node_id, node_running};
 
+/// What a command that starts its node is expected to answer, once it has.
 enum Answer {
+    /// Exit 0, and something on stdout.
     Prints,
+    /// Exit 0, and nothing on stdout.
     Silent,
+    /// Exit 1, nothing on stdout, and exactly this on stderr: the answer of the node it
+    /// started, which says nothing about starting it.
     Fails(&'static str),
+    /// The same with another exit code: `noos run`'s own failures exit 255.
     FailsWith(i32, &'static str),
 }
 
+/// The commands that need a node: name, the arguments they are run with, and what they
+/// answer from a node that was just started.
+///
+/// A code is single-use, so each run needs one of its own from `inviter`, which is why this
+/// is built per run rather than a table. A node that was just started is in no network, so
+/// `noos leave` has nothing to leave, and `noos remove` nothing to remove from, and each says
+/// so, and `noos net name` has no network to name. `noos start` is here because starting the node
+/// is all it does, the same way.
 fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, Answer)> {
     #[allow(
         unused_mut,
@@ -59,6 +79,8 @@ fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, Answer)> 
             Answer::Fails("noos: web is not exposed\n"),
         ),
     ];
+    // Windows has no Unix sockets for these to offer or serve, so there they refuse to run
+    // before they start anything: see `expose.rs`.
     #[cfg(unix)]
     commands.extend([
         (
@@ -75,6 +97,9 @@ fn node_commands(inviter: &Inviter) -> Vec<(&'static str, Vec<String>, Answer)> 
     commands
 }
 
+/// The commands that never start a node: there is nothing to show or ping without one, so the ID
+/// they are run with only has to be an ID. `net.rs` and `ping.rs` check what they print when a
+/// node is there.
 const NO_NODE_COMMANDS: &[(&str, &[&str])] = &[("net", &[]), ("ping", &[STRANGER_HEX])];
 
 #[test]
@@ -127,6 +152,8 @@ fn every_command_that_needs_a_node_starts_one_silently() {
             );
         }
 
+        // The command has exited, and its node did not: the socket answers with a node
+        // ID, which is what the next command would find.
         let id = node_id(noos.config());
         assert!(
             node_running(noos.config()),
@@ -140,6 +167,9 @@ fn every_command_that_needs_a_node_starts_one_silently() {
     }
 }
 
+/// The node a command starts is `noos start --foreground`, run in the background: the same
+/// program, so the node is whatever `noos` this is, and the same way of running a node a
+/// person can run in a terminal. `--detach` only makes it start a session of its own.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_started_node_is_noos_start_in_the_foreground() {
@@ -177,6 +207,8 @@ fn a_second_command_reuses_the_node_that_is_already_running() {
         .assert()
         .success();
 
+    // Same node, not a second one: the directory is still held by one node, which is
+    // all a running node can be, since a node that cannot take the lock exits.
     assert_eq!(node_id(second.config()), id, "the same node answers");
     assert!(data_dir_is_taken(second.config()));
 }
@@ -187,6 +219,7 @@ fn net_and_ping_never_start_a_node() {
         let dir = tempfile::tempdir().expect("temp NOOS_HOME");
         let mut noos = Noos::in_dir(&dir);
 
+        // There is no node, and they are not the command that starts one, so that is the answer.
         noos.arg(name)
             .args(*args)
             .assert()
@@ -199,6 +232,8 @@ fn net_and_ping_never_start_a_node() {
             "`noos {name}` started a node in {:?}",
             noos.config().data_dir,
         );
+        // Starting a node means creating the data directory to write its log into,
+        // so an absent directory means no node was started at all.
         assert!(
             !noos.config().data_dir.exists(),
             "`noos {name}` created {:?}",
@@ -207,6 +242,9 @@ fn net_and_ping_never_start_a_node() {
     }
 }
 
+/// Two commands that both find no node may both start one, but only one node is left
+/// running: the other loses the data directory and exits, and its command still
+/// succeeds against the node that won.
 #[test]
 fn two_commands_started_together_leave_exactly_one_node() {
     let inviter = Inviter::spawn();
@@ -215,6 +253,8 @@ fn two_commands_started_together_leave_exactly_one_node() {
     let mut one = Noos::in_dir(&dir);
     let mut two = Noos::in_dir(&dir);
 
+    // `noos invite` rather than `noos leave`: whichever of the two the node answers first, an
+    // invite works, where a leave would depend on whether the join had happened yet.
     let mut first = one.arg("invite").spawn();
     let mut second = two.args(["join", &inviter.invite().to_string()]).spawn();
 
@@ -232,5 +272,7 @@ fn two_commands_started_together_leave_exactly_one_node() {
         config.data_dir,
     );
 
+    // And it is one node, not two sharing a key and a socket: both commands that asked
+    // for a node are talking to the same one.
     assert_eq!(node_id(two.config()), id);
 }

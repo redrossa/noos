@@ -1,3 +1,14 @@
+//! Ping: a member answers with a [`noos_node::Pong`]; anyone this node does not trust
+//! is refused before anything is sent over the network.
+//!
+//! The last two tests are the reachability half of the scenarios in [`network`]: a member
+//! list is only worth having if the node holding it can dial the members it names,
+//! including the ones it was merely told about. They live here because what they need is
+//! [`Client::ping`], not a different kind of membership.
+//!
+//! [`network`]: crate::network
+//! [`Client::ping`]: noos_node::Client::ping
+
 use std::time::{Duration, Instant};
 
 use noos_node::{Client, Error, NetworkId, Route};
@@ -8,12 +19,19 @@ use crate::common::{
 };
 use crate::protocols::{Peer, SilentMemberHandler};
 
+/// How long a node running in these tests may take over one ping.
+///
+/// The default is 10 seconds, which is the right order of magnitude for a member reached
+/// through a relay and useless for a test that wants to know what a member that is not
+/// there, or not answering, costs.
 const PING_LIMIT: Duration = Duration::from_millis(300);
 
+/// A and B, already members of each other's network, with a client for each.
 async fn joined_pair() -> (TestNode, TestNode, Client, Client) {
     let a = TestNode::spawn().await;
     let b = TestNode::spawn().await;
 
+    // The invite is held open while B joins with it, because that is what keeps it valid.
     let invite = issue(&a).await;
 
     let mut client_b = b.client().await;
@@ -39,6 +57,7 @@ async fn ping_a_member_returns_a_pong() {
             "two nodes on one host: {pong:?}"
         );
 
+        // The link works in both directions: B dials A too.
         let pong = client_b.ping(a.id()).await.expect("B pings A");
         assert!(pong.rtt < Duration::from_secs(5), "{pong:?}");
     })
@@ -50,6 +69,7 @@ async fn ping_a_node_that_is_not_a_member_is_refused() {
     bounded(async {
         let (_a, _b, mut client_a, _client_b) = joined_pair().await;
 
+        // C is running, but never joined A's network.
         let c = TestNode::spawn().await;
 
         let err = client_a
@@ -84,6 +104,8 @@ async fn ping_an_unknown_node_id_is_refused() {
     .await;
 }
 
+/// A member that is not running is an unreachable node, within the node's own limit on a
+/// ping rather than whenever iroh gives up on the dial.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_member_is_unreachable() {
     bounded(async {
@@ -118,6 +140,8 @@ async fn a_stopped_member_is_unreachable() {
              {PING_LIMIT:?} but iroh running out on it",
         );
 
+        // Membership is stored rather than observed: B is still a member, and there is simply
+        // no link to it.
         let network_a = client_a.network().await.expect("network on A");
         let member = network_a.member(b_id).expect("B is still a member");
         assert_eq!(member.connection, None, "{member:?}");
@@ -125,6 +149,12 @@ async fn a_stopped_member_is_unreachable() {
     .await;
 }
 
+/// A failed ping must not make the node slow to stop.
+///
+/// The dial to a stopped member leaves a connection attempt that nothing will ever answer, and
+/// iroh's close waits for every connection to confirm it closed, giving up on that one only
+/// after about 3 s. Stopping a daemon (Ctrl+C, `kill`) after a failed ping would take that
+/// long without a cap on the wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_ping_does_not_slow_down_shutdown() {
     bounded(async {
@@ -155,9 +185,20 @@ async fn a_failed_ping_does_not_slow_down_shutdown() {
     .await;
 }
 
+/// A member dialled at a good address still refuses a ping when it does not list the pinger,
+/// and that refusal reaches the person who asked as a refusal.
+///
+/// Membership going one way is a state a network gets into: an announcement that reached one
+/// side and not the other. A node cannot invent a link to a member that will not talk to it,
+/// so what it reports is what that member said.
+///
+/// B is in A's network here. A B in *no* network answers differently, "not in your network",
+/// and A records it as having left: see the `network` tests.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_does_not_list_the_pinger_refuses_it() {
     bounded(async {
+        // B is in the network A is in, and lists nobody; A's record names B. Both are
+        // running, and B is exactly where A's record says it is.
         let network = NetworkId::generate();
         let (b_config, b_dir) = temp_config();
         write_record(&b_config, 1, Some(network), &[]);
@@ -189,6 +230,8 @@ async fn a_member_that_does_not_list_the_pinger_refuses_it() {
             other => panic!("expected Rejected from B, got {other:?}"),
         }
 
+        // A refusal is a membership disagreement, not a removal: A still lists B, B was not
+        // enrolled by being dialled, and nothing is reported as a link.
         let network_a = client_a.network().await.expect("network on A");
         let member = network_a.member(b.id()).expect("A still lists B");
         assert_eq!(member.connection, None, "{member:?}");
@@ -204,6 +247,8 @@ async fn a_member_that_does_not_list_the_pinger_refuses_it() {
     .await;
 }
 
+/// A pong names the link it travelled on. In `LocalOnly` there are no relays at all, so a
+/// pong that arrived came to this node directly.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ping_reports_the_route_it_travelled() {
     bounded(async {
@@ -224,6 +269,12 @@ async fn a_ping_reports_the_route_it_travelled() {
     .await;
 }
 
+/// A member that takes the dial and answers nothing is a timeout, reported with the limit the
+/// node waited out.
+///
+/// This is the case a dial failure cannot stand in for: the connection is there, so nothing
+/// was refused, and only the node's own limit on the ping ends the wait. S is a bare endpoint
+/// in A's record that holds the member protocol open and says nothing on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_answers_nothing_is_a_timeout() {
     bounded(async {
@@ -259,6 +310,12 @@ async fn a_member_that_answers_nothing_is_a_timeout() {
     .await;
 }
 
+/// Two members that never met, and never invited each other, can still reach each other.
+///
+/// A invited both, so C is in B's network by announcement and B is in C's by the member
+/// list its join carried: neither has an address it got from the other directly. Reaching
+/// across that is the point of a member list carrying addresses — A is not a middleman for
+/// its own members.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_pings_a_member_it_never_met() {
     bounded(async {
@@ -273,6 +330,10 @@ async fn a_member_pings_a_member_it_never_met() {
     .await;
 }
 
+/// The members a joiner was only *listed* in an answer are members it can dial.
+///
+/// D joined on B's invite and was told about A by B. Asking A is what proves the address
+/// travelled with the name rather than the name being a fact with no way to act on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_joiner_pings_a_member_its_inviter_only_listed() {
     bounded(async {

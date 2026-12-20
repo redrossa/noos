@@ -1,3 +1,11 @@
+//! `noos services`, and `noos forward <NAME> <PATH>` with no node ID: the names exposed anywhere
+//! in the network, and a forward to whichever node exposes one.
+//!
+//! This node is the `noos` binary's; the members are nodes inside the test ([`Inviter`],
+//! [`LocalNode`]). Every address here is a TCP address, so the tests run on Windows too, where
+//! there are no Unix sockets. Each server a name stands for says a label of its own as a
+//! connection arrives, which is how a test sees which node a connection went to.
+
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -20,20 +28,30 @@ use crate::common::{
 };
 use crate::tcp::{connect, echoes, first_connection, free_port, refused, stop_quietly, v4};
 
+/// How long a test waits for bytes to arrive.
 const WAIT: Duration = Duration::from_secs(10);
 
+/// How long [`until_member`] waits for this node to list a member: the 10 seconds the spec
+/// conventions give anything one node causes on another.
 const MEMBER_WAIT: Duration = Duration::from_secs(10);
 
+/// How long [`until_member`] waits between asking this node for its network.
 const MEMBER_POLL: Duration = Duration::from_millis(50);
 
+/// A TCP server that says its label, then a newline, to each connection, and then echoes it.
+///
+/// Dropping it stops it.
 pub(crate) struct Labelled {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Labelled {
+    /// A server on 127.0.0.1:`port` saying `label`.
     pub(crate) fn serve(port: u16, label: &'static str) -> Self {
         let addr = v4(port);
+        // A port `free_port` just let go of may still be held for a moment by a process another
+        // test is starting.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let listener = loop {
             match TcpListener::bind(addr) {
@@ -90,6 +108,7 @@ impl Drop for Labelled {
     }
 }
 
+/// The label the server at the far end of `stream` said.
 fn label(stream: &mut TcpStream) -> String {
     let mut line = Vec::new();
     let mut byte = [0];
@@ -105,10 +124,12 @@ fn label(stream: &mut TcpStream) -> String {
     String::from_utf8(line).expect("a UTF-8 label")
 }
 
+/// `tcp:127.0.0.1:<port>`.
 pub(crate) fn tcp(port: u16) -> String {
     format!("tcp:127.0.0.1:{port}")
 }
 
+/// What `noos <args>` exited with, printed and said.
 fn run(noos: &mut Noos, args: &[&str]) -> std::process::Output {
     noos.reset_args()
         .args(args)
@@ -116,6 +137,7 @@ fn run(noos: &mut Noos, args: &[&str]) -> std::process::Output {
         .expect("run the noos binary")
 }
 
+/// Run `noos <args>` and expect it to exit 0 and say nothing on stderr. Returns its stdout.
 fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
     let output = run(noos, args);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -128,10 +150,14 @@ fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
+/// What `noos services` prints.
 pub(crate) fn services(noos: &mut Noos) -> String {
     stdout_of(noos, &["services"])
 }
 
+/// `noos services`' output for `entries`, in the order given: each name padded with spaces to
+/// the longest name's length plus two, then its port, or `-` for none, padded to the longest of
+/// those plus two, then the node ID that exposes it, or the IDs of several, ordered by node ID.
 pub(crate) fn listing(entries: &[(&str, Option<u16>, &[NodeId])]) -> String {
     use std::fmt::Write as _;
     let port_text =
@@ -160,6 +186,8 @@ pub(crate) fn listing(entries: &[(&str, Option<u16>, &[NodeId])]) -> String {
         })
 }
 
+/// Wait up to 10 seconds for `noos services` to print `expected`, and fail with what it printed
+/// last if it never does.
 pub(crate) fn until_services(noos: &mut Noos, expected: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -175,10 +203,30 @@ pub(crate) fn until_services(noos: &mut Noos, expected: &str) {
     }
 }
 
+/// Run `noos ping <member>` on `noos`'s node, and expect it to exit 0 and say nothing on stderr,
+/// so that from then on this node and `member` hold a connection to each other, for the 30 seconds
+/// either keeps one nobody uses.
+///
+/// What either then tells the other, such as a join the inviter admitted or the member's own
+/// leave, is one message on that connection. Without it, the node telling has to dial first, with
+/// a handshake, a hello and a sync with a record write on each side, all within the 5 seconds it
+/// gives one member to take an announcement or a leave, which a busy machine doesn't always
+/// finish: the other node is then never told, and nothing else tells it within the 10 seconds a
+/// test waits. The ping is bounded by the node's own 10 second ping limit instead.
 pub(crate) fn reach(noos: &mut Noos, member: NodeId) {
     stdout_of(noos, &["ping", &member.to_string()]);
 }
 
+/// Wait up to 10 seconds for `noos`'s node to list `member` in its network, as `noos net` does,
+/// and fail with `timed out waiting for this node to list <member>` if it never does.
+///
+/// A node doesn't count a member it hasn't heard joined as one, and takes nothing from it: a test
+/// that expects `noos services` to show a member's names waits for this first, so that the 10
+/// seconds it gives the names to arrive start once the member can give them.
+///
+/// The 10 seconds are one deadline: each time this asks the node for its network, it waits for
+/// the answer only as long as the deadline leaves, so a node that is slow to answer, or not
+/// running, can't stretch the wait past it.
 pub(crate) fn until_member(noos: &Noos, member: NodeId) {
     let deadline = Instant::now() + MEMBER_WAIT;
     loop {
@@ -187,6 +235,7 @@ pub(crate) fn until_member(noos: &Noos, member: NodeId) {
             !left.is_zero(),
             "timed out waiting for this node to list {member}"
         );
+        // The timer belongs to the runtime `block_on` makes, so it is made inside it.
         let answer = block_on(async {
             tokio::time::timeout(left, async {
                 let mut client = Client::connect(noos.config()).await?;
@@ -203,6 +252,8 @@ pub(crate) fn until_member(noos: &Noos, member: NodeId) {
     }
 }
 
+/// Run `noos forward <name> tcp:127.0.0.1:<port>`, wait until it accepts connections there, and
+/// return it with that first connection, which is joined like any other.
 fn forward_name(noos: &mut Noos, name: &str, port: u16) -> (Running, TcpStream) {
     let running = noos
         .reset_args()
@@ -212,6 +263,9 @@ fn forward_name(noos: &mut Noos, name: &str, port: u16) -> (Running, TcpStream) 
     (running, first_connection(v4(port), TcpStream::connect))
 }
 
+/// This node, run by the `noos` binary, in a network with an inviter.
+///
+/// Its fields go in the order they stop: this node before its `NOOS_HOME`.
 struct TwoNodes {
     run: Noos,
     _home: TempDir,
@@ -235,6 +289,7 @@ impl TwoNodes {
     }
 }
 
+/// A member that joins `inviter`'s network, in a data directory of its own.
 pub(crate) struct Member {
     pub(crate) node: LocalNode,
     _home: TempDir,
@@ -260,12 +315,14 @@ impl Member {
     }
 }
 
+/// Whether the services `node` lists name `name` as exposed by `by`.
 fn lists(node: &LocalNode, name: &str, by: NodeId) -> bool {
     node.services()
         .iter()
         .any(|service| service.name.as_str() == name && service.nodes.contains(&by))
 }
 
+/// Every file under `dir`, as bytes, leaving out what can't be read, such as a socket.
 fn files_under(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -282,12 +339,16 @@ fn files_under(dir: &Path) -> Vec<(String, Vec<u8>)> {
     found
 }
 
+/// Whether `haystack` holds `needle`.
 fn holds(haystack: &[u8], needle: &str) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle.as_bytes())
 }
 
+/// Within 10 seconds of `noos expose` exiting on one node, a member lists the name; within 10
+/// seconds of `noos unexpose` exiting, it doesn't. Both ways: a member's names reach this node, and
+/// this node's reach the member.
 #[test]
 fn names_reach_members_within_10_seconds_of_expose_and_unexpose() {
     let mut nodes = TwoNodes::start();
@@ -312,6 +373,8 @@ fn names_reach_members_within_10_seconds_of_expose_and_unexpose() {
     });
 }
 
+/// A node gives its members the names it exposes, and not their paths or addresses: neither
+/// `noos services` nor anything in the data folder of the node that received them holds them.
 #[test]
 fn names_are_given_without_their_paths_or_addresses() {
     let mut nodes = TwoNodes::start();
@@ -319,12 +382,14 @@ fn names_are_given_without_their_paths_or_addresses() {
     let member = nodes.inviter.id();
     let (our_port, their_port) = (free_port(), free_port());
     let (ours, theirs) = (tcp(our_port), tcp(their_port));
+    // Only Unix adds a socket's path to it.
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut addresses = vec![theirs.clone()];
 
     nodes.inviter.node().expose_tcp("web", &theirs);
     #[cfg(unix)]
     {
+        // Nothing need be there: exposing a path only records it.
         let path = std::env::temp_dir().join("their-secret-place.sock");
         nodes.inviter.node().expose("db", &path);
         addresses.push(path.display().to_string());
@@ -356,6 +421,9 @@ fn names_are_given_without_their_paths_or_addresses() {
     }
 }
 
+/// `noos services` prints one line per name exposed anywhere in the network, this node's
+/// included, ordered by name: the name, padded to the longest name's length plus two, then the ID
+/// of the node that exposes it, the one that exposed it last.
 #[test]
 fn services_lists_each_name_with_the_node_that_exposed_it_last() {
     let mut nodes = TwoNodes::start();
@@ -388,6 +456,7 @@ fn services_lists_each_name_with_the_node_that_exposed_it_last() {
     );
 }
 
+/// With no names exposed anywhere, `noos services` prints nothing.
 #[test]
 fn with_no_names_services_prints_nothing() {
     let mut nodes = TwoNodes::start();
@@ -398,6 +467,8 @@ fn with_no_names_services_prints_nothing() {
     assert_eq!(output.stderr, b"");
 }
 
+/// `noos services` starts a node that isn't running, as `noos exposed` does, and lists the names
+/// it exposes.
 #[test]
 fn services_starts_the_node_like_exposed() {
     let mut run = Noos::new();
@@ -413,6 +484,8 @@ fn services_starts_the_node_like_exposed() {
     );
 }
 
+/// A member this node can't reach is still listed with the names it last gave, also after this
+/// node restarts.
 #[test]
 fn a_member_that_cannot_be_reached_is_listed_with_the_names_it_last_gave() {
     let mut nodes = TwoNodes::start();
@@ -431,9 +504,11 @@ fn a_member_that_cannot_be_reached_is_listed_with_the_names_it_last_gave() {
     assert_eq!(services(&mut nodes.run), expected, "after a restart");
 }
 
+/// A member that leaves the network is no longer listed, nor are its names.
 #[test]
 fn a_member_that_leaves_is_no_longer_listed() {
     let mut nodes = TwoNodes::start();
+    // The inviter tells this node of the join on a connection the two hold.
     reach(&mut nodes.run, nodes.inviter.id());
     let second = Member::join(&nodes.inviter);
     until_member(&nodes.run, second.id());
@@ -443,6 +518,7 @@ fn a_member_that_leaves_is_no_longer_listed() {
         &mut nodes.run,
         &listing(&[("web", Some(port), &[second.id()])]),
     );
+    // The member tells this node it leaves on a connection the two hold.
     reach(&mut nodes.run, second.id());
 
     second.node.leave();
@@ -450,6 +526,8 @@ fn a_member_that_leaves_is_no_longer_listed() {
     until_services(&mut nodes.run, "");
 }
 
+/// A member removed from the network is no longer listed, nor are its names, as soon as
+/// `noos remove` exits.
 #[test]
 fn a_removed_member_is_no_longer_listed() {
     let mut nodes = TwoNodes::start();
@@ -466,6 +544,8 @@ fn a_removed_member_is_no_longer_listed() {
     assert_eq!(services(&mut nodes.run), "");
 }
 
+/// `noos forward <NAME> <PATH>` works as `noos forward <NODE_ID>:<NAME> <PATH>` does: bytes pass
+/// both ways, and it prints nothing while it works.
 #[test]
 fn forward_by_name_carries_bytes_and_prints_nothing() {
     let mut nodes = TwoNodes::start();
@@ -491,6 +571,7 @@ fn forward_by_name_carries_bytes_and_prints_nothing() {
     stop_quietly(running);
 }
 
+/// A connection goes to the node that exposed the name last, this node or a member.
 #[test]
 fn forward_by_name_uses_the_node_that_exposed_the_name_last() {
     let mut nodes = TwoNodes::start();
@@ -522,6 +603,8 @@ fn forward_by_name_uses_the_node_that_exposed_the_name_last() {
     stop_quietly(running);
 }
 
+/// Exposing a name a member exposes takes it over, printing nothing: every member lists only
+/// this node for it.
 #[test]
 fn exposing_a_name_a_member_exposes_takes_it_over_and_prints_nothing() {
     let mut nodes = TwoNodes::start();
@@ -545,6 +628,8 @@ fn exposing_a_name_a_member_exposes_takes_it_over_and_prints_nothing() {
     });
 }
 
+/// A connection already open to the node a name was taken from stays open, while new ones go to
+/// the node that took it.
 #[test]
 fn a_connection_open_to_the_node_a_name_was_taken_from_stays_open() {
     let mut nodes = TwoNodes::start();
@@ -572,6 +657,7 @@ fn a_connection_open_to_the_node_a_name_was_taken_from_stays_open() {
     stop_quietly(running);
 }
 
+/// A node in no network forwards a name it exposes itself.
 #[test]
 fn forward_by_name_uses_this_node_outside_a_network() {
     let port = free_port();
@@ -587,10 +673,13 @@ fn forward_by_name_uses_this_node_outside_a_network() {
     stop_quietly(running);
 }
 
+/// When the node that exposes the name can't be reached, the connection is closed without any
+/// bytes and `noos: no node serves <NAME>` printed.
 #[test]
 fn forward_by_name_reports_the_node_that_exposes_it_when_it_cannot_be_reached() {
     let inviter = Inviter::spawn();
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
+    // A node of the test's own, so it gives up on a member sooner than a person's would.
     let node = LocalNode::in_dir_with(&home, |config| {
         config.ping_limit = Duration::from_secs(2);
     });
@@ -603,6 +692,7 @@ fn forward_by_name_reports_the_node_that_exposes_it_when_it_cannot_be_reached() 
     let gone = member.id();
     until_services(&mut run, &listing(&[("web", Some(port), &[gone])]));
 
+    // It goes away, and is still listed with the name it gave.
     drop(member);
     assert_eq!(services(&mut run), listing(&[("web", Some(port), &[gone])]));
 
@@ -611,6 +701,8 @@ fn forward_by_name_reports_the_node_that_exposes_it_when_it_cannot_be_reached() 
     refused(&mut running, first, "noos: no node serves web");
 }
 
+/// When no node exposes the name, each connection is closed without any bytes, `noos forward`
+/// says `noos: no node serves <NAME>`, and keeps running.
 #[test]
 fn a_connection_no_node_serves_is_closed_and_reported() {
     let mut nodes = TwoNodes::start();
@@ -622,6 +714,9 @@ fn a_connection_no_node_serves_is_closed_and_reported() {
     refused(&mut running, connect(v4(local)), "noos: no node serves web");
 }
 
+/// Members on the previous release that expose the same name, and no newer member, are all
+/// listed, and a connection tries them in turn by node ID, passing over one that doesn't accept
+/// it, as before.
 #[test]
 fn forward_by_name_tries_each_previous_release_member_in_turn() {
     let mut nodes = TwoNodes::start();
@@ -630,6 +725,7 @@ fn forward_by_name_tries_each_previous_release_member_in_turn() {
             config.withhold(noos_node::Shared::ExposureTimes);
         })
     };
+    // The inviter tells this node of each join on a connection the two hold.
     reach(&mut nodes.run, nodes.inviter.id());
     let mut members = [old(&nodes.inviter), old(&nodes.inviter)];
     members.sort_by_key(Member::id);
@@ -638,6 +734,7 @@ fn forward_by_name_tries_each_previous_release_member_in_turn() {
     }
     let port = free_port();
     let _server = Labelled::serve(port, "second");
+    // Nothing listens at the first's.
     members[0].node.expose_tcp("web", &tcp(free_port()));
     members[1].node.expose_tcp("web", &tcp(port));
     until_services(
@@ -652,6 +749,8 @@ fn forward_by_name_tries_each_previous_release_member_in_turn() {
     stop_quietly(running);
 }
 
+/// When the node that exposes the name doesn't accept the connection, it is closed and reported
+/// the same way.
 #[test]
 fn a_connection_no_node_accepts_is_closed_and_reported() {
     let mut nodes = TwoNodes::start();
@@ -662,6 +761,7 @@ fn a_connection_no_node_accepts_is_closed_and_reported() {
         &mut nodes.run,
         &listing(&[("web", Some(theirs), &[nodes.inviter.id()])]),
     );
+    // Nothing listens at this node's, which takes the name over.
     stdout_of(&mut nodes.run, &["expose", "web", &tcp(ours)]);
     until_services(&mut nodes.run, &listing(&[("web", Some(ours), &[this])]));
 
@@ -670,6 +770,8 @@ fn a_connection_no_node_accepts_is_closed_and_reported() {
     refused(&mut running, first, "noos: no node serves web");
 }
 
+/// `noos forward <NAME> <PATH>` starts when no node exposes the name yet, and uses the nodes that
+/// expose it as each connection arrives.
 #[test]
 fn forward_by_name_starts_before_any_node_exposes_the_name() {
     let mut nodes = TwoNodes::start();
@@ -692,15 +794,20 @@ fn forward_by_name_starts_before_any_node_exposes_the_name() {
     stop_quietly(running);
 }
 
+/// A member on a release from before this feature gives no names, though it exposes some: it
+/// isn't listed, and isn't forwarded to by name. It still joins, is listed by `noos net`, and
+/// answers `noos ping`.
 #[test]
 fn a_member_on_an_older_release_gives_no_names() {
     let mut nodes = TwoNodes::start();
+    // A node that doesn't give its names, as noos 0.1.15 and earlier don't.
     let old = Member::join_with(&nodes.inviter, |config| {
         config.withhold(noos_node::Shared::Services);
     });
     let port = free_port();
     let _server = Labelled::serve(port, "old");
     old.node.expose_tcp("web", &tcp(port));
+    // A member on this release, whose names show that names have had time to arrive.
     let db = free_port();
     nodes.inviter.node().expose_tcp("db", &tcp(db));
     let this = nodes.this();
@@ -720,6 +827,7 @@ fn a_member_on_an_older_release_gives_no_names() {
     stdout_of(&mut nodes.run, &["ping", &old.id().to_string()]);
 }
 
+/// A name alone that isn't a valid name is a usage error, exit 2, before a node is started.
 #[test]
 fn forward_by_a_name_that_is_not_valid_is_a_usage_error() {
     let mut noos = Noos::new();
@@ -730,12 +838,14 @@ fn forward_by_a_name_that_is_not_valid_is_a_usage_error() {
     assert!(!node_running(noos.config()));
 }
 
+/// A member that stands in for one on the previous release, which gives its names without ports.
 fn previous_release_member(inviter: &Inviter) -> Member {
     Member::join_with(inviter, |config| {
         config.withhold(noos_node::Shared::ExposureTimes);
     })
 }
 
+/// The port and nodes `node` lists for `name`, or `None` when it doesn't list it.
 fn port_listed(node: &LocalNode, name: &str) -> Option<(Option<u16>, Vec<NodeId>)> {
     node.services()
         .into_iter()
@@ -743,6 +853,9 @@ fn port_listed(node: &LocalNode, name: &str) -> Option<(Option<u16>, Vec<NodeId>
         .map(|service| (service.port, service.nodes))
 }
 
+/// `noos services` prints after each name, padded with spaces to the longest name's length plus
+/// two, its port or `-`, padded with spaces to the longest of those plus two, then the IDs of the
+/// nodes that expose it.
 #[test]
 fn services_prints_each_names_port_or_a_dash_between_the_name_and_the_nodes() {
     let mut nodes = TwoNodes::start();
@@ -766,6 +879,7 @@ fn services_prints_each_names_port_or_a_dash_between_the_name_and_the_nodes() {
     );
 }
 
+/// With only names that have no port, the port column is `-` padded to three.
 #[test]
 fn services_pads_a_column_of_dashes_to_three() {
     let mut nodes = TwoNodes::start();
@@ -775,6 +889,9 @@ fn services_pads_a_column_of_dashes_to_three() {
     until_services(&mut nodes.run, &format!("web  -  {}\n", old.id()));
 }
 
+/// `noos services` shows the port of a TCP address whatever its host, and a name this node
+/// exposes again with its new port. A Unix socket's path has no port, even one that looks like a
+/// TCP address.
 #[test]
 fn services_shows_the_port_of_the_address_a_name_is_exposed_at_now() {
     let mut run = Noos::new();
@@ -797,6 +914,8 @@ fn services_shows_the_port_of_the_address_a_name_is_exposed_at_now() {
     }
 }
 
+/// Every member learns a name's port, and each change to it, within 10 seconds of the `noos
+/// expose` that sets it exiting: both ways.
 #[test]
 fn a_names_port_and_each_change_to_it_reach_members_within_10_seconds() {
     let mut nodes = TwoNodes::start();
@@ -827,6 +946,9 @@ fn a_names_port_and_each_change_to_it_reach_members_within_10_seconds() {
     );
 }
 
+/// A name exposed by a member on the previous release, which gives no ports, is shown with `-`.
+/// When a member on this release exposes it too, that member's port is shown, and once it
+/// unexposes it, `-` again.
 #[test]
 fn a_previous_release_members_names_are_shown_with_a_dash() {
     let mut nodes = TwoNodes::start();
@@ -842,6 +964,7 @@ fn a_previous_release_members_names_are_shown_with_a_dash() {
     until_services(&mut nodes.run, &listing(&[("web", None, &[old.id()])]));
 }
 
+/// Once [`reach`] returns, this node and the member hold a connection to each other.
 #[test]
 fn reach_leaves_this_node_and_the_member_holding_a_connection() {
     let mut nodes = TwoNodes::start();
@@ -864,6 +987,8 @@ fn reach_leaves_this_node_and_the_member_holding_a_connection() {
     );
 }
 
+/// Once this node has [reached](reach) the inviter, it lists a member that joins as soon as the
+/// join returns: the inviter told it on the connection the two hold.
 #[test]
 fn a_join_after_this_node_reached_the_inviter_is_listed_when_it_returns() {
     let mut nodes = TwoNodes::start();
@@ -875,9 +1000,11 @@ fn a_join_after_this_node_reached_the_inviter_is_listed_when_it_returns() {
     assert!(ours.is_member(second.id()), "{ours:?}");
 }
 
+/// [`until_member`] returns once this node lists the member, and not before.
 #[test]
 fn until_member_returns_once_this_node_lists_the_member() {
     let mut nodes = TwoNodes::start();
+    // The inviter tells this node of the join on a connection the two hold.
     reach(&mut nodes.run, nodes.inviter.id());
     let second = Member::join(&nodes.inviter);
 
@@ -886,6 +1013,7 @@ fn until_member_returns_once_this_node_lists_the_member() {
     assert!(listed(&network(nodes.run.config())).contains(&second.id()));
 }
 
+/// [`until_member`] fails, naming the node, when this node doesn't list it within 10 seconds.
 #[test]
 #[should_panic(expected = "timed out waiting for this node to list ")]
 fn until_member_fails_for_a_node_this_node_never_lists() {
@@ -895,8 +1023,12 @@ fn until_member_fails_for_a_node_this_node_never_lists() {
     until_member(&nodes.run, stranger.id());
 }
 
+/// [`until_member`] gives up within its own 10 seconds, naming the node, when this node never
+/// answers at all: what it asks the node counts against those same 10 seconds, rather than
+/// starting a wait of its own.
 #[test]
 fn until_member_gives_up_within_10_seconds_when_this_node_never_answers() {
+    // No node runs in this one's `NOOS_HOME`.
     let noos = Noos::new();
     let stranger = LocalNode::spawn();
     let started = Instant::now();
@@ -919,6 +1051,8 @@ fn until_member_gives_up_within_10_seconds_when_this_node_never_answers() {
     assert!(took < Duration::from_secs(11), "took {took:?}");
 }
 
+/// A member that this node has [reached](reach) has told this node it leaves when its leave
+/// returns: this node lists it nowhere.
 #[test]
 fn a_member_this_node_reached_has_told_it_of_its_leave_when_leave_returns() {
     let mut nodes = TwoNodes::start();

@@ -1,3 +1,14 @@
+//! Usage: how busy a node's machine is, which it measures every 10 seconds, and how each
+//! member's reaches the others.
+//!
+//! Each node here runs on a machine of its own whose free memory a test sets and changes: a
+//! test root whose `/proc/meminfo` names it, for a node on Linux, and a `vm_stat` that prints
+//! it, for a node on macOS. Its CPU model, named the same two ways as in the hardware tests,
+//! tells two machines apart.
+//!
+//! These tests wait for real measurements, 10 seconds apart, so they get longer than
+//! [`TEST_TIMEOUT`](crate::common::TEST_TIMEOUT) to finish in.
+
 use std::{
     fs,
     future::Future,
@@ -21,20 +32,32 @@ use crate::common::{
 };
 use crate::protocols::{Peer, read_frame, refusal, write_frame};
 
+/// The ALPN members give each other their usage on, spelled out here rather than read from
+/// the crate: it is the name another implementation dials, so renaming it has to be a
+/// decision.
 const USAGE_ALPN: &[u8] = b"noos/usage/1";
 
+/// The messages on the usage protocol, spelled out for the same reason: the order of the
+/// variants is part of the encoding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum UsageWire {
+    /// What the dialler sends: the network it claims, and its usage.
     Usage { network: [u8; 16], usage: Usage },
+    /// "I stored it."
     Ack,
 }
 
+/// How often a node measures its usage.
 const EVERY: Duration = Duration::from_secs(10);
 
+/// How long a member's usage may take to reach another member once measured.
 const REACHES_WITHIN: Duration = Duration::from_secs(15);
 
+/// How long a member's usage is shown after it was received.
 const KEPT_FOR: Duration = Duration::from_secs(30);
 
+/// Await `test`, failing it if it is still going after `limit`.
+/// The body is boxed, as [`bounded`](crate::common::bounded) boxes it.
 fn bounded_for<T>(limit: Duration, test: impl Future<Output = T>) -> impl Future<Output = T> {
     let test = Box::pin(test);
     async move {
@@ -47,11 +70,13 @@ fn bounded_for<T>(limit: Duration, test: impl Future<Output = T>) -> impl Future
 
 const GIB_KIB: u64 = 1 << 20;
 
+/// A machine for one node: a test root and a tools directory.
 struct Machine {
     dir: TempDir,
 }
 
 impl Machine {
+    /// A machine whose CPU is `model`, with `free` KiB of memory free.
     fn new(model: &str, free: u64) -> Machine {
         let dir = tempfile::tempdir().expect("a temp dir for a machine");
         let machine = Machine { dir };
@@ -96,6 +121,8 @@ impl Machine {
         fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).expect("make it runnable");
     }
 
+    /// Make `free` KiB of this machine's memory free, a multiple of 4: available to new
+    /// work on Linux, and free 4 KiB pages on macOS.
     fn set_free(&self, free: u64) {
         fs::write(
             self.root().join("proc/meminfo"),
@@ -116,6 +143,7 @@ impl Machine {
         .expect("write what vm_stat prints");
     }
 
+    /// Run the node `config` describes on this machine.
     fn host(&self, config: &mut Config) {
         config.test_root = Some(self.root());
         config.tool_path = Some(self.bin().into_os_string());
@@ -127,6 +155,7 @@ async fn node_on(machine: &Machine) -> TestNode {
     spawn_changing_config(|config| machine.host(config)).await
 }
 
+/// A node on `machine` standing in for a node on noos 0.1.11 or earlier: no usage protocol.
 async fn old_node_on(machine: &Machine) -> TestNode {
     spawn_changing_config(|config| {
         machine.host(config);
@@ -152,6 +181,7 @@ async fn resources(client: &mut Client) -> Resources {
         .expect("the node reports resources")
 }
 
+/// The usage `resources` shows for the member `node`.
 fn member_usage(resources: &Resources, node: NodeId) -> Usage {
     resources
         .members
@@ -162,6 +192,7 @@ fn member_usage(resources: &Resources, node: NodeId) -> Usage {
         .clone()
 }
 
+/// The CPU model `resources` shows for the member `node`.
 fn member_model(resources: &Resources, node: NodeId) -> Option<String> {
     resources
         .members
@@ -172,6 +203,8 @@ fn member_model(resources: &Resources, node: NodeId) -> Option<String> {
         .map(|cpu| cpu.model.clone())
 }
 
+/// Ask `client`'s node until `settled` holds, failing after `within` with what it showed
+/// last. When it holds, as close to that moment as asking every 50 ms gets.
 async fn until(
     client: &mut Client,
     within: Duration,
@@ -192,6 +225,7 @@ async fn until(
     }
 }
 
+/// Wait until `client`'s node shows its own free memory as `kib` KiB.
 async fn until_own_free(client: &mut Client, within: Duration, kib: u64) -> Instant {
     let (at, _) = until(client, within, &format!("own free is {kib} KiB"), |shown| {
         shown.usage.free == Some(kib * 1024)
@@ -200,6 +234,7 @@ async fn until_own_free(client: &mut Client, within: Duration, kib: u64) -> Inst
     at
 }
 
+/// Wait until `client`'s node shows `node`'s free memory as `kib` KiB.
 async fn until_member_free(
     client: &mut Client,
     within: Duration,
@@ -221,6 +256,7 @@ async fn until_member_free(
     at
 }
 
+/// Until it first measures, 10 seconds after it starts, a node knows none of its usage.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_nodes_own_usage_is_unknown_until_its_first_measurement() {
     bounded_for(Duration::from_secs(60), async {
@@ -263,6 +299,8 @@ async fn a_node_measures_its_usage_every_10_seconds() {
     .await;
 }
 
+/// A member's usage reaches another member within 15 seconds of the member measuring it,
+/// which is when the member itself shows it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_members_usage_reaches_another_member_within_15_seconds_of_being_measured() {
     bounded_for(Duration::from_secs(90), async {
@@ -289,11 +327,14 @@ async fn a_members_usage_reaches_another_member_within_15_seconds_of_being_measu
         let took = arrived.saturating_duration_since(measured);
         assert!(took <= REACHES_WITHIN, "took {took:?} to arrive");
 
+        // And the other way round.
         until_member_free(&mut client_b, REACHES_WITHIN, a.id(), 8 * GIB_KIB).await;
     })
     .await;
 }
 
+/// A member that stops is shown with the usage it last gave until 30 seconds after that,
+/// then with its usage unknown, and still with its hardware.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_not_heard_from_in_30_seconds_shows_unknown_usage_and_keeps_its_hardware() {
     bounded_for(Duration::from_secs(120), async {
@@ -311,6 +352,8 @@ async fn a_member_not_heard_from_in_30_seconds_shows_unknown_usage_and_keeps_its
         let _b = b.stop().await;
         let stopped = Instant::now();
 
+        // B gave its usage at most 10 seconds before it stopped, so it is still shown 15
+        // seconds after.
         tokio::time::sleep(Duration::from_secs(15)).await;
         let shown = resources(&mut client_a).await;
         assert_eq!(
@@ -335,6 +378,7 @@ async fn a_member_not_heard_from_in_30_seconds_shows_unknown_usage_and_keeps_its
     .await;
 }
 
+/// A member that never gave any usage, such as one that is never there, shows it unknown.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_never_heard_from_shows_unknown_usage() {
     bounded_for(Duration::from_secs(60), async {
@@ -356,6 +400,7 @@ async fn a_member_never_heard_from_shows_unknown_usage() {
     .await;
 }
 
+/// A usage protocol handler that keeps every message it is given, and acknowledges it.
 #[derive(Debug, Clone, Default)]
 struct Collector(Arc<Mutex<Vec<UsageWire>>>);
 
@@ -379,6 +424,7 @@ impl ProtocolHandler for Collector {
     }
 }
 
+/// A node gives its usage to the members its record lists, and not to a node that left.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_gives_its_usage_only_to_members_of_its_network() {
     bounded_for(Duration::from_secs(60), async {
@@ -423,6 +469,7 @@ async fn a_node_gives_its_usage_only_to_members_of_its_network() {
     .await;
 }
 
+/// A member that gives its usage is acknowledged, and shown with it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_gives_its_usage_is_shown_with_it() {
     bounded_for(Duration::from_secs(30), async {
@@ -464,6 +511,8 @@ async fn a_member_that_gives_its_usage_is_shown_with_it() {
     .await;
 }
 
+/// A stranger, or a member claiming another network, is refused, and what it gave is
+/// never shown.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_is_refused_and_its_usage_is_never_kept() {
     bounded_for(Duration::from_secs(30), async {
@@ -515,6 +564,8 @@ async fn a_stranger_is_refused_and_its_usage_is_never_kept() {
     .await;
 }
 
+/// A member on noos 0.1.11 or earlier gives no usage, so it shows its hardware with its
+/// usage unknown, and still joins, lists and pings as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn members_on_noos_0_1_11_show_unknown_usage_and_still_join_net_and_ping() {
     bounded_for(Duration::from_secs(90), async {
@@ -527,6 +578,7 @@ async fn members_on_noos_0_1_11_show_unknown_usage_and_still_join_net_and_ping()
         let old = old_node_on(&machines[1]).await;
         let new_2 = node_on(&machines[2]).await;
 
+        // An old node joins a new one, and a new one joins through the old one.
         join(&new, &old).await;
         join(&old, &new_2).await;
 
@@ -549,6 +601,7 @@ async fn members_on_noos_0_1_11_show_unknown_usage_and_still_join_net_and_ping()
             }
         }
 
+        // New 2's usage arriving is what says New had the time to hear from both.
         until_member_free(
             &mut client_new,
             EVERY + REACHES_WITHIN,

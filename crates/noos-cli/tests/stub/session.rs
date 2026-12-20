@@ -1,3 +1,11 @@
+//! Runs a command in a new session, as a terminal runs its shell, so a test can send a signal to
+//! every process of that session without reaching the test's own: built by cargo like noos itself.
+//!
+//! `noos-test-session <PROGRAM> [ARGS]...` starts a new session, prints its ID, which is its own
+//! process ID, and a newline on stdout, then becomes `<PROGRAM>` with `<ARGS>`, keeping that ID. A
+//! failure prints `noos-test-session: <error>` on stderr and exits 1. Linux and macOS only:
+//! elsewhere it always fails.
+
 use std::process::ExitCode;
 
 #[cfg(unix)]
@@ -19,6 +27,7 @@ fn main() -> ExitCode {
         return fail(&format!("stdout: {err}"));
     }
 
+    // Only returns if it failed.
     let err = Command::new(&program).args(args).exec();
     fail(&format!("{}: {err}", program.to_string_lossy()))
 }

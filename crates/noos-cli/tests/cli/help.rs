@@ -1,3 +1,5 @@
+//! Help pages list the right commands, descriptions, and arguments.
+
 use crate::common::{SPECS, help_section, noos};
 
 fn stdout_of(args: &[&str]) -> String {
@@ -6,6 +8,11 @@ fn stdout_of(args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("help should be UTF-8")
 }
 
+/// The `Options:` section of a help page as `(flag, description)` rows.
+///
+/// Flags are indented to line up with short ones (`-h, --help`), deeper than the rows
+/// [`help_section`] reads, and with a long description a page puts each description on the
+/// line under its flag and a blank line between flags. Both layouts are one row per flag here.
 fn option_rows(help: &str) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
 
@@ -49,6 +56,7 @@ fn top_level_help_lists_every_command() {
     assert!(help.contains("Usage: noos <COMMAND>"));
 }
 
+/// The first lines of `noos --help`: the description, a blank line, and usage.
 const TOP_LEVEL_HEAD: [&str; 3] = [
     "Private distributed harness for personal assistant agents.",
     "",
@@ -63,6 +71,7 @@ fn top_level_long_help_starts_with_description_then_usage() {
     assert_eq!(head, TOP_LEVEL_HEAD, "`noos --help` printed:\n{help}");
 }
 
+/// `noos -h` keeps its own, shorter description: the package's.
 #[test]
 fn top_level_short_help_starts_with_description_then_usage() {
     let help = stdout_of(&["-h"]);
@@ -105,6 +114,8 @@ fn command_help_shows_description_usage_and_arguments() {
             );
         }
 
+        // Each flag is listed, in the words the table has for it, next to the `--help` every
+        // command has.
         let options = option_rows(&help);
         for (flag, description) in spec.options {
             assert!(
@@ -158,6 +169,9 @@ fn help_subcommand_matches_help_flag() {
     }
 }
 
+/// The commands that offer and serve sockets, and those that run commands on members, read as
+/// their issues give them in `noos --help`, aligned with the other commands, and in alphabetical
+/// order with them. `accept-runs` is the longest name, so the column is the one it sets.
 #[test]
 fn top_level_help_lists_the_socket_commands_aligned() {
     let help = stdout_of(&["--help"]);
@@ -171,6 +185,7 @@ fn top_level_help_lists_the_socket_commands_aligned() {
         "  forward      Serve a member's exposed socket at a local path",
         "  run          Run a command on a member",
         "  unexpose     Stop offering a socket",
+        // An existing command, to show the column is the one they all share.
         "  resources    Show the hardware of every node in this network",
     ] {
         assert!(
@@ -189,6 +204,8 @@ fn top_level_help_lists_the_socket_commands_aligned() {
     assert_eq!(names, sorted, "commands in alphabetical order");
 }
 
+/// `services` reads as the issue gives it in `noos --help`, aligned with the other commands and in
+/// alphabetical order with them.
 #[test]
 fn top_level_help_lists_services_aligned() {
     let help = stdout_of(&["--help"]);
@@ -217,6 +234,8 @@ fn top_level_help_lists_services_aligned() {
     );
 }
 
+/// `noos forward --help` says that the node ID may be left out to use any node that exposes the
+/// name, and still shows the `<NODE_ID>:<NAME>` form.
 #[test]
 fn forward_help_says_the_node_id_may_be_left_out() {
     let help = stdout_of(&["forward", "--help"]);
@@ -235,6 +254,8 @@ fn forward_help_says_the_node_id_may_be_left_out() {
     );
 }
 
+/// `connect` reads as given in `noos --help`, aligned with the other commands and in alphabetical
+/// order with them: between `accept-runs` and `dns`.
 #[test]
 fn top_level_help_lists_connect_aligned() {
     let help = stdout_of(&["--help"]);
@@ -260,6 +281,8 @@ fn top_level_help_lists_connect_aligned() {
     );
 }
 
+/// `noos connect --help` says what it does, shows the `<[NODE_ID:]NAME>` form, and gives the SSH
+/// `ProxyCommand` example, on a line of its own, after the description and before the usage.
 #[test]
 fn connect_help_gives_the_ssh_proxy_command_example() {
     let help = stdout_of(&["connect", "--help"]);
@@ -289,6 +312,8 @@ fn connect_help_gives_the_ssh_proxy_command_example() {
     );
 }
 
+/// `dns` reads as the issue gives it in `noos --help`, aligned with the other commands and in
+/// alphabetical order with them: between `connect` and `expose`.
 #[test]
 fn top_level_help_lists_dns_aligned() {
     let help = stdout_of(&["--help"]);

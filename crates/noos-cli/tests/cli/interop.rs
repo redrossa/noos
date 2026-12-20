@@ -1,7 +1,16 @@
+//! A node the `noos` binary runs and a node another program runs, in one network: each joins
+//! with the other's invite, each lists the other, and each pings the other.
+//!
+//! The other node is a `noos_node::Node` inside this test process, which is what a node on
+//! another machine is to this one: a node it reaches over iroh, whatever runs it. Nothing a
+//! node says to another node depends on the platform it runs on, so a Windows build that
+//! passes these talks to a Linux build the same way two Linux builds do, and the reverse.
+
 use noos_node::{Client, Invite, NodeId, Route};
 
 use crate::common::{Inviter, LocalNode, Noos, block_on, listed, network, node_id, wait_until};
 
+/// Ask the node in `config` to ping `member`, the way `noos ping` asks it.
 fn ping_from(config: &noos_node::Config, member: NodeId) -> Route {
     block_on(async {
         let mut client = Client::connect(config).await.expect("connect to the node");
@@ -9,6 +18,8 @@ fn ping_from(config: &noos_node::Config, member: NodeId) -> Route {
     })
 }
 
+/// `noos ping <member>` exits 0 and prints `<short id>: <time> ms, <route>, post-quantum`: the
+/// other node is on this version too.
 fn noos_pings(run: &mut Noos, member: NodeId) {
     let output = run
         .reset_args()
@@ -34,6 +45,8 @@ fn noos_pings(run: &mut Noos, member: NodeId) {
     );
 }
 
+/// Another node joins with a code `noos invite` printed; within 10 seconds each lists the
+/// other as a member, and each pings the other.
 #[test]
 fn another_node_joins_with_a_code_from_noos_invite() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -68,6 +81,8 @@ fn another_node_joins_with_a_code_from_noos_invite() {
     ping_from(other.config(), this);
 }
 
+/// `noos join` with another node's code exits 0 and prints nothing; within 10 seconds each lists
+/// the other as a member, and each pings the other.
 #[test]
 fn noos_joins_with_a_code_from_another_node() {
     let other = Inviter::spawn();

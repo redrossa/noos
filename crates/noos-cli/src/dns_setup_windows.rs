@@ -1,3 +1,58 @@
+//! What `noos dns setup` and `noos dns remove` change on Windows, and how.
+//!
+//! # The problem
+//!
+//! `noos dns` serves the network's services on `127.77.0.x` addresses, which Windows has on its
+//! loopback already, at the ports they were exposed at, and the node answers DNS queries for their
+//! names. But Windows asks its own DNS servers about every name, and sends a lookup to port 53
+//! only, so `basalt.reno.noos` resolves nowhere until Windows is told to ask the node.
+//!
+//! # What the commands do
+//!
+//! `noos dns setup`, run from an elevated shell, adds one rule to the Name Resolution Policy
+//! Table (NRPT), the table of rules Windows' DNS client follows before anything else: every
+//! lookup of a name ending in `.noos` goes to `127.0.0.1`, at port 53. Windows keeps the rule, in
+//! its registry, across restarts, whether the node runs or not, and `Get-DnsClientNrptRule` shows
+//! it. Then it turns `noos dns` on. `noos dns remove` takes the rule away again and turns `noos
+//! dns` off. Nothing is redirected: a service is reached at the port it was exposed at, on its
+//! own address, as `noos dns` lists it.
+//!
+//! The rule is the one with the display name [`RULE_NAME`] and the namespace `.noos`; every other
+//! rule stays as it is. The work runs in Windows PowerShell, whose cmdlets are the documented way
+//! to change the NRPT, with what they print left out.
+//!
+//! Both commands check first that the shell is elevated, from the groups `whoami /groups` shows:
+//! the Administrators group, and a high, or system, integrity level. Without them they fail with
+//! `noos dns <action> needs administrator rights`, before anything else.
+//!
+//! # The node runs as the user
+//!
+//! A process started from an elevated shell is elevated too, and so would be a node that a
+//! command run there starts, in the foreground or in the background: `noos start --foreground`,
+//! `noos start`, `noos dns setup`, or any command that starts the node. Members' commands would
+//! then run as an administrator. Windows can't take rights away from a running process, so from
+//! an elevated shell noos starts itself again with the rights of a basic user, as `runas
+//! /trustlevel:0x20000` gives them: the same user, with the Administrators group used for deny
+//! only, the privileges of an administrator taken away, and a medium integrity level.
+//! `noos_sys::basic_user` starts it so, in this console, with this process's environment, folder
+//! and standard handles.
+//!
+//! `noos start --foreground` starts `noos start --foreground --unelevated`, waits for it, and
+//! exits as it exits, saying nothing of its own: the node shares its console, so it logs and
+//! stops on Ctrl+C, Ctrl+Break and the console closing as ever, and `noos stop` stops it. With
+//! `--unelevated`, a node that still finds itself elevated fails rather than start itself again.
+//! A command that starts the node in the background starts `noos --start-as-user <FILE>`, which no
+//! help shows, which starts the node as `noos start` does, with this command's environment, read
+//! from a file private to the user that it deletes, and says nothing: the command waits for it,
+//! then for the node, and says what failed itself. Either way, when the program can't be started
+//! without administrator rights, the command fails, and no node starts.
+//!
+//! An older noos ran a node in the foreground from an elevated shell as an administrator, and said
+//! so in its data directory as it started ([`ADMINISTRATOR_MARK`]). `noos dns setup` and `noos dns
+//! remove` don't reuse such a node, which may still run: they fail with
+//! [`ADMINISTRATOR_NODE`], changing nothing. `noos dns remove` with nothing to undo succeeds,
+//! changing nothing, all the same.
+
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -7,25 +62,39 @@ use std::{
 
 use noos_node::DnsAddress;
 
+/// The display name of the NRPT rule `noos dns setup` adds, which is how it finds the rule again.
 pub const RULE_NAME: &str = "noos";
 
+/// The namespace of the rule: every name ending in `.noos`.
 const NAMESPACE: &str = ".noos";
 
+/// What the rule says about itself, as `Get-DnsClientNrptRule` shows it.
 const RULE_COMMENT: &str = "Sends the lookups of .noos names to the noos node; noos dns remove \
                             takes it away";
 
+/// The only port Windows sends lookups to.
 const DNS_PORT: u16 = 53;
 
+/// The integrity levels of an elevated process, as `whoami /groups` shows their SIDs: high, and
+/// system.
 const ELEVATED_LEVELS: [&str; 2] = ["\"S-1-16-12288\"", "\"S-1-16-16384\""];
 
+/// The Administrators group's SID, as `whoami /groups` shows it.
 const ADMINISTRATORS: &str = "\"S-1-5-32-544\"";
 
+/// The error of `noos dns <action>` run from a shell that isn't elevated.
 pub fn needs_rights(action: &str) -> io::Error {
     io::Error::other(format!("noos dns {action} needs administrator rights"))
 }
 
+/// What a command run from an elevated shell fails with when it can't start the node without
+/// administrator rights, before the reason.
 pub const UNELEVATED_FAILED: &str = "couldn't start the node without administrator rights";
 
+/// Privileges that only an administrator's token holds, as `whoami /priv` names them, which no
+/// language changes. A basic user's token, as `runas /trustlevel:0x20000` makes it, has none of
+/// them, even where it keeps a high integrity level and lists the Administrators group, used for
+/// deny only: on a Windows with User Account Control off, as GitHub's runners are.
 const ADMINISTRATOR_PRIVILEGES: [&str; 4] = [
     "\"SeTakeOwnershipPrivilege\"",
     "\"SeBackupPrivilege\"",
@@ -33,6 +102,10 @@ const ADMINISTRATOR_PRIVILEGES: [&str; 4] = [
     "\"SeLoadDriverPrivilege\"",
 ];
 
+/// Whether this process runs as an administrator, elevated: `whoami /groups` shows the
+/// Administrators group and a high, or system, integrity level, and `whoami /priv` an
+/// administrator's privilege ([`ADMINISTRATOR_PRIVILEGES`]). A `whoami` that can't say is taken
+/// as no.
 pub fn elevated() -> bool {
     let whoami = |what: &str| {
         Command::new(system32("whoami.exe"))
@@ -59,19 +132,34 @@ pub fn elevated() -> bool {
     })
 }
 
+/// What `noos dns setup` and `noos dns remove` say, changing nothing, when the node running runs
+/// as an administrator.
 pub const ADMINISTRATOR_NODE: &str = "the running node has administrator rights; stop it with \
                                       `noos stop` and start it from a shell that isn't elevated";
 
+/// The file in a node's data directory that says the node running there runs as an
+/// administrator, as a node of an older noos run from an elevated shell wrote it: see
+/// [`clear_administrator_mark`].
 const ADMINISTRATOR_MARK: &str = "node-administrator";
 
+/// Say in `config`'s data directory that the node starting there doesn't run as an
+/// administrator, for [`marked_administrator`] to read: no file [`ADMINISTRATOR_MARK`]. A node of
+/// an older noos, run as an administrator, wrote one as it started. Only the node that holds the
+/// directory calls it, as it starts, so the file is always the running node's; one a node killed
+/// left is gone once the next one starts. A file that can't be removed is left as it is.
 pub fn clear_administrator_mark(config: &noos_node::Config) {
     let _ = std::fs::remove_file(config.data_dir.join(ADMINISTRATOR_MARK));
 }
 
+/// Whether the node running in `config`'s data directory said it runs as an administrator, in
+/// [`ADMINISTRATOR_MARK`].
 pub fn marked_administrator(config: &noos_node::Config) -> bool {
     config.data_dir.join(ADMINISTRATOR_MARK).exists()
 }
 
+/// The name server the rule sends the lookups to, for a node that answers DNS queries on
+/// `address`: its first numeric address, `127.0.0.1` for `127.0.0.1` and `localhost` and `::1`
+/// for `[::1]`. A port other than 53 fails, since Windows sends lookups to port 53 only.
 pub fn name_server(address: &DnsAddress) -> io::Result<String> {
     let at = address
         .socket_addrs()
@@ -86,11 +174,15 @@ pub fn name_server(address: &DnsAddress) -> io::Result<String> {
     Ok(at.ip().to_string())
 }
 
+/// Whether this device is set up: the NRPT has the rule [`setup`] adds, or the file that says
+/// so is there ([`marked_set_up`]), which [`remove`] takes away with it.
 pub fn is_set_up() -> io::Result<bool> {
     let count = powershell(&format!("@({OURS}).Count"))?;
     Ok(count.trim() != "0" || marked_set_up())
 }
 
+/// The file [`setup`] makes, and [`remove`] deletes, which says this device is set up:
+/// `%ProgramData%\noos-dns-setup`, machine-wide as the NRPT rule is.
 fn setup_mark() -> PathBuf {
     let root = std::env::var_os("ProgramData")
         .filter(|root| !root.is_empty())
@@ -98,13 +190,21 @@ fn setup_mark() -> PathBuf {
     Path::new(&root).join("noos-dns-setup")
 }
 
+/// Whether this device is set up, as the file [`setup`] makes says.
 fn marked_set_up() -> bool {
     setup_mark().exists()
 }
 
+/// The rules of the NRPT that `noos dns setup` added, in PowerShell.
 const OURS: &str = "Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq 'noos' -and \
                     @($_.Namespace) -contains '.noos' }";
 
+/// Add the rule sending every lookup of a name ending in `.noos` to `name_server`, unless it is
+/// there already. A rule of ours that sends them elsewhere, from a setup for a node that answered
+/// elsewhere, is replaced.
+///
+/// The file that says the device is set up ([`marked_set_up`]) is made first, and taken away
+/// again if the rule can't be added.
 pub fn setup(name_server: &str) -> io::Result<()> {
     let mark = setup_mark();
     let made = !mark.exists();
@@ -132,6 +232,8 @@ pub fn setup(name_server: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Take away the rule [`setup`] added, and clear the DNS client's cache of the names it answered;
+/// then the file that says the device is set up.
 pub fn remove() -> io::Result<()> {
     powershell(&format!(
         "@({OURS}) | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}; \
@@ -152,6 +254,12 @@ pub fn remove() -> io::Result<()> {
     }
 }
 
+/// Run `exe --start-as-user`, which starts the node, without administrator rights, with `vars` as
+/// its whole environment, as the module says, and wait for it to end. It ends once the node
+/// answers, or once it has given up on it, so the caller then asks the node.
+///
+/// `vars` go through a file in `data_dir`, private to this user, which `noos --start-as-user`
+/// reads and deletes ([`read_environment`]). It is deleted here too, in case it never got to it.
 pub fn start_as_user(exe: &Path, data_dir: &Path, vars: &[(OsString, OsString)]) -> io::Result<()> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -166,6 +274,9 @@ pub fn start_as_user(exe: &Path, data_dir: &Path, vars: &[(OsString, OsString)])
         env_file: env_file.clone(),
     };
 
+    // It gets copies of this command's standard handles, and nothing should get the handles
+    // themselves too: the node it starts would inherit them, and hold open whatever reads this
+    // command's output, a pipe in a script say, so `$code = noos invite` would never end.
     noos_sys::windows::detach_std_handles();
     let mut start =
         noos_sys::basic_user::spawn(exe, &["--start-as-user".as_ref(), env_file.as_os_str()])
@@ -174,6 +285,9 @@ pub fn start_as_user(exe: &Path, data_dir: &Path, vars: &[(OsString, OsString)])
     Ok(())
 }
 
+/// `vars` as the file [`start_as_user`] writes: each name and value followed by a NUL, which
+/// neither can hold. A variable whose name has `=` in it, as Windows' `=C:` and the like that keep
+/// each drive's folder, is left out: no program can set one.
 fn environment_text(vars: &[(OsString, OsString)]) -> String {
     let mut text = String::new();
     for (key, value) in vars {
@@ -189,6 +303,7 @@ fn environment_text(vars: &[(OsString, OsString)]) -> String {
     text
 }
 
+/// The environment in the file [`start_as_user`] wrote at `path`, which is deleted.
 pub fn read_environment(path: &Path) -> io::Result<Vec<(OsString, OsString)>> {
     let text = std::fs::read_to_string(path);
     let _ = std::fs::remove_file(path);
@@ -203,6 +318,8 @@ pub fn read_environment(path: &Path) -> io::Result<Vec<(OsString, OsString)>> {
     Ok(vars)
 }
 
+/// A `noos --start-as-user` that [`start_as_user`] started: deletes the file of its environment
+/// when it goes, if that hasn't.
 pub struct Started {
     env_file: PathBuf,
 }
@@ -213,7 +330,11 @@ impl Drop for Started {
     }
 }
 
+/// Run `script` in Windows PowerShell, stopping at its first error, and return what it printed,
+/// or fail with what it said.
 fn powershell(script: &str) -> io::Result<String> {
+    // An error is written as its message alone: what PowerShell writes on its own, with its
+    // output redirected, is XML.
     let script = format!(
         "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; \
          try {{ {script} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
@@ -238,6 +359,8 @@ fn powershell(script: &str) -> io::Result<String> {
     }
 }
 
+/// What a tool said, on one line, after `: `, from the first of `first` and `then` that has
+/// anything; or nothing.
 fn said(first: &[u8], then: &[u8]) -> String {
     for text in [first, then] {
         let text = String::from_utf8_lossy(text);
@@ -253,6 +376,8 @@ fn said(first: &[u8], then: &[u8]) -> String {
     String::new()
 }
 
+/// `text` as a single-quoted PowerShell string, which expands nothing: each quote in it doubled,
+/// the typographic ones too, which PowerShell takes as quotes as well.
 fn quoted(text: &str) -> String {
     let mut quoted = String::from("'");
     for c in text.chars() {
@@ -265,11 +390,14 @@ fn quoted(text: &str) -> String {
     quoted
 }
 
+/// `script` as `-EncodedCommand` takes it: Base64 of its UTF-16LE, which no command line's quoting
+/// can change.
 fn encoded(script: &str) -> String {
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     base64(&bytes)
 }
 
+/// `bytes` in standard Base64, padded.
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -289,10 +417,12 @@ fn base64(bytes: &[u8]) -> String {
     text
 }
 
+/// Windows PowerShell, which every Windows has, at its own path.
 fn powershell_exe() -> PathBuf {
     system32(r"WindowsPowerShell\v1.0\powershell.exe")
 }
 
+/// A program in Windows' own `System32`, at its path, so nothing on `PATH` stands in for it.
 fn system32(name: impl AsRef<OsStr>) -> PathBuf {
     let root = std::env::var_os("SystemRoot")
         .filter(|root| !root.is_empty())
@@ -321,6 +451,8 @@ mod tests {
         assert_eq!(quoted("$x `y"), "'$x `y'");
     }
 
+    /// The file of the environment `noos --start-as-user` starts the node with gives back exactly
+    /// the variables written to it, but those no program can set, and is deleted once read.
     #[test]
     fn the_environment_file_gives_back_its_variables_and_goes() {
         let dir = tempfile::tempdir().unwrap();

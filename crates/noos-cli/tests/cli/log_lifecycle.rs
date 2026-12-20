@@ -1,3 +1,19 @@
+//! A node's log, `node.log` in its data folder, says when the node started and why it stopped:
+//! `noos: started at <TIME>, noos <VERSION>` once it has started, and `noos: stopped at <TIME> by
+//! <REASON>` once it has shut down, each ending with a newline. See `noos_cli::node_log`.
+//!
+//! A node writes its `started` line before it answers anyone, and its `stopped` line before it
+//! lets go of its data folder, so each is there once `noos start` or `noos stop` returns, which
+//! the tests under "Written before anyone can see the node" check. Most other tests wait for the
+//! line anyway, or for a foreground node's process to exit, which a signal gives no command to
+//! wait for.
+//!
+//! `<TIME>` is checked against the clock read just before and just after what the line records,
+//! in whole seconds, so no test depends on how long a node takes.
+//!
+//! Signals are Unix's, so the tests that send one are too. Ctrl+C and a console closing on
+//! Windows are console events, and `windows.rs` sends them.
+
 use std::{
     fs,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -8,16 +24,21 @@ use noos_node::Config;
 
 use crate::common::{Noos, Running, shutdown_node, wait_until};
 
+/// The command under test, for a node in the foreground.
 const FOREGROUND: [&str; 2] = ["start", "--foreground"];
 
+/// What the tests write in a log before a node does, to see that it stays.
 const EARLIER: &str = "an earlier line\n";
 
+/// 2026-12-08T15:29:32Z, the issue's example time, in seconds since the Unix epoch.
 const EXAMPLE_SECS: u64 = 1_796_743_772;
 
+/// The time `secs` seconds and `millis` milliseconds after the Unix epoch.
 fn at(secs: u64, millis: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_millis(millis)
 }
 
+/// The version a node names in its `started` line: what `noos --version` prints after `noos `.
 pub(crate) fn version() -> String {
     let output = crate::common::noos()
         .arg("--version")
@@ -32,6 +53,7 @@ pub(crate) fn version() -> String {
         .to_owned()
 }
 
+/// The clock now, in whole seconds since the Unix epoch.
 pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -39,10 +61,12 @@ pub(crate) fn now() -> u64 {
         .as_secs()
 }
 
+/// What the node's log holds, or nothing when there is no log.
 pub(crate) fn log(config: &Config) -> String {
     fs::read_to_string(config.log_path()).unwrap_or_default()
 }
 
+/// Wait until the node's log holds `count` whole lines, each ending with a newline, and return it.
 pub(crate) fn wait_for_lines(config: &Config, count: usize) -> String {
     wait_until(&format!("{count} lines in node.log"), || {
         let text = log(config);
@@ -51,6 +75,7 @@ pub(crate) fn wait_for_lines(config: &Config, count: usize) -> String {
     log(config)
 }
 
+/// Seconds since the Unix epoch of `time`, which must be `YYYY-MM-DDTHH:MM:SSZ` exactly.
 fn parse_time(time: &str) -> u64 {
     let bytes = time.as_bytes();
     let well_formed = bytes.len() == 20
@@ -75,6 +100,7 @@ fn parse_time(time: &str) -> u64 {
         "{time:?} is no time",
     );
 
+    // Days from 1970-01-01 to the date, in the proleptic Gregorian calendar.
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let year_of_era = y - era * 400;
@@ -85,6 +111,7 @@ fn parse_time(time: &str) -> u64 {
     u64::try_from(days * 86_400 + hour * 3_600 + minute * 60 + second).expect("after 1970")
 }
 
+/// Check that `line` is a `started` line for this `noos`, at a time from `from` to `to`.
 pub(crate) fn assert_started(line: &str, from: u64, to: u64) {
     let Some((time, logged_version)) = line
         .strip_prefix("noos: started at ")
@@ -102,6 +129,7 @@ pub(crate) fn assert_started(line: &str, from: u64, to: u64) {
     );
 }
 
+/// Check that `line` is a `stopped` line naming `reason`, at a time from `from` to `to`.
 pub(crate) fn assert_stopped(line: &str, reason: &str, from: u64, to: u64) {
     let Some((time, logged_reason)) = line
         .strip_prefix("noos: stopped at ")
@@ -119,10 +147,12 @@ pub(crate) fn assert_stopped(line: &str, reason: &str, from: u64, to: u64) {
     );
 }
 
+/// `secs` as a time to read in a failure, without the code under test.
 fn utc(secs: u64) -> String {
     format!("{secs} seconds after 1970-01-01T00:00:00Z")
 }
 
+/// The lines of a log, each of which must end with a newline.
 pub(crate) fn lines(log: &str) -> Vec<&str> {
     assert!(
         log.is_empty() || log.ends_with('\n'),
@@ -131,6 +161,8 @@ pub(crate) fn lines(log: &str) -> Vec<&str> {
     log.lines().collect()
 }
 
+/// Start a node in the foreground in `dir`, whose log holds `before` lines, and wait until it has
+/// written its `started` line after them.
 fn foreground(dir: &tempfile::TempDir, before: usize) -> (Noos, Running) {
     let mut node = Noos::in_dir(dir);
     let running = node.args(FOREGROUND).spawn();
@@ -139,6 +171,7 @@ fn foreground(dir: &tempfile::TempDir, before: usize) -> (Noos, Running) {
     (node, running)
 }
 
+/// Wait for a node in the foreground to exit, and check it exited 0 having printed nothing.
 fn exits_quietly(running: &mut Running) {
     let status = running.wait();
     assert!(status.success(), "it should exit 0: {status:?}");
@@ -146,11 +179,15 @@ fn exits_quietly(running: &mut Running) {
     assert_eq!(running.stderr_text(), "", "nothing on stderr");
 }
 
+/// Write `text` as the node's log before any node has, in a data folder made as a node makes it.
 fn write_log(config: &Config, text: &str) {
     config.create_data_dir().expect("create the data folder");
     fs::write(config.log_path(), text).expect("write node.log");
 }
 
+// The lines themselves.
+
+/// The time is in UTC, in whole seconds: a fraction of a second is dropped, not rounded.
 #[test]
 fn a_time_is_utc_in_whole_seconds() {
     assert_eq!(utc_time(at(EXAMPLE_SECS, 0)), "2026-12-08T15:29:32Z");
@@ -161,6 +198,7 @@ fn a_time_is_utc_in_whole_seconds() {
     assert_eq!(utc_time(at(4_107_575_107, 0)), "2100-03-01T09:05:07Z");
 }
 
+/// The `started` line names the time and the version.
 #[test]
 fn the_started_line_names_the_time_and_version() {
     assert_eq!(
@@ -169,6 +207,7 @@ fn the_started_line_names_the_time_and_version() {
     );
 }
 
+/// The `stopped` line names the time and each reason in its own words.
 #[test]
 fn the_stopped_line_names_the_time_and_reason() {
     let cases = [
@@ -187,6 +226,10 @@ fn the_stopped_line_names_the_time_and_reason() {
     }
 }
 
+// A node in the background.
+
+/// A node `noos start` starts in the background appends its `started` line, and `noos start`
+/// still says nothing.
 #[test]
 fn a_background_node_logs_that_it_started() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -202,6 +245,7 @@ fn a_background_node_logs_that_it_started() {
     assert_started(lines[0], from, to);
 }
 
+/// `noos stop` stops a node in the background, which then appends `stopped ... by noos stop`.
 #[test]
 fn noos_stop_is_logged_for_a_background_node() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -226,6 +270,7 @@ fn noos_stop_is_logged_for_a_background_node() {
     assert_stopped(lines[1], "noos stop", stopping, to);
 }
 
+/// SIGTERM sent to the process of a node in the background is logged as `SIGTERM`.
 #[cfg(target_os = "linux")]
 #[test]
 fn sigterm_is_logged_for_a_background_node() {
@@ -253,6 +298,10 @@ fn sigterm_is_logged_for_a_background_node() {
     assert_stopped(lines[1], "SIGTERM", stopping, to);
 }
 
+// A node in the foreground.
+
+/// A node in the foreground logs both lines too, in `node.log` rather than on stderr, and
+/// prints nothing.
 #[test]
 fn noos_stop_is_logged_for_a_foreground_node() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -276,6 +325,7 @@ fn noos_stop_is_logged_for_a_foreground_node() {
     assert_stopped(lines[1], "noos stop", stopping, to);
 }
 
+/// A `Shutdown` request from any client is what `noos stop` sends, so it is logged the same way.
 #[test]
 fn a_shutdown_request_is_logged_as_noos_stop() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -294,6 +344,7 @@ fn a_shutdown_request_is_logged_as_noos_stop() {
     assert_stopped(lines[1], "noos stop", stopping, to);
 }
 
+/// SIGTERM to a node in the foreground is logged as `SIGTERM`.
 #[cfg(unix)]
 #[test]
 fn sigterm_is_logged_for_a_foreground_node() {
@@ -313,6 +364,7 @@ fn sigterm_is_logged_for_a_foreground_node() {
     assert_stopped(lines[1], "SIGTERM", stopping, to);
 }
 
+/// SIGINT, which is what Ctrl+C sends, is logged as `Ctrl+C`.
 #[cfg(unix)]
 #[test]
 fn sigint_is_logged_as_ctrl_c() {
@@ -332,6 +384,8 @@ fn sigint_is_logged_as_ctrl_c() {
     assert_stopped(lines[1], "Ctrl+C", stopping, to);
 }
 
+/// SIGHUP stops no node, so it writes nothing: the only `stopped` line is the one for the
+/// SIGTERM that stops it after.
 #[cfg(unix)]
 #[test]
 fn sighup_writes_nothing() {
@@ -359,6 +413,8 @@ fn sighup_writes_nothing() {
     assert_stopped(lines[1], "SIGTERM", stopping, to);
 }
 
+/// A node killed with no chance to shut down, by SIGKILL or by Task Manager ending it, leaves its
+/// `started` line with no `stopped` line after it.
 #[test]
 fn a_killed_node_leaves_only_its_started_line() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -381,6 +437,11 @@ fn a_killed_node_leaves_only_its_started_line() {
     assert_started(lines[0], from, to);
 }
 
+// Written before anyone can see the node: the started line before it answers, and the stopped
+// line before it lets go of its data folder.
+
+/// The started line is in the log by the time `noos start` returns, which it does once the node
+/// answers: no waiting for it.
 #[test]
 fn the_started_line_is_there_when_noos_start_returns() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -396,6 +457,7 @@ fn the_started_line_is_there_when_noos_start_returns() {
     assert_started(lines[0], from, to);
 }
 
+/// A node in the foreground has written its started line by the time it first answers.
 #[test]
 fn a_foreground_node_has_logged_its_start_once_it_answers() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -412,6 +474,8 @@ fn a_foreground_node_has_logged_its_start_once_it_answers() {
     assert_started(lines[0], from, to);
 }
 
+/// The stopped line is in the log by the time `noos stop` returns, so restarting a node at once
+/// keeps its lines in order: the old node's stopped line comes before the new one's started line.
 #[test]
 fn a_restart_logs_the_stop_before_the_next_start() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -441,6 +505,10 @@ fn a_restart_logs_the_stop_before_the_next_start() {
     assert_started(lines[2], stopped, to);
 }
 
+// Only appended to.
+
+/// The log keeps what it held, and each node that runs in the folder adds its two lines after,
+/// in the background and in the foreground alike.
 #[test]
 fn the_log_is_only_appended_to() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -470,6 +538,9 @@ fn the_log_is_only_appended_to() {
     assert_stopped(lines[4], "noos stop", second_stopping, to);
 }
 
+/// Run a node in the foreground in `dir`, whose log holds `before` lines, and stop it with
+/// `noos stop`: the times its two lines must fall between, from its start to its stop and from
+/// its stop to its exit.
 fn run_and_stop(dir: &tempfile::TempDir, before: usize) -> [u64; 3] {
     let from = now();
     let (_node, mut running) = foreground(dir, before);
@@ -479,6 +550,9 @@ fn run_and_stop(dir: &tempfile::TempDir, before: usize) -> [u64; 3] {
     [from, stopping, now()]
 }
 
+/// A failed start in the background is no node starting: after the lines of the node that ran
+/// before it, the log ends with the node's error line, as before, with no `started` or `stopped`
+/// line.
 #[test]
 fn a_failed_background_start_ends_the_log_with_its_error() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -515,6 +589,8 @@ fn a_failed_background_start_ends_the_log_with_its_error() {
     );
 }
 
+/// A failed start in the foreground says why on stderr alone, and leaves the log as it was: the
+/// lines of the node that ran before it.
 #[test]
 fn a_failed_foreground_start_leaves_the_log_as_it_was() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -548,6 +624,8 @@ fn a_failed_foreground_start_leaves_the_log_as_it_was() {
     assert_stopped(lines[1], "noos stop", stopping, to);
 }
 
+/// A second node that finds the data folder taken is no node starting either: the log holds the
+/// first node's lines alone.
 #[test]
 fn a_start_refused_for_a_taken_folder_writes_nothing() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -574,6 +652,9 @@ fn a_start_refused_for_a_taken_folder_writes_nothing() {
     assert_stopped(lines[1], "noos stop", stopping, to);
 }
 
+// Private to the node's user.
+
+/// The mode of the node's log, without the file type.
 #[cfg(unix)]
 fn log_mode(config: &Config) -> u32 {
     use std::os::unix::fs::PermissionsExt;
@@ -585,6 +666,8 @@ fn log_mode(config: &Config) -> u32 {
         & 0o777
 }
 
+/// A log a node in the background creates can be read and written by its user alone: mode
+/// `0600`.
 #[cfg(unix)]
 #[test]
 fn a_background_node_s_log_is_private() {
@@ -596,6 +679,7 @@ fn a_background_node_s_log_is_private() {
     assert_eq!(log_mode(run.config()), 0o600);
 }
 
+/// A log a node in the foreground creates is the same.
 #[cfg(unix)]
 #[test]
 fn a_foreground_node_s_log_is_private() {
@@ -605,6 +689,8 @@ fn a_foreground_node_s_log_is_private() {
     assert_eq!(log_mode(node.config()), 0o600);
 }
 
+/// A log another mode left readable by others is made `0600` once a node writes to it, as the
+/// record of runs is, and keeps its lines.
 #[cfg(unix)]
 #[test]
 fn a_log_others_could_read_is_made_private() {

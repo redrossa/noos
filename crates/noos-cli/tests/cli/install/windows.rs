@@ -1,3 +1,5 @@
+//! install.ps1 on Windows. See the parent module for how a case runs it.
+
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -24,10 +26,13 @@ const API: &str = "https://api.github.com/repos/redrossa/noos/releases";
 const DOWNLOADS: &str = "https://github.com/redrossa/noos/releases/download";
 const LOCAL: &str = "(from the local archive)";
 
+/// The version of the noos.exe cargo built.
 const REAL: &str = env!("CARGO_PKG_VERSION");
+/// The stub noos an install replaces, and the one a case installs.
 const OLD: &str = "0.0.1";
 const NEW: &str = "9.8.7";
 
+/// A user PATH like a new account's, which a case expects to find as it was.
 const USER_PATH: &str = r"%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;";
 const MACHINE_PATH: &str = r"%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem";
 
@@ -39,13 +44,19 @@ fn error(message: &str) -> String {
     format!("noos-install: error: {message}")
 }
 
+// --- PowerShell -------------------------------------------------------------------------------
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Shell {
+    /// Windows PowerShell 5.1, which every Windows PC has.
     Desktop,
+    /// Its 32-bit build, which a 64-bit Windows also has.
     Desktop32,
+    /// PowerShell 7.
     Core,
 }
 
+/// The two versions of PowerShell a node owner may paste the command into.
 const SHELLS: [Shell; 2] = [Shell::Desktop, Shell::Core];
 
 impl Shell {
@@ -61,8 +72,14 @@ impl Shell {
     }
 }
 
+/// One of the few turns the installer runs share.
+///
+/// A run starts PowerShell, which takes a second or two of CPU, and dozens of cases at once
+/// slowed the tests beside them that time how long a command takes, such as `noos start`
+/// returning within five seconds. So only a few run at a time.
 struct Turn;
 
+/// How many installer runs may go at once.
 const TURNS: usize = 2;
 
 static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
@@ -93,13 +110,21 @@ impl Drop for Turn {
     }
 }
 
+// --- Fake GitHub and registry ------------------------------------------------------------------
+
+/// What the fake GitHub answers a URL with.
 #[derive(Clone, Debug)]
 enum Reply {
+    /// JSON, for `Invoke-RestMethod`.
     Json(serde_json::Value),
+    /// A file's bytes, for `Invoke-WebRequest -OutFile`.
     File(PathBuf),
+    /// An HTTP error status, such as 404, or 403 when GitHub refuses the request.
     Status(u16),
 }
 
+/// The cmdlets a case shadows. Unknown URLs fail as with no network, so nothing reaches the
+/// real GitHub, and every call is logged as `<cmdlet> <url> <header names>`.
 const SHADOWS: &str = r#"
 class NoosTestHttpError : System.Exception {
     [object] $Response
@@ -173,10 +198,15 @@ function Set-ItemProperty {
 }
 "#;
 
+// --- Fixtures ------------------------------------------------------------------------------------
+
+/// Where fixtures are kept between runs: cargo's folder for integration tests' files.
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("install-ps1")
 }
 
+/// A fixture folder named `key`, made by `make` into a folder of its own and renamed into place
+/// once whole, so parallel cases and test runs share one. One case makes fixtures at a time.
 fn fixture(key: &str, make: impl FnOnce(&Path)) -> PathBuf {
     static MAKING: Mutex<()> = Mutex::new(());
     let _making = MAKING
@@ -191,6 +221,7 @@ fn fixture(key: &str, make: impl FnOnce(&Path)) -> PathBuf {
     fs::create_dir_all(&partial).expect("create a fixture folder");
     make(&partial);
     if fs::rename(&partial, &done).is_err() {
+        // Another test run made it first.
         let _ = fs::remove_dir_all(&partial);
     }
     assert!(done.is_dir(), "made fixture {key}");
@@ -207,10 +238,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
         })
 }
 
+/// A short hash of some bytes, to name a fixture after what it holds.
 fn short_hash(bytes: &[u8]) -> String {
     sha256_hex(bytes)[..16].to_owned()
 }
 
+/// The stub noos.exe of `version`, `OLD` or `NEW`, which cargo built from `tests/stub`. See
+/// `tests/stub/stub.rs` for what it does.
 fn stub_exe(version: &str) -> PathBuf {
     PathBuf::from(match version {
         OLD => env!("CARGO_BIN_EXE_noos-test-stub-old"),
@@ -219,10 +253,13 @@ fn stub_exe(version: &str) -> PathBuf {
     })
 }
 
+/// The noos.exe cargo built.
 fn real_exe() -> PathBuf {
     PathBuf::from(assert_cmd::cargo::cargo_bin!("noos"))
 }
 
+/// A zip as the release has, holding `noos-cli-x86_64-pc-windows-msvc\noos.exe` copied from
+/// `exe`, made with Windows' own tar, which writes zips. Its `.sha256` is beside it.
 fn zip_of(exe: &Path) -> PathBuf {
     let bytes = fs::read(exe).expect("read noos.exe");
     assert!(
@@ -240,6 +277,7 @@ fn zip_of(exe: &Path) -> PathBuf {
     folder.join(ZIP)
 }
 
+/// Zips `name`, a file or folder in `from`, into `zip`, with its `.sha256` beside it.
 fn make_zip(from: &Path, name: &str, zip: &Path) {
     let status = Command::new("tar")
         .arg("-a")
@@ -254,6 +292,7 @@ fn make_zip(from: &Path, name: &str, zip: &Path) {
     write_sha256(zip);
 }
 
+/// The `.sha256` beside `zip`, as the release has it: `<sha256> *<file>`.
 fn write_sha256(zip: &Path) {
     let hash = sha256_hex(&fs::read(zip).expect("read the zip"));
     fs::write(sha_of(zip), format!("{hash} *{ZIP}\n")).expect("write the .sha256");
@@ -265,6 +304,9 @@ fn sha_of(zip: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+// --- A case's world -------------------------------------------------------------------------------
+
+/// What a run of the installer printed and left.
 #[derive(Debug)]
 struct Run {
     code: Option<i32>,
@@ -273,6 +315,7 @@ struct Run {
 }
 
 impl Run {
+    /// Asserts it exited `code`, printed exactly `lines` on stderr, and nothing on stdout.
     fn assert(&self, code: i32, lines: &[String]) {
         use std::fmt::Write as _;
         let expected: String = lines.iter().fold(String::new(), |mut text, line| {
@@ -289,23 +332,39 @@ impl Run {
     }
 }
 
+/// How the installer is started.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
+    /// `<shell> -File install.ps1`: no shadows, so only for runs that stop before the network
+    /// and the PATH.
     File,
+    /// The script's text piped to `Invoke-Expression`, as `irm ... | iex` does, in a session
+    /// with the shadows.
     Iex,
 }
 
+/// One case's PC: a temp folder with the node's `NOOS_HOME`, `LOCALAPPDATA` and the install
+/// folder, a fake GitHub, and a fake user and machine PATH.
 struct World {
+    /// Kept for its removal when the case ends.
     _root: TempDir,
+    /// The temp folder's path with no short names in it: GitHub's runners keep temp folders
+    /// under C:\Users\RUNNER~1, and PowerShell reports its current folder lengthened, so a
+    /// case that works from the current folder expects the long one.
     long_root: PathBuf,
+    /// The registry key standing in for the user's and the machine's `Environment` keys.
     registry: String,
+    /// The user's and the machine's PATH values, as a run starts and as the last one left them.
     user_path: Option<String>,
     user_kind: Option<String>,
     machine_path: Option<String>,
     web: HashMap<String, Reply>,
+    /// Variables set (`Some`) or removed (`None`) on top of the defaults.
     envs: Vec<(String, Option<OsString>)>,
+    /// PowerShell run in the session before the installer, and after it.
     before: String,
     after: String,
+    /// Whether writing the user's PATH fails.
     path_fails: bool,
 }
 
@@ -344,6 +403,7 @@ impl World {
         self.root().join("home")
     }
 
+    /// The install folder the cases use: two folders deep, so a run has both to create.
     fn install_dir(&self) -> PathBuf {
         self.root().join(r"install\noos")
     }
@@ -374,6 +434,7 @@ impl World {
         self
     }
 
+    /// A copy of `zip` and its `.sha256` in this case's folder, as `NOOS_TEST_ARCHIVE`.
     fn archive(&mut self, zip: &Path) -> PathBuf {
         let local = self.root().join("archive").join(ZIP);
         fs::create_dir_all(local.parent().unwrap()).expect("create the archive folder");
@@ -383,6 +444,7 @@ impl World {
         local
     }
 
+    /// A release on the fake GitHub, with `assets`, each downloading as the file it names.
     fn release(&mut self, tag: &str, latest: bool, assets: &[(&str, &Path)]) {
         let json = json!({
             "tag_name": tag,
@@ -405,6 +467,7 @@ impl World {
         }
     }
 
+    /// A release of `zip` with both assets.
     fn release_of(&mut self, tag: &str, latest: bool, zip: &Path) {
         let sha = sha_of(zip);
         self.release(tag, latest, &[(ZIP, zip), (SHA, &sha)]);
@@ -414,6 +477,7 @@ impl World {
         self.web.insert(url.to_owned(), reply);
     }
 
+    /// `exe` as the noos.exe already at the install path.
     fn place_old(&self, exe: &Path) {
         fs::create_dir_all(self.install_dir()).expect("create the install folder");
         fs::copy(exe, self.exe()).expect("copy the old noos.exe");
@@ -427,6 +491,7 @@ impl World {
         fs::read_to_string(self.state_file()).unwrap_or_else(|_| "not running".to_owned())
     }
 
+    /// What the stub logged, as `<version> <command>` lines.
     fn stub_runs(&self) -> Vec<String> {
         fs::read_to_string(self.stub_log())
             .unwrap_or_default()
@@ -435,6 +500,7 @@ impl World {
             .collect()
     }
 
+    /// What the fake GitHub was asked, as `<cmdlet> <url> <header names>` lines.
     fn web_calls(&self) -> Vec<String> {
         fs::read_to_string(self.web_log())
             .unwrap_or_default()
@@ -443,8 +509,11 @@ impl World {
             .collect()
     }
 
+    /// The session's PowerShell around the installer, in `Iex` mode.
     fn session(&self) -> String {
         use std::fmt::Write as _;
+        // The setup's own progress, such as PowerShell's "Preparing modules for first use", is
+        // hidden; the installer runs with the default.
         let mut script = String::from("$ProgressPreference = 'SilentlyContinue'\n");
         let quote = |path: &Path| ps_quote(&path.display().to_string());
         let _ = writeln!(script, "$NoosTestRegistry = {}", ps_quote(&self.registry));
@@ -454,6 +523,7 @@ impl World {
             "$NoosTestPathFails = ${}",
             if self.path_fails { "true" } else { "false" }
         );
+        // The fake keys are made before PowerShell starts, by `create_keys`.
         script.push_str("$NoosTestWeb = @{}\n");
         for (index, (url, reply)) in self.web.iter().enumerate() {
             let entry = match reply {
@@ -477,6 +547,7 @@ impl World {
             quote(&install_ps1())
         );
         script.push_str(&self.after);
+        // The user's PATH as the run left it, then the fake keys go.
         let _ = write!(
             script,
             r#"
@@ -503,6 +574,10 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
                     .arg(install_ps1());
             }
             Mode::Iex => {
+                // A script file rather than -EncodedCommand, with which Windows PowerShell
+                // prints its own progress on stderr as XML.
+                // Its setup is read only once its own progress is hidden: Windows PowerShell
+                // prepares modules as it reads it, and says so as progress.
                 let setup = self.root().join("setup.ps1");
                 fs::write(&setup, self.session()).expect("write the session's script");
                 let session = self.root().join("session.ps1");
@@ -528,10 +603,14 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
             "GITHUB_TOKEN",
             "GH_TOKEN",
             "STUB_NOOS_FAIL",
+            // PowerShell 7's module folders, which Windows PowerShell started from it would
+            // otherwise load modules from.
             "PSModulePath",
         ] {
             command.env_remove(key);
         }
+        // The PATH without any other noos, such as the one cargo built, so a case can tell
+        // which noos `noos` runs.
         let path = std::env::var_os("PATH").unwrap_or_default();
         let path = std::env::join_paths(
             std::env::split_paths(&path).filter(|dir| !dir.join("noos.exe").exists()),
@@ -557,6 +636,7 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
         command
     }
 
+    /// Runs the installer as `| iex` does, in `shell`.
     fn run(&mut self, shell: Shell) -> Run {
         self.run_as(shell, Mode::Iex)
     }
@@ -590,10 +670,27 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
         }
     }
 
+    /// The fake keys, as `reg.exe` names them: `HKCU\Software\...`.
     fn reg_key(&self) -> String {
         self.registry.replace("HKCU:", "HKCU")
     }
 
+    /// Makes the fake user and machine `Environment` keys, `<registry>\User` and
+    /// `<registry>\Machine`, as a run in `Iex` mode starts with them.
+    ///
+    /// Each holds a `Path` value when `user_path` or `machine_path` is set, and no value
+    /// otherwise. The user's `Path` is of kind `user_kind` (`ExpandString`, a `REG_EXPAND_SZ`, or
+    /// `String`, a `REG_SZ`), `ExpandString` when that is unset, and the machine's is an
+    /// `ExpandString`. Values are written as given, with `%...%` not expanded, and may be empty.
+    /// Keys an earlier run left are replaced, so neither holds any other value or subkey; keys
+    /// beside them under `registry` are left alone.
+    ///
+    /// It runs before PowerShell starts, and opens or creates keys by their names only: it never
+    /// lists the subkeys of `HKCU\Software`, nor of any key above `registry`. The setup used to
+    /// make them with PowerShell's `New-Item`, whose registry provider lists keys around the one
+    /// it makes, and failed with `No more data is available` when another case deleted its own
+    /// key under `HKCU\Software` in the middle of that list. So no PowerShell registry cmdlet
+    /// makes them, and nothing is retried. Panics, naming the key, when one can't be written.
     fn create_keys(&self) {
         let keys = fake_keys(
             &self.registry,
@@ -602,6 +699,8 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
             self.machine_path.as_deref(),
         );
         for key in keys {
+            // `reg` opens and creates keys by their full names. Deleting the key goes through its
+            // own subkeys, not the ones beside it. When it fails, the key must not be there.
             let deleted = Command::new("reg")
                 .args(key.delete_args())
                 .output()
@@ -637,6 +736,7 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
         }
     }
 
+    /// The node config of this case's `NOOS_HOME`.
     fn config(&self) -> Config {
         Config {
             network: NetworkMode::LocalOnly,
@@ -644,6 +744,9 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
         }
     }
 
+    /// Runs `exe` with one argument, in this case's environment.
+    ///
+    /// It shows the log of a node it failed to start, like every run of noos in these tests.
     fn noos(&self, exe: &Path, arg: &str) -> Output {
         output_showing_node_log(
             Command::new(exe)
@@ -657,10 +760,14 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath $NoosTestRegistry -Recu
 
 impl Drop for World {
     fn drop(&mut self) {
+        // A node a case left running, and the fake registry keys a failed run left.
         let _ = shutdown_node(&self.config());
         let _ = Command::new("reg")
             .args(["delete", &self.reg_key(), "/f"])
             .output();
+        // Every program the case left in its folder, such as the noos.exe it installed or put
+        // in a zip, is a copy of one cargo built. Not while a failed case unwinds, which this
+        // would abort.
         if !std::thread::panicking() {
             for exe in exes_in(self.root()) {
                 assert!(
@@ -673,6 +780,8 @@ impl Drop for World {
     }
 }
 
+/// The lines of an install of `version` from `tag`, into `exe`, with the folder added to the
+/// PATH.
 fn installed(tag: &str, version: &str, exe: &Path) -> Vec<String> {
     vec![
         say(&format!("downloading noos {tag} for {TARGET}")),
@@ -690,6 +799,8 @@ fn version_of(exe: &Path) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+/// Asserts the run left nothing of its own in the world: no install folder, the PATH as it
+/// was, and nothing left in the temp folder it may have used.
 fn assert_nothing_installed(world: &World) {
     assert!(
         !world.root().join("install").exists(),
@@ -702,6 +813,10 @@ fn assert_nothing_installed(world: &World) {
     );
 }
 
+/// Runs a failing install in both versions of PowerShell, into a missing install folder, and checks it
+/// printed `lines` and changed nothing. With `with_node`, it also runs it over an old stub noos
+/// whose node runs, in Windows PowerShell, and checks that noos.exe and the node are as they
+/// were and that it was not stopped.
 fn assert_fails_changing_nothing(setup: impl Fn(&mut World), lines: &[String], with_node: bool) {
     for shell in SHELLS {
         let mut world = World::new();
@@ -719,6 +834,8 @@ fn assert_fails_changing_nothing(setup: impl Fn(&mut World), lines: &[String], w
     }
 }
 
+/// Asserts the old stub is still the noos.exe at the install path, alone there, still running,
+/// and was never stopped or started.
 fn assert_old_node_untouched(world: &World) {
     assert_eq!(
         fs::read(world.exe()).expect("read noos.exe"),
@@ -745,6 +862,7 @@ fn assert_old_node_untouched(world: &World) {
     );
 }
 
+/// A node started from `exe` in the world's `NOOS_HOME`, and its ID.
 fn start_node(world: &World, exe: &Path) -> NodeId {
     let output = world.noos(exe, "start");
     assert!(
@@ -761,12 +879,15 @@ fn status(world: &World, exe: &Path) -> String {
         .to_owned()
 }
 
+// --- Criterion 1: one command, from the latest release, with no login, token or admin ---------
+
 #[test]
 fn install_downloads_the_latest_release_without_a_token() {
     for shell in SHELLS {
         let mut world = World::new();
         let zip = zip_of(&stub_exe(NEW));
         world.release_of("v9.8.7", true, &zip);
+        // A token in the environment is not used.
         world.env("GITHUB_TOKEN", "github_pat_never_sent");
 
         world
@@ -788,6 +909,8 @@ fn install_downloads_the_latest_release_without_a_token() {
 
 #[test]
 fn install_ps1_needs_no_administrator() {
+    // Everything it writes is the user's own: the install folder under LOCALAPPDATA and the
+    // user's PATH. It never asks to run elevated, which a standard user can't grant.
     let script = fs::read_to_string(install_ps1()).expect("read install.ps1");
     for elevated in [
         "RunAs",
@@ -798,6 +921,8 @@ fn install_ps1_needs_no_administrator() {
         assert!(!script.contains(elevated), "install.ps1 has {elevated:?}");
     }
 }
+
+// --- Criterion 2: the x86_64 zip on x64 and ARM64, from 64-bit and 32-bit PowerShell ---------
 
 #[test]
 fn install_downloads_the_x86_64_zip_on_arm64() {
@@ -864,6 +989,8 @@ fn dry_run_targets_x86_64_on_x64_arm64_and_32_bit_powershell() {
     }
 }
 
+// --- Criterion 3: where noos.exe goes ------------------------------------------------------------
+
 #[test]
 fn install_goes_to_localappdata_programs_noos_by_default() {
     for shell in SHELLS {
@@ -907,11 +1034,14 @@ fn empty_noos_install_dir_is_unset() {
         .assert(0, &installed(LOCAL, NEW, &exe));
 }
 
+// --- Criterion 4: NOOS_TEST_ARCHIVE --------------------------------------------------------------
+
 #[test]
 fn test_archive_installs_the_local_zip_with_its_version() {
     for shell in SHELLS {
         let mut world = World::new();
         world.archive(&zip_of(&real_exe()));
+        // Ignored: the local archive is what's installed.
         world.env("NOOS_VERSION", "v1.2.3");
 
         world
@@ -993,6 +1123,8 @@ fn test_archive_without_its_sha256_fails() {
     }
 }
 
+// --- Criterion 5: stderr only, exit codes, and | iex ----------------------------------------------
+
 #[test]
 fn file_run_exits_0_on_success_and_1_on_failure() {
     for shell in SHELLS {
@@ -1008,6 +1140,7 @@ fn file_run_exits_0_on_success_and_1_on_failure() {
             .run_as(shell, Mode::File)
             .assert_fails(&[error("NOOS_DRY_RUN is 'yes'; set it to 1 for a dry run")]);
 
+        // A failure past the first step, once files are in play.
         let mut world = World::new();
         let local = world.archive(&zip_of(&stub_exe(NEW)));
         fs::write(sha_of(&local), "not a hash\n").expect("write a bad .sha256");
@@ -1059,6 +1192,8 @@ fn iex_success_leaves_nothing_behind_in_the_session() {
     }
 }
 
+// --- Criterion 6: relative and invalid NOOS_INSTALL_DIR -------------------------------------------
+
 #[test]
 fn relative_install_dir_is_relative_to_the_current_directory() {
     for shell in SHELLS {
@@ -1068,6 +1203,7 @@ fn relative_install_dir_is_relative_to_the_current_directory() {
         let run = world.run(shell);
         run.assert(0, &installed(LOCAL, NEW, &world.exe()));
 
+        // PowerShell's current folder, which | iex runs in, not the process's.
         let mut world = World::new();
         world.archive(&zip_of(&stub_exe(NEW)));
         world.env("NOOS_INSTALL_DIR", r"noos");
@@ -1082,11 +1218,14 @@ fn relative_install_dir_is_relative_to_the_current_directory() {
     }
 }
 
+/// `path` with every 8.3 short name in it lengthened, as `RUNNER~1` to `runneradmin`.
 fn long_path(path: &Path) -> PathBuf {
     noos_sys::testing::long_path(path)
         .unwrap_or_else(|err| panic!("the long name of {}: {err}", path.display()))
 }
 
+/// The 8.3 short name Windows gives `path`, such as `LONGFO~1` for `Long folder`, or `path`
+/// itself where the volume makes no short names.
 fn short_path(path: &Path) -> PathBuf {
     noos_sys::testing::short_path(path)
         .unwrap_or_else(|err| panic!("the short name of {}: {err}", path.display()))
@@ -1094,6 +1233,8 @@ fn short_path(path: &Path) -> PathBuf {
 
 #[test]
 fn install_dir_with_a_short_name_is_shown_as_given() {
+    // A temp folder can be a short name, as on GitHub's runners (C:\Users\RUNNER~1\...).
+    // Every PowerShell shows it the same: absolute, with no `.` or `..`, and not lengthened.
     for shell in SHELLS {
         let mut world = World::new();
         world.archive(&zip_of(&stub_exe(NEW)));
@@ -1139,6 +1280,8 @@ fn invalid_install_dir_is_shown_as_given() {
         }
     }
 }
+
+// --- Criterion 7: the order of the steps -----------------------------------------------------------
 
 #[test]
 fn checks_run_in_order_platform_version_dry_run_archive_folder() {
@@ -1265,6 +1408,8 @@ fn steps_run_in_order_stop_replace_start_path() {
     assert_eq!(world.state(), "running");
 }
 
+// --- Criterion 8: failures that change nothing ---------------------------------------------------
+
 #[test]
 fn no_install_folder_without_localappdata_fails() {
     assert_fails_changing_nothing(
@@ -1311,6 +1456,7 @@ fn bad_noos_dry_run_fails() {
 
 #[test]
 fn latest_release_lookup_failure_fails() {
+    // No network, and GitHub refusing the request, as it does past its rate limit.
     for reply in [None, Some(Reply::Status(403)), Some(Reply::Status(404))] {
         assert_fails_changing_nothing(
             |world| {
@@ -1444,6 +1590,7 @@ fn checksum_matches_ignoring_case_and_what_follows_it() {
         .assert(0, &installed(LOCAL, NEW, &world.exe()));
 }
 
+/// A zip of its own, made from files in a staging folder, as a case's `NOOS_TEST_ARCHIVE`.
 fn custom_archive(world: &mut World, files: &[(&str, &[u8])]) {
     let staging = world.root().join("staging");
     for (path, bytes) in files {
@@ -1501,6 +1648,8 @@ fn zip_without_noos_exe_fails() {
 
 #[test]
 fn noos_that_does_not_run_fails() {
+    // A program whose --version fails. A noos.exe that isn't a program at all would be one the
+    // case wrote itself, which antivirus may remove, so the cases have none.
     assert_fails_changing_nothing(
         |world| {
             world.archive(&zip_of(&stub_exe(NEW)));
@@ -1571,6 +1720,7 @@ fn running_node_that_cannot_be_stopped_fails() {
     assert_eq!(world.user_path.as_deref(), Some(USER_PATH));
 }
 
+/// Denies everyone writing into a folder, until dropped.
 struct DenyWrites(PathBuf);
 
 impl DenyWrites {
@@ -1593,6 +1743,8 @@ impl Drop for DenyWrites {
             .output();
     }
 }
+
+// --- Criterion 9: what counts as a running node ------------------------------------------------------
 
 #[test]
 fn node_is_asked_about_and_restarted_at_the_install_path_in_this_environment() {
@@ -1643,6 +1795,9 @@ fn node_that_is_not_running_is_not_stopped() {
     );
 }
 
+// --- Criterion 10: noos.exe that can't be replaced ------------------------------------------------------
+
+/// Holds noos.exe open, sharing only reading, so it can be run but not renamed or replaced.
 fn hold_open(exe: &Path) -> fs::File {
     fs::OpenOptions::new()
         .read(true)
@@ -1709,6 +1864,8 @@ fn failed_replace_and_restart_says_how_to_start_it() {
     assert_eq!(world.user_path.as_deref(), Some(USER_PATH));
 }
 
+// --- Criterion 11: an upgrade restarts the running node ---------------------------------------------------
+
 #[test]
 fn upgrade_restarts_the_running_node_with_its_id() {
     for shell in SHELLS {
@@ -1763,6 +1920,8 @@ fn upgrade_restarts_the_node_on_the_new_version() {
     assert_eq!(world.state(), "running");
 }
 
+// --- Criterion 12: the new noos doesn't start ---------------------------------------------------------------
+
 #[test]
 fn new_noos_that_does_not_start_fails_before_the_path() {
     for shell in SHELLS {
@@ -1790,6 +1949,8 @@ fn new_noos_that_does_not_start_fails_before_the_path() {
     }
 }
 
+// --- Criterion 13: the PATH can't be updated -----------------------------------------------------------------
+
 #[test]
 fn path_that_cannot_be_updated_fails() {
     for shell in SHELLS {
@@ -1811,6 +1972,8 @@ fn path_that_cannot_be_updated_fails() {
     }
 }
 
+// --- Criterion 14: no node running, none started ----------------------------------------------------------------
+
 #[test]
 fn install_with_no_node_running_starts_none() {
     for shell in SHELLS {
@@ -1823,6 +1986,8 @@ fn install_with_no_node_running_starts_none() {
         assert!(!node_running(&world.config()));
     }
 }
+
+// --- Criterion 15: a folder already in the PATH --------------------------------------------------------------------
 
 fn assert_path_untouched(set: impl Fn(&mut World)) {
     for shell in SHELLS {
@@ -1863,11 +2028,14 @@ fn folder_in_the_machines_path_changes_nothing() {
 
 #[test]
 fn path_entries_are_compared_expanded_and_written_like_the_folder() {
+    // Equal once its variable is expanded, ignoring case.
     assert_path_untouched(|world| {
         let root = world.root().display().to_string();
         world.env("NOOS_TEST_ROOT", root.to_lowercase());
         world.user_path = Some(r"C:\tools;%NOOS_TEST_ROOT%\install\NOOS".to_owned());
     });
+    // Entries written otherwise, with `.` or `..` parts, a trailing backslash, quotes, spaces,
+    // forward slashes, or relative, are not the folder, which is added after them.
     for entry in [
         r"%NOOS_TEST_ROOT%\install\.\bin\..\noos",
         r"%NOOS_TEST_ROOT%\install\noos\",
@@ -1892,6 +2060,8 @@ fn path_entries_are_compared_expanded_and_written_like_the_folder() {
         }
     }
 }
+
+// --- Criterion 16: adding the folder to the user's PATH ------------------------------------------------------------
 
 fn assert_path_becomes(before: Option<&str>, after: impl Fn(&str) -> String) {
     for shell in SHELLS {
@@ -1955,6 +2125,8 @@ fn noos_runs_in_the_same_window_after_install() {
     }
 }
 
+// --- Criterion 17: NOOS_VERSION ---------------------------------------------------------------------------------------
+
 #[test]
 fn noos_version_installs_that_release() {
     for shell in SHELLS {
@@ -1972,6 +2144,8 @@ fn noos_version_installs_that_release() {
         );
     }
 }
+
+// --- Criterion 18: a dry run ---------------------------------------------------------------------------------------------
 
 #[test]
 fn dry_run_prints_the_plan_and_changes_nothing() {
@@ -2002,6 +2176,15 @@ fn dry_run_prints_the_plan_and_changes_nothing() {
     }
 }
 
+// --- The fake registry keys ----------------------------------------------------------------------
+//
+// `checksum_matches_ignoring_case_and_what_follows_it` failed by chance on Windows: its setup's
+// `New-Item` under `HKCU:\Software` failed with `No more data is available`. Every case in `Iex`
+// mode made its fake keys that way, so these check `World::create_keys`, which makes them
+// instead.
+
+/// The values of a registry key, as `reg query` reports them: `(name, type, data)`, with types
+/// such as `REG_EXPAND_SZ`, or `None` when the key can't be read.
 fn reg_values(key: &str) -> Option<Vec<(String, String, String)>> {
     let output = Command::new("reg")
         .args(["query", key])
@@ -2023,6 +2206,7 @@ fn reg_values(key: &str) -> Option<Vec<(String, String, String)>> {
     )
 }
 
+/// The subkeys of a registry key, by their full names as `reg query` reports them.
 fn reg_subkeys(key: &str) -> Vec<String> {
     let output = Command::new("reg")
         .args(["query", key])
@@ -2047,6 +2231,7 @@ fn reg_add(args: &[&str]) {
     assert!(output.status.success(), "reg add {args:?}: {output:?}");
 }
 
+/// `(name, type, data)` of one value, as [`reg_values`] reports it.
 fn value(name: &str, kind: &str, data: &str) -> (String, String, String) {
     (name.to_owned(), kind.to_owned(), data.to_owned())
 }
@@ -2156,6 +2341,8 @@ fn fake_keys_replace_those_an_earlier_run_left() {
     );
 }
 
+/// A key under `HKCU\Software` whose subkeys the user may not list, until dropped, when it goes
+/// with everything under it.
 struct Unlistable(String);
 
 impl Unlistable {
@@ -2173,6 +2360,8 @@ impl Unlistable {
         Self(name)
     }
 
+    /// PowerShell that calls `change` on the key's rules with the rule that denies the user
+    /// listing its subkeys, which applies to the key alone and not to the keys under it.
     fn rule(name: &str, change: &str) -> String {
         format!(
             "$rule = [Security.AccessControl.RegistryAccessRule]::new(\
@@ -2188,6 +2377,7 @@ impl Unlistable {
 
 impl Drop for Unlistable {
     fn drop(&mut self) {
+        // Not asserted: a failed case may be unwinding.
         let _ = powershell(&Self::rule(&self.0, "RemoveAccessRule"));
         let _ = Command::new("reg")
             .args(["delete", &format!(r"HKCU\{}", self.0), "/f"])
@@ -2195,6 +2385,7 @@ impl Drop for Unlistable {
     }
 }
 
+/// Runs `script` in Windows PowerShell, stopping at its first error.
 fn powershell(script: &str) -> Output {
     Command::new(Shell::Desktop.program())
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
@@ -2203,6 +2394,9 @@ fn powershell(script: &str) -> Output {
         .expect("run PowerShell")
 }
 
+/// The setup's `New-Item` listed the keys beside the one it made, which another case deleting
+/// its own key could cut short. Under a key no one may list, any such listing fails every time,
+/// not by chance.
 #[test]
 fn fake_keys_are_made_without_listing_the_keys_around_them() {
     let parent = Unlistable::new();
@@ -2223,6 +2417,7 @@ fn fake_keys_are_made_without_listing_the_keys_around_them() {
         reg_values(&format!(r"{key}\Machine")),
         Some(vec![value("Path", "REG_EXPAND_SZ", MACHINE_PATH)])
     );
+    // Made again over the keys it left, as a second run does.
     world.create_keys();
     assert_eq!(
         reg_values(&format!(r"{key}\User")),
@@ -2231,6 +2426,9 @@ fn fake_keys_are_made_without_listing_the_keys_around_them() {
     drop(world);
 }
 
+// --- The tests' own programs ---------------------------------------------------------------------
+
+/// The `.exe` files in `dir` and its subfolders.
 fn exes_in(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).expect("read a folder") {
@@ -2247,6 +2445,8 @@ fn exes_in(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// Whether `bytes` are those of a program cargo built for the workspace: an `.exe` file in the
+/// folder it built noos.exe into.
 fn is_cargo_built(bytes: &[u8]) -> bool {
     static BUILT: OnceLock<Vec<String>> = OnceLock::new();
     BUILT
@@ -2259,6 +2459,10 @@ fn is_cargo_built(bytes: &[u8]) -> bool {
         .contains(&sha256_hex(bytes))
 }
 
+/// Antivirus may remove a new program that isn't signed, so the cases run and write no
+/// program but those cargo built, and copies of them: no stub is compiled while they run.
+/// Every case checks its own folder as it ends, and `zip_of` checks what it zips; this case
+/// checks the stubs, the zip fixtures' contents, and an upgrade.
 #[test]
 fn cases_write_no_programs_but_copies_of_cargo_built_ones() {
     let is_built = |exe: &Path| is_cargo_built(&fs::read(exe).expect("read a program"));
@@ -2271,6 +2475,8 @@ fn cases_write_no_programs_but_copies_of_cargo_built_ones() {
         );
     }
 
+    // Every zip fixture the cases make, of noos.exe cargo built or of a stub, with what it
+    // holds unzipped.
     let unzipped = tempfile::tempdir().expect("a temp folder");
     let mut folders = vec![unzipped.path().to_owned()];
     for (index, exe) in [real_exe(), stub_exe(OLD), stub_exe(NEW)]
@@ -2291,6 +2497,7 @@ fn cases_write_no_programs_but_copies_of_cargo_built_ones() {
         assert!(status.success(), "tar unzipped {}", zip.display());
     }
 
+    // An upgrade over a running old stub, which leaves the case's folder with the new one.
     let mut world = World::new();
     world.place_old(&stub_exe(OLD));
     world.set_state("running");

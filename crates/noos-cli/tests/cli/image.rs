@@ -1,11 +1,36 @@
+//! The container image, `ghcr.io/redrossa/noos`.
+//!
+//! The image is built from the repo root's `Dockerfile`, around the `noos` in a release's Linux
+//! archives: `scripts/image-context.sh` takes it out of `noos-cli-x86_64-unknown-linux-musl.tar.xz`
+//! for `linux/amd64` and `noos-cli-aarch64-unknown-linux-musl.tar.xz` for `linux/arm64`.
+//!
+//! - Every pull request's CI (`.github/workflows/ci.yml`) builds those archives from its own
+//!   commit, builds the image on a runner of each platform, and runs these tests against it,
+//!   naming it in `NOOS_TEST_IMAGE` and the archives' folder in `NOOS_TEST_IMAGE_ARCHIVES`.
+//! - Every release (`.github/workflows/release-image.yml`) builds it from the release's own
+//!   archives once dist has published them, pushes it with the tags `scripts/image-tags.sh`
+//!   picks, and checks what it pushed without logging in.
+//!
+//! A release only exists once a tag is pushed, so what only a release does is checked in the
+//! workflows' settings and in the scripts they run. The tests that run containers need Docker
+//! and an image, so without `NOOS_TEST_IMAGE` they say so on stderr and check nothing: CI's
+//! image jobs are where they run.
+//!
+//! Containers run with `NOOS_NETWORK=local`, as every other test's nodes do, so no test asks
+//! n0's servers anything: two containers on one Docker network reach each other directly.
+
 use crate::release::{code_lines, repo_file};
 
+/// Where every release's image is published.
 const IMAGE: &str = "ghcr.io/redrossa/noos";
 
+/// The release archive whose `noos` is the image's on `linux/amd64`.
 const AMD64_ARCHIVE: &str = "noos-cli-x86_64-unknown-linux-musl.tar.xz";
 
+/// The release archive whose `noos` is the image's on `linux/arm64`.
 const ARM64_ARCHIVE: &str = "noos-cli-aarch64-unknown-linux-musl.tar.xz";
 
+/// A workflow job's text: its `  <name>:` line and every line up to the next job.
 fn job(workflow: &str, name: &str) -> String {
     let header = format!("  {name}:");
     let mut lines = workflow.lines().skip_while(|line| *line != header);
@@ -13,6 +38,7 @@ fn job(workflow: &str, name: &str) -> String {
         .next()
         .unwrap_or_else(|| panic!("the workflow has a job `{name}`"));
     let rest = lines.take_while(|line| {
+        // The next job is the next line indented by exactly two spaces.
         !(line.starts_with("  ") && !line.starts_with("   ") && line.trim_end().ends_with(':'))
     });
     std::iter::once(first)
@@ -131,6 +157,7 @@ fn image_release_leaves_the_release_and_its_assets_alone() {
             "gh release delete",
         ],
     );
+    // Publishing is a workflow of its own, so dist's and the Windows zip's never wait on it.
     for other in ["release.yml", "release-windows.yml"] {
         let text = repo_file(&format!(".github/workflows/{other}"));
         assert_never_mentions(&text, other, &["ghcr.io", "docker"]);
@@ -191,6 +218,7 @@ fn image_ci_builds_both_platforms_from_this_commit_and_tests_them() {
     );
 }
 
+/// `scripts/image-tags.sh` and `scripts/image-context.sh`, which the workflows run.
 #[cfg(unix)]
 mod scripts {
     use std::{
@@ -204,6 +232,11 @@ mod scripts {
     use super::{AMD64_ARCHIVE, ARM64_ARCHIVE, IMAGE};
     use crate::release::repo;
 
+    /// `sh scripts/image-tags.sh <IMAGE> <tag>`, with `releases` on stdin.
+    ///
+    /// A script that refuses the tag exits without reading stdin, so it may be gone before the
+    /// releases are all written, or before any are. Writing to a pipe nobody reads then fails
+    /// with `BrokenPipe`: that is the script having answered already, and its output says how.
     fn image_tags(tag: &str, releases: &str) -> Output {
         let mut child = Command::new("sh")
             .arg(repo().join("scripts/image-tags.sh"))
@@ -220,6 +253,7 @@ mod scripts {
             }
             _ => {}
         }
+        // Closed, so a script that reads the releases sees where they end.
         drop(stdin);
         child.wait_with_output().expect("wait for sh")
     }
@@ -237,6 +271,7 @@ mod scripts {
 
     #[test]
     fn image_tags_of_the_newest_release_are_its_version_and_latest() {
+        // Compared as numbers: 0.1.10 is newer than 0.1.9.
         let releases = "v0.1.9\nv0.1.10\nv0.1.2\n";
         assert_tags(&image_tags("v0.1.10", releases), &["0.1.10", "latest"]);
     }
@@ -250,6 +285,7 @@ mod scripts {
     #[test]
     fn image_tags_of_the_first_release_include_latest() {
         assert_tags(&image_tags("v1.0.0", ""), &["1.0.0", "latest"]);
+        // The release being published may not be listed yet, or be listed already.
         assert_tags(&image_tags("v1.0.0", "v1.0.0\n"), &["1.0.0", "latest"]);
     }
 
@@ -272,6 +308,9 @@ mod scripts {
         }
     }
 
+    /// A tag that isn't vX.Y.Z is refused before the script reads the releases, so it never
+    /// reads them. With more releases than a pipe holds, writing them can only end once the
+    /// script has exited, which is the race a short list loses only sometimes, every time.
     #[test]
     fn image_tags_refuse_a_bad_tag_without_reading_a_long_list() {
         let releases = "v0.1.0\n".repeat(100_000);
@@ -284,6 +323,8 @@ mod scripts {
         assert_eq!(output.status.code(), Some(1));
     }
 
+    /// A release archive at `dir/<name>`: one folder, named after the archive, with `noos`
+    /// holding `bytes` and the docs dist puts next to it.
     fn write_archive(dir: &Path, name: &str, bytes: &[u8]) {
         let folder = name.trim_end_matches(".tar.xz");
         let staging = tempfile::tempdir().expect("a temp folder");
@@ -315,6 +356,7 @@ mod scripts {
             .expect("run sh")
     }
 
+    /// Bytes no text tool would keep as they are: every byte value, twice.
     fn binary(seed: u8) -> Vec<u8> {
         (0..=u8::MAX)
             .chain(0..=u8::MAX)
@@ -364,6 +406,7 @@ mod scripts {
     }
 }
 
+/// Containers of the image `NOOS_TEST_IMAGE` names, run with Docker.
 mod containers {
     use std::{
         cell::RefCell,
@@ -376,10 +419,13 @@ mod containers {
 
     use super::{AMD64_ARCHIVE, ARM64_ARCHIVE};
 
+    /// How long a container's node has to answer, and a member to show up on the other end of a
+    /// join: the 10 seconds the spec conventions give anything one node causes on another.
     const WAIT: Duration = Duration::from_secs(10);
 
     const POLL: Duration = Duration::from_millis(100);
 
+    /// The image under test, or `None` after saying on stderr why the case checks nothing.
     fn image() -> Option<String> {
         match std::env::var("NOOS_TEST_IMAGE") {
             Ok(image) if !image.is_empty() => Some(image),
@@ -401,6 +447,7 @@ mod containers {
         String::from_utf8_lossy(bytes).into_owned()
     }
 
+    /// Runs docker and returns its stdout, failing the test if it fails.
     fn docker_ok(args: &[&str]) -> String {
         let output = docker(args);
         assert!(
@@ -413,6 +460,7 @@ mod containers {
         text(&output.stdout)
     }
 
+    /// One value of `docker image inspect`, as JSON.
     fn inspect(image: &str, field: &str) -> serde_json::Value {
         let json = docker_ok(&[
             "image",
@@ -426,6 +474,7 @@ mod containers {
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+    /// A Docker name no other test, or other run, uses.
     fn unique(kind: &str) -> String {
         format!(
             "noos-test-{kind}-{}-{}",
@@ -434,6 +483,8 @@ mod containers {
         )
     }
 
+    /// A Docker network of its own, and the containers and volumes a test makes, all removed when
+    /// the test ends, pass or fail.
     struct Docker {
         image: String,
         network: String,
@@ -460,6 +511,8 @@ mod containers {
             volume
         }
 
+        /// A container of the image with no command, and `volume` at `/data` if given, once its
+        /// node answers.
         fn node(&self, volume: Option<&str>) -> String {
             let name = unique("node");
             self.containers.borrow_mut().push(name.clone());
@@ -480,6 +533,7 @@ mod containers {
             args.push(&self.image);
             docker_ok(&args);
 
+            // `noos net` answers once the node does, and starts none of its own.
             let deadline = Instant::now() + WAIT;
             while !Self::exec(&name, &["noos", "net"]).status.success() {
                 assert!(
@@ -498,6 +552,7 @@ mod containers {
             docker(&args)
         }
 
+        /// `docker exec <container> noos <args>`, which must work and say nothing on stderr.
         fn noos(container: &str, args: &[&str]) -> String {
             let mut command = vec!["noos"];
             command.extend(args);
@@ -507,6 +562,7 @@ mod containers {
             text(&output.stdout)
         }
 
+        /// The node ID of the node in `container`, from the first line of `noos resources`.
         fn node_id(container: &str) -> String {
             let resources = Self::noos(container, &["resources"]);
             let first = resources.lines().next().expect("a first line");
@@ -516,12 +572,15 @@ mod containers {
                 .to_owned()
         }
 
+        /// `docker run --rm` of the image with `args`.
         fn run(args: &[&str]) -> Output {
             let mut all = vec!["run", "--rm"];
             all.extend(args);
             docker(&all)
         }
 
+        /// Joins the node in `joiner` to the network of the node in `inviter`, and waits until
+        /// both list each other.
         fn join(joiner: &str, inviter: &str) {
             let invite = Self::noos(inviter, &["invite"]);
             assert_eq!(Self::noos(joiner, &["join", invite.trim_end()]), "");
@@ -557,6 +616,9 @@ mod containers {
         }
     }
 
+    /// The `network` and `self` rows of `noos net`.
+    /// The `network` and `self` rows of `noos net`, without the name at the end of `self`: a
+    /// container's hostname, which an unnamed node takes its name from, is new in each container.
     fn identity(net: &str) -> Vec<String> {
         net.lines()
             .filter(|line| line.starts_with("network ") || line.starts_with("self "))

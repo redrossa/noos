@@ -1,3 +1,16 @@
+//! The key exchange of the connections between nodes: X25519MLKEM768 between two nodes on this
+//! version, whatever the connection carries, and X25519 with a node on noos 0.1.14, which still
+//! joins, lists, pings, shares, removes and forwards as before.
+//!
+//! The node under test is the `noos` binary's. The other nodes are nodes inside the test
+//! ([`Inviter`], [`LocalNode`]), and a node on 0.1.14 is one of those with
+//! `Config::post_quantum` turned off: the only thing that differs on the wire between that
+//! release and this one.
+//!
+//! Only `noos ping` shows the key exchange, so the other connections are checked through
+//! `NOOS_TEST_KEY_EXCHANGES`: each node writes there the ALPN and the key exchange of every
+//! connection it makes or takes.
+
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -12,6 +25,8 @@ use crate::common::{
 };
 use crate::tcp::{Server, echoes, forward, free_port, stop_quietly, v4};
 
+/// Every protocol a connection between two nodes carries: joining, membership (which pings
+/// travel on), hardware, usage, removals, forwarded sockets and the names of exposed sockets.
 const ALPNS: [&str; 7] = [
     "noos/join/2",
     "noos/member/2",
@@ -22,8 +37,11 @@ const ALPNS: [&str; 7] = [
     "noos/services/1",
 ];
 
+/// How long a test waits for every protocol to have been used: usage is given every 10 seconds,
+/// starting 10 seconds after a node starts.
 const ALL_USED_WITHIN: Duration = Duration::from_secs(40);
 
+/// The connections a node wrote to its key exchange log, as `(ALPN, key exchange)`.
 fn logged(path: &Path) -> Vec<(String, String)> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -38,6 +56,7 @@ fn logged(path: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Wait until the log at `path` holds a connection on every protocol in [`ALPNS`], and return it.
 fn until_every_protocol(path: &Path) -> Vec<(String, String)> {
     let deadline = Instant::now() + ALL_USED_WITHIN;
     loop {
@@ -57,6 +76,7 @@ fn until_every_protocol(path: &Path) -> Vec<(String, String)> {
     }
 }
 
+/// Assert that every connection in `connections` agreed its keys with `group`.
 fn all_agreed_with(connections: &[(String, String)], group: &str, whose: &str) {
     assert!(!connections.is_empty(), "{whose} logged no connection");
     for (alpn, used) in connections {
@@ -64,6 +84,7 @@ fn all_agreed_with(connections: &[(String, String)], group: &str, whose: &str) {
     }
 }
 
+/// `noos ping <node>`'s one line, after checking it exited 0 and said nothing on stderr.
 fn ping_line(run: &mut Noos, node: NodeId) -> String {
     let output = run
         .reset_args()
@@ -77,6 +98,7 @@ fn ping_line(run: &mut Noos, node: NodeId) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
+/// Whether `line` is `<short id>: <whole>.<tenth> ms, <rest>\n` for `node`, and its `<rest>`.
 fn after_the_time(line: &str, node: NodeId) -> String {
     let body = line
         .strip_suffix('\n')
@@ -101,16 +123,19 @@ fn after_the_time(line: &str, node: NodeId) -> String {
     rest.to_owned()
 }
 
+/// `noos` with its node's key exchange log at `log`.
 fn logging(home: &TempDir, log: &Path) -> Noos {
     let mut run = Noos::in_dir(home);
     run.env(ENV_TEST_KEY_EXCHANGES, log);
     run
 }
 
+/// A log file in `dir` named `name`.
 fn log_in(dir: &TempDir, name: &str) -> PathBuf {
     dir.path().join(name)
 }
 
+/// A ping over a connection two nodes on this version made ends `, post-quantum`.
 #[test]
 fn a_ping_over_a_post_quantum_connection_says_so() {
     let inviter = Inviter::spawn();
@@ -122,6 +147,7 @@ fn a_ping_over_a_post_quantum_connection_says_so() {
     assert_eq!(after_the_time(&line, inviter.id()), "direct, post-quantum");
 }
 
+/// A ping to a node on 0.1.14 prints its line as before, with no `, post-quantum`.
 #[test]
 fn a_ping_to_a_node_on_0_1_14_prints_its_line_as_before() {
     let old = Inviter::spawn_with(|config| config.post_quantum = false);
@@ -133,6 +159,7 @@ fn a_ping_to_a_node_on_0_1_14_prints_its_line_as_before() {
     assert_eq!(after_the_time(&line, old.id()), "direct");
 }
 
+/// `noos ping --help` says what `post-quantum` means.
 #[test]
 fn ping_help_says_what_post_quantum_means() {
     noos()
@@ -145,6 +172,9 @@ fn ping_help_says_what_post_quantum_means() {
         ));
 }
 
+/// Two nodes on this version agree the keys of every connection between them with
+/// X25519MLKEM768, whatever it carries: joining, membership and pings, hardware, usage, removals
+/// and forwarded sockets, whichever end dialled.
 #[test]
 fn every_connection_between_two_nodes_on_this_version_is_post_quantum() {
     let logs = tempfile::tempdir().expect("temp folder for the logs");
@@ -196,6 +226,9 @@ fn every_connection_between_two_nodes_on_this_version_is_post_quantum() {
     all_agreed_with(&logged(&inviter_log), "X25519MLKEM768", "the inviter");
 }
 
+/// A node on 0.1.14 falls back to X25519 on every connection, and joins, lists, pings, shares
+/// hardware and usage, removes members and forwards sockets with a node on this version as
+/// before. Invites made by either version work with the other.
 #[test]
 fn a_node_on_0_1_14_falls_back_to_x25519_and_works_as_before() {
     let logs = tempfile::tempdir().expect("temp folder for the logs");
@@ -211,6 +244,7 @@ fn a_node_on_0_1_14_falls_back_to_x25519_and_works_as_before() {
     old.node()
         .expose_tcp("web", &format!("tcp:127.0.0.1:{port}"));
 
+    // This version joins with a code from 0.1.14.
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = logging(&home, &noos_log);
     run.args(["join", &old.invite().to_string()])
@@ -218,6 +252,7 @@ fn a_node_on_0_1_14_falls_back_to_x25519_and_works_as_before() {
         .success();
     let this = node_id(run.config());
 
+    // 0.1.14 joins with a code `noos invite` printed.
     let output = run
         .reset_args()
         .arg("invite")
@@ -286,6 +321,8 @@ fn a_node_on_0_1_14_falls_back_to_x25519_and_works_as_before() {
     all_agreed_with(&logged(&old_log), "X25519", "the old node");
 }
 
+/// The hardware of `run`'s node, `this`, and of `old`'s arrives at the other, and the usage of
+/// `old`'s at `run`'s where the old node can measure its free memory.
 fn hardware_and_usage_arrive(run: &Noos, old: &Inviter, this: NodeId) {
     wait_until("the hardware of the old node to arrive", || {
         let resources = block_on(async {
@@ -328,6 +365,7 @@ fn hardware_and_usage_arrive(run: &Noos, old: &Inviter, this: NodeId) {
     }
 }
 
+/// A node keeps the node ID its key from 0.1.14 gives: the key file is read as it was written.
 #[test]
 fn a_node_keeps_its_node_id_from_0_1_14() {
     let home = tempfile::tempdir().expect("temp NOOS_HOME");

@@ -1,3 +1,11 @@
+//! Commands run on the network through the 9P file tree a node serves: the root's `run/`, where
+//! noos chooses the node as `noos run` without a node ID does, and each member's
+//! `nodes/<NODE_ID>/run/`, which runs on that member as `noos run <NODE_ID>` does.
+//!
+//! A run starts when a JSON line is written to a `run/new`, and the same open then reads the run's
+//! number. Its files are in `run/<N>/`. The command is `noos-test-run` (see `tests/stub/run.rs`),
+//! so every platform runs the same program.
+
 use std::{
     path::Path,
     sync::mpsc,
@@ -16,33 +24,46 @@ use crate::{
     run::{MEMBER_VALUE, MEMBER_VAR, Pair},
 };
 
+/// The names at the root, in the order a directory lists them: by name.
 const ROOT: [&str; 6] = ["network", "nodes", "resources", "run", "self", "version"];
 
+/// The files in each `run/<N>/`, in the order the directory lists them.
 const RUN_FILES: [&str; 5] = ["node", "status", "stderr", "stdin", "stdout"];
 
+/// The variable that sets how long a run's directory stays once its command ended and nothing in
+/// it is open, in seconds, for tests.
 const KEEP_VAR: &str = "NOOS_TEST_RUN_KEEP";
 
+/// How long a test waits for a read it expects to wait, to show it does.
 const STILL_WAITING: Duration = Duration::from_millis(700);
 
+/// How long a node may take to first measure its usage, 10 seconds after it starts, and a little
+/// for the tools it measures with, which are slow on a busy machine.
 const MEASURED_WITHIN: Duration = Duration::from_secs(30);
 
+/// How long a read that should end once something happens may take after it.
 const ANSWERED_WITHIN: Duration = Duration::from_secs(15);
 
+/// A client of the tree the node in `config` serves.
 fn tree(config: &Config) -> Client {
     Client::connect(&config.tree_path())
         .unwrap_or_else(|err| panic!("no tree served on {}: {err}", config.tree_path().display()))
 }
 
+/// The command `noos-test-run <steps>`, as a request's `command` holds it.
 fn command(steps: &[&str]) -> Vec<String> {
     let mut command = vec![test_run_program().to_string_lossy().into_owned()];
     command.extend(steps.iter().map(|step| (*step).to_owned()));
     command
 }
 
+/// The line that asks for `noos-test-run <steps>`, with nothing else.
 fn request(steps: &[&str]) -> String {
     format!("{}\n", serde_json::json!({ "command": command(steps) }))
 }
 
+/// Start a run by writing `line` to `<dir>/new`, and read back what the same open reads: the
+/// run's number and a newline.
 fn start(client: &mut Client, dir: &str, line: &str) -> Result<String, Error> {
     let fid = client.open(&format!("{dir}/new"), O_RDWR)?;
     let started = client.write_fid(fid, line.as_bytes()).and_then(|written| {
@@ -53,6 +74,7 @@ fn start(client: &mut Client, dir: &str, line: &str) -> Result<String, Error> {
     Ok(String::from_utf8(started?).expect("a UTF-8 number"))
 }
 
+/// [`start`], which must work: the run's number.
 #[track_caller]
 fn started(client: &mut Client, dir: &str, line: &str) -> u64 {
     let read = start(client, dir, line).unwrap_or_else(|err| panic!("start {line:?}: {err}"));
@@ -64,12 +86,15 @@ fn started(client: &mut Client, dir: &str, line: &str) -> u64 {
         .unwrap_or_else(|_| panic!("{read:?} is a number"))
 }
 
+/// What `<dir>/<run>/<file>` reads, as text: for `stdout`, `stderr` and `status`, once the
+/// command ended.
 fn read_run(client: &mut Client, dir: &str, run: u64, file: &str) -> String {
     client
         .read_text(&format!("{dir}/{run}/{file}"))
         .unwrap_or_else(|err| panic!("read {dir}/{run}/{file}: {err}"))
 }
 
+/// `request` failed with `errno`.
 #[track_caller]
 fn assert_errno<T: std::fmt::Debug>(request: Result<T, Error>, errno: u32, what: &str) {
     match request {
@@ -78,6 +103,7 @@ fn assert_errno<T: std::fmt::Debug>(request: Result<T, Error>, errno: u32, what:
     }
 }
 
+/// Whether `a` and `b` are the same folder.
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -85,6 +111,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// A started node in no network, in a data folder of its own, with `vars` set for it.
 fn alone(vars: &[(&str, &str)]) -> Noos {
     let mut noos = Noos::new();
     for (name, value) in vars {
@@ -94,6 +121,8 @@ fn alone(vars: &[(&str, &str)]) -> Noos {
     noos
 }
 
+/// Run `read` on a thread of its own, on a client of its own, and give what it read once it
+/// returns.
 fn in_background<T: Send + 'static>(
     config: &Config,
     read: impl FnOnce(&mut Client) -> T + Send + 'static,
@@ -106,6 +135,7 @@ fn in_background<T: Send + 'static>(
     result
 }
 
+/// A file a `wait` step of `noos-test-run` waits for, not there yet.
 fn signal_file(dir: &TempDir, name: &str) -> String {
     dir.path()
         .join(name)
@@ -114,6 +144,8 @@ fn signal_file(dir: &TempDir, name: &str) -> String {
         .to_owned()
 }
 
+/// The root has `run/`, and so does each member's directory, each holding `new` and, once a run
+/// started through it, the run's directory; this node's own directory has none.
 #[test]
 fn the_root_and_each_member_have_a_run_directory() {
     let pair = Pair::start();
@@ -151,6 +183,7 @@ fn the_root_and_each_member_have_a_run_directory() {
     for dir in ["run".to_owned(), format!("nodes/{there}/run")] {
         assert_eq!(client.list(&format!("{dir}/1")).unwrap(), RUN_FILES);
 
+        // `new` and `stdin` take writes, and the rest are read-only, as everything else is.
         let mode = |client: &mut Client, path: &str| client.getattr(path).unwrap().mode;
         assert_eq!(mode(&mut client, &dir), 0o040_555);
         assert_eq!(mode(&mut client, &format!("{dir}/new")), 0o100_666);
@@ -162,6 +195,9 @@ fn the_root_and_each_member_have_a_run_directory() {
     }
 }
 
+/// Writing one JSON line to `run/new` starts a run, and the same open then reads its number and a
+/// newline; `cpus`, `memory` and `gpu_memory` are taken in the root's, and the line's newline may
+/// be left out. Before a line is written, `new` reads nothing.
 #[test]
 fn writing_a_request_to_new_starts_a_run_and_reads_its_number() {
     let noos = alone(&[]);
@@ -182,6 +218,8 @@ fn writing_a_request_to_new_starts_a_run_and_reads_its_number() {
     assert_eq!(start(&mut client, "run", &without_newline).unwrap(), "2\n");
     assert_eq!(read_run(&mut client, "run", 2, "stdout"), "second\n");
 
+    // A node knows its free memory once it has measured it, 10 seconds after it starts; until
+    // then nothing fits a requirement. Measuring may take its tools a few seconds more.
     let with_needs = |needs: serde_json::Value| {
         let mut object = serde_json::json!({ "command": command(&["out", "third"]) });
         for (key, value) in needs.as_object().expect("an object") {
@@ -204,6 +242,8 @@ fn writing_a_request_to_new_starts_a_run_and_reads_its_number() {
         }
     };
     assert_eq!(number, "3\n");
+    // Whether a thread is free depends on how busy the machine is, so a run that needs one may
+    // find no room; either way, the request is taken.
     let needs = serde_json::json!({ "cpus": 1, "memory": "1KiB", "gpu_memory": "1KiB" });
     match start(&mut client, "run", &with_needs(needs)) {
         Ok(read) => assert_eq!(read, "4\n"),
@@ -213,6 +253,8 @@ fn writing_a_request_to_new_starts_a_run_and_reads_its_number() {
     assert_eq!(read_run(&mut client, "run", 3, "stdout"), "third\n");
 }
 
+/// A run from the root's `run/new` with no requirements runs where `noos run` would: on this
+/// node, which always fits, in the home folder of the user it runs as, with its environment.
 #[test]
 fn a_run_from_the_root_runs_here_in_the_home_of_the_nodes_user() {
     let here_home = tempfile::tempdir().expect("the home of here's user");
@@ -243,9 +285,12 @@ fn a_run_from_the_root_runs_here_in_the_home_of_the_nodes_user() {
     );
     assert_eq!(lines[1], "set on here's node");
     assert_eq!(read_run(&mut client, "run", run, "status"), "0\n");
+    // Nothing for a member's log: the member wasn't asked.
     assert_eq!(pair.there_log(), Vec::<String>::new());
 }
 
+/// A run from a member's `run/new` runs on that member, as `noos run <NODE_ID>` would: in the home
+/// folder of the user its node runs as, with its node's environment, and in its `runs.log`.
 #[test]
 fn a_run_from_a_member_runs_on_that_member() {
     let pair = Pair::start();
@@ -277,6 +322,7 @@ fn a_run_from_a_member_runs_on_that_member() {
     );
 }
 
+/// Runs are numbered from 1 in each `run/`, apart, and from 1 again once the node restarts.
 #[test]
 fn runs_are_numbered_from_1_in_each_run_directory_until_the_node_restarts() {
     let mut pair = Pair::start();
@@ -300,6 +346,8 @@ fn runs_are_numbered_from_1_in_each_run_directory_until_the_node_restarts() {
     assert_eq!(started(&mut client, &member, &line), 1);
 }
 
+/// Writes to `stdin` go to the command's standard input, which closes once the last open handle
+/// to `stdin` does; after that, a write fails with `EPIPE`.
 #[test]
 fn stdin_takes_writes_until_its_last_handle_closes() {
     let noos = alone(&[]);
@@ -315,6 +363,7 @@ fn stdin_takes_writes_until_its_last_handle_closes() {
     let stdout = client.open(&format!("run/{run}/stdout"), O_RDONLY).unwrap();
     assert_eq!(client.read_at(stdout, 0, 4096).unwrap(), b"one\n");
     std::thread::sleep(STILL_WAITING);
+    // One handle is still open, so the command still reads, and hasn't ended.
     assert_eq!(
         client.getattr(&format!("run/{run}/status")).unwrap().size,
         0
@@ -336,6 +385,8 @@ fn stdin_takes_writes_until_its_last_handle_closes() {
     client.clunk(again).unwrap();
 }
 
+/// `stdout` and `stderr` give everything the command wrote there from its start, and a read at
+/// the end waits until more arrives, or the command ends.
 #[test]
 fn stdout_and_stderr_give_everything_and_wait_at_the_end() {
     let noos = alone(&[]);
@@ -367,6 +418,7 @@ fn stdout_and_stderr_give_everything_and_wait_at_the_end() {
     );
 
     assert_eq!(read_run(&mut client, "run", run, "status"), "0\n");
+    // At the end of a command that ended, a read gives nothing, at once.
     assert_eq!(client.read_at(fid, 13, 4096).unwrap(), b"");
     client.clunk(fid).unwrap();
     assert_eq!(
@@ -376,6 +428,8 @@ fn stdout_and_stderr_give_everything_and_wait_at_the_end() {
     assert_eq!(read_run(&mut client, "run", run, "stderr"), "oops\n");
 }
 
+/// A command that writes a lot reads back whole, a small read at a time, each read costing what it
+/// returns: 4 MiB in 4 KiB reads, within the time a test allows.
 #[test]
 fn a_large_output_reads_back_whole_in_small_reads() {
     const SIZE: usize = 4 * 1024 * 1024;
@@ -415,6 +469,8 @@ fn a_large_output_reads_back_whole_in_small_reads() {
     );
 }
 
+/// A read of `status` waits until the command ends, then gives the code `noos run` would exit
+/// with: the command's own, or 128 + `N` for one ended by signal `N`.
 #[test]
 fn status_waits_for_the_end_and_gives_the_exit_code() {
     let noos = alone(&[]);
@@ -443,6 +499,8 @@ fn status_waits_for_the_end_and_gives_the_exit_code() {
     assert_eq!(read_run(&mut client, "run", run, "status"), "137\n");
 }
 
+/// A member's command gives its exit code too, and one whose member is lost before it ends gives
+/// 255, as `noos run` exits with for its own failures.
 #[test]
 fn a_member_run_gives_its_exit_code_or_255_when_lost() {
     let pair = Pair::start();
@@ -467,6 +525,9 @@ fn a_member_run_gives_its_exit_code_or_255_when_lost() {
     assert_eq!(read_run(&mut client, &dir, run, "status"), "255\n");
 }
 
+/// A write to a `run/new` that isn't one line holding a JSON object with a `command` of one or
+/// more strings, and in the root's only `cpus` from 1 and `memory` and `gpu_memory` sizes, fails
+/// with `EINVAL` and starts nothing. A member's `run/new` takes `command` alone.
 #[test]
 fn a_request_that_is_not_one_json_line_fails_with_einval() {
     let pair = Pair::start();
@@ -530,6 +591,8 @@ fn a_request_that_is_not_one_json_line_fails_with_einval() {
     assert_eq!(pair.there_log(), Vec::<String>::new());
 }
 
+/// A second write to the same open of `new`, once it started a run, fails with `EINVAL`, and
+/// starts nothing more.
 #[test]
 fn a_second_request_on_the_same_open_fails_with_einval() {
     let noos = alone(&[]);
@@ -548,6 +611,9 @@ fn a_second_request_on_the_same_open_fails_with_einval() {
     assert_eq!(client.list("run").unwrap(), ["1", "new"]);
 }
 
+/// A run that can't start fails the write and starts nothing: `ENOSPC` when no node has room,
+/// `EACCES` when the member doesn't accept `noos run` from this node, and `EIO` when the command
+/// can't be started, here or on the member.
 #[test]
 fn a_run_that_cannot_start_fails_the_write() {
     let mut pair = Pair::joined();
@@ -590,6 +656,7 @@ fn a_run_that_cannot_start_fails_the_write() {
     assert_eq!(client.list(&member).unwrap(), ["new"]);
 }
 
+/// A member that can't be reached fails the write with `EHOSTUNREACH`.
 #[test]
 fn a_member_that_cannot_be_reached_fails_with_ehostunreach() {
     let stranger: NodeId = STRANGER_HEX.parse().expect("a valid node id");
@@ -609,6 +676,7 @@ fn a_member_that_cannot_be_reached_fails_with_ehostunreach() {
     assert_eq!(client.list(&dir).unwrap(), ["new"]);
 }
 
+/// Closing every handle to a run's files, and the connection, doesn't stop its command.
 #[test]
 fn closing_every_handle_leaves_the_command_running() {
     let noos = alone(&[]);
@@ -630,6 +698,8 @@ fn closing_every_handle_leaves_the_command_running() {
     assert_eq!(read_run(&mut client, "run", run, "stdout"), "ready\ndone\n");
 }
 
+/// A run's directory goes once its command has ended and nothing in it has been open for the time
+/// `NOOS_TEST_RUN_KEEP` gives, 60 seconds without it; a file still open keeps it.
 #[test]
 fn a_run_directory_goes_once_its_command_ended_and_nothing_is_open() {
     let noos = alone(&[(KEEP_VAR, "2")]);
@@ -659,6 +729,7 @@ fn a_run_directory_goes_once_its_command_ended_and_nothing_is_open() {
     );
 }
 
+/// An invalid `NOOS_TEST_RUN_KEEP` stops the node from starting, and says what it takes.
 #[test]
 fn an_invalid_keep_is_refused() {
     let output = Noos::new()
@@ -674,6 +745,8 @@ fn an_invalid_keep_is_refused() {
     );
 }
 
+/// Writes to a run's `node`, `stdout`, `stderr` and `status` fail with `EACCES`: opening one to
+/// write, writing to one opened to read, and truncating.
 #[test]
 fn writes_to_a_runs_other_files_fail_with_eacces() {
     let noos = alone(&[]);
@@ -710,6 +783,7 @@ fn writes_to_a_runs_other_files_fail_with_eacces() {
     );
 }
 
+/// Nodes on machines the tests make, whose free memory is known.
 #[cfg(target_os = "linux")]
 mod machines {
     use super::{command, read_run, started, tree};
@@ -718,6 +792,7 @@ mod machines {
         resources::{MEMBER_WITHIN, Machine, until_shown},
     };
 
+    /// A [`Machine::full`] with `kib` KiB of memory available, as `/proc/meminfo` says.
     fn machine(model: &str, kib: u64) -> Machine {
         let machine = Machine::full(model);
         machine.file(
@@ -727,6 +802,9 @@ mod machines {
         machine
     }
 
+    /// A run from the root's `run/new` runs where `noos run` with the same requirements would:
+    /// this node when it has room, and otherwise the member that has, in the home folder of the
+    /// user that member's node runs as.
     #[test]
     fn a_run_from_the_root_runs_where_noos_run_would_choose() {
         let machines = [
@@ -753,6 +831,7 @@ mod machines {
             )
         };
 
+        // 19.5 GiB is 19968 MiB, to the byte.
         let run = started(&mut client, "run", &line("19968MiB"));
         assert_eq!(
             read_run(&mut client, "run", run, "node"),

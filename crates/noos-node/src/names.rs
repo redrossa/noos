@@ -1,3 +1,51 @@
+//! A node's name, and how the members of a network give each other theirs.
+//!
+//! # The problem
+//!
+//! A node's name is what commands take in place of its 64-character node ID, and only its own
+//! network knows the names of its members: every member has to give the others its name, and a
+//! node has to keep what it was given, so `noos net` can end its rows with the names and a
+//! command can take one in place of an ID.
+//!
+//! # Who gives what to whom
+//!
+//! A node gives its name only to the nodes its record lists as members, by dialling them, and
+//! takes a member's only from a node its record lists, on a connection that claims its own
+//! network. A name travels as text and reads back as a [`NodeName`], so text that isn't a name is
+//! left out.
+//!
+//! # The protocol
+//!
+//! `noos/names/1`, apart from the other protocols so that a node on noos 0.1.33 or earlier, which
+//! doesn't speak it, simply refuses the dial and nothing else changes for it:
+//!
+//! ```text
+//! dialler                                answerer
+//! Names { network, name }          ->    keeps it, the dialler being a member, then
+//!                                  <-    Answer { name }
+//! ```
+//!
+//! An answerer that doesn't take it closes the connection with a reason, and sends nothing.
+//!
+//! # When it happens
+//!
+//! A node gives its name to each member it hasn't given its current name to, under that member's
+//! current join. One exchange covers both directions. So:
+//!
+//! - a node that starts has given nobody its name, and dials every member;
+//! - a node whose name is set or cleared with `noos name` dials every member at once, well within
+//!   the 10 seconds a member has to see the change;
+//! - a member that joins again has a new join, and is dialled again;
+//! - a member that can't be reached is tried again every [`RETRY`], every [`TICK`] at most.
+//!
+//! # What is kept
+//!
+//! This node's own name lives in [`Config::name_path`](crate::Config::name_path), set or cleared
+//! by its owner and kept across restarts. What each member gave is kept in memory under the join
+//! it gave it in, listed only while that member is a member by that same join: a member that
+//! leaves or is removed is forgotten, and one that joins again gives its name again. Leaving
+//! forgets every member's.
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Write,
@@ -25,45 +73,65 @@ use crate::{
     network_store::NetworkStore,
 };
 
+/// The ALPN members give each other their names on.
 pub(crate) const NAMES_ALPN: &[u8] = b"noos/names/1";
 
+/// How often a node looks for members it hasn't given its current name to, when nothing wakes it
+/// sooner.
 const TICK: Duration = Duration::from_secs(1);
 
+/// How long a node waits before dialling again a member it couldn't exchange a name with.
 const RETRY: Duration = Duration::from_secs(2);
 
+/// How long one exchange may take, the dial included: what a member that isn't there costs.
 const EXCHANGE_LIMIT: Duration = Duration::from_secs(4);
 
+/// Why a node closed a names connection: the dialler is not a member of its network.
 const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
 
+/// The reason sent with [`CLOSE_NOT_MEMBER`].
 const NOT_MEMBER_REASON: &[u8] = b"not a member of this node's network";
 
+/// Why a node hung up on an exchange: it is over.
 const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 
+/// The shape of [`Config::name_path`](crate::Config::name_path).
 const FILE_VERSION: u32 = 1;
 
+/// A message on `noos/names/1`.
 #[derive(Debug, Serialize, Deserialize)]
 enum NamesMessage {
+    /// What the dialler sends: the network it claims to be a member of, and its name.
     Names {
         network: [u8; NetworkId::LEN],
         name: Option<String>,
     },
-    Answer {
-        name: Option<String>,
-    },
+    /// The answerer's name, once it has kept the dialler's.
+    Answer { name: Option<String> },
 }
 
+/// This node's name, which its owner set or cleared or that its hostname gave it, and what each
+/// member last gave.
 #[derive(Debug)]
 pub(crate) struct NamesStore {
+    /// `<data_dir>/name.json`: this node's own name, or the mark that its owner cleared it.
     path: PathBuf,
     kept: Mutex<Kept>,
+    /// Woken when this node's name is set or cleared, so every member is given it again.
     changed: Notify,
 }
 
 #[derive(Debug, Default)]
 struct Kept {
+    /// This node's name, or `None` when it has none.
     own: Option<NodeName>,
+    /// What each member gave, under the join it was a member by then.
     received: BTreeMap<NodeId, Received>,
+    /// Which of this node's names each member was given in this run, as the generation they
+    /// were, under the join it was a member by. Not saved: a node that starts again has given
+    /// nobody anything.
     given: HashMap<(NodeId, Change), u64>,
+    /// Counts the changes to this node's name in this run.
     generation: u64,
 }
 
@@ -73,6 +141,7 @@ struct Received {
     name: Option<NodeName>,
 }
 
+/// The file holding this node's own name.
 #[derive(Serialize, Deserialize)]
 struct StoredFile {
     version: u32,
@@ -80,6 +149,8 @@ struct StoredFile {
 }
 
 impl NamesStore {
+    /// The store for a node whose hostname is `hostname`: its own name from the file at `path`
+    /// when its owner set or cleared one, and from the hostname when they didn't.
     pub(crate) fn open(path: PathBuf, hostname: Option<&str>) -> NamesStore {
         let _ = fs::remove_if_present(&temp_path(&path));
         let own = read_file(&path).map_or_else(
@@ -97,6 +168,8 @@ impl NamesStore {
         }
     }
 
+    /// Give this node `name`, or clear its name with `None`, and note the change so every member
+    /// is given it again.
     pub(crate) fn set(&self, name: Option<NodeName>) -> Result<()> {
         write_file(&self.path, name.as_ref())?;
 
@@ -109,6 +182,9 @@ impl NamesStore {
         Ok(())
     }
 
+    /// This node's name and the generation they are at least as new as.
+    ///
+    /// The generation is read first: names that changed in between are given again.
     pub(crate) fn current(&self) -> (u64, Option<NodeName>) {
         let kept = self.lock();
         (kept.generation, kept.own.clone())
@@ -118,6 +194,8 @@ impl NamesStore {
         self.lock().generation
     }
 
+    /// Every name this node's network has: this node's own, and each member's as it last gave
+    /// it by its current join, ordered by node ID. A node with no name is left out.
     pub(crate) fn report(&self, network: &NetworkStore, this: NodeId) -> Vec<NamedNode> {
         let mut named: BTreeMap<NodeId, NodeName> = BTreeMap::new();
         let kept = self.lock();
@@ -141,6 +219,7 @@ impl NamesStore {
             .collect()
     }
 
+    /// Keep `name`, which `node` gave while a member by `join`.
     fn receive(&self, node: NodeId, join: Change, name: Option<&str>) {
         let name = name.and_then(|name| name.parse().ok());
         let received = Received { join, name };
@@ -149,6 +228,7 @@ impl NamesStore {
         kept.received.insert(node, received);
     }
 
+    /// Whether `node`, a member by `join`, has been given this node's name at `generation`.
     fn given(&self, node: NodeId, join: Change, generation: u64) -> bool {
         self.lock().given.get(&(node, join)) == Some(&generation)
     }
@@ -159,6 +239,8 @@ impl NamesStore {
         *given = (*given).max(generation);
     }
 
+    /// Forget everything kept for a node that is not one of `members` by the join it is kept
+    /// under: a member that left or was removed, or left and joined again.
     fn prune(&self, members: &HashMap<NodeId, Change>) {
         let mut kept = self.lock();
         kept.received
@@ -167,6 +249,7 @@ impl NamesStore {
             .retain(|(node, join), _| members.get(node) == Some(join));
     }
 
+    /// Forget every member's name: what leaving does. This node's own name stays.
     pub(crate) fn forget_received(&self) {
         self.lock().received.clear();
     }
@@ -176,11 +259,14 @@ impl NamesStore {
     }
 }
 
+/// `noos/names/1`, both ways: it answers members that give this node their names, and it is what
+/// gives this node's name to its members.
 #[derive(Debug, Clone)]
 pub(crate) struct NamesHandler {
     network: Arc<NetworkStore>,
     names: Arc<NamesStore>,
     endpoint: Endpoint,
+    /// The members `endpoint` has dialled: see [`key_exchange::connect`].
     dialled: Dialled,
 }
 
@@ -199,6 +285,8 @@ impl NamesHandler {
         }
     }
 
+    /// Exchange names with every member that hasn't been given this node's current one, for as
+    /// long as this node runs: see [when it happens](self#when-it-happens).
     pub(crate) async fn share(self) {
         let mut attempts: JoinSet<(NodeId, bool)> = JoinSet::new();
         let mut dialling: HashSet<NodeId> = HashSet::new();
@@ -245,6 +333,8 @@ impl NamesHandler {
                 });
             }
 
+            // An exchange that ends is seen at the next tick, and a change to this node's name
+            // straight away.
             tokio::select! {
                 () = tokio::time::sleep(TICK) => (),
                 () = self.names.changed.notified() => (),
@@ -252,6 +342,8 @@ impl NamesHandler {
         }
     }
 
+    /// Dial `member`, a member by `join`, and exchange names with it. `None` when that didn't
+    /// finish.
     async fn exchange(&self, member: EndpointAddr, join: Change) -> Option<()> {
         let node = NodeId::from(member.id);
         let network = self.network.network_id()?;
@@ -265,6 +357,7 @@ impl NamesHandler {
         done
     }
 
+    /// The dialler's half of [the protocol](self#the-protocol).
     async fn give(
         &self,
         connection: &Connection,
@@ -285,6 +378,8 @@ impl NamesHandler {
             return None;
         };
 
+        // Still a member, by the same join, now that it has answered: what it gave is kept under
+        // that join.
         if self.network.membership(node) != Some(join) {
             return None;
         }
@@ -294,6 +389,7 @@ impl NamesHandler {
         Some(())
     }
 
+    /// The answerer's half of [the protocol](self#the-protocol).
     async fn answer(&self, connection: &Connection) -> Result<(), AcceptError> {
         let remote = NodeId::from(connection.remote_id());
 
@@ -339,12 +435,16 @@ impl ProtocolHandler for NamesHandler {
             return Err(err);
         }
 
+        // Held until the dialler hangs up, which it does once it has the answer: closing first
+        // is how an answer that was sent turns into one that never arrived.
         let _ = timeout(EXCHANGE_LIMIT, connection.closed()).await;
 
         Ok(())
     }
 }
 
+/// The machine's hostname, as the system reports it: `/proc/sys/kernel/hostname` on Linux, and
+/// the `hostname` command elsewhere. `None` when nothing reports one.
 pub(crate) fn machine_hostname() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -360,12 +460,16 @@ pub(crate) fn machine_hostname() -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// What the file at `path` holds, or `None` when there is no file or it can't be read.
 fn read_file(path: &Path) -> Option<StoredFile> {
     let text = std::fs::read_to_string(path).ok()?;
     let stored: StoredFile = serde_json::from_str(&text).ok()?;
     (stored.version == FILE_VERSION).then_some(stored)
 }
 
+/// Save this node's name to `path` the way the other files are saved: a private temp file,
+/// synced, renamed over the old one. A cleared name is the file with no name in it, so the
+/// hostname doesn't come back.
 fn write_file(path: &Path, name: Option<&NodeName>) -> Result<()> {
     let stored = StoredFile {
         version: FILE_VERSION,
@@ -393,6 +497,7 @@ fn write_file(path: &Path, name: Option<&NodeName>) -> Result<()> {
     Ok(())
 }
 
+/// The file a half-finished write leaves behind.
 fn temp_path(path: &Path) -> PathBuf {
     path.with_extension("json.tmp")
 }

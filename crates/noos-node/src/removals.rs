@@ -1,3 +1,65 @@
+//! How members pass on the nodes removed from their network.
+//!
+//! # The problem
+//!
+//! `noos remove` on one member removes a node from the whole network: every other member has
+//! to learn of it, including members that were offline when it happened, and members that
+//! only ever meet the members that heard of it. And the removed node must not be able to undo
+//! it: a removal is permanent for its node ID, so it can't be a change with a stamp, which a
+//! later join would beat.
+//!
+//! # What travels
+//!
+//! A node keeps every removal it knows of as a set of node IDs
+//! ([removals](crate::network_store#removals)). The set only grows, so two members that give
+//! each other theirs end up with the same one, their union, whatever order removals reached
+//! them in.
+//!
+//! A node takes a set only from a node it lists as a member of the same network, on a
+//! connection iroh authenticated as that member, and gives its own only to such a member. So a
+//! removed node is never told, and nothing it says is taken:
+//!
+//! ```text
+//! A removes B, B removes A, and C reaches both
+//!
+//! C hears from A first:  C: removed {B}     C refuses B, so never takes B's {A}
+//! D hears from B first:  D: removed {A}     D refuses A
+//! C and D meet:          C, D: removed {A, B}
+//! ```
+//!
+//! # The protocol
+//!
+//! `noos/removals/1`, apart from the member protocol so that a node on noos 0.1.9, which
+//! doesn't speak it, refuses the dial and nothing else changes for it: it keeps listing the
+//! removed node, as a node on that version would.
+//!
+//! ```text
+//! dialler                                   answerer
+//! Removals { network, removed }       ->    keeps them, if the dialler is a member
+//!                                     <-    Removals { network, removed }    its set, merged
+//! keeps them, if the answerer is still a member
+//! ```
+//!
+//! An answerer that doesn't take the dialler as a member of that network closes the connection
+//! with a reason instead, and gives nothing.
+//!
+//! # When it happens
+//!
+//! A node gives its set to each member it hasn't given this set to yet in this run: every
+//! member as it starts, a member that just became one, and every member whenever its set grows,
+//! straight away. A member it can't reach is tried again after [`RETRY`], then twice as long
+//! each time, up to [`RETRY_LIMIT`]: so two members that become able to reach each other
+//! exchange within seconds, and a member that learns of a removal passes it on as soon as it
+//! does.
+//!
+//! # What a removal does
+//!
+//! A node that removes a member, or learns that one was removed, stops listing it: in its
+//! network, in its resources, as a member to dial or to answer. It hangs up on any connection
+//! it holds to it, with the reason a node gives a stranger, and forgets the hardware it gave.
+//! The member's entry is kept as it was, which is how a removal beats a record on noos 0.1.9
+//! that still lists the node: the entry can say what it likes, the removal keeps it out.
+
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -25,42 +87,62 @@ use crate::{
     resources::HardwareStore,
 };
 
+/// The ALPN members give each other their removals on.
 pub(crate) const REMOVALS_ALPN: &[u8] = b"noos/removals/1";
 
+/// How often a node looks for a member to give its removals to, when nothing woke it sooner.
 const TICK: Duration = Duration::from_secs(1);
 
+/// How long a node waits before it tries again a member it couldn't reach.
 const RETRY: Duration = Duration::from_secs(2);
 
+/// The longest a node waits before it tries again a member it couldn't reach, however many
+/// times it couldn't.
 const RETRY_LIMIT: Duration = Duration::from_secs(8);
 
+/// How long one exchange may take, the dial included.
 const EXCHANGE_LIMIT: Duration = Duration::from_secs(4);
 
+/// Why a node closed a `noos/removals/1` connection: the dialler is not a member of its
+/// network. The same code and words as the member protocol's refusal.
 pub(crate) const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
 
+/// The reason sent with [`CLOSE_NOT_MEMBER`].
 pub(crate) const NOT_MEMBER_REASON: &[u8] = b"not a member of this node's network";
 
+/// Why a node hung up on a connection it dialled, once the exchange was over.
 const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 
+/// A message on `noos/removals/1`.
 #[derive(Debug, Serialize, Deserialize)]
 enum RemovalsMessage {
+    /// "In this network, these nodes were removed": every one the sender knows of.
     Removals {
+        /// The network the sender is in, as its exact bytes.
         network: [u8; NetworkId::LEN],
+        /// The nodes removed from it.
         removed: Vec<EndpointId>,
     },
 }
 
+/// What a node gave each member, and when to try a member again.
 #[derive(Debug, Default)]
 struct Given {
+    /// Per member, the network and the size of the set it was last given in this run. The set
+    /// only grows within a network, so its size says which set it was.
     sets: HashMap<NodeId, (NetworkId, usize)>,
 }
 
+/// `noos/removals/1`, both ways, and what a removal does to this node.
 #[derive(Debug, Clone)]
 pub(crate) struct RemovalsHandler {
     store: Arc<NetworkStore>,
     hardware: Arc<HardwareStore>,
     connections: Connections,
     endpoint: Endpoint,
+    /// The members `endpoint` has dialled: see [`key_exchange::connect`].
     dialled: Dialled,
+    /// Woken whenever this node's set grows, so it gives it on straight away.
     grown: Arc<Notify>,
     given: Arc<Mutex<Given>>,
 }
@@ -84,6 +166,8 @@ impl RemovalsHandler {
         }
     }
 
+    /// Remove `node` from this node's network: what `noos remove` asks for. See
+    /// [`NetworkStore::remove`] for what it refuses.
     pub(crate) fn remove(&self, node: NodeId) -> Result<Removal> {
         let removal = self.store.remove(node)?;
         if removal == Removal::Removed {
@@ -93,6 +177,8 @@ impl RemovalsHandler {
         Ok(removal)
     }
 
+    /// Keep the removals `from` gave for `network`, and act on the new ones: `None` when
+    /// `from` is not a member to take them from.
     fn learn(
         &self,
         network: NetworkId,
@@ -110,6 +196,8 @@ impl RemovalsHandler {
         Ok(Some(()))
     }
 
+    /// What this node does once `nodes` are removed: hang up on them, forget their hardware,
+    /// and give the grown set on.
     fn removed(&self, nodes: &[NodeId]) {
         for node in nodes {
             self.connections
@@ -119,6 +207,7 @@ impl RemovalsHandler {
         self.grown.notify_one();
     }
 
+    /// Note that `node` was given this node's set of `size` removals in `network`.
     fn gave(&self, node: NodeId, network: NetworkId, size: usize) {
         self.lock().sets.insert(node, (network, size));
     }
@@ -129,9 +218,12 @@ impl RemovalsHandler {
             .expect("the removals given are not poisoned")
     }
 
+    /// Give this node's removals to every member that hasn't had them, for as long as this node
+    /// runs: see [when it happens](self#when-it-happens).
     pub(crate) async fn share(self) {
         let mut attempts: JoinSet<(NodeId, bool)> = JoinSet::new();
         let mut dialling: HashSet<NodeId> = HashSet::new();
+        // Per member that couldn't be reached: when to try it again, and how long it waited.
         let mut retry: HashMap<NodeId, (Instant, Duration)> = HashMap::new();
 
         loop {
@@ -188,6 +280,9 @@ impl RemovalsHandler {
         }
     }
 
+    /// Dial `member` and exchange removals with it. Whether the exchange is over: given and
+    /// taken, or refused by a member that doesn't take this node, which nothing but a change
+    /// will make it take.
     async fn exchange(&self, member: EndpointAddr) -> bool {
         let node = NodeId::from(member.id);
         let Some((network, removed)) = self.store.removals() else {
@@ -205,6 +300,9 @@ impl RemovalsHandler {
         connection.close(CLOSE_DONE, b"done");
 
         if refused {
+            // Not until this node has more to give than it offered: the member dials this node
+            // once it takes it as one. The set offered, not the set now, because the set may
+            // have grown during the exchange, and the member must be dialled for that.
             self.gave(node, network, offered);
             return true;
         }
@@ -212,6 +310,7 @@ impl RemovalsHandler {
         done
     }
 
+    /// The dialler's half: give this node's set, then take the member's.
     async fn ask(
         &self,
         connection: &Connection,
@@ -243,8 +342,12 @@ impl RemovalsHandler {
 
         match self.learn(network, node, &answer) {
             Ok(Some(())) => {}
+            // Not a member any more, or the record could not be written.
             Ok(None) | Err(_) => return false,
         }
+        // What the member holds now: what it was given and what it answered with. Not this
+        // node's set read again, which may have grown during the exchange: then its size differs,
+        // and the member is dialled again for what it missed.
         let this_node = NodeId::from(self.endpoint.id());
         let held: BTreeSet<NodeId> = removed
             .into_iter()
@@ -256,6 +359,7 @@ impl RemovalsHandler {
         true
     }
 
+    /// The answerer's half: take the dialler's set if it is a member, then give the merged one.
     async fn answer(&self, connection: &Connection) -> Result<(), AcceptError> {
         let remote = NodeId::from(connection.remote_id());
 
@@ -302,12 +406,15 @@ impl ProtocolHandler for RemovalsHandler {
             return Err(err);
         }
 
+        // Held until the dialler hangs up, which it does once it has the answer: closing
+        // first is how an answer that was sent turns into one that never arrived.
         let _ = timeout(EXCHANGE_LIMIT, connection.closed()).await;
 
         Ok(())
     }
 }
 
+/// Whether the member closed `connection` because it doesn't take this node as a member.
 fn refused(connection: &Connection) -> bool {
     matches!(
         connection.close_reason(),
@@ -327,6 +434,7 @@ mod tests {
     use super::*;
     use crate::membership::Entry;
 
+    /// An endpoint on this machine only, as a node in local-only mode binds.
     async fn endpoint() -> Endpoint {
         Endpoint::builder(presets::Minimal)
             .portmapper_config(PortmapperConfig::Disabled)
@@ -335,6 +443,8 @@ mod tests {
             .expect("bind an endpoint")
     }
 
+    /// A member that, once it has the dialler's set, makes the dialler remove `grow` before it
+    /// answers with that same set: the dialler's set grows while the exchange is in flight.
     #[derive(Debug, Clone)]
     struct GrowsTheDiallersSet {
         dialler: RemovalsHandler,
@@ -365,6 +475,8 @@ mod tests {
         }
     }
 
+    /// A set that grows during an exchange is not counted as given: the member is recorded with
+    /// the set it holds, so the next round dials it again with the grown one.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_set_that_grows_during_an_exchange_is_given_again() {
         let dir = TempDir::new().expect("a temp dir");
@@ -423,6 +535,8 @@ mod tests {
         this.close().await;
     }
 
+    /// Removing a member forgets the hardware it gave, in memory and in `resources.json`, at
+    /// once: before the resources loop would prune it for no longer being a member.
     #[tokio::test(flavor = "multi_thread")]
     async fn removing_a_member_forgets_its_hardware() {
         let dir = TempDir::new().expect("a temp dir");

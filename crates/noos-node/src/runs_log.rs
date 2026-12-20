@@ -1,3 +1,38 @@
+//! The record a node keeps of the commands members asked it to run: `runs.log`.
+//!
+//! # The lines
+//!
+//! One line for each run the node refuses, one when it starts a command, and one when that
+//! command ends:
+//!
+//! ```text
+//! 2026-12-05T16:11:09Z <NODE_ID> refused ["ls","-l"]
+//! 2026-12-05T16:11:12Z <NODE_ID> started 3f9c0a17be42d851 ["nvidia-smi"]
+//! 2026-12-05T16:11:13Z <NODE_ID> ended 3f9c0a17be42d851 0
+//! ```
+//!
+//! - The time is RFC 3339 in UTC, in whole seconds, ending in `Z`.
+//! - `<NODE_ID>` is the member that asked, in full.
+//! - The command is a JSON array of the program and its arguments. Arguments are bytes, which
+//!   needn't be UTF-8 on Linux and macOS: each byte that isn't part of UTF-8 is written as U+FFFD.
+//! - The run ID is 16 lowercase hex characters, random, so a run's two lines can be matched up.
+//! - The exit code is what `noos run` exits with: 128 + `N` for a command ended by signal `N`.
+//!   A command the node stops, because its connection closed or the node itself is stopping,
+//!   ends with 137 on Linux and macOS, killed with SIGKILL, and 1 on Windows. Every run that
+//!   started has its end written, however it ended.
+//!
+//! A node that doesn't count the asker as a member refuses it before it reads which command it
+//! wanted, so a stranger leaves no line. A command that couldn't start leaves none either: nothing
+//! ran.
+//!
+//! # The file
+//!
+//! [`Config::runs_log_path`](crate::Config::runs_log_path), appended to and never shortened or
+//! deleted by noos, and readable and writable only by the user the node runs as: mode `0600`, or
+//! an access list of that user alone on Windows. A node opens the log before it starts a command,
+//! and writes its line through that, so a log it can't open is a command it never starts. Should
+//! that one write fail, the command is stopped at once.
+
 use std::{
     fs::File,
     io::{self, Write},
@@ -10,20 +45,24 @@ use rand::Rng;
 
 use crate::{NodeId, fs};
 
+/// The ID of one run: what its started and ended lines share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RunId([u8; 8]);
 
 impl RunId {
+    /// A new, random one.
     pub(crate) fn generate() -> Self {
         let mut bytes = [0; 8];
         rand::rng().fill_bytes(&mut bytes);
         RunId(bytes)
     }
 
+    /// The one these bytes are.
     pub(crate) fn from_bytes(bytes: [u8; 8]) -> Self {
         RunId(bytes)
     }
 
+    /// Its bytes.
     pub(crate) fn to_bytes(self) -> [u8; 8] {
         self.0
     }
@@ -38,9 +77,11 @@ impl std::fmt::Display for RunId {
     }
 }
 
+/// A node's `runs.log`.
 #[derive(Debug)]
 pub(crate) struct RunsLog {
     path: PathBuf,
+    /// Held while a line is written, so two lines never interleave.
     writing: Mutex<()>,
 }
 
@@ -52,10 +93,13 @@ impl RunsLog {
         }
     }
 
+    /// `node` asked to run `command`, and was refused.
     pub(crate) fn refused(&self, node: NodeId, command: &[Vec<u8>]) -> io::Result<()> {
         self.append(&format!("{node} refused {}", command_json(command)))
     }
 
+    /// The log, open to write a run's start: what a node gets before it starts a command, so a
+    /// log it can't open is a command it doesn't start.
     pub(crate) fn open_for_start(&self) -> io::Result<StartLine<'_>> {
         Ok(StartLine {
             log: self,
@@ -63,15 +107,18 @@ impl RunsLog {
         })
     }
 
+    /// `node`'s run `run` ended with `code`.
     pub(crate) fn ended(&self, node: NodeId, run: RunId, code: i32) -> io::Result<()> {
         self.append(&format!("{node} ended {run} {code}"))
     }
 
+    /// Append `what`, after the time, as one line.
     fn append(&self, what: &str) -> io::Result<()> {
         let file = self.open()?;
         self.write_line(file, what)
     }
 
+    /// The log, open to append to.
     fn open(&self) -> io::Result<File> {
         fs::open_private_append(&self.path).map_err(|err| match err {
             crate::Error::Io(err) => err,
@@ -79,26 +126,31 @@ impl RunsLog {
         })
     }
 
+    /// Write `what`, after the time, as one line to `file`.
     fn write_line(&self, mut file: File, what: &str) -> io::Result<()> {
         let line = format!("{} {what}\n", rfc3339(SystemTime::now()));
         let _writing = self.writing.lock().expect("runs.log lock");
+        // One write, so a line is whole or not there.
         file.write_all(line.as_bytes())?;
         file.flush()
     }
 }
 
+/// [`RunsLog`], open to write a run's start: see [`RunsLog::open_for_start`].
 pub(crate) struct StartLine<'a> {
     log: &'a RunsLog,
     file: File,
 }
 
 impl StartLine<'_> {
+    /// `node`'s `command` started as `run`.
     pub(crate) fn started(self, node: NodeId, run: RunId, command: &[Vec<u8>]) -> io::Result<()> {
         let what = format!("{node} started {run} {}", command_json(command));
         self.log.write_line(self.file, &what)
     }
 }
 
+/// `command` as a JSON array of strings, with each byte that isn't part of UTF-8 as U+FFFD.
 pub(crate) fn command_json(command: &[Vec<u8>]) -> String {
     let words: Vec<String> = command
         .iter()
@@ -107,6 +159,7 @@ pub(crate) fn command_json(command: &[Vec<u8>]) -> String {
     serde_json::to_string(&words).expect("strings encode as JSON")
 }
 
+/// `time` as RFC 3339 in UTC, in whole seconds: `YYYY-MM-DDTHH:MM:SSZ`.
 pub(crate) fn rfc3339(time: SystemTime) -> String {
     let seconds = time
         .duration_since(UNIX_EPOCH)
@@ -122,6 +175,8 @@ pub(crate) fn rfc3339(time: SystemTime) -> String {
     )
 }
 
+/// The date in the Gregorian calendar `days` after 1970-01-01, as Howard Hinnant's
+/// `civil_from_days` gives it.
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);

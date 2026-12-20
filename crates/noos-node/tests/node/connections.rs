@@ -1,3 +1,18 @@
+//! The connections a node holds to its members, which is what a member's link reports.
+//!
+//! A route is only something a live connection can say, so a node has to keep the connection an
+//! answer arrived over: a `noos net` that reported nothing connected straight after a ping that
+//! just got an answer would be reporting a fact that had already stopped being true. Holding
+//! every member connection open forever is the other failure, so a connection is held only while
+//! something is using it — [`noos_node::Config::idle_limit`] says how long that is.
+//!
+//! The record holds connections, not beliefs. An entry appears when this node dials a member on
+//! the member protocol or a member dials it, and disappears when that connection ends. A member
+//! nobody has dialled is a member with no link, which is the ordinary state of a network whose
+//! members have not met.
+//!
+//! [`noos_node::Config::idle_limit`]: noos_node::Config::idle_limit
+
 use std::time::Duration;
 
 use noos_node::{
@@ -9,12 +24,27 @@ use crate::common::{
 };
 use crate::protocols::{CountingMember, Peer};
 
+/// How long a node in these tests holds a member connection nobody is using.
+///
+/// The default is 30 seconds, which is right for a person running two commands a second apart
+/// and far too long for a test that wants to watch a connection go away.
 const IDLE: Duration = Duration::from_millis(300);
 
+/// A and B in one network — B joined on A's invite — with `IDLE` as their idle window.
+///
+/// Neither has dialled the other on the member protocol after the join: what a join leaves behind
+/// is two member lists, not a connection.
 async fn joined_pair() -> (TestNode, TestNode) {
     joined_pair_with(IDLE).await
 }
 
+/// A and B in one network, like [`joined_pair`], with `idle` as their idle window.
+///
+/// The window is also how long a node waits for a member that dialled it to say hello and sync,
+/// which writes both records. With [`IDLE`], that and whatever a test asks next have to fit in
+/// 300 ms, which a busy machine doesn't always give. A test that only needs a connection to be
+/// there after the ping that made it, and doesn't watch it go away, gives them the default
+/// window instead.
 async fn joined_pair_with(idle: Duration) -> (TestNode, TestNode) {
     let a = spawn_changing_config(|config| config.idle_limit = idle).await;
     let b = spawn_changing_config(|config| config.idle_limit = idle).await;
@@ -26,6 +56,7 @@ async fn joined_pair_with(idle: Duration) -> (TestNode, TestNode) {
     (a, b)
 }
 
+/// What this node's client reports as its link to `member`.
 async fn link(client: &mut Client, member: NodeId) -> Option<Route> {
     let network = client.network().await.expect("network");
 
@@ -35,13 +66,20 @@ async fn link(client: &mut Client, member: NodeId) -> Option<Route> {
         .connection
 }
 
+/// A ping leaves *both* nodes holding a connection to the other.
+///
+/// A dialled B, so A has a connection it dialled. B never dialled anybody, but the connection it
+/// answered is one it holds too: what each side reports is what *it* has, and both have the same
+/// connection.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ping_leaves_both_nodes_connected_to_each_other() {
     bounded(async {
+        // The default window: this test watches a connection appear, not go away.
         let (a, b) = joined_pair_with(DEFAULT_IDLE_LIMIT).await;
         let mut client_a = a.client().await;
         let mut client_b = b.client().await;
 
+        // First, what a join actually leaves behind: two member lists, and no connection.
         assert_eq!(
             link(&mut client_a, b.id()).await,
             None,
@@ -72,6 +110,8 @@ async fn a_ping_leaves_both_nodes_connected_to_each_other() {
     .await;
 }
 
+/// A pair with the default idle window still holds a ping's connection after several of
+/// [`IDLE`], so what a test asks straight after that ping doesn't race the window.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pair_with_the_default_idle_window_holds_a_connection_past_idle() {
     bounded(async {
@@ -96,6 +136,11 @@ async fn a_pair_with_the_default_idle_window_holds_a_connection_past_idle() {
     .await;
 }
 
+/// A member nobody has dialled is a member with no link, next to one that has just answered.
+///
+/// C knows about B from the member list its join carried, and B knows about C from the
+/// announcement A sent: both are members of both, and neither has dialled the other. `noos net`
+/// reports that difference rather than pretending a network is a set of open links.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_nobody_has_dialled_reports_no_link() {
     bounded(async {
@@ -116,6 +161,7 @@ async fn a_member_nobody_has_dialled_reports_no_link() {
             );
         }
 
+        // A ping changes that for exactly the member it dialled, and for nobody else.
         client_c
             .ping(a.id())
             .await
@@ -135,6 +181,12 @@ async fn a_member_nobody_has_dialled_reports_no_link() {
     .await;
 }
 
+/// A connection nobody uses is closed, and both sides stop reporting it.
+///
+/// This is the other half of keeping a connection: held while it is useful, hung up once it is
+/// not, so a node with a large network does not accumulate idle connections to members it has
+/// stopped talking to. The hang-up is a normal close, so the member on the other end drops its
+/// own entry at the same moment.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_nobody_uses_is_closed_after_its_idle_window() {
     bounded(async {
@@ -171,6 +223,15 @@ async fn a_connection_nobody_uses_is_closed_after_its_idle_window() {
     .await;
 }
 
+/// A connection that is being used is not closed by the idle window.
+///
+/// The window is since the *last* use, not since the connection was made: pings spread over longer
+/// than the window keep one connection alive, rather than dialling a new one each time and handing
+/// each of them to the idle window to close.
+///
+/// S is used here rather than a second node because what this test needs to know is how many dials
+/// there were, and a member that counts its own connections is the only way to see that from
+/// outside.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_someone_keeps_using_outlives_its_idle_window() {
     bounded(async {
@@ -181,8 +242,10 @@ async fn a_connection_someone_keeps_using_outlives_its_idle_window() {
         config.idle_limit = IDLE;
         let a = TestNode::spawn_in(config, dir).await;
         let mut client_a = a.client().await;
+        // A dials S as it starts: that is the one dial, and the pings reuse it.
         until_held(&mut client_a, s.id()).await;
 
+        // Pings every quarter of the window, for six windows' worth of time.
         let until = std::time::Instant::now() + IDLE * 6;
         let mut pings = 0;
 
@@ -216,6 +279,12 @@ async fn a_connection_someone_keeps_using_outlives_its_idle_window() {
     .await;
 }
 
+/// Asking a node what its network looks like dials nobody.
+///
+/// `noos net` is a question to this node about its own record. S is a member in that record that
+/// counts the connections dialled to it, so this also says what a reported link is *not*: not a
+/// probe done on the way to answering. A dials S once as it starts, so the count is taken after
+/// that.
 #[tokio::test(flavor = "multi_thread")]
 async fn reporting_a_network_dials_nobody() {
     bounded(async {
@@ -244,6 +313,11 @@ async fn reporting_a_network_dials_nobody() {
     .await;
 }
 
+/// The idle window is longer than the requests a connection is held for.
+///
+/// A link is reported to whoever asks next, and the next thing anybody does is a command, so a
+/// window shorter than the request that produced the connection would leave a record that is
+/// empty by the time anyone looks at it.
 #[test]
 fn a_connection_outlives_the_request_that_made_it() {
     assert!(

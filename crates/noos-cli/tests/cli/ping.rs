@@ -1,3 +1,15 @@
+//! `noos ping`, end to end: the one line a pong prints, and each way a ping can fail.
+//!
+//! The failures are told apart by who said no. A node this node does not list is refused before
+//! anything is dialled; a member there is no address for cannot be dialled at all; a member that is
+//! there and does not list this node back refuses it; a member that took the connection and said
+//! nothing answered nothing. All four name the node the person asked about, in full, because that is
+//! the ID they typed and the ID `noos net` prints.
+//!
+//! Three of them need a member list that disagrees with the network, which a join cannot make — a
+//! join enrolls both sides — so those tests write the node's own record, the way `noos-node`'s tests
+//! do, and start the node under test in this process.
+
 use std::time::Duration;
 
 use noos_cli::format_rtt;
@@ -10,6 +22,8 @@ use crate::common::{
     seed_network_in,
 };
 
+/// A pong line, taken apart: the short ID it names, the milliseconds it reports, and the route it
+/// says the answer travelled on.
 fn pong(line: &str) -> (String, String, String) {
     let (short, rest) = line.split_once(": ").unwrap_or_else(|| {
         panic!("`noos ping` should print `<id>: <time>, <route>`, got {line:?}")
@@ -21,6 +35,12 @@ fn pong(line: &str) -> (String, String, String) {
     (short.to_owned(), ms.to_owned(), route.trim_end().to_owned())
 }
 
+/// `noos ping` on a member of this node's network prints one line: the node, the time its answer
+/// took, and the link it arrived on.
+///
+/// The time is the node's measurement, on its connection to the member, so the line says nothing
+/// about the socket between the node and this command. Local-only mode has no relay, so the route is
+/// direct.
 #[test]
 fn a_ping_prints_the_node_its_time_and_its_route() {
     let inviter = Inviter::spawn();
@@ -79,6 +99,8 @@ fn a_ping_prints_the_node_its_time_and_its_route() {
     assert!(stdout.ends_with('\n'), "{stdout:?} ends without a newline");
 }
 
+/// The round trip is shown in milliseconds with one decimal place, so a link faster than a
+/// millisecond (a reused connection on one machine) reads as what it was rather than `0 ms`.
 #[test]
 fn the_round_trip_has_one_decimal_place() {
     let cases = [
@@ -94,6 +116,8 @@ fn the_round_trip_has_one_decimal_place() {
     }
 }
 
+/// A node this node does not list is refused before anything is dialled, and the message names it in
+/// full: the ID that was typed is the ID that was not found.
 #[test]
 fn a_node_this_node_does_not_list_is_named() {
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -110,6 +134,12 @@ fn a_node_this_node_does_not_list_is_named() {
         ));
 }
 
+/// A member listed with no address recorded for it cannot be dialled, which is the same failure as a
+/// member that is not there: nothing at that member answers.
+///
+/// This is what a member list looks like when whoever announced a member did not know its own
+/// addresses yet. `noos-node`'s own tests dial a member whose node has stopped, which is the other
+/// way to have nothing answer.
 #[test]
 fn a_member_with_no_address_could_not_be_reached() {
     let stranger: NodeId = STRANGER_HEX.parse().expect("a valid node id");
@@ -125,8 +155,14 @@ fn a_member_with_no_address_could_not_be_reached() {
         .stderr(format!("noos: could not reach {stranger}\n"));
 }
 
+/// A member that is running, and does not list this node back, refuses the dial. Its own record was
+/// seeded, because the ordinary way to be a member — a join — enrolls both ends.
 #[test]
 fn a_member_that_does_not_list_this_node_refused_it() {
+    // A node in this network that lists nobody: it answers the member protocol by refusing it.
+    // In the same network rather than in none, because a node in none answers "not in your
+    // network", which the node under test takes as a leave when its start-up sync hears it
+    // first, and then the ping is refused before anything is dialled.
     let network = NetworkId::generate();
     let other_dir = tempfile::tempdir().expect("temp NOOS_HOME for the other node");
     seed_network_in(&other_dir, network, &[]);
@@ -144,6 +180,8 @@ fn a_member_that_does_not_list_this_node_refused_it() {
         .stderr(format!("noos: {member} refused the ping\n"));
 }
 
+/// A member that took the connection and answered nothing is not a member that is not there, and the
+/// words say which: the dial happened, and nothing came of it.
 #[test]
 fn a_member_that_answers_nothing_did_not_answer() {
     let silent = SilentMember::spawn();
@@ -160,6 +198,12 @@ fn a_member_that_answers_nothing_did_not_answer() {
         .stderr(format!("noos: {member} did not answer\n"));
 }
 
+/// An argument that is neither a node ID nor a node's name never reaches a node: clap refuses it
+/// while checking the value, which is before this command would have needed a node at all.
+///
+/// A short prefix of a real ID in capitals is refused with the same words as nonsense. In lowercase
+/// it is a name, not a prefix: a ping is a request to one node, and a prefix names whichever nodes
+/// start with those characters.
 #[test]
 fn a_value_that_is_not_a_node_id_is_a_usage_error() {
     let prefix = STRANGER_HEX[..10].to_uppercase();

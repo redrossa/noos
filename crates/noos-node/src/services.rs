@@ -1,3 +1,78 @@
+//! The names the nodes of a network expose, and how members give each other theirs.
+//!
+//! # The problem
+//!
+//! `noos forward <NAME>` with no node ID goes to whichever node exposes the name, and
+//! `noos services` lists who exposes what. A node knows only its own names, so each member has
+//! to give the others its names, and a node has to keep what it was given: a member that is
+//! offline is still listed, with the names it last gave.
+//!
+//! # Who gives what to whom
+//!
+//! Names only, never the paths or TCP addresses behind them: those stay on the node that exposes
+//! them, which is the only one that connects to them (see [`sockets`](crate::sockets)). A member's
+//! names come only from that member, on a connection iroh authenticated as it, and the message
+//! names no node, so a member can't pass on what a third gave it, though it passes on when each
+//! name was exposed or unexposed (see [who has a name](self#who-has-a-name)). A node gives its names only to
+//! the nodes its record lists as members, by dialling them, and takes a member's only from a
+//! node its record lists, on a connection that claims its own network.
+//!
+//! # The protocol
+//!
+//! `noos/services/1`, apart from the other protocols so that a node on noos 0.1.15 or earlier,
+//! which doesn't speak it, simply refuses the dial and nothing else changes for it:
+//!
+//! ```text
+//! dialler                                answerer
+//! Names { network, names }         ->    keeps them, the dialler being a member, then
+//!                                  <-    Answer { names }
+//! ```
+//!
+//! An answerer that doesn't take them closes the connection with a reason, and sends nothing.
+//!
+//! After each message, in the same frame, a node on this release adds the newest event it knows
+//! for each name, its own included: which node exposed or unexposed it, when, and the port of the
+//! TCP address it exposed it at, when it did ([`Times`]). A
+//! node on noos 0.1.37 or earlier reads the message and leaves the rest of the frame unread, and
+//! sends nothing after its own, which is how a node knows a member is on such a release.
+//!
+//! # Who has a name
+//!
+//! A name is exposed on one node at a time: the one that exposed it last, by the clock of the
+//! node that exposed it, and of two at the same time, the greater node ID. So exposing a name a
+//! member exposes takes it over, and that member, once it hears of it, stops exposing it (see
+//! [`ExposedStore::give_up`]). A name unexposed later than another node exposed it is given up
+//! there too, so the node it was taken from doesn't get it back.
+//!
+//! Each node keeps the newest event it knows for each name and passes it on, so a member that was
+//! offline hears of a takeover from any member that knows of it, not only from the node that
+//! took the name. Events, unlike names, may come from a member about another: a node keeps them
+//! only about the nodes its record lists as members, and never about itself, whose own are the
+//! ones it holds.
+//!
+//! A member on noos 0.1.37 or earlier gives no times and gives nothing up. Its names are used only
+//! while no node on this release exposes the same name, and several such members that expose the
+//! same name are all listed, as that release lists them.
+//!
+//! # When it happens
+//!
+//! A node gives its names to each member it hasn't given its current names to, under that
+//! member's current join. One exchange covers both directions. So:
+//!
+//! - a node that starts has given nobody its names, and dials every member;
+//! - a node whose names change, with `noos expose` or `noos unexpose`, dials every member at
+//!   once, well within the 10 seconds a member has to see the change;
+//! - a member that joins again has a new join, and is dialled again;
+//! - a member that can't be reached is tried again every [`RETRY`], every [`TICK`] at most.
+//!
+//! # What is kept
+//!
+//! Each member's names under the join it gave them in, in memory and in
+//! [`Config::services_path`](crate::Config::services_path), so they survive a restart. They are
+//! listed only while that member is a member by that same join: a member that leaves or is
+//! removed is forgotten, and one that joins again is listed with no names until it gives them
+//! again. Leaving forgets every member's.
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::Write,
@@ -26,43 +101,69 @@ use crate::{
     sockets::ExposedStore,
 };
 
+/// One name exposed somewhere in the network, and the node that exposes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {
+    /// The name.
     pub name: SocketName,
+    /// The `<PORT>` of the TCP address it is exposed at, `tcp:<HOST>:<PORT>`, on the node listed
+    /// for it: see [who has a name](self#who-has-a-name). `None` when that node exposes it at a
+    /// Unix socket's path, whatever the path holds, and when only members on noos 0.1.37 or
+    /// earlier, which give no ports, expose it. Members learn the port, never the host or path.
     pub port: Option<u16>,
+    /// The node that exposes it, this node or a member: see [who has a name](self#who-has-a-name).
+    /// Only when members on noos 0.1.37 or earlier alone expose it, each of them, ordered by node
+    /// ID.
     pub nodes: Vec<NodeId>,
 }
 
+/// The ALPN members give each other their names on.
 pub(crate) const SERVICES_ALPN: &[u8] = b"noos/services/1";
 
+/// How often a node looks for members it hasn't given its current names to, when nothing wakes
+/// it sooner.
 const TICK: Duration = Duration::from_secs(1);
 
+/// How long a node waits before dialling again a member it couldn't exchange names with.
 const RETRY: Duration = Duration::from_secs(2);
 
+/// How long one exchange may take, the dial included: what a member that isn't there costs.
 const EXCHANGE_LIMIT: Duration = Duration::from_secs(4);
 
+/// Why a node closed a services connection: the dialler is not a member of its network.
 const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
 
+/// The reason sent with [`CLOSE_NOT_MEMBER`].
 const NOT_MEMBER_REASON: &[u8] = b"not a member of this node's network";
 
+/// Why a node hung up on an exchange: it is over.
 const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 
+/// The shape of [`Config::services_path`](crate::Config::services_path).
 const FILE_VERSION: u32 = 1;
 
+/// What follows a [`ServicesMessage`] in its frame: the newest [`Event`] the sender knows for each
+/// name, its own included, ordered by name. See [the protocol](self#the-protocol).
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Times {
     events: Vec<EventWire>,
 }
 
+/// An [`Event`] as [`Times`] carries it.
 #[derive(Debug, Serialize, Deserialize)]
 struct EventWire {
     name: String,
     at: u64,
     node: [u8; 32],
     exposed: bool,
+    /// The `<PORT>` of the TCP address exposed, when the name is exposed at one: never the host
+    /// or a Unix socket's path.
     port: Option<u16>,
 }
 
+/// The newest thing a node knows happened to a name: `node` exposed it, or unexposed it, `at`
+/// milliseconds since the Unix epoch by its clock, with the port of the TCP address it exposed it
+/// at, when it did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Event {
     at: u64,
@@ -72,11 +173,13 @@ struct Event {
 }
 
 impl Event {
+    /// What orders events: the later by the clock, then the greater node ID.
     fn key(&self) -> (u64, NodeId) {
         (self.at, self.node)
     }
 }
 
+/// Keep `event` for `name` in `events` when it is newer than the one there. `true` when it was.
 fn keep_newer(events: &mut BTreeMap<SocketName, Event>, name: SocketName, event: Event) -> bool {
     match events.get(&name) {
         Some(kept) if kept.key() >= event.key() => false,
@@ -87,32 +190,46 @@ fn keep_newer(events: &mut BTreeMap<SocketName, Event>, name: SocketName, event:
     }
 }
 
+/// A message on `noos/services/1`.
 #[derive(Debug, Serialize, Deserialize)]
 enum ServicesMessage {
+    /// What the dialler sends: the network it claims to be a member of, and its names.
     Names {
         network: [u8; NetworkId::LEN],
         names: Vec<String>,
     },
-    Answer {
-        names: Vec<String>,
-    },
+    /// The answerer's names, once it has kept the dialler's.
+    Answer { names: Vec<String> },
 }
 
+/// This node's names, which [`ExposedStore`] holds, and what each member last gave it.
 #[derive(Debug)]
 pub(crate) struct ServicesStore {
+    /// `<data_dir>/services.json`.
     path: PathBuf,
     exposed: Arc<ExposedStore>,
+    /// This node.
     this: NodeId,
+    /// Whether this node gives and takes [`Times`]: `false` only to stand in for a node on noos
+    /// 0.1.37 or earlier, as [`Shared::ExposureTimes`](crate::Shared) asks.
     times: bool,
     kept: Mutex<Kept>,
+    /// Woken when this node's names change, so they are given straight away.
     changed: Notify,
 }
 
 #[derive(Debug, Default)]
 struct Kept {
+    /// What each member gave, under the join it was a member by then.
     received: BTreeMap<NodeId, Received>,
+    /// The newest event this node heard of for each name, from any member, about any node but
+    /// this one: this node's own are in its [`ExposedStore`].
     events: BTreeMap<SocketName, Event>,
+    /// Which of this node's names each member was given in this run, as the generation they
+    /// were, under the join it was a member by. Not saved: a node that starts again has given
+    /// nobody anything.
     given: HashMap<(NodeId, Change), u64>,
+    /// Counts the changes to this node's names in this run.
     generation: u64,
 }
 
@@ -120,9 +237,15 @@ struct Kept {
 struct Received {
     join: Change,
     names: BTreeSet<SocketName>,
+    /// Whether the member gave [`Times`]: `false` for a member on noos 0.1.37 or earlier.
     stamped: bool,
 }
 
+/// The file.
+///
+/// `events`, and each member's `stamped`, are newer than the rest, and are none and `false` in a
+/// file an older release wrote: its members count as giving no times until they give their names
+/// again.
 #[derive(Serialize, Deserialize)]
 struct StoredFile {
     version: u32,
@@ -131,9 +254,11 @@ struct StoredFile {
     events: Vec<StoredEvent>,
 }
 
+/// One member's names as the file holds them.
 #[derive(Serialize, Deserialize)]
 struct StoredMember {
     id: EndpointId,
+    /// The join they were received under.
     join: StoredJoin,
     names: Vec<String>,
     #[serde(default)]
@@ -157,6 +282,12 @@ struct StoredJoin {
 }
 
 impl ServicesStore {
+    /// What `path` kept of the members' names, with this node's own read from `exposed`.
+    ///
+    /// A file this build can't read is a node that has kept nothing: it says nothing about whom
+    /// to trust, and every member gives its names again the next time the two meet.
+    ///
+    /// `this` is this node, and `times` whether it gives and takes [`Times`].
     pub(crate) fn open(
         path: PathBuf,
         exposed: Arc<ExposedStore>,
@@ -180,11 +311,16 @@ impl ServicesStore {
         }
     }
 
+    /// Note that this node's names changed, so every member is given them again.
     pub(crate) fn changed(&self) {
         self.lock().generation += 1;
         self.changed.notify_one();
     }
 
+    /// This node's names, ordered, with the newest event this node knows for each name in
+    /// `network`, and the generation they are at least as new as.
+    ///
+    /// The generation is read first: names that changed in between are given again.
     fn own(&self, network: &NetworkStore) -> (u64, Vec<String>, Times) {
         let generation = self.lock().generation;
         let names = self
@@ -211,6 +347,8 @@ impl ServicesStore {
         self.lock().generation
     }
 
+    /// The newest event this node knows for each name: its own, and those it heard about the
+    /// members `network` lists now. None when it stands in for a node that gives no times.
     fn view(&self, network: &NetworkStore) -> BTreeMap<SocketName, Event> {
         if !self.times {
             return BTreeMap::new();
@@ -252,6 +390,8 @@ impl ServicesStore {
         view
     }
 
+    /// Every name exposed in `network` and by this node, ordered by name, each with the node
+    /// that has it and the port it is at there: see [who has a name](self#who-has-a-name).
     pub(crate) fn report(&self, network: &NetworkStore) -> Vec<Service> {
         let mut services: BTreeMap<SocketName, (Option<u16>, Vec<NodeId>)> = BTreeMap::new();
         for (name, event) in self.view(network) {
@@ -260,6 +400,8 @@ impl ServicesStore {
             }
         }
 
+        // Names only nodes on noos 0.1.37 or earlier expose, each with all of them, as that
+        // release lists them.
         let mut older: BTreeMap<SocketName, BTreeSet<NodeId>> = BTreeMap::new();
         if !self.times {
             for exposed in self.exposed.list() {
@@ -290,6 +432,8 @@ impl ServicesStore {
             .collect()
     }
 
+    /// Give up each name this node exposes that this node knows a node in `network` exposed or
+    /// unexposed later, and give the members this node's names again when it gave one up.
     pub(crate) fn settle(&self, network: &NetworkStore) {
         if !self.times {
             return;
@@ -316,6 +460,9 @@ impl ServicesStore {
         }
     }
 
+    /// Keep `names`, which `node` gave while a member by `join`, and the events in `times` that
+    /// are newer than the ones this node knows. Text that isn't a name is left out, and so are
+    /// events about this node, which knows its own.
     fn receive(&self, node: NodeId, join: Change, names: &[String], times: Option<Times>) {
         let times = times.filter(|_| self.times);
         let stamped = times.is_some();
@@ -354,6 +501,7 @@ impl ServicesStore {
         }
     }
 
+    /// Whether `node`, a member by `join`, has been given this node's names at `generation`.
     fn given(&self, node: NodeId, join: Change, generation: u64) -> bool {
         self.lock().given.get(&(node, join)) == Some(&generation)
     }
@@ -364,6 +512,8 @@ impl ServicesStore {
         *given = (*given).max(generation);
     }
 
+    /// Forget everything kept for a node that is not one of `members` by the join it is kept
+    /// under: a member that left or was removed, or left and joined again.
     fn prune(&self, members: &HashMap<NodeId, Change>) {
         let mut kept = self.lock();
         let before = kept.received.len();
@@ -376,6 +526,7 @@ impl ServicesStore {
         }
     }
 
+    /// Forget every member's names and events, and everything given: what leaving does.
     pub(crate) fn forget_all(&self) {
         let mut kept = self.lock();
         kept.given.clear();
@@ -387,6 +538,8 @@ impl ServicesStore {
         self.save(&kept);
     }
 
+    /// Write what is kept, best effort: a node that can't write it keeps it in memory, and only
+    /// a restart loses it.
     fn save(&self, kept: &Kept) {
         let _ = write_file(&self.path, &kept.received, &kept.events);
     }
@@ -396,11 +549,14 @@ impl ServicesStore {
     }
 }
 
+/// `noos/services/1`, both ways: it answers members that give this node their names, and it is
+/// what gives this node's names to its members.
 #[derive(Debug, Clone)]
 pub(crate) struct ServicesHandler {
     network: Arc<NetworkStore>,
     services: Arc<ServicesStore>,
     endpoint: Endpoint,
+    /// The members `endpoint` has dialled: see [`key_exchange::connect`].
     dialled: Dialled,
 }
 
@@ -419,6 +575,8 @@ impl ServicesHandler {
         }
     }
 
+    /// Exchange names with every member that hasn't been given this node's current ones, for as
+    /// long as this node runs: see [when it happens](self#when-it-happens).
     pub(crate) async fn share(self) {
         let mut attempts: JoinSet<(NodeId, bool)> = JoinSet::new();
         let mut dialling: HashSet<NodeId> = HashSet::new();
@@ -469,6 +627,8 @@ impl ServicesHandler {
                 });
             }
 
+            // An exchange that ends is seen at the next tick, and a change to this node's names
+            // straight away.
             tokio::select! {
                 () = tokio::time::sleep(TICK) => (),
                 () = self.services.changed.notified() => (),
@@ -476,6 +636,8 @@ impl ServicesHandler {
         }
     }
 
+    /// Dial `member`, a member by `join`, and exchange names with it. `None` when that didn't
+    /// finish.
     async fn exchange(&self, member: EndpointAddr, join: Change) -> Option<()> {
         let node = NodeId::from(member.id);
         let network = self.network.network_id()?;
@@ -490,6 +652,7 @@ impl ServicesHandler {
         done
     }
 
+    /// The dialler's half of [the protocol](self#the-protocol).
     async fn give(
         &self,
         connection: &Connection,
@@ -512,6 +675,8 @@ impl ServicesHandler {
             return None;
         };
 
+        // Still a member, by the same join, now that it has answered: what it gave is kept under
+        // that join.
         if self.network.membership(node) != Some(join) {
             return None;
         }
@@ -522,6 +687,7 @@ impl ServicesHandler {
         Some(())
     }
 
+    /// Send `message`, with `times` after it unless this node stands in for one that gives none.
     async fn send(
         &self,
         send: &mut iroh::endpoint::SendStream,
@@ -535,6 +701,7 @@ impl ServicesHandler {
         }
     }
 
+    /// The answerer's half of [the protocol](self#the-protocol).
     async fn answer(&self, connection: &Connection) -> Result<(), AcceptError> {
         let remote = NodeId::from(connection.remote_id());
 
@@ -576,12 +743,15 @@ impl ProtocolHandler for ServicesHandler {
             return Err(err);
         }
 
+        // Held until the dialler hangs up, which it does once it has the answer: closing first
+        // is how an answer that was sent turns into one that never arrived.
         let _ = timeout(EXCHANGE_LIMIT, connection.closed()).await;
 
         Ok(())
     }
 }
 
+/// What the file at `path` keeps, or `None` when there is no file or it can't be read.
 fn read_file(path: &Path) -> Option<(BTreeMap<NodeId, Received>, BTreeMap<SocketName, Event>)> {
     let text = std::fs::read_to_string(path).ok()?;
     let stored: StoredFile = serde_json::from_str(&text).ok()?;
@@ -629,6 +799,8 @@ fn read_file(path: &Path) -> Option<(BTreeMap<NodeId, Received>, BTreeMap<Socket
     Some((received, events))
 }
 
+/// Save `received` and `events` to `path` the way the network record is saved: a private temp
+/// file, synced, renamed over the old one. Nothing kept is no file at all.
 fn write_file(
     path: &Path,
     received: &BTreeMap<NodeId, Received>,
@@ -686,6 +858,7 @@ fn write_file(
     Ok(())
 }
 
+/// The file a half-finished write leaves behind.
 fn temp_path(path: &Path) -> PathBuf {
     path.with_extension("json.tmp")
 }
@@ -708,6 +881,8 @@ mod tests {
         }
     }
 
+    /// What a member gave is kept across a reopen, names only, and text that isn't a name is
+    /// left out.
     #[test]
     fn a_members_names_are_kept_across_a_reopen() {
         let dir = TempDir::new().expect("a temp dir");
@@ -738,6 +913,7 @@ mod tests {
                         exposed: false,
                         port: None,
                     },
+                    // About this node, which knows its own: left out.
                     EventWire {
                         name: "db".to_owned(),
                         at: 5,

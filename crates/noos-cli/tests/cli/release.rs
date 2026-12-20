@@ -1,7 +1,22 @@
+//! Release builds: the Windows zip that every GitHub release gets next to dist's archives.
+//!
+//! dist builds the Linux and macOS archives, their `.sha256` files and `sha256.sum`. It can't
+//! build the Windows zip, because a dist zip holds its files at the top, with no folder, while
+//! the Windows zip holds one folder, as the other archives do. So once dist's `Release`
+//! workflow has published a release, `.github/workflows/release-windows.yml` builds noos.exe
+//! and runs `scripts/package-windows.ps1`, which writes the zip and its `.sha256` file, and
+//! adds the zip's line to the release's `sha256.sum`.
+//!
+//! A release only exists once a tag is pushed, so the tests check the workflows and build
+//! settings on every platform, and on Windows run the script on the noos.exe cargo built for
+//! these tests, which the release's build settings also build.
+
 use std::{fs, path::PathBuf};
 
+/// The release asset's name without `.zip`, and the name of the one folder in it.
 const WINDOWS_ARCHIVE: &str = "noos-cli-x86_64-pc-windows-msvc";
 
+/// The repo root, where the workflows, dist's settings and the archives' files are.
 pub(crate) fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -10,6 +25,7 @@ pub(crate) fn repo_file(path: &str) -> String {
     fs::read_to_string(repo().join(path)).unwrap_or_else(|e| panic!("read {path}: {e}"))
 }
 
+/// The lines of a file with their indentation, and comments, removed.
 pub(crate) fn code_lines(text: &str) -> Vec<&str> {
     text.lines()
         .map(str::trim)
@@ -17,6 +33,7 @@ pub(crate) fn code_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The items of the array a TOML file sets `key` to, one per line as dist writes them.
 fn toml_array(text: &str, key: &str) -> Vec<String> {
     let lines = code_lines(text);
     let start = lines
@@ -138,6 +155,9 @@ fn dist_builds_the_other_archives_as_before() {
     }
 }
 
+/// The post-quantum key exchange's ML-KEM half is Rust alone, so every release target builds it
+/// with the toolchain it already has: no `CMake`, NASM or C library of its own, as aws-lc would
+/// need for the musl and Windows targets.
 #[test]
 fn every_release_target_builds_the_key_exchange_from_rust_alone() {
     let lock = repo_file("Cargo.lock");
@@ -161,6 +181,7 @@ fn every_release_target_builds_the_key_exchange_from_rust_alone() {
 
 #[cfg(windows)]
 mod windows {
+    //! `scripts/package-windows.ps1` on this build of noos.exe.
 
     use std::{
         fs,
@@ -172,6 +193,7 @@ mod windows {
 
     use super::{WINDOWS_ARCHIVE, repo};
 
+    /// A `sha256.sum` as dist writes it: a line per archive, in name order, and a blank line.
     const DIST_SUMS: &str = "\
 1111111111111111111111111111111111111111111111111111111111111111 *noos-cli-aarch64-apple-darwin.tar.xz
 2222222222222222222222222222222222222222222222222222222222222222 *noos-cli-aarch64-unknown-linux-musl.tar.xz
@@ -185,6 +207,7 @@ mod windows {
         PathBuf::from(assert_cmd::cargo::cargo_bin!("noos"))
     }
 
+    /// Runs the script in Windows PowerShell, which every Windows PC has.
     fn package(binary: &Path, out: &Path, sums: Option<&Path>) -> Output {
         let mut command = Command::new("powershell.exe");
         command
@@ -210,6 +233,7 @@ mod windows {
         );
     }
 
+    /// The zip and `.sha256` for this build of noos, in a temp folder.
     fn packaged() -> TempDir {
         let out = tempfile::tempdir().expect("create a temp folder");
         assert_packaged(&package(&noos_exe(), out.path(), None));
@@ -220,6 +244,7 @@ mod windows {
         out.join(format!("{WINDOWS_ARCHIVE}.zip"))
     }
 
+    /// Unpacks a zip with Windows' own tar, which reads zips, into a new temp folder.
     fn unzip(zip: &Path) -> TempDir {
         let dir = tempfile::tempdir().expect("create a temp folder");
         let status = Command::new("tar")
@@ -244,11 +269,13 @@ mod windows {
             })
     }
 
+    /// The zip's line in a checksum file.
     fn zip_line(out: &Path) -> String {
         let zip = fs::read(zip_path(out)).expect("read the zip");
         format!("{} *{WINDOWS_ARCHIVE}.zip", sha256_hex(&zip))
     }
 
+    /// The DLLs a Windows program imports, from its PE import table.
     fn imported_dlls(exe: &[u8]) -> Vec<String> {
         let u16_at = |at: usize| usize::from(u16::from_le_bytes([exe[at], exe[at + 1]]));
         let u32_at =
@@ -261,6 +288,8 @@ mod windows {
         let optional = coff + 20;
         assert_eq!(u16_at(optional), 0x20b, "a 64-bit PE file");
         let section_table = optional + u16_at(coff + 16);
+        // The import table is data directory 1, and a PE32+ optional header's directories
+        // start 112 bytes in.
         let imports = u32_at(optional + 112 + 8);
 
         let offset = |rva: usize| {
@@ -445,6 +474,7 @@ mod windows {
             dlls.contains(&"kernel32.dll".to_owned()),
             "the import table was read: {dlls:?}"
         );
+        // The Visual C++ Redistributable's DLLs. The Universal C Runtime is part of Windows.
         for redist in ["vcruntime", "msvcp", "msvcr", "concrt", "vccorlib"] {
             assert!(
                 !dlls.iter().any(|dll| dll.starts_with(redist)),
