@@ -1,9 +1,3 @@
-//! `noos forward`: a member's exposed Unix socket, served at a local path.
-//!
-//! Each test puts a socket server of its own behind a name a node exposes, runs `noos forward`
-//! against that name, and connects to the path it serves, the way a program on this machine
-//! would. The member is a node inside the test ([`Inviter`], [`LocalNode`]), or this node itself.
-
 use std::{
     io::{Read, Write},
     os::unix::{
@@ -28,13 +22,8 @@ use crate::common::{
     wait_until,
 };
 
-/// How long a test waits for a server to be connected to, or for bytes to arrive.
 const WAIT: Duration = Duration::from_secs(10);
 
-/// A Unix socket server of the test's own, at a path a node exposes.
-///
-/// It either echoes every connection back, or hands each one to the test, which is how a test
-/// sees what arrived at the exposed end. Dropping it stops it.
 pub(crate) struct Server {
     accepted: mpsc::Receiver<UnixStream>,
     stop: Arc<AtomicBool>,
@@ -42,13 +31,10 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    /// A server at `path` that hands each connection to [`Server::next`].
     fn bind(path: &Path) -> Self {
         Self::serve(path, false)
     }
 
-    /// A server at `path` that writes back whatever each connection sends it, until that
-    /// connection closes.
     pub(crate) fn echo(path: &Path) -> Self {
         Self::serve(path, true)
     }
@@ -93,14 +79,11 @@ impl Server {
         }
     }
 
-    /// The next connection made to this server.
     fn next(&self) -> UnixStream {
         let stream = self
             .accepted
             .recv_timeout(WAIT)
             .expect("a connection to the exposed socket");
-        // macOS refuses a timeout on a socket whose other end has already closed, which is a
-        // socket a read won't wait on anyway.
         let _ = stream.set_read_timeout(Some(WAIT));
         stream
     }
@@ -115,7 +98,6 @@ impl Drop for Server {
     }
 }
 
-/// Run `noos forward <node>:<name> <path>` and wait until it serves `path`.
 fn forward(run: &mut Noos, node: NodeId, name: &str, path: &Path) -> Running {
     let running = run
         .reset_args()
@@ -130,16 +112,13 @@ fn is_socket(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
-/// Connect to `path`, the way a program on this machine would.
 fn connect(path: &Path) -> UnixStream {
     let stream = UnixStream::connect(path)
         .unwrap_or_else(|err| panic!("connect to {}: {err}", path.display()));
-    // A connection the forward refuses may already be closed, which macOS won't set a timeout on.
     let _ = stream.set_read_timeout(Some(WAIT));
     stream
 }
 
-/// Send `bytes` on `stream` and read the same bytes back, as an echo server answers them.
 fn echoes(stream: &mut UnixStream, bytes: &[u8]) {
     stream.write_all(bytes).expect("write to the forward");
     let mut back = vec![0; bytes.len()];
@@ -149,10 +128,6 @@ fn echoes(stream: &mut UnixStream, bytes: &[u8]) {
     assert_eq!(back, bytes, "the bytes came back unchanged");
 }
 
-/// Everything `stream` has to read until it is closed, which must come within [`WAIT`].
-///
-/// A connection closed with bytes this end wrote still unread reads as reset rather than ended,
-/// which is a close all the same.
 fn read_to_close(stream: &mut UnixStream) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut chunk = [0; 4096];
@@ -167,7 +142,6 @@ fn read_to_close(stream: &mut UnixStream) -> Vec<u8> {
     }
 }
 
-/// Stop a running `noos forward` with `signal`, and expect it to exit 0 having printed nothing.
 fn stop(mut running: Running, signal: &str) {
     running.signal(signal);
     let status = running.wait();
@@ -176,14 +150,10 @@ fn stop(mut running: Running, signal: &str) {
     assert_eq!(running.stderr_text(), "", "said nothing");
 }
 
-/// A folder for the sockets of one test, short enough for a socket path.
 fn sockets() -> TempDir {
     tempfile::tempdir().expect("a folder for sockets")
 }
 
-/// A `noos` node in a network with `inviter`, which exposes an echo server as `web`.
-///
-/// Its fields go in the order they stop: this node before its `NOOS_HOME`, and the sockets last.
 struct TwoNodes {
     run: Noos,
     _home: TempDir,
@@ -212,14 +182,11 @@ impl TwoNodes {
         }
     }
 
-    /// Where `noos forward` serves the member's socket.
     fn local(&self) -> PathBuf {
         self.sockets.path().join("local.sock")
     }
 }
 
-/// Bytes written on either end arrive at the other end, in order and unchanged, and `noos forward`
-/// prints nothing while it works, and exits 0 on SIGTERM.
 #[test]
 fn bytes_pass_both_ways_unchanged() {
     let mut nodes = TwoNodes::start();
@@ -229,7 +196,6 @@ fn bytes_pass_both_ways_unchanged() {
     let mut stream = connect(&local);
     echoes(&mut stream, b"hello");
 
-    // More than any buffer on the way holds, written while it is read back.
     let big: Vec<u8> = (0..1 << 20).map(|i: u32| (i % 251) as u8).collect();
     let mut writer = stream.try_clone().expect("clone the stream");
     let sent = big.clone();
@@ -243,8 +209,6 @@ fn bytes_pass_both_ways_unchanged() {
     stop(running, "TERM");
 }
 
-/// When the local end closes, the exposed end is closed once the bytes already written have
-/// arrived.
 #[test]
 fn closing_the_local_end_closes_the_exposed_end_after_its_bytes() {
     let sockets = sockets();
@@ -267,8 +231,6 @@ fn closing_the_local_end_closes_the_exposed_end_after_its_bytes() {
     stop(running, "TERM");
 }
 
-/// When the exposed end closes, the local end is closed once the bytes already written have
-/// arrived.
 #[test]
 fn closing_the_exposed_end_closes_the_local_end_after_its_bytes() {
     let sockets = sockets();
@@ -292,7 +254,6 @@ fn closing_the_exposed_end_closes_the_local_end_after_its_bytes() {
     stop(running, "TERM");
 }
 
-/// The socket `noos forward` serves has mode `0600`.
 #[test]
 fn the_socket_is_private_to_its_user() {
     let mut nodes = TwoNodes::start();
@@ -308,7 +269,6 @@ fn the_socket_is_private_to_its_user() {
     stop(running, "TERM");
 }
 
-/// A node forwards a socket it exposes itself, in no network.
 #[test]
 fn this_nodes_own_socket_is_forwarded_outside_a_network() {
     let sockets = sockets();
@@ -325,7 +285,6 @@ fn this_nodes_own_socket_is_forwarded_outside_a_network() {
     stop(running, "TERM");
 }
 
-/// A node forwards a socket it exposes itself in a network too, where it is not its own member.
 #[test]
 fn this_nodes_own_socket_is_forwarded_in_a_network() {
     let mut nodes = TwoNodes::start();
@@ -347,8 +306,6 @@ fn this_nodes_own_socket_is_forwarded_in_a_network() {
     stop(running, "TERM");
 }
 
-/// Several connections work at once, each on its own: closing one doesn't affect the others, nor
-/// does one that fails.
 #[test]
 fn connections_are_independent() {
     let mut nodes = TwoNodes::start();
@@ -366,7 +323,6 @@ fn connections_are_independent() {
     echoes(&mut second, b"two again");
     echoes(&mut third, b"three again");
 
-    // One that fails: the member stops exposing the name for a moment.
     nodes.inviter.node().unexpose("web");
     let mut failing = connect(&local);
     assert_eq!(read_to_close(&mut failing), b"");
@@ -385,8 +341,6 @@ fn connections_are_independent() {
     stop(running, "TERM");
 }
 
-/// On Ctrl+C or SIGTERM, `noos forward` closes its open connections, removes its socket, and exits
-/// 0.
 #[test]
 fn a_signal_closes_the_connections_and_removes_the_socket() {
     for signal in ["INT", "TERM"] {
@@ -410,7 +364,6 @@ fn a_signal_closes_the_connections_and_removes_the_socket() {
     }
 }
 
-/// Run `noos <args>` and expect exit 1, nothing printed, and exactly `error` said.
 fn fails_with(run: &mut Noos, args: &[&str], path: &Path, error: &str) {
     let output = run
         .reset_args()
@@ -424,8 +377,6 @@ fn fails_with(run: &mut Noos, args: &[&str], path: &Path, error: &str) {
     assert_eq!(output.stdout, b"");
 }
 
-/// Something already at the path is refused before anything is created, and left as it was. A
-/// relative path is named absolute.
 #[test]
 fn a_path_that_exists_is_refused() {
     let sockets = sockets();
@@ -447,7 +398,6 @@ fn a_path_that_exists_is_refused() {
     assert_eq!(std::fs::read(cwd.join("taken")).expect("the file"), b"mine");
 }
 
-/// A node in no network refuses to forward another node's socket, and creates nothing.
 #[test]
 fn forwarding_in_no_network_is_refused() {
     let sockets = sockets();
@@ -468,7 +418,6 @@ fn forwarding_in_no_network_is_refused() {
     );
 }
 
-/// A node refuses to forward the socket of a node that is not a member, and creates nothing.
 #[test]
 fn forwarding_from_a_node_that_is_not_a_member_is_refused() {
     let mut nodes = TwoNodes::start();
@@ -488,7 +437,6 @@ fn forwarding_from_a_node_that_is_not_a_member_is_refused() {
     );
 }
 
-/// The path is checked first: a path that exists is what a node in no network reports.
 #[test]
 fn an_existing_path_is_reported_before_a_missing_network() {
     let sockets = sockets();
@@ -505,8 +453,6 @@ fn an_existing_path_is_reported_before_a_missing_network() {
     );
 }
 
-/// A target that isn't a full node ID or a node's name, then `:`, then a valid name is a usage
-/// error, exit 2.
 #[test]
 fn a_target_that_is_not_a_node_id_and_a_name_is_a_usage_error() {
     let sockets = sockets();
@@ -534,8 +480,6 @@ fn a_target_that_is_not_a_node_id_and_a_name_is_a_usage_error() {
     }
 }
 
-/// A connection that can't be joined is closed without any bytes, `noos forward` says why in one
-/// line, and keeps running.
 fn refused(running: &mut Running, local: &Path, error: &str) {
     let mut stream = connect(local);
     assert_eq!(read_to_close(&mut stream), b"", "closed without any bytes");
@@ -543,7 +487,6 @@ fn refused(running: &mut Running, local: &Path, error: &str) {
     assert!(running.try_wait().is_none(), "`noos forward` keeps running");
 }
 
-/// A member whose node is gone can't be reached.
 #[test]
 fn a_member_that_cannot_be_reached_is_reported() {
     let sockets = sockets();
@@ -553,7 +496,6 @@ fn a_member_that_cannot_be_reached_is_reported() {
     inviter.node().expose("web", &exposed);
     let member = inviter.id();
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    // A node of the test's own, so it gives up on a member sooner than a person's would.
     let node = LocalNode::in_dir_with(&home, |config| {
         config.ping_limit = Duration::from_secs(2);
     });
@@ -573,7 +515,6 @@ fn a_member_that_cannot_be_reached_is_reported() {
     stop(running, "TERM");
 }
 
-/// A name the member doesn't expose is reported as such.
 #[test]
 fn a_name_the_member_does_not_expose_is_reported() {
     let mut nodes = TwoNodes::start();
@@ -589,13 +530,11 @@ fn a_name_the_member_does_not_expose_is_reported() {
     stop(running, "TERM");
 }
 
-/// A member on a release from before this feature doesn't expose anything.
 #[test]
 fn a_member_on_an_older_release_does_not_expose_anything() {
     let sockets = sockets();
     let exposed = sockets.path().join("web.sock");
     let _server = Server::echo(&exposed);
-    // A node that doesn't speak the protocol, as noos 0.1.12 doesn't, though it has the name.
     let inviter = Inviter::spawn_with(|config| config.withhold(noos_node::Shared::Sockets));
     inviter.node().expose("web", &exposed);
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
@@ -611,8 +550,6 @@ fn a_member_on_an_older_release_does_not_expose_anything() {
     stop(running, "TERM");
 }
 
-/// Nothing accepting connections at the path the member exposed is reported as the member not
-/// connecting.
 #[test]
 fn nothing_at_the_exposed_path_is_reported() {
     let sockets = sockets();
@@ -633,7 +570,6 @@ fn nothing_at_the_exposed_path_is_reported() {
     stop(running, "TERM");
 }
 
-/// A member that doesn't count this node as one of its members is reported as not a member.
 #[test]
 fn a_member_that_does_not_list_this_node_is_reported() {
     let sockets = sockets();
@@ -659,11 +595,8 @@ fn a_member_that_does_not_list_this_node_is_reported() {
     stop(running, "TERM");
 }
 
-/// A frame asking a node to shut down, as `noos stop` sends it on the node's control socket.
 const SHUTDOWN_FRAME: [u8; 5] = [0, 0, 0, 1, 1];
 
-/// An exposed path that leads into the member's data folder through a symbolic link is not
-/// connected to: the member's own control socket stays out of reach.
 #[test]
 fn a_path_that_leads_into_the_members_data_folder_is_not_connected() {
     let sockets = sockets();
@@ -691,7 +624,6 @@ fn a_path_that_leads_into_the_members_data_folder_is_not_connected() {
     stop(running, "TERM");
 }
 
-/// The same for a node's own socket.
 #[test]
 fn a_path_that_leads_into_this_nodes_data_folder_is_not_connected() {
     let sockets = sockets();
@@ -723,7 +655,6 @@ fn a_path_that_leads_into_this_nodes_data_folder_is_not_connected() {
     stop(running, "TERM");
 }
 
-/// Unexposing a name leaves the connections already open through it open; new ones are refused.
 #[test]
 fn a_connection_stays_open_after_its_name_is_unexposed() {
     let mut nodes = TwoNodes::start();
@@ -745,9 +676,6 @@ fn a_connection_stays_open_after_its_name_is_unexposed() {
     stop(running, "TERM");
 }
 
-/// When this node stops, the connections open through it close, and `noos forward` keeps running:
-/// each connection made while no node runs is closed and reported, and one made once a node runs
-/// again works.
 #[test]
 fn a_forward_whose_node_stops_keeps_running() {
     let sockets = sockets();
@@ -776,8 +704,6 @@ fn a_forward_whose_node_stops_keeps_running() {
     stop(running, "TERM");
 }
 
-/// A signal sent the moment the socket appears is a stop like any other: exit 0, and the socket
-/// removed. Tried several times, because what it guards against is a moment.
 #[test]
 fn a_signal_as_soon_as_the_socket_appears_still_removes_it() {
     let sockets = sockets();
@@ -794,7 +720,6 @@ fn a_signal_as_soon_as_the_socket_appears_still_removes_it() {
             .args(["forward", &format!("{this}:web")])
             .arg(&local)
             .spawn();
-        // Polled as fast as it goes, so the signal follows the socket as closely as it can.
         let deadline = std::time::Instant::now() + WAIT;
         while !is_socket(&local) {
             assert!(

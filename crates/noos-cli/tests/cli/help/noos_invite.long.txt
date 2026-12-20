@@ -1,0 +1,9 @@
+Print a one-time code another node can use to join this node's network.
+
+The code is valid for 10 minutes and works once. Running `noos invite` again replaces it, and restarting the node invalidates it.
+
+Usage: noos invite
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

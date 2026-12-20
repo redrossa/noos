@@ -1,0 +1,9 @@
+List the services the network offers, and which nodes offer them.
+
+Prints each name exposed anywhere in the network, this node's included, with the IDs of the nodes that expose it. A member that can't be reached is listed with the names it last gave.
+
+Usage: noos services
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

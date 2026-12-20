@@ -1,0 +1,30 @@
+Command-line interface for Noös
+
+Usage: noos <COMMAND>
+
+Commands:
+  accept-runs  Choose which members may run commands on this node
+  connect      Join standard input and output to a member's exposed socket
+  dns          Serve the network's services on addresses of their own on this device
+  expose       Offer a local socket to the members of this network
+  exposed      List the sockets this node offers
+  forward      Serve a member's exposed socket at a local path
+  invite       Print a one-time code another node can use to join this node's network
+  join         Join another node's network using an invite from `noos invite`
+  leave        Leave this node's network
+  name         Show or set this node's name
+  net          Show this node's network and the members in it
+  ping         Ping another node in the network and wait for its pong
+  remove       Remove a member from this network
+  resources    Show the hardware of every node in this network
+  run          Run a command on a member
+  services     List the services the network offers, and which nodes offer them
+  start        Start this node in the background
+  status       Show whether this node is running
+  stop         Stop this node
+  unexpose     Stop offering a socket
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help (see more with '--help')
+  -V, --version  Print version

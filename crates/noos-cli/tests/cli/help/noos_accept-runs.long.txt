@@ -1,0 +1,13 @@
+Choose which members may run commands on this node.
+
+With no command, prints the members allowed to, one per line. No member may run commands on this node until it is added, and a member that leaves or is removed from the network is dropped.
+
+Usage: noos accept-runs [COMMAND]
+
+Commands:
+  add     Allow a member to run commands on this node
+  remove  Stop allowing a member to run commands on this node
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

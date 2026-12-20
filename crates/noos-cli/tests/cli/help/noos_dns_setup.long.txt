@@ -1,0 +1,6 @@
+Set up this device to reach the network's services by name
+
+Usage: noos dns setup
+
+Options:
+  -h, --help  Print help

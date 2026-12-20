@@ -1,12 +1,3 @@
-//! `noos resources`, end to end: the blocks it prints, one per node, and what it says when
-//! there is no node to ask.
-//!
-//! Every node here runs on a machine a test made: system files inside a `NOOS_TEST_ROOT`,
-//! and stand-ins for the tools a node runs, as shell scripts in a directory that is the
-//! node's whole `PATH`. A tool a test does not write is a tool the machine does not have,
-//! so nothing here depends on the machine the tests run on, except the CPUs the test
-//! process may run on, which is what a node counts as its threads.
-
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -22,19 +13,15 @@ use crate::common::{
     Inviter, Noos, SilentMember, help_section, node_id, node_running, noos, seed_network,
 };
 
-/// The model every full machine here has, unless a test names another.
 const MODEL: &str = "Intel(R) Core(TM) i7-8850H CPU @ 2.60GHz";
 
-/// How long a member may take to show another's hardware, and a little for the command.
 const WITHIN: Duration = Duration::from_secs(12);
 
-/// A machine for one node: a test root and a tools directory.
 pub(crate) struct Machine {
     dir: TempDir,
 }
 
 impl Machine {
-    /// A machine with nothing on it: no system files and no tools.
     fn bare() -> Machine {
         let dir = tempfile::tempdir().expect("a temp dir for a machine");
         fs::create_dir_all(dir.path().join("root")).expect("a test root");
@@ -42,13 +29,6 @@ impl Machine {
         Machine { dir }
     }
 
-    /// A whole machine: an `x86_64` Linux box whose CPU is `model`, with 6 cores of 2 threads,
-    /// 31.2 GiB of memory of which 19.5 GiB is available, two disks and one GPU with 22.5 GiB
-    /// of its 24.0 GiB free.
-    ///
-    /// Every CPU this test process may run on has a topology, so a node started from it can
-    /// count its cores: CPU `n` is core `n % 6`. Each has the ticks [`STAT_START`] in
-    /// `/proc/stat`, which stay the same until a test changes them.
     pub(crate) fn full(model: &str) -> Machine {
         let machine = Machine::bare();
         machine.tool("uname", "[ \"$*\" = -m ] || exit 9\necho x86_64");
@@ -83,9 +63,6 @@ impl Machine {
         machine
     }
 
-    /// A `/proc/stat` whose line for each CPU of a [`Machine::full`] has the ticks
-    /// [`STAT_START`] plus what `added` gives for that CPU, and whose aggregate `cpu` line has
-    /// their sum.
     pub(crate) fn stat(&self, added: impl Fn(u32) -> [u64; 10]) {
         use std::fmt::Write as _;
         let last = allowed_cpu_list().into_iter().max().unwrap_or(0).max(11);
@@ -112,8 +89,6 @@ impl Machine {
         self.file("/proc/stat", &text);
     }
 
-    /// An `nvidia-smi` that lists `gpus`, each as its name, total and free MiB, to the
-    /// queries a node makes, and fails for anything else.
     fn nvidia_smi(&self, gpus: &[(&str, &str, &str)]) {
         let hardware: Vec<String> = gpus
             .iter()
@@ -144,24 +119,20 @@ impl Machine {
         self.dir.path().join("bin")
     }
 
-    /// Write the system file `path` (absolute, as a node names it) inside the root.
     pub(crate) fn file(&self, path: &str, contents: &str) {
         let at = self.root().join(path.trim_start_matches('/'));
         fs::create_dir_all(at.parent().expect("a parent")).expect("the file's directory");
         fs::write(at, contents).expect("write a system file");
     }
 
-    /// Make `path` a directory inside the root.
     fn dir_at(&self, path: &str) {
         fs::create_dir_all(self.root().join(path.trim_start_matches('/'))).expect("a dir");
     }
 
-    /// A tool named `name` that runs `script` with `/bin/sh`.
     fn tool(&self, name: &str, script: &str) {
         write_tool(&self.bin(), name, script);
     }
 
-    /// A `df -B1` that knows the sizes in `sizes`, in bytes, and fails for anything else.
     fn df(&self, sizes: &[(&str, u64)]) {
         use std::fmt::Write as _;
         let mut script = String::from("[ \"$1\" = -B1 ] || exit 9\ncase \"$2\" in\n");
@@ -176,12 +147,10 @@ impl Machine {
         self.tool("df", &script);
     }
 
-    /// Point `run`, and the node it starts, at this machine.
     pub(crate) fn host<'a>(&self, run: &'a mut Noos) -> &'a mut Noos {
         run.env(ENV_TEST_ROOT, self.root()).env("PATH", self.bin())
     }
 
-    /// Point a node this test process runs at this machine.
     pub(crate) fn host_config(&self, config: &mut Config) {
         config.test_root = Some(self.root());
         config.tool_path = Some(self.bin().into_os_string());
@@ -196,7 +165,6 @@ fn write_tool(dir: &Path, name: &str, script: &str) {
     fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).expect("make it runnable");
 }
 
-/// The CPUs this test process may run on, which a node it starts inherits.
 fn allowed_cpu_list() -> Vec<u32> {
     let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
     let list = status
@@ -216,24 +184,18 @@ fn allowed_cpu_list() -> Vec<u32> {
         .collect()
 }
 
-/// How many CPUs this test process may run on.
 pub(crate) fn allowed_cpus() -> u32 {
     u32::try_from(allowed_cpu_list().len()).expect("a CPU count")
 }
 
-/// How many cores of a [`Machine::full`] the CPUs this test process may run on are on.
 fn allowed_cores() -> usize {
     let cores: std::collections::BTreeSet<u32> =
         allowed_cpu_list().into_iter().map(|cpu| cpu % 6).collect();
     cores.len()
 }
 
-/// The ticks each CPU of a [`Machine::full`] starts with in `/proc/stat`: user, nice, system,
-/// idle, iowait, irq, softirq, steal, guest and `guest_nice`.
 const STAT_START: [u64; 10] = [1000, 10, 500, 8000, 50, 1, 1, 0, 0, 0];
 
-/// What `noos resources` prints without its usage: no `busy` or `free` lines, and no free
-/// memory at the end of a `gpu` line. What the tests of hardware compare.
 fn without_usage(shown: &str) -> String {
     use std::fmt::Write as _;
     shown
@@ -249,8 +211,6 @@ fn without_usage(shown: &str) -> String {
         })
 }
 
-/// The block a [`Machine::full`] node with CPU `model` prints as, without its first line,
-/// with `busy`, `free` and the GPU's free memory as given.
 fn full_block(model: &str, busy: &str, free: &str, gpu_free: &str) -> String {
     format!(
         "  system  linux x86_64\n\
@@ -266,8 +226,6 @@ fn full_block(model: &str, busy: &str, free: &str, gpu_free: &str) -> String {
     )
 }
 
-/// The block a [`Machine::full`] node with CPU `model` prints as, without its first line or
-/// its usage.
 fn full_lines(model: &str) -> String {
     format!(
         "  system  linux x86_64\n\
@@ -281,8 +239,6 @@ fn full_lines(model: &str) -> String {
     )
 }
 
-/// `taskset`, found on this test's own PATH: a node's PATH is its machine's tools, which
-/// have none.
 fn taskset() -> String {
     let taskset = std::env::split_paths(&std::env::var_os("PATH").expect("a PATH"))
         .map(|dir| dir.join("taskset"))
@@ -291,7 +247,6 @@ fn taskset() -> String {
     taskset.to_str().expect("a UTF-8 path").to_owned()
 }
 
-/// Start the node in `run`'s directory on `machine`.
 fn start_on(machine: &Machine, run: &mut Noos) {
     machine
         .host(run.reset_args().arg("start"))
@@ -299,8 +254,6 @@ fn start_on(machine: &Machine, run: &mut Noos) {
         .success();
 }
 
-/// What `noos resources` prints for the node in `run`'s directory. It has to succeed, and
-/// say nothing on stderr.
 fn resources(run: &mut Noos) -> String {
     let output = run
         .reset_args()
@@ -321,8 +274,6 @@ fn resources(run: &mut Noos) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
-/// Run `noos resources` until what it prints, without its usage, is `expected`, failing
-/// after [`WITHIN`].
 fn until_resources(run: &mut Noos, expected: &str) {
     let deadline = Instant::now() + WITHIN;
     loop {
@@ -486,8 +437,6 @@ fn threads_are_the_cpus_the_node_may_run_on() {
     );
 }
 
-/// The issue's steps: a node in a container limited to CPUs 0 and 1 and 2 GB of memory,
-/// as Docker's `--cpuset-cpus 0-1 --memory 2g` sets it up on cgroup v2.
 #[test]
 fn a_node_in_a_container_shows_its_cpu_and_memory_limits() {
     let machine = Machine::full(MODEL);
@@ -525,8 +474,6 @@ fn a_node_in_a_container_shows_its_cpu_and_memory_limits() {
     );
 }
 
-/// A cgroup v1 node: its quota of CPU time limits its threads, rounded up to a whole CPU,
-/// and the smallest memory limit on the way up to the root limits its memory.
 #[test]
 fn a_node_in_a_cgroup_v1_shows_its_quota_and_memory_limit() {
     let machine = Machine::full(MODEL);
@@ -559,8 +506,6 @@ fn a_node_in_a_cgroup_v1_shows_its_quota_and_memory_limit() {
     assert!(shown.contains("\n  memory  1.5 GiB\n"), "{shown}");
 }
 
-/// A cgroup whose files say nothing a node can read limits nothing: the node shows what its
-/// machine has.
 #[test]
 fn cgroup_limits_that_cannot_be_read_are_skipped() {
     let machine = Machine::full(MODEL);
@@ -728,7 +673,6 @@ fn help_lists_it_between_ping_and_start() {
         .map(|(name, _)| name)
         .collect();
     let at = |name: &str| names.iter().position(|n| n == name).expect(name);
-    // `remove` comes between them in the alphabet, and so do `run` and `services`.
     assert!(at("resources") > at("ping"), "{help}");
     assert!(at("start") > at("resources"), "{help}");
     assert!(
@@ -778,8 +722,6 @@ fn sizes_use_binary_units_with_one_decimal_and_halves_rounded_up() {
     }
 }
 
-/// A node ID's full form is what a block starts with: 64 hex characters, as `noos net`
-/// prints it.
 #[test]
 fn a_block_starts_with_the_full_node_id() {
     let machine = Machine::bare();
@@ -794,13 +736,9 @@ fn a_block_starts_with_the_full_node_id() {
     assert_eq!(id.to_string().len(), 64);
 }
 
-/// A tool that takes long doesn't hold up the node: `noos start` returns well within the
-/// time it waits for a node, the node answers other commands at once, and `noos resources`
-/// shows the whole machine, slow tool's GPU included, once the tool is done.
 #[test]
 fn a_slow_tool_does_not_hold_up_noos_start() {
     let machine = Machine::full(MODEL);
-    // The node's PATH is the machine's tools alone, so `sleep` is named by its path.
     machine.tool(
         "nvidia-smi",
         "/bin/sleep 8\necho 'NVIDIA GeForce RTX 4090, 24564'",
@@ -835,15 +773,10 @@ fn a_slow_tool_does_not_hold_up_noos_start() {
     );
 }
 
-/// How long a node may take to first measure its usage, 10 seconds after it starts, and a
-/// little for the command.
 pub(crate) const MEASURED_WITHIN: Duration = Duration::from_secs(13);
 
-/// How long a member's usage may take to show on another node: its first measurement, 15
-/// seconds for it to arrive, and a little for the command.
 pub(crate) const MEMBER_WITHIN: Duration = Duration::from_secs(28);
 
-/// Run `noos resources` until `settled` holds for what it prints, failing after `within`.
 pub(crate) fn until_shown(
     run: &mut Noos,
     within: Duration,
@@ -864,7 +797,6 @@ pub(crate) fn until_shown(
     }
 }
 
-/// Until it first measures, 10 seconds after it starts, a node knows none of its usage.
 #[test]
 fn usage_is_unknown_until_the_node_first_measures() {
     let machine = Machine::full(MODEL);
@@ -883,9 +815,6 @@ fn usage_is_unknown_until_the_node_first_measures() {
     );
 }
 
-/// A `busy` line follows `cpu` and a `free` line follows `memory`: busy is the share of the
-/// ticks of the node's CPUs in `/proc/stat` that were used over the last 10 seconds, free
-/// is `MemAvailable`, and each GPU ends with its free memory, all read inside the test root.
 #[test]
 fn busy_follows_cpu_and_free_follows_memory_once_the_node_has_measured() {
     let machine = Machine::full(MODEL);
@@ -893,7 +822,6 @@ fn busy_follows_cpu_and_free_follows_memory_once_the_node_has_measured() {
     start_on(&machine, &mut run);
     let id = node_id(run.config());
 
-    // A quarter of each CPU's ticks used, iowait counted as idle.
     machine.stat(|_| [200, 0, 50, 650, 100, 0, 0, 0, 0, 0]);
 
     let expected = format!(
@@ -905,8 +833,6 @@ fn busy_follows_cpu_and_free_follows_memory_once_the_node_has_measured() {
     });
 }
 
-/// Under a cgroup v2 quota and memory limit, as Docker's `--cpus 0.5 --memory 2g` sets them
-/// up, busy is the cgroup's usage over the quota's CPU time, and free what the limit leaves.
 #[test]
 fn a_node_in_a_cgroup_shows_busy_of_its_quota_and_free_under_its_limit() {
     let machine = Machine::full(MODEL);
@@ -919,7 +845,6 @@ fn a_node_in_a_cgroup_shows_busy_of_its_quota_and_free_under_its_limit() {
     let mut run = noos();
     start_on(&machine, &mut run);
 
-    // 2.5 seconds of the 5 that half a CPU has in 10.
     machine.file(&format!("{scope}/cpu.stat"), "usage_usec 3500000\n");
 
     until_shown(&mut run, MEASURED_WITHIN, "the node measured", |shown| {
@@ -951,7 +876,6 @@ fn a_gpu_whose_free_memory_is_not_a_number_shows_unknown_free() {
     });
 }
 
-/// A member's usage reaches this node, which shows it in the member's block.
 #[test]
 fn a_members_usage_is_shown_in_its_block() {
     let machines = [Machine::full("Self CPU"), Machine::full("Inviter CPU")];
@@ -963,7 +887,6 @@ fn a_members_usage_is_shown_in_its_block() {
         .assert()
         .success();
 
-    // The inviter's ticks don't move, so its busy is unknown: no time passed on its CPUs.
     let expected = format!(
         "\n{}\n{}",
         inviter.id(),
@@ -977,8 +900,6 @@ fn a_members_usage_is_shown_in_its_block() {
     );
 }
 
-/// A member on noos 0.1.11 or earlier gives no usage: its hardware shows as before, with
-/// busy and free unknown, and it still joins, lists and pings.
 #[test]
 fn a_member_on_noos_0_1_11_shows_its_hardware_with_unknown_usage() {
     let machines = [Machine::full("Self CPU"), Machine::full("Old CPU")];
@@ -1000,7 +921,6 @@ fn a_member_on_noos_0_1_11_shows_its_hardware_with_unknown_usage() {
         old.id(),
         full_block("Old CPU", "unknown", "unknown", "unknown"),
     );
-    // Once this node has measured, it has had the time to hear from the old one twice over.
     until_shown(&mut run, MEMBER_WITHIN, "this node measured", |shown| {
         shown.contains("\n  free    19.5 GiB\n") && shown.contains("Old CPU")
     });

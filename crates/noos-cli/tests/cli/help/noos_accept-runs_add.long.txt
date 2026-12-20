@@ -1,0 +1,9 @@
+Allow a member to run commands on this node
+
+Usage: noos accept-runs add <NODE_ID>
+
+Arguments:
+  <NODE_ID>  Full ID or name of the member, as `noos net` prints them
+
+Options:
+  -h, --help  Print help

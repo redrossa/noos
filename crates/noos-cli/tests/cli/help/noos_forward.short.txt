@@ -1,0 +1,10 @@
+Serve a member's exposed socket at a local path
+
+Usage: noos forward <[NODE_ID:]NAME> <PATH>
+
+Arguments:
+  <[NODE_ID:]NAME>  Full ID or name of the member, as `noos net` prints them, and the name it exposes. The ID may be left out to use any node that exposes the name
+  <PATH>            Path to create the local socket at, or tcp:<HOST>:<PORT> to listen on
+
+Options:
+  -h, --help  Print help (see more with '--help')

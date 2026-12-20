@@ -1,0 +1,9 @@
+Join standard input and output to a member's exposed socket
+
+Usage: noos connect <[NODE_ID:]NAME>
+
+Arguments:
+  <[NODE_ID:]NAME>  Full ID of the member, as `noos net` prints it, and the name it exposes. The ID may be left out to use any node that exposes the name
+
+Options:
+  -h, --help  Print help (see more with '--help')

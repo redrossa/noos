@@ -1,15 +1,5 @@
-//! The dependencies noos is built with, as `cargo deny check` sees them.
-//!
-//! `cargo deny check` fetches `RustSec`'s advisories, which change without any change to noos,
-//! so the tests can't run it. Instead, for each advisory noos was fixed for, they check that
-//! `Cargo.lock` resolves the crate to a patched version, and that `deny.toml` doesn't ignore
-//! the advisory. Likewise, for each version yanked from crates.io that noos was locked at,
-//! they check that `Cargo.lock` has moved past it and that `deny.toml` still denies yanked
-//! crates and ignores none.
-
 use crate::release::{code_lines, repo_file};
 
-/// A version as `(major, minor, patch)`, so versions compare by their numbers.
 fn version(text: &str) -> (u64, u64, u64) {
     let parts: Vec<u64> = text
         .split(['-', '+'])
@@ -27,7 +17,6 @@ fn version(text: &str) -> (u64, u64, u64) {
     }
 }
 
-/// Every version of `name` that `Cargo.lock` resolves.
 fn locked_versions(name: &str) -> Vec<String> {
     let lock = repo_file("Cargo.lock");
     let lines: Vec<&str> = lock.lines().collect();
@@ -44,7 +33,6 @@ fn locked_versions(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// The version requirement the workspace's `Cargo.toml` pins `name` to.
 fn workspace_requirement(name: &str) -> String {
     let manifest = repo_file("Cargo.toml");
     let line = code_lines(&manifest)
@@ -65,7 +53,6 @@ fn workspace_requirement(name: &str) -> String {
     requirement.trim_matches('"').to_owned()
 }
 
-/// RUSTSEC-2026-0649 and RUSTSEC-2026-0650, in `serde_json` up to 1.0.156.
 const SERDE_JSON_ADVISORIES: [&str; 2] = ["RUSTSEC-2026-0649", "RUSTSEC-2026-0650"];
 const SERDE_JSON_PATCHED: (u64, u64, u64) = (1, 0, 157);
 
@@ -102,12 +89,8 @@ fn deny_toml_ignores_neither_serde_json_advisory() {
     }
 }
 
-/// serde and the two crates it's built from, which crates.io releases together, at the same
-/// version.
 const SERDE_CRATES: [&str; 3] = ["serde", "serde_core", "serde_derive"];
-/// The versions of [`SERDE_CRATES`] yanked from crates.io, which `cargo deny check` fails on.
 const SERDE_YANKED: [(u64, u64, u64); 1] = [(1, 0, 229)];
-/// The first version of [`SERDE_CRATES`] after the yanked one.
 const SERDE_UNYANKED: (u64, u64, u64) = (1, 0, 230);
 
 #[test]
@@ -140,7 +123,6 @@ fn the_workspace_requires_a_serde_after_the_yanked_version() {
     );
 }
 
-/// The code lines of `deny.toml`'s `[advisories]` section.
 fn deny_advisories() -> Vec<String> {
     let deny = repo_file("deny.toml");
     code_lines(&deny)
@@ -152,8 +134,6 @@ fn deny_advisories() -> Vec<String> {
         .collect()
 }
 
-/// Panics unless `deny.toml` still fails on yanked crates and ignores no advisory or crate, so
-/// `cargo deny check` passes because no yanked serde is locked, not because it looks away.
 fn assert_deny_toml_denies_yanked_crates_and_ignores_nothing() {
     let advisories = deny_advisories();
     assert!(

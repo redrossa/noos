@@ -1,0 +1,6 @@
+List the services the network offers, and which nodes offer them
+
+Usage: noos services
+
+Options:
+  -h, --help  Print help (see more with '--help')

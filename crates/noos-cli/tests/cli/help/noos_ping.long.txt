@@ -1,0 +1,13 @@
+Ping another node in the network and wait for its pong.
+
+Prints the node, the round trip, and whether the pong came direct or relayed. `post-quantum` at the end means the connection's keys were agreed with a post-quantum key exchange.
+
+Usage: noos ping <NODE_ID>
+
+Arguments:
+  <NODE_ID>
+          Full ID or name of the node to ping, as `noos net` prints them
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

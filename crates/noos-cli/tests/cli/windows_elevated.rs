@@ -1,19 +1,3 @@
-//! A node started from an elevated shell on Windows runs without administrator rights, and so do
-//! the commands members run on it: `whoami /groups`, run on it with `noos run`, shows neither the
-//! Administrators group enabled nor a high, or system, integrity level. That holds for a node in
-//! the foreground, `noos start --foreground`, and for one in the background, started by `noos
-//! start` or by any command that starts the node. A foreground node started so still logs and
-//! stops on Ctrl+C, Ctrl+Break and its console closing, and on `noos stop`.
-//!
-//! An elevated shell is this test process, run as an administrator, as CI's Windows runners are.
-//! Run by a standard user, the tests that need one say so on stderr and check nothing, except on
-//! CI, where they fail instead: see [`can_administer`].
-//!
-//! A shell that isn't elevated behaves as on `main`. As an administrator, the tests make one with
-//! `noos_sys::basic_user`, which starts a program with a basic user's rights, as Windows'
-//! `runas /trustlevel:0x20000` does: it runs a batch file that sets the node's variables and runs
-//! `noos`. As a standard user, the test process is one already.
-
 use std::{
     path::{Path, PathBuf},
     process::{Child, Stdio},
@@ -31,20 +15,14 @@ use crate::{
     },
 };
 
-/// The Administrators group's SID, as `whoami /groups /fo csv` shows it.
 const ADMINISTRATORS: &str = "\"S-1-5-32-544\"";
 
-/// The integrity levels of an elevated process, as `whoami /groups /fo csv` shows them: high,
-/// and system.
 const ELEVATED_LEVELS: [&str; 2] = ["\"S-1-16-12288\"", "\"S-1-16-16384\""];
 
-/// The Users group's SID, which every account's token has.
 const USERS: &str = "\"S-1-5-32-545\"";
 
-/// How long a test waits for something to happen after the command that causes it.
 const WAIT: Duration = Duration::from_secs(10);
 
-/// What `noos <args>` on `run` printed, having exited 0 and said nothing on stderr.
 #[track_caller]
 fn stdout_of(run: &mut Noos, args: &[&str]) -> String {
     let output = run.reset_args().args(args).output().expect("run noos");
@@ -58,9 +36,6 @@ fn stdout_of(run: &mut Noos, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
-/// The groups `whoami /groups /fo csv` shows for a command a member runs on `this`'s node with
-/// `noos run`, one line each: the node runs it as itself, so they are the node's own. The member
-/// is a node of its own, which joins `this`'s network, and which `this` accepts runs from.
 #[track_caller]
 fn groups_of_the_node(this: &mut Noos) -> Vec<String> {
     let mut member = Noos::new();
@@ -94,9 +69,6 @@ fn groups_of_the_node(this: &mut Noos) -> Vec<String> {
     }
 }
 
-/// Expect `groups`, as [`groups_of_the_node`] gives them, to have no administrator rights: the
-/// Administrators group, if it is there at all, isn't enabled, and the integrity level isn't high
-/// or system.
 #[track_caller]
 fn no_administrator_rights(groups: &[String], what: &str) {
     let shown = groups.join("\n");
@@ -118,15 +90,11 @@ fn no_administrator_rights(groups: &[String], what: &str) {
     }
 }
 
-/// Run `noos stop` for `this`'s node, which works and prints nothing.
 #[track_caller]
 fn stop(this: &mut Noos) {
     assert_eq!(stdout_of(this, &["stop"]), "", "`noos stop` printed");
 }
 
-/// `noos start --foreground` from an elevated shell runs the node without administrator rights:
-/// a command a member runs on it shows no enabled Administrators group and no high integrity
-/// level. `noos stop` stops it, and it exits 0.
 #[test]
 fn an_elevated_foreground_node_runs_members_commands_without_administrator_rights() {
     if !can_administer("starting a node from an elevated shell") {
@@ -143,8 +111,6 @@ fn an_elevated_foreground_node_runs_members_commands_without_administrator_right
     assert!(!node_running(this.config()), "the node stopped");
 }
 
-/// `noos start` from an elevated shell starts the node in the background without administrator
-/// rights.
 #[test]
 fn an_elevated_background_start_runs_members_commands_without_administrator_rights() {
     if !can_administer("starting a node from an elevated shell") {
@@ -159,8 +125,6 @@ fn an_elevated_background_start_runs_members_commands_without_administrator_righ
     no_administrator_rights(&groups, "`noos start`");
 }
 
-/// Any other command that starts the node from an elevated shell, here `noos invite`, starts it
-/// without administrator rights too.
 #[test]
 fn a_node_an_elevated_command_starts_runs_members_commands_without_administrator_rights() {
     if !can_administer("starting a node from an elevated shell") {
@@ -169,14 +133,11 @@ fn a_node_an_elevated_command_starts_runs_members_commands_without_administrator
     let mut this = Noos::new();
     assert!(!node_running(this.config()), "no node runs yet");
 
-    // Its first command is `noos invite`, which starts the node.
     let groups = groups_of_the_node(&mut this);
 
     no_administrator_rights(&groups, "`noos invite`");
 }
 
-/// Ctrl+C in its console stops a foreground node started from an elevated shell, which logs it
-/// as `Ctrl+C`; `noos start --foreground` exits 0.
 #[test]
 fn ctrl_c_is_logged_for_an_elevated_foreground_node() {
     if !can_administer("starting a node from an elevated shell") {
@@ -198,9 +159,6 @@ fn ctrl_c_is_logged_for_an_elevated_foreground_node() {
     assert_stopped(lines[1], "Ctrl+C", stopping, to);
 }
 
-/// Ctrl+Break in its console stops a foreground node started from an elevated shell, which logs it
-/// as `Ctrl+Break`; `noos start --foreground` exits 0. The key is typed as in
-/// `windows::ctrl_break_is_logged_for_a_foreground_node`.
 #[test]
 fn ctrl_break_is_logged_for_an_elevated_foreground_node() {
     if !can_administer("starting a node from an elevated shell") {
@@ -235,8 +193,6 @@ fn ctrl_break_is_logged_for_an_elevated_foreground_node() {
     assert_eq!(status.exit_code(), 0, "it exits 0");
 }
 
-/// Closing its console stops a foreground node started from an elevated shell, which logs it as
-/// `the console closing` once it has shut down.
 #[test]
 fn a_console_closing_is_logged_for_an_elevated_foreground_node() {
     if !can_administer("starting a node from an elevated shell") {
@@ -262,8 +218,6 @@ fn a_console_closing_is_logged_for_an_elevated_foreground_node() {
     assert_stopped(lines[1], "the console closing", stopping, to);
 }
 
-/// `noos stop` stops a foreground node started from an elevated shell, which logs it as `noos
-/// stop`; `noos start --foreground` exits 0.
 #[test]
 fn noos_stop_is_logged_for_an_elevated_foreground_node() {
     if !can_administer("starting a node from an elevated shell") {
@@ -285,20 +239,13 @@ fn noos_stop_is_logged_for_an_elevated_foreground_node() {
     assert_stopped(lines[1], "noos stop", stopping, to);
 }
 
-// --- A shell that isn't elevated ----------------------------------------------------------------
-
-/// A program in Windows' own `System32`.
 fn system32(name: &str) -> PathBuf {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
     Path::new(&root).join("System32").join(name)
 }
 
-/// `noos <args>` for `run`'s node, run from a shell that isn't elevated, and not waited for.
 enum Unelevated {
-    /// This test process isn't elevated: the command is its own child.
     Child(Child),
-    /// It is: the command runs in a batch file, which `noos_sys::basic_user` started with a basic
-    /// user's rights. The folder holds the batch file.
     BasicUser(noos_sys::basic_user::BasicUserChild, tempfile::TempDir),
 }
 
@@ -343,7 +290,6 @@ impl Unelevated {
         Unelevated::BasicUser(child, dir)
     }
 
-    /// Wait up to 10 seconds for it to exit, and give its exit code.
     fn exit_code(self) -> i32 {
         match self {
             Unelevated::Child(mut child) => {
@@ -375,9 +321,6 @@ impl Unelevated {
     }
 }
 
-/// From a shell that isn't elevated, `noos start --foreground` runs the node as on `main`: it
-/// starts, writes its `started` line, runs what a member asks without administrator rights, and
-/// `noos stop` stops it, logged as `noos stop`, with `noos start --foreground` exiting 0.
 #[test]
 fn a_foreground_node_started_from_a_shell_that_is_not_elevated_runs_as_on_main() {
     let mut this = Noos::new();
@@ -400,9 +343,6 @@ fn a_foreground_node_started_from_a_shell_that_is_not_elevated_runs_as_on_main()
     assert_stopped(lines[1], "noos stop", stopping, to);
 }
 
-/// From a shell that isn't elevated, `noos start` starts the node in the background as on `main`:
-/// it exits 0 once the node answers, and the node runs what a member asks without administrator
-/// rights.
 #[test]
 fn a_background_node_started_from_a_shell_that_is_not_elevated_runs_as_on_main() {
     let mut this = Noos::new();

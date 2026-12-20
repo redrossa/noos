@@ -1,0 +1,9 @@
+Show whether this node is running.
+
+Prints `running` or `not running` and exits 0 either way. It never starts a node, so a script can ask before it decides to.
+
+Usage: noos status
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

@@ -1,0 +1,6 @@
+Stop this node
+
+Usage: noos stop
+
+Options:
+  -h, --help  Print help (see more with '--help')

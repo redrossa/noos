@@ -1,14 +1,3 @@
-//! A 9P2000.L client on the command line, for demos of the file tree a node serves: built from the
-//! client the tests read the tree with, `tests/cli/ninep.rs`, by cargo like noos itself.
-//!
-//! `noos-test-9p <SOCKET> ls [PATH]` prints the names in a directory, one per line,
-//! `noos-test-9p <SOCKET> cat <PATH>...` prints what each file reads, and
-//! `noos-test-9p <SOCKET> start <PATH> <LINE>` opens the file to read and write, writes `<LINE>`
-//! and a newline to it, and prints what the same open reads then, as a `run/new` wants. For the
-//! tree on a TCP address, `noos-test-9p <IP>:<PORT> <TOKEN_FILE> ...` attaches with the token in
-//! that file, such as a node's `9p-token`. A failure prints `noos-test-9p: <PATH>: <errno>` on
-//! stderr and exits 1. A Unix socket on Linux and macOS only.
-
 #[path = "../cli/ninep.rs"]
 mod ninep;
 
@@ -89,7 +78,6 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// A client of the tree on the Unix socket `socket`.
 #[cfg(unix)]
 fn connect_socket(socket: &str) -> ninep::Result<Client> {
     Client::connect(std::path::Path::new(socket))
@@ -114,7 +102,6 @@ fn failed(what: &str, err: &dyn std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// The name of a Linux errno, as 9P2000.L gives it.
 fn errno_name(errno: u32) -> String {
     match errno {
         ninep::ENOENT => "ENOENT".to_owned(),

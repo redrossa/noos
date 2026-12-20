@@ -1,0 +1,10 @@
+Show or set this network's name
+
+Usage: noos net name [OPTIONS] [NAME]
+
+Arguments:
+  [NAME]  Name to give this network: 1 to 32 lowercase letters, digits and -
+
+Options:
+      --clear  Remove this network's name
+  -h, --help   Print help (see more with '--help')

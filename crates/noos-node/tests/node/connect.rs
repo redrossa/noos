@@ -1,7 +1,3 @@
-//! The CLI side needs a running node: `Client::connect` reports its absence instead of
-//! hanging or inventing one, and it is the `Hello` exchange that says a node is really
-//! there.
-
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -13,22 +9,12 @@ use noos_node::{
 
 use crate::common::{TestNode, bounded, temp_config};
 
-/// Make the data directory exist without running a node in it, so a test can put
-/// something odd in it first.
 #[cfg(unix)]
 fn make_data_dir(config: &noos_node::Config) {
     std::fs::create_dir_all(&config.data_dir)
         .unwrap_or_else(|err| panic!("create {}: {err}", config.data_dir.display()));
 }
 
-/// The time a request gets belongs to the kind of request, and the node always answers
-/// before the client gives up on it.
-///
-/// Checked through the constants rather than by waiting for a clock: a 5 second limit can
-/// only be observed by wasting 5 seconds, and what has to stay true is the relationship —
-/// a request a node answers from its own state gets seconds, a join that dials another node
-/// gets far more, and the node's own join limit stays below the client's allowance for a
-/// join, so the answer that says *why* a join failed is the node's rather than the client's.
 #[tokio::test(flavor = "multi_thread")]
 async fn local_requests_get_five_seconds_and_a_join_far_more() {
     assert_eq!(
@@ -58,11 +44,6 @@ async fn local_requests_get_five_seconds_and_a_join_far_more() {
     );
 }
 
-/// A ping is bounded by the node doing it, and the client allows it longer, as with a join.
-///
-/// A ping is a short exchange with a member that is either there or not, so it gets far less
-/// room than a join does — and still more from the client than from the node, so that a ping
-/// that fails is reported as the failure the node saw.
 #[test]
 fn a_ping_gets_its_own_limit_below_what_the_client_allows() {
     assert_eq!(
@@ -104,14 +85,12 @@ async fn connect_without_a_node_reports_node_not_running() {
     .await;
 }
 
-// A file at the socket path: Windows nodes have a named pipe instead.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_to_a_stale_socket_reports_node_not_running() {
     bounded(async {
         let (config, _dir) = temp_config();
         make_data_dir(&config);
-        // A socket file left behind by a node that is no longer running.
         std::fs::write(&config.socket_path, b"stale").expect("write a stale socket file");
 
         let err = Client::connect(&config)
@@ -123,7 +102,6 @@ async fn connect_to_a_stale_socket_reports_node_not_running() {
     .await;
 }
 
-// A file at the socket path: Windows nodes have a named pipe instead.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_to_a_directory_at_the_socket_path_reports_node_not_running() {
@@ -141,7 +119,6 @@ async fn connect_to_a_directory_at_the_socket_path_reports_node_not_running() {
     .await;
 }
 
-// A file at the socket path: Windows nodes have a named pipe instead.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_replaces_an_empty_directory_at_the_socket_path() {
@@ -164,7 +141,6 @@ async fn spawn_replaces_an_empty_directory_at_the_socket_path() {
     .await;
 }
 
-// A file at the socket path: Windows nodes have a named pipe instead.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_keeps_a_directory_with_contents_at_the_socket_path() {
@@ -185,7 +161,6 @@ async fn spawn_keeps_a_directory_with_contents_at_the_socket_path() {
     .await;
 }
 
-// A file at the socket path: Windows nodes have a named pipe instead.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_replaces_a_socket_left_by_an_unclean_exit() {
@@ -193,15 +168,11 @@ async fn connect_replaces_a_socket_left_by_an_unclean_exit() {
         let (config, _dir) = temp_config();
         make_data_dir(&config);
 
-        // A real socket file, left by a node that was killed and so never removed it. Its
-        // std::os::unix::net::UnixListener does not unlink on drop, which is the point.
         let leftover = std::os::unix::net::UnixListener::bind(&config.socket_path)
             .expect("bind a socket to leave behind");
         drop(leftover);
         assert!(config.socket_path.exists(), "the socket is left behind");
 
-        // The lock is free, so this node may take the directory, and it clears the
-        // leftover before anything can connect to it.
         let node = Node::spawn(config.clone())
             .await
             .expect("a free lock means this node may start");
@@ -240,7 +211,6 @@ async fn a_client_hanging_up_does_not_stop_the_node() {
         let client = node.client().await;
         drop(client);
 
-        // EOF is a client going away, not a request to stop.
         let again = node.client().await;
         assert_eq!(again.node_id(), node.id(), "the node still answers");
     })
@@ -258,15 +228,12 @@ async fn client_shutdown_stops_the_node() {
             .await
             .expect("the node answers the shutdown request");
 
-        // The node itself woke up, which is what `noos start --foreground` waits for.
         tokio::time::timeout(Duration::from_secs(5), node.node.shutdown_requested())
             .await
             .expect("the request reached the node");
 
         let stopped = node.stop().await;
 
-        // It stopped serving: the socket is gone, so the next command would have to start
-        // a node rather than talk to this one.
         assert!(
             !stopped.config.socket_path.exists(),
             "a shut down node leaves no socket behind",
@@ -298,7 +265,6 @@ async fn shutdown_removes_the_socket_and_leaves_the_state() {
             .expect_err("there is no socket to connect to");
         assert!(matches!(err, Error::NodeNotRunning { .. }), "{err:?}");
 
-        // The state is intact, so the next node in this directory is the same node.
         let again = stopped.start().await;
         assert_eq!(again.id(), id, "the key survived the shutdown");
     })

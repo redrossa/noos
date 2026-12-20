@@ -1,0 +1,14 @@
+Run a command on a member
+
+Usage: noos run [OPTIONS] [NODE_ID] -- <COMMAND>...
+
+Arguments:
+  [NODE_ID]     Full ID or name of the member, as `noos net` prints them. Without it, noos chooses a node with room
+  <COMMAND>...  The command to run there, and its arguments
+
+Options:
+      --here               Run in a copy of the current folder, and bring its changes back
+      --cpus <N>           Free threads the command needs
+      --memory <SIZE>      Free memory the command needs
+      --gpu-memory <SIZE>  Free memory the command needs on one GPU
+  -h, --help               Print help (see more with '--help')

@@ -1,15 +1,3 @@
-//! The fake `Environment` keys a Windows installer case in `Iex` mode starts with, as `reg.exe`
-//! makes them.
-//!
-//! `checksum_matches_ignoring_case_and_what_follows_it` failed by chance on Windows: its setup
-//! made these keys with PowerShell's `New-Item`, whose registry provider lists the keys around the
-//! one it makes, and failed with `No more data is available` when another case deleted its own key
-//! under `HKCU\Software` in the middle of that list. The keys are now made with `reg.exe`, which
-//! opens and creates them by their full names. Which keys and values that is doesn't depend on the
-//! platform, so it is planned here and checked everywhere; the Windows module runs the plan.
-
-/// One fake key: its full name, as `reg.exe` takes it, and its `Path` value, if any, as
-/// `(type, data)`, with types such as `REG_EXPAND_SZ`.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct FakeKey {
     pub(super) name: String,
@@ -17,8 +5,6 @@ pub(super) struct FakeKey {
 }
 
 impl FakeKey {
-    /// The arguments of the `reg` run that makes this key, with its `Path` value when it has one,
-    /// by the key's full name, overwriting without asking.
     pub(super) fn add_args(&self) -> Vec<String> {
         let mut args = vec!["add".to_owned(), self.name.clone()];
         if let Some((kind, data)) = &self.path {
@@ -29,16 +15,10 @@ impl FakeKey {
         args
     }
 
-    /// The arguments of the `reg` run that deletes this key and everything under it, by the key's
-    /// full name, without asking.
     pub(super) fn delete_args(&self) -> Vec<String> {
         vec!["delete".to_owned(), self.name.clone(), "/f".to_owned()]
     }
 
-    /// The arguments of the `reg` run that follows [`FakeKey::add_args`] for a key with no `Path`
-    /// value, if any. `reg add` without a value name gives the key it makes an empty `(Default)`
-    /// value, which a key `New-Item` made doesn't have, so it deletes that value, by the key's full
-    /// name, without asking. A key with a `Path` value has no `(Default)` value and needs no run.
     pub(super) fn clear_args(&self) -> Option<Vec<String>> {
         self.path.is_none().then(|| {
             vec![
@@ -51,14 +31,6 @@ impl FakeKey {
     }
 }
 
-/// The fake user and machine keys under `registry`, a key named the way PowerShell names it
-/// (`HKCU:\Software\...`): `<registry>\User` and then `<registry>\Machine`, named the way
-/// `reg.exe` does (`HKCU\Software\...`).
-///
-/// Each holds a `Path` value when `user_path` or `machine_path` is set. The user's is of kind
-/// `user_kind` (`ExpandString`, a `REG_EXPAND_SZ`, or `String`, a `REG_SZ`), `ExpandString` when
-/// that is unset, and the machine's is an `ExpandString`. Values are kept as given, with `%...%`
-/// not expanded, and may be empty. Panics on any other kind.
 pub(super) fn fake_keys(
     registry: &str,
     user_path: Option<&str>,

@@ -1,0 +1,6 @@
+Serve each of the network's services on an address of its own on this device
+
+Usage: noos dns on
+
+Options:
+  -h, --help  Print help

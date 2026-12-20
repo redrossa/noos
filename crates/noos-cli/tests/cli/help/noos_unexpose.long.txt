@@ -1,0 +1,13 @@
+Stop offering a socket.
+
+Connections already open through it stay open.
+
+Usage: noos unexpose <NAME>
+
+Arguments:
+  <NAME>
+          Name of the socket to stop offering
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

@@ -1,0 +1,16 @@
+Show or set this node's name.
+
+With no name, prints this node's name, or nothing when it has none. Until a name is set or cleared, a node's name comes from its hostname. Commands that take a node ID also take its name.
+
+Usage: noos name [OPTIONS] [NAME]
+
+Arguments:
+  [NAME]
+          Name to give this node: 1 to 32 lowercase letters, digits and -
+
+Options:
+      --clear
+          Remove this node's name
+
+  -h, --help
+          Print help (see a summary with '-h')

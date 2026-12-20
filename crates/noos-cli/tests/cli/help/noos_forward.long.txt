@@ -1,0 +1,16 @@
+Serve a member's exposed socket at a local path.
+
+Runs until Ctrl+C or SIGTERM, then removes the socket it made or stops listening. Each connection to it is joined to a new connection to the socket the member exposes. The member may be this node. Without a node ID, each connection goes to the node that exposes the name, which may be this node.
+
+Usage: noos forward <[NODE_ID:]NAME> <PATH>
+
+Arguments:
+  <[NODE_ID:]NAME>
+          Full ID or name of the member, as `noos net` prints them, and the name it exposes. The ID may be left out to use any node that exposes the name
+
+  <PATH>
+          Path to create the local socket at, or tcp:<HOST>:<PORT> to listen on
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

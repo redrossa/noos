@@ -1,6 +1,3 @@
-//! `noos accept-runs`: which members a node lets run commands on it, kept across restarts, and
-//! forgotten for a member that leaves or is removed.
-
 use std::process::Output;
 
 use noos_node::NodeId;
@@ -10,7 +7,6 @@ use crate::{
     run::{Pair, assert_run_failure},
 };
 
-/// `noos accept-runs <args>` on `run`, and its output.
 fn accept_runs(run: &mut Noos, args: &[&str]) -> Output {
     run.reset_args()
         .arg("accept-runs")
@@ -19,7 +15,6 @@ fn accept_runs(run: &mut Noos, args: &[&str]) -> Output {
         .expect("run noos accept-runs")
 }
 
-/// Expect `output` to be a success that printed `stdout` and said nothing.
 fn assert_printed(output: &Output, stdout: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
@@ -27,7 +22,6 @@ fn assert_printed(output: &Output, stdout: &str) {
     assert!(stderr.is_empty(), "said nothing: {stderr}");
 }
 
-/// Expect `output` to be a failure, exit 1, that said exactly `error` and printed nothing.
 fn assert_fails(output: &Output, error: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -35,7 +29,6 @@ fn assert_fails(output: &Output, error: &str) {
     assert!(output.stdout.is_empty(), "printed nothing");
 }
 
-/// The allowed node IDs, as `noos accept-runs` prints them: one per line.
 fn listing(nodes: &[NodeId]) -> String {
     use std::fmt::Write as _;
     nodes.iter().fold(String::new(), |mut text, node| {
@@ -44,8 +37,6 @@ fn listing(nodes: &[NodeId]) -> String {
     })
 }
 
-/// A node lets no member run commands until one is added; `add` prints nothing, and from then on
-/// the member is listed and may run commands.
 #[test]
 fn no_member_may_run_commands_until_one_is_added() {
     let mut pair = Pair::joined();
@@ -66,7 +57,6 @@ fn no_member_may_run_commands_until_one_is_added() {
     assert_eq!(pair.run(&["exit", "0"]).status.code(), Some(0));
 }
 
-/// `remove` prints nothing, and the member may no longer run commands.
 #[test]
 fn remove_stops_allowing_a_member() {
     let mut pair = Pair::start();
@@ -81,7 +71,6 @@ fn remove_stops_allowing_a_member() {
     );
 }
 
-/// The allowed members are listed one per line, in order, each once.
 #[test]
 fn allowed_members_are_listed_in_order() {
     let inviter = Inviter::spawn();
@@ -103,8 +92,6 @@ fn allowed_members_are_listed_in_order() {
     assert_printed(&accept_runs(&mut one, &[]), &listing(&expected));
 }
 
-/// Adding a node that isn't a member fails, this node itself and a node in no network included,
-/// and changes nothing.
 #[test]
 fn adding_a_node_that_is_not_a_member_fails() {
     let mut pair = Pair::start();
@@ -129,7 +116,6 @@ fn adding_a_node_that_is_not_a_member_fails() {
     assert_printed(&accept_runs(&mut alone, &[]), "");
 }
 
-/// Removing a node that isn't allowed fails, and changes nothing.
 #[test]
 fn removing_a_node_that_is_not_allowed_fails() {
     let mut pair = Pair::joined();
@@ -143,7 +129,6 @@ fn removing_a_node_that_is_not_allowed_fails() {
     assert_printed(&accept_runs(&mut pair.there, &[]), "");
 }
 
-/// Any other arguments are a usage error, exit 2, in clap's format.
 #[test]
 fn other_arguments_are_a_usage_error() {
     let upper = STRANGER_HEX[..16].to_uppercase();
@@ -169,7 +154,6 @@ fn other_arguments_are_a_usage_error() {
     }
 }
 
-/// The list is kept in the node's data folder, across restarts.
 #[test]
 fn the_list_is_kept_across_restarts() {
     let mut pair = Pair::start();
@@ -180,7 +164,6 @@ fn the_list_is_kept_across_restarts() {
         "kept in the data folder"
     );
 
-    // Starts the node again, as `noos invite` would.
     assert_printed(
         &accept_runs(&mut pair.there, &[]),
         &listing(&[pair.here_id]),
@@ -188,7 +171,6 @@ fn the_list_is_kept_across_restarts() {
     assert_eq!(pair.run(&["exit", "0"]).status.code(), Some(0));
 }
 
-/// Wait until `there` lists no member as allowed.
 fn until_none_allowed(pair: &mut Pair) {
     crate::common::wait_until("the member to be dropped", || {
         let output = accept_runs(&mut pair.there, &[]);
@@ -196,8 +178,6 @@ fn until_none_allowed(pair: &mut Pair) {
     });
 }
 
-/// A member that leaves the network is dropped from the list, and isn't allowed again if it joins
-/// again.
 #[test]
 fn a_member_that_leaves_is_dropped() {
     let mut pair = Pair::start();
@@ -222,7 +202,6 @@ fn a_member_that_leaves_is_dropped() {
     assert_printed(&accept_runs(&mut pair.there, &[]), "");
 }
 
-/// A member removed from the network is dropped from the list.
 #[test]
 fn a_member_that_is_removed_is_dropped() {
     let mut pair = Pair::start();
@@ -236,8 +215,6 @@ fn a_member_that_is_removed_is_dropped() {
     assert_printed(&accept_runs(&mut pair.there, &[]), "");
 }
 
-/// When this node itself leaves its network, its whole list is dropped, and a member of the
-/// network it joins next, even one it allowed before, may run nothing until it is added again.
 #[test]
 fn leaving_drops_the_whole_list() {
     let mut pair = Pair::start();
@@ -272,8 +249,6 @@ fn leaving_drops_the_whole_list() {
     );
 }
 
-/// A member that is gone from the network record while the node was stopped is dropped as the
-/// node starts again.
 #[test]
 fn a_member_gone_while_stopped_is_dropped_on_start() {
     let mut pair = Pair::start();
@@ -297,7 +272,6 @@ fn a_member_gone_while_stopped_is_dropped_on_start() {
         "here was still allowed"
     );
 
-    // Starts the node again, as `noos invite` would.
     assert_printed(&accept_runs(&mut pair.there, &[]), "");
     assert!(
         !crate::common::listed(&crate::common::network(pair.there.config()))

@@ -1,0 +1,17 @@
+Join standard input and output to a member's exposed socket.
+
+Opens one connection to the socket, copies standard input to it and what it sends to standard output, and exits once the socket's side has closed. The member may be this node. Without a node ID, it goes to the node that exposes the name, which may be this node.
+
+For example, as SSH's proxy command, to log in to an sshd a member exposes as `ssh`:
+
+ssh -o ProxyCommand='noos connect ssh' me@any-host
+
+Usage: noos connect <[NODE_ID:]NAME>
+
+Arguments:
+  <[NODE_ID:]NAME>
+          Full ID of the member, as `noos net` prints it, and the name it exposes. The ID may be left out to use any node that exposes the name
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

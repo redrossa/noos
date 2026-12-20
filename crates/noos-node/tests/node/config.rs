@@ -1,10 +1,3 @@
-//! Where a node's state comes from before it runs: `NOOS_HOME`, `NOOS_NETWORK`,
-//! `NOOS_9P_ADDRESS` and `NOOS_DNS_ADDRESS`.
-//!
-//! [`noos_node::Config::from_vars`] is [`noos_node::Config::from_env`] with the
-//! variable lookup supplied by the caller, so these tests never touch the process
-//! environment they share with every other test.
-
 use std::path::PathBuf;
 
 use std::time::Duration;
@@ -17,10 +10,6 @@ use noos_node::{
     NetworkMode, Platform,
 };
 
-/// A variable lookup over a fixed set of variables.
-///
-/// A variable set to `""` is present but empty, which is how a real environment can
-/// spell "unset".
 fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     let owned: Vec<(String, String)> = pairs
         .iter()
@@ -35,7 +24,6 @@ fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     }
 }
 
-// Unix paths, joined the way this platform joins them.
 #[cfg(unix)]
 #[test]
 fn noos_home_sets_the_data_dir() {
@@ -48,7 +36,6 @@ fn noos_home_sets_the_data_dir() {
     assert_eq!(config.data_dir, PathBuf::from("/srv/noos-home"));
     assert_eq!(config.network, NetworkMode::LocalOnly);
 
-    // Everything the node keeps lives under it.
     assert_eq!(
         config.socket_path,
         PathBuf::from("/srv/noos-home/noos.sock")
@@ -63,7 +50,6 @@ fn noos_home_sets_the_data_dir() {
     );
 }
 
-// Unix paths, joined the way this platform joins them.
 #[cfg(unix)]
 #[test]
 fn xdg_data_home_is_the_default_when_noos_home_is_unset() {
@@ -77,14 +63,12 @@ fn xdg_data_home_is_the_default_when_noos_home_is_unset() {
     assert_eq!(config.data_dir, PathBuf::from("/srv/data/noos"));
 }
 
-// Unix paths, joined the way this platform joins them.
 #[cfg(unix)]
 #[test]
 fn home_dir_is_the_default_when_neither_xdg_nor_noos_home_is_set() {
     let config =
         Config::from_vars(vars(&[("HOME", "/home/tester")])).expect("HOME is the last default");
 
-    // The usual per-user data location for this OS.
     let expected = if cfg!(target_os = "macos") {
         "/home/tester/Library/Application Support/noos"
     } else {
@@ -126,7 +110,6 @@ fn network_mode_unset_is_n0() {
 
 #[test]
 fn an_unrecognized_network_mode_is_reported() {
-    // Everything but `local`, including the mode that unset already means.
     for value in ["n0", "N0", "LOCAL", "local-only", "lan", "none"] {
         let err = Config::from_vars(vars(&[(ENV_HOME, "/srv/noos-home"), (ENV_NETWORK, value)]))
             .expect_err("{value} is not a network mode");
@@ -138,8 +121,6 @@ fn an_unrecognized_network_mode_is_reported() {
     }
 }
 
-/// `NOOS_9P_ADDRESS` takes `<HOST>:<PORT>` with a loopback host, shown as it was given, and
-/// unset or empty is no address.
 #[test]
 fn a_tree_address_is_a_loopback_host_and_port() {
     for (value, addrs) in [
@@ -168,7 +149,6 @@ fn a_tree_address_is_a_loopback_host_and_port() {
     }
 }
 
-/// Anything else is reported with the value, in the words every command prints.
 #[test]
 fn an_invalid_tree_address_is_reported() {
     for value in [
@@ -198,8 +178,6 @@ fn an_invalid_tree_address_is_reported() {
     }
 }
 
-/// The address a node on `platform` answers DNS queries on without `NOOS_DNS_ADDRESS`:
-/// `127.0.0.1:53` on Windows, which sends lookups to port 53 only, and `127.0.0.1:5380` elsewhere.
 fn default_text(platform: Platform) -> &'static str {
     match platform {
         Platform::Windows => "127.0.0.1:53",
@@ -207,13 +185,6 @@ fn default_text(platform: Platform) -> &'static str {
     }
 }
 
-/// A node answers DNS queries on `127.0.0.1:53` on Windows and on `127.0.0.1:5380` elsewhere,
-/// unless `NOOS_DNS_ADDRESS` says otherwise, and empty is unset. [`DnsAddress::default`] is the
-/// address of the platform this build runs on, [`DnsAddress::default_on`] any platform's, and a
-/// config takes its platform's: [`Config::new`] this build's, [`Config::from_vars_on`] the one it
-/// is given. The variable takes `<HOST>:<PORT>` with a loopback host, as `NOOS_9P_ADDRESS` does,
-/// on every platform alike, shown as it was given: `localhost` stays `localhost`, and stands for
-/// 127.0.0.1, then `::1`.
 #[test]
 fn the_dns_address_is_port_53_on_windows_and_5380_elsewhere_unless_the_variable_says() {
     assert_eq!(ENV_DNS_ADDRESS, "NOOS_DNS_ADDRESS");
@@ -282,8 +253,6 @@ fn the_dns_address_is_port_53_on_windows_and_5380_elsewhere_unless_the_variable_
     }
 }
 
-/// Any other `NOOS_DNS_ADDRESS` is reported with the value, in the words every command prints, as
-/// an invalid `NOOS_9P_ADDRESS` is.
 #[test]
 fn an_invalid_dns_address_is_reported() {
     for value in [
@@ -322,8 +291,6 @@ fn an_invalid_dns_address_is_reported() {
     }
 }
 
-/// A run started through the file tree keeps its directory 60 seconds by default, and as many
-/// whole seconds as `NOOS_TEST_RUN_KEEP` says, for tests; empty is unset.
 #[test]
 fn run_keep_is_60_seconds_unless_the_test_variable_says() {
     assert_eq!(DEFAULT_RUN_KEEP, Duration::from_secs(60));
@@ -346,8 +313,6 @@ fn run_keep_is_60_seconds_unless_the_test_variable_says() {
     }
 }
 
-/// A node takes its name from the hostname `NOOS_TEST_HOSTNAME` names, as it is, for tests, and
-/// from the machine's without it; empty is unset.
 #[test]
 fn the_test_hostname_is_the_variable_as_it_is() {
     assert_eq!(ENV_TEST_HOSTNAME, "NOOS_TEST_HOSTNAME");
@@ -370,7 +335,6 @@ fn the_test_hostname_is_the_variable_as_it_is() {
     }
 }
 
-/// A `NOOS_TEST_RUN_KEEP` that isn't a whole number of seconds is refused, and says what it takes.
 #[test]
 fn an_invalid_run_keep_is_reported() {
     for value in [
@@ -395,8 +359,6 @@ fn an_invalid_run_keep_is_reported() {
     }
 }
 
-/// A node counts the addresses it serves the network's services on up from `127.77.0.1`, and from
-/// the IPv4 loopback address `NOOS_TEST_DNS_ADDRESSES` names, for tests; empty is unset.
 #[test]
 fn dns_addresses_start_at_127_77_0_1_unless_the_test_variable_says() {
     assert_eq!(ENV_TEST_DNS_ADDRESSES, "NOOS_TEST_DNS_ADDRESSES");
@@ -427,8 +389,6 @@ fn dns_addresses_start_at_127_77_0_1_unless_the_test_variable_says() {
     }
 }
 
-/// A `NOOS_TEST_DNS_ADDRESSES` that isn't an IPv4 loopback address is refused, and says what it
-/// takes.
 #[test]
 fn an_invalid_dns_addresses_is_reported() {
     for value in [
@@ -465,10 +425,8 @@ fn an_invalid_dns_addresses_is_reported() {
     }
 }
 
-/// Where `LOCALAPPDATA` points on a typical Windows 11 account.
 const LOCAL_APP_DATA: &str = r"C:\Users\reno\AppData\Local";
 
-/// The Linux and macOS message names the variables their defaults come from, unchanged.
 #[test]
 fn no_data_dir_on_unix_names_xdg_data_home_and_home() {
     for platform in [Platform::Linux, Platform::MacOs] {
@@ -483,7 +441,6 @@ fn no_data_dir_on_unix_names_xdg_data_home_and_home() {
     }
 }
 
-/// With `NOOS_HOME` unset, a Windows node keeps its data in `%LOCALAPPDATA%\noos`.
 #[test]
 fn localappdata_is_the_default_on_windows() {
     let config = Config::from_vars_on(
@@ -498,7 +455,6 @@ fn localappdata_is_the_default_on_windows() {
     );
 }
 
-/// `NOOS_HOME` wins over `LOCALAPPDATA`, as it wins over the Unix defaults.
 #[test]
 fn noos_home_overrides_localappdata_on_windows() {
     let config = Config::from_vars_on(
@@ -510,8 +466,6 @@ fn noos_home_overrides_localappdata_on_windows() {
     assert_eq!(config.data_dir, PathBuf::from(r"D:\noos"));
 }
 
-/// The Unix variables mean nothing on Windows: without `NOOS_HOME` or `LOCALAPPDATA` there is
-/// no data directory, and the message names the Windows variable.
 #[test]
 fn no_data_dir_on_windows_names_localappdata() {
     let cases: [&[(&str, &str)]; 3] = [
@@ -532,8 +486,6 @@ fn no_data_dir_on_windows_names_localappdata() {
     }
 }
 
-/// A Windows data directory is shown as a Windows path: backslashes, no `.` or `..` parts, and
-/// no trailing separator except on a root.
 #[test]
 fn windows_data_dirs_are_windows_paths() {
     let cases = [
@@ -571,7 +523,6 @@ fn windows_data_dirs_are_windows_paths() {
     );
 }
 
-/// The messages that name a data directory name it as Windows writes it.
 #[test]
 fn windows_messages_show_windows_paths() {
     let config = Config::from_vars_on(Platform::Windows, vars(&[("LOCALAPPDATA", LOCAL_APP_DATA)]))
@@ -586,11 +537,6 @@ fn windows_messages_show_windows_paths() {
     );
 }
 
-/// A Windows node is reached on a named pipe of its own, named after its data directory.
-///
-/// One pipe per data directory, as there is one socket per data directory on Unix. Windows
-/// paths ignore case, so two spellings of one directory are one node, and two directories are
-/// two nodes.
 #[test]
 fn a_windows_node_is_reached_on_a_named_pipe_per_data_dir() {
     let socket = |home: &str| {

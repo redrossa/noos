@@ -1,0 +1,13 @@
+Remove a member from this network.
+
+The member can never join this network again. Nothing is printed when it works: the other members learn of it from any member that knows of it.
+
+Usage: noos remove <NODE_ID>
+
+Arguments:
+  <NODE_ID>
+          Full ID or name of the member to remove, as `noos net` prints them
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

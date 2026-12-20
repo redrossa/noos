@@ -1,0 +1,6 @@
+Show whether this node is running
+
+Usage: noos status
+
+Options:
+  -h, --help  Print help (see more with '--help')

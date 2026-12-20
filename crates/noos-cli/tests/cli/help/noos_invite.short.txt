@@ -1,0 +1,6 @@
+Print a one-time code another node can use to join this node's network
+
+Usage: noos invite
+
+Options:
+  -h, --help  Print help (see more with '--help')

@@ -1,12 +1,3 @@
-//! Hardware: what a node reports about its own machine and about each member's, and how a
-//! member's hardware reaches it.
-//!
-//! Each node here runs on a machine of its own: a test root whose `/proc/cpuinfo` names a
-//! CPU model, and a tools directory with only a `sysctl` that names the same model, so a
-//! node finds it on Linux and on macOS alike, and the model is what tells two machines apart.
-//! A node reads its machine once, as it starts, so a node restarted on another machine is a
-//! node whose hardware changed.
-
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -24,26 +15,17 @@ use crate::common::{
 };
 use crate::protocols::{Peer, read_frame, refusal, write_frame};
 
-/// The ALPN members share hardware on, spelled out here rather than read from the crate: it
-/// is the name another implementation dials, so renaming it has to be a decision.
 const RESOURCES_ALPN: &[u8] = b"noos/resources/1";
 
-/// The messages on the resources protocol, spelled out for the same reason: the order of
-/// the variants is part of the encoding.
 #[derive(Debug, Serialize, Deserialize)]
 enum ResourcesWire {
-    /// What the dialler sends first: the network it claims.
     Ask { network: [u8; 16] },
-    /// One side's hardware: the answerer's first, then the dialler's.
     Hardware { hardware: Hardware },
-    /// "I stored it."
     Ack,
 }
 
-/// How long a member may take to show another's hardware: the criterion's 10 seconds.
 const WITHIN: Duration = Duration::from_secs(10);
 
-/// A machine for one node: a test root whose CPU is `model`, and no tools but `sysctl`.
 struct Machine {
     dir: TempDir,
 }
@@ -65,7 +47,6 @@ impl Machine {
         self.dir.path().join("bin")
     }
 
-    /// Make this machine's CPU `model`, for the next node that starts on it.
     fn set_model(&self, model: &str) {
         let proc = self.root().join("proc");
         fs::create_dir_all(&proc).expect("a proc dir in the root");
@@ -75,7 +56,6 @@ impl Machine {
         )
         .expect("write a cpuinfo");
 
-        // What a node on macOS reads instead: the model, and one thread.
         let sysctl = self.bin().join("sysctl");
         let quoted = model.replace('\'', "'\\''");
         fs::write(
@@ -92,7 +72,6 @@ impl Machine {
         fs::set_permissions(&sysctl, fs::Permissions::from_mode(0o755)).expect("make it runnable");
     }
 
-    /// Run the node `config` describes on this machine.
     fn host(&self, config: &mut Config) {
         config.test_root = Some(self.root());
         config.tool_path = Some(self.bin().into_os_string());
@@ -100,12 +79,10 @@ impl Machine {
     }
 }
 
-/// A node on a machine whose CPU is `model`.
 async fn node_on(machine: &Machine) -> TestNode {
     spawn_changing_config(|config| machine.host(config)).await
 }
 
-/// A node on `machine` standing in for a node on noos 0.1.0: no resources protocol at all.
 async fn old_node_on(machine: &Machine) -> TestNode {
     spawn_changing_config(|config| {
         machine.host(config);
@@ -114,13 +91,10 @@ async fn old_node_on(machine: &Machine) -> TestNode {
     .await
 }
 
-/// The CPU model a hardware report names, if it names one.
 fn model(hardware: Option<&Hardware>) -> Option<String> {
     hardware.and_then(|hardware| hardware.cpu.as_ref().map(|cpu| cpu.model.clone()))
 }
 
-/// The model `resources` shows for `node`: `None` for a member shown as unknown, and a
-/// panic for a node it does not list at all.
 fn member_model(resources: &Resources, node: NodeId) -> Option<String> {
     let member = resources
         .members
@@ -137,8 +111,6 @@ async fn resources(client: &mut Client) -> Resources {
         .expect("the node reports resources")
 }
 
-/// Ask `client`'s node for its resources until `settled` holds, failing after [`WITHIN`]
-/// with what it showed last.
 async fn until_resources(
     client: &mut Client,
     what: &str,
@@ -158,7 +130,6 @@ async fn until_resources(
     }
 }
 
-/// Wait until `client`'s node shows `node` on a CPU named `expected`.
 async fn until_shows(client: &mut Client, node: NodeId, expected: &str) -> Resources {
     until_resources(client, &format!("shows {node} on {expected}"), |shown| {
         shown.members.iter().any(|member| {
@@ -168,7 +139,6 @@ async fn until_shows(client: &mut Client, node: NodeId, expected: &str) -> Resou
     .await
 }
 
-/// `joiner` joins `inviter`'s network.
 async fn join(inviter: &TestNode, joiner: &TestNode) {
     let invite = issue(inviter).await;
     joiner
@@ -193,13 +163,10 @@ async fn a_node_in_no_network_reports_only_its_own_hardware() {
     .await;
 }
 
-/// A tool that takes long doesn't hold up a node starting: it answers at once, and reports
-/// its hardware once the tool is done.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_tool_does_not_hold_up_a_node_starting() {
     bounded(async {
         let machine = Machine::new("Slow CPU");
-        // The tools each system runs whatever it finds: GPUs on Linux, GPUs on macOS.
         for tool in ["nvidia-smi", "system_profiler"] {
             let at = machine.bin().join(tool);
             fs::write(&at, "#!/bin/sh\n/bin/sleep 6\n").expect("write a slow tool");
@@ -324,8 +291,6 @@ async fn a_restarted_node_is_given_its_members_hardware_again_within_10_seconds(
         let mut client_b = b.client().await;
         until_shows(&mut client_b, a.id(), "Old A").await;
 
-        // A comes back on a new machine while B keeps running: B dialled nobody, and still
-        // sees A's new hardware.
         let a_id = a.id();
         let stopped = a.stop().await;
         machine_a.set_model("New A");
@@ -383,7 +348,6 @@ async fn a_members_hardware_is_never_passed_on_by_another_member() {
         until_shows(&mut a.client().await, c.id(), "CPU C").await;
         until_shows(&mut b.client().await, c.id(), "CPU C").await;
 
-        // C goes away, and D joins: A and B both hold C's hardware, and neither gives it on.
         let c_id = c.id();
         let _c = c.stop().await;
         let d = node_on(&machines[3]).await;
@@ -404,7 +368,6 @@ async fn a_members_hardware_is_never_passed_on_by_another_member() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_has_given_nothing_shows_unknown() {
     bounded(async {
-        // A member nobody runs: listed, and never heard from.
         let member = Peer::bind().await;
         let member_id = member.id();
         let member_addr = member.addr();
@@ -438,7 +401,6 @@ async fn a_member_on_noos_0_1_0_shows_unknown() {
         join(&a, &old).await;
         join(&a, &c).await;
 
-        // C's hardware arriving is what says A had the time to hear from both.
         let shown = until_shows(&mut a.client().await, c.id(), "CPU C").await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         let shown_later = resources(&mut a.client().await).await;
@@ -465,7 +427,6 @@ async fn members_on_noos_0_1_0_still_join_net_and_ping_this_version() {
         let old = old_node_on(&machines[1]).await;
         let new_2 = node_on(&machines[2]).await;
 
-        // An old node joins a new one, and a new one joins through the old one.
         join(&new, &old).await;
         join(&old, &new_2).await;
 
@@ -536,8 +497,6 @@ async fn a_member_that_leaves_is_forgotten_until_its_hardware_comes_again() {
         .await;
         assert_eq!(shown.members.len(), 1, "{shown:?}");
 
-        // C comes back as a node that gives no hardware, so anything A shows for it now is
-        // something A kept from before C left.
         let mut stopped = c.stop().await;
         stopped.config.withhold(noos_node::Shared::Hardware);
         let c = stopped.start().await;
@@ -576,8 +535,6 @@ async fn leaving_forgets_every_members_hardware() {
         assert_eq!(shown.members, [], "after a leave, only this node");
         assert_eq!(model(Some(&shown.hardware)).as_deref(), Some("CPU A"));
 
-        // Back in through B, while C is still away: C was a member all along, and A shows it
-        // as unknown, not as what C gave it before A left.
         join(&b, &a).await;
         let shown = until_shows(&mut client_a, b.id(), "CPU B").await;
         assert_eq!(member_model(&shown, c_id), None, "{shown:?}");
@@ -663,8 +620,6 @@ async fn a_node_that_left_is_given_no_hardware() {
     .await;
 }
 
-/// A member that asks is answered with the node's hardware first, then gives its own, and
-/// the node shows it: only after the answerer saw a member does it say anything.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_asks_is_given_hardware_and_gives_its_own() {
     bounded(async {

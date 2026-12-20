@@ -1,0 +1,9 @@
+Leave this node's network.
+
+A node is in at most one network, so this is what frees it to join another one. Nothing is printed when it works, even if no other member could be told: they learn it the next time they reach this node.
+
+Usage: noos leave
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
