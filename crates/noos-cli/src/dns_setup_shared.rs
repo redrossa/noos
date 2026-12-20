@@ -1,6 +1,7 @@
 use std::{
     io::{self, Write as _},
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Stdio},
     time::Duration,
@@ -11,7 +12,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
 };
 
-use noos_node::{DNS_SETUP_FIRST_PORT, DNS_SETUP_LAST_PORT};
+use noos_node::{DNS_SETUP_FIRST_PORT, DNS_SETUP_LAST_PORT, DnsAddress};
 
 pub const ENV_TEST_DNS_SETUP_FAIL: &str = "NOOS_TEST_DNS_SETUP_FAIL";
 
@@ -120,12 +121,21 @@ pub(crate) fn pick_port() -> io::Result<(u16, tokio::net::TcpSocket)> {
 }
 
 pub(crate) fn checked(program: &str, args: &[&str]) -> io::Result<String> {
+    checked_output(program, args).map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn checked_stderr(program: &str, args: &[&str]) -> io::Result<String> {
+    checked_output(program, args).map(|output| String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+fn checked_output(program: &str, args: &[&str]) -> io::Result<std::process::Output> {
     let output = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .output()?;
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(output)
     } else {
         Err(failed(program, args, &output.stderr))
     }
@@ -155,5 +165,149 @@ pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(io::Error::other(format!("{}: {err}", path.display()))),
+    }
+}
+
+pub(crate) fn setup(
+    runtime: &Runtime,
+    address: &DnsAddress,
+    port_file: &str,
+    left: &str,
+) -> io::Result<()> {
+    let at = address
+        .socket_addrs()
+        .into_iter()
+        .next()
+        .expect("a DnsAddress stands for an address");
+    let nameserver = at.ip().to_string();
+    let port = at.port().to_string();
+    run(
+        runtime,
+        sudo(&["dns", "setup", "--apply", &nameserver, &port])?,
+        "setup",
+    )?;
+    match std::fs::read_to_string(port_file) {
+        Ok(text) if text.trim().parse::<u16>().is_ok() => Ok(()),
+        Ok(text) => Err(io::Error::other(format!(
+            "{port_file} has no port: {:?}; {left}",
+            text.trim()
+        ))),
+        Err(err) => Err(io::Error::other(format!("{port_file}: {err}; {left}"))),
+    }
+}
+
+pub fn remove(runtime: &Runtime) -> io::Result<()> {
+    run(runtime, sudo(&["dns", "remove", "--apply"])?, "remove")
+}
+
+fn applied(nameserver: Option<&str>, port: Option<u16>) -> Result<(IpAddr, u16), Failure> {
+    let (Some(nameserver), Some(port)) = (nameserver, port) else {
+        return Err(io::Error::other(
+            "noos dns setup --apply takes a nameserver and a port",
+        ))
+        .at(false);
+    };
+    let nameserver: IpAddr = nameserver
+        .parse()
+        .map_err(|_| io::Error::other(format!("{nameserver} is not a numeric address")))
+        .at(false)?;
+    Ok((nameserver, port))
+}
+
+pub(crate) fn exit_if_boot_failed(result: io::Result<()>) {
+    if let Err(err) = result {
+        eprintln!("noos: noos dns setup --boot: {err}");
+        std::process::exit(1);
+    }
+}
+
+pub(crate) fn read_state<S>(path: &Path, parse: impl FnOnce(&str) -> S) -> io::Result<Option<S>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(parse(&text))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) trait StateLines: Default {
+    fn take(&mut self, key: &str, value: &str);
+
+    fn from_text(text: &str) -> Self {
+        let mut state = Self::default();
+        for line in text.lines() {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            state.take(key, value);
+        }
+        state
+    }
+}
+
+pub(crate) fn apply(
+    nameserver: Option<&str>,
+    port: Option<u16>,
+    left: &str,
+    work: impl FnOnce(IpAddr, u16) -> Result<(), Failure>,
+) {
+    let worked = applied(nameserver, port).and_then(|(nameserver, port)| work(nameserver, port));
+    report(&worked, left);
+}
+
+pub(crate) fn install_as_root(exe: &Path, helper: &str) -> io::Result<()> {
+    let temp = Path::new(helper).with_extension("new");
+    std::fs::copy(exe, &temp)?;
+    std::os::unix::fs::chown(&temp, Some(0), Some(0))?;
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(&temp, helper)
+}
+
+pub(crate) fn write_with_mode(path: &Path, text: &str, mode: u32) -> io::Result<()> {
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, text)?;
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode))?;
+    std::fs::rename(&temp, path)
+}
+
+pub(crate) fn lock_at(
+    path: &Path,
+    make_state_dir: impl Fn() -> io::Result<()>,
+) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    loop {
+        make_state_dir()?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        file.lock()?;
+        let held = file.metadata()?;
+        match std::fs::metadata(path) {
+            Ok(there) if there.dev() == held.dev() && there.ino() == held.ino() => {
+                return Ok(file);
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub(crate) fn feed(program: &str, args: &[&str], input: &str) -> io::Result<()> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .expect("a piped stdin")
+        .write_all(input.as_bytes())?;
+    let output = child.wait_with_output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(failed(program, args, &output.stderr))
     }
 }

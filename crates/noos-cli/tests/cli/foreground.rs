@@ -2,18 +2,22 @@ use predicates::prelude::*;
 
 #[cfg(unix)]
 use crate::common::node_running;
-use crate::common::{Noos, node_id, shutdown_node};
+use crate::common::{Noos, Running, node_id, shutdown_node};
 
 const FOREGROUND: [&str; 2] = ["start", "--foreground"];
+
+fn in_the_foreground() -> (tempfile::TempDir, Noos, Running) {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let mut node = Noos::in_dir(&dir);
+    let command = node.args(FOREGROUND).spawn();
+    node.client();
+    (dir, node, command)
+}
 
 #[cfg(unix)]
 #[test]
 fn a_foreground_node_stops_on_sigterm() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut node = Noos::in_dir(&dir);
-    let mut command = node.args(FOREGROUND).spawn();
-
-    node.client();
+    let (_dir, node, mut command) = in_the_foreground();
 
     command.signal("TERM");
     let status = command.wait();
@@ -36,11 +40,7 @@ fn a_foreground_node_stops_on_sigterm() {
 #[cfg(unix)]
 #[test]
 fn a_foreground_node_stops_on_ctrl_c() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut node = Noos::in_dir(&dir);
-    let mut command = node.args(FOREGROUND).spawn();
-
-    node.client();
+    let (_dir, node, mut command) = in_the_foreground();
 
     command.signal("INT");
     let status = command.wait();
@@ -79,11 +79,7 @@ fn a_foreground_node_ignores_sighup() {
 
 #[test]
 fn a_shutdown_request_stops_a_foreground_node() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut node = Noos::in_dir(&dir);
-    let mut command = node.args(FOREGROUND).spawn();
-
-    node.client();
+    let (_dir, node, mut command) = in_the_foreground();
     shutdown_node(node.config()).expect("the node answers the shutdown request");
 
     let status = command.wait();
@@ -97,10 +93,7 @@ fn a_shutdown_request_stops_a_foreground_node() {
 
 #[test]
 fn noos_stop_stops_a_foreground_node() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut node = Noos::in_dir(&dir);
-    let mut command = node.args(FOREGROUND).spawn();
-    node.client();
+    let (dir, _node, mut command) = in_the_foreground();
 
     Noos::in_dir(&dir)
         .arg("stop")

@@ -1,7 +1,7 @@
 use noos_node::{ENV_TEST_HOSTNAME, NodeId};
 use tempfile::TempDir;
 
-use crate::common::{Inviter, Noos, network, node_id, noos, wait_until};
+use crate::common::{Inviter, Noos, joined_node, network, node_id, noos, wait_until};
 
 struct Trio {
     first: Noos,
@@ -178,11 +178,7 @@ fn a_member_that_dialled_this_node_prints_its_route() {
 fn a_member_a_ping_reached_prints_the_route_that_ping_travelled_on() {
     let inviter = Inviter::spawn();
     let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-
-    let mut run = Noos::in_dir(&dir);
-    run.args(["join", &inviter.invite().to_string()])
-        .assert()
-        .success();
+    let mut run = joined_node(&dir, &inviter);
 
     let member = inviter.id().to_string();
     let before = members(&net(&mut run));

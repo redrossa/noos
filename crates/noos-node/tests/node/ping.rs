@@ -1,33 +1,19 @@
 use std::time::{Duration, Instant};
 
-use noos_node::{Client, Error, NetworkId, Route};
+use noos_node::{Error, NetworkId, Route};
 
 use crate::common::{
-    Status, TestNode, bounded, issue, joined_trio, record_entry, seeded_config,
-    spawn_changing_config, stranger, temp_config, write_record,
+    Status, TestNode, assert_not_member, bounded, issue, join_with, joined_trio, pair_joined,
+    pair_joined_with, record_entry, seeded_node_with, stranger, temp_config, write_record,
 };
 use crate::protocols::{Peer, SilentMemberHandler};
 
 const PING_LIMIT: Duration = Duration::from_millis(300);
 
-async fn joined_pair() -> (TestNode, TestNode, Client, Client) {
-    let a = TestNode::spawn().await;
-    let b = TestNode::spawn().await;
-
-    let invite = issue(&a).await;
-
-    let mut client_b = b.client().await;
-    client_b.join(&invite).await.expect("B joins A's network");
-
-    let client_a = a.client().await;
-
-    (a, b, client_a, client_b)
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn ping_a_member_returns_a_pong() {
     bounded(async {
-        let (a, b, mut client_a, mut client_b) = joined_pair().await;
+        let (a, b, mut client_a, mut client_b) = pair_joined().await;
 
         let pong = client_a.ping(b.id()).await.expect("A pings B");
         assert!(
@@ -48,7 +34,7 @@ async fn ping_a_member_returns_a_pong() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ping_a_node_that_is_not_a_member_is_refused() {
     bounded(async {
-        let (_a, _b, mut client_a, _client_b) = joined_pair().await;
+        let (_a, _b, mut client_a, _client_b) = pair_joined().await;
 
         let c = TestNode::spawn().await;
 
@@ -57,10 +43,7 @@ async fn ping_a_node_that_is_not_a_member_is_refused() {
             .await
             .expect_err("C is not a member of A");
 
-        match err {
-            Error::NotMember { node } => assert_eq!(node, c.id()),
-            other => panic!("expected NotMember for C, got {other:?}"),
-        }
+        assert_not_member(&err, c.id());
     })
     .await;
 }
@@ -68,7 +51,7 @@ async fn ping_a_node_that_is_not_a_member_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ping_an_unknown_node_id_is_refused() {
     bounded(async {
-        let (_a, _b, mut client_a, _client_b) = joined_pair().await;
+        let (_a, _b, mut client_a, _client_b) = pair_joined().await;
 
         let unknown = stranger();
         let err = client_a
@@ -76,10 +59,7 @@ async fn ping_an_unknown_node_id_is_refused() {
             .await
             .expect_err("A has never met this node id");
 
-        match err {
-            Error::NotMember { node } => assert_eq!(node, unknown),
-            other => panic!("expected NotMember for an unknown id, got {other:?}"),
-        }
+        assert_not_member(&err, unknown);
     })
     .await;
 }
@@ -87,14 +67,8 @@ async fn ping_an_unknown_node_id_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_member_is_unreachable() {
     bounded(async {
-        let a = spawn_changing_config(|config| config.ping_limit = PING_LIMIT).await;
-        let b = TestNode::spawn().await;
-
-        let invite = issue(&a).await;
-        let mut client_b = b.client().await;
-        client_b.join(&invite).await.expect("B joins A");
-
-        let mut client_a = a.client().await;
+        let (_a, b, mut client_a, _client_b) =
+            pair_joined_with(|config| config.ping_limit = PING_LIMIT).await;
         let b_id = b.id();
         let _b_offline = b.stop().await;
 
@@ -128,12 +102,7 @@ async fn a_stopped_member_is_unreachable() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_ping_does_not_slow_down_shutdown() {
     bounded(async {
-        let a = spawn_changing_config(|config| config.ping_limit = PING_LIMIT).await;
-        let b = TestNode::spawn().await;
-
-        let invite = issue(&a).await;
-        let mut client_b = b.client().await;
-        client_b.join(&invite).await.expect("B joins A");
+        let (a, b, _, _client_b) = pair_joined_with(|config| config.ping_limit = PING_LIMIT).await;
 
         let b_id = b.id();
         let _b_offline = b.stop().await;
@@ -207,7 +176,7 @@ async fn a_member_that_does_not_list_the_pinger_refuses_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ping_reports_the_route_it_travelled() {
     bounded(async {
-        let (_a, b, mut client_a, _client_b) = joined_pair().await;
+        let (_a, b, mut client_a, _client_b) = pair_joined().await;
 
         let pong = client_a.ping(b.id()).await.expect("A pings B");
 
@@ -228,9 +197,8 @@ async fn a_ping_reports_the_route_it_travelled() {
 async fn a_member_that_answers_nothing_is_a_timeout() {
     bounded(async {
         let silent = Peer::bind_member(SilentMemberHandler).await;
-        let (mut config, _network, dir) = seeded_config(&[silent.addr()]);
-        config.ping_limit = PING_LIMIT;
-        let a = TestNode::spawn_in(config, dir).await;
+        let (a, _network) =
+            seeded_node_with(&[silent.addr()], |config| config.ping_limit = PING_LIMIT).await;
 
         let mut client_a = a.client().await;
 
@@ -278,10 +246,7 @@ async fn a_joiner_pings_a_member_its_inviter_only_listed() {
     bounded(async {
         let (a, b, _c, _client_a, _client_b, _client_c) = joined_trio().await;
 
-        let invite = issue(&b).await;
-        let d = TestNode::spawn().await;
-        let mut client_d = d.client().await;
-        client_d.join(&invite).await.expect("D joins on B's invite");
+        let (_d, mut client_d) = join_with(&issue(&b).await).await;
 
         let pong = client_d
             .ping(a.id())

@@ -3,14 +3,23 @@ mod config;
 mod connect;
 mod connections;
 mod dnsd;
+#[cfg(unix)]
+#[path = "../support/fake_machine.rs"]
+#[allow(dead_code)]
+mod fake_machine;
 mod ids;
 mod invite;
 mod join;
 mod key_exchange;
+mod kinds;
 mod lifecycle;
+#[cfg(unix)]
+mod machine;
 mod names;
 mod network;
 mod network_name;
+#[path = "../support/peer.rs"]
+mod peer;
 mod ping;
 mod protocols;
 mod remove;

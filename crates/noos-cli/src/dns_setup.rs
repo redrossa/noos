@@ -1,10 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Write as _},
+    io,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -17,8 +16,9 @@ use noos_node::{
 };
 
 use crate::dns_setup_shared::{
-    ENV_TEST_DNS_SETUP_BOOT, Failure, SETTLE_LIMIT, Step, checked, fail_point, failed, fails,
-    pick_port, remove_file, report, run, sudo,
+    ENV_TEST_DNS_SETUP_BOOT, Failure, SETTLE_LIMIT, StateLines, Step, checked, checked_stderr,
+    exit_if_boot_failed, fail_point, fails, feed, install_as_root, lock_at, pick_port, read_state,
+    remove_file, report, write_with_mode,
 };
 
 const RESOLVER: &str = "/etc/resolver/noos";
@@ -45,7 +45,10 @@ const SYSCTL: &str = "/usr/sbin/sysctl";
 
 const BOOT_LIMIT: Duration = Duration::from_secs(60);
 
-const SETUP_LEFT: &str = "this Mac is left partly set up; run `noos dns remove` to undo it";
+pub const THIS: &str = "this Mac";
+
+pub(crate) const SETUP_LEFT: &str =
+    "this Mac is left partly set up; run `noos dns remove` to undo it";
 
 const REMOVE_LEFT: &str = "this Mac is left partly set up; run `noos dns remove` again to finish";
 
@@ -54,49 +57,12 @@ pub fn is_set_up() -> bool {
 }
 
 pub fn setup(runtime: &Runtime, address: &DnsAddress) -> io::Result<()> {
-    let at = address
-        .socket_addrs()
-        .into_iter()
-        .next()
-        .expect("a DnsAddress stands for an address");
-    let nameserver = at.ip().to_string();
-    let port = at.port().to_string();
-    run(
-        runtime,
-        sudo(&["dns", "setup", "--apply", &nameserver, &port])?,
-        "setup",
-    )?;
-    match std::fs::read_to_string(DNS_SETUP_PORT_FILE) {
-        Ok(text) if text.trim().parse::<u16>().is_ok() => Ok(()),
-        Ok(text) => Err(io::Error::other(format!(
-            "{DNS_SETUP_PORT_FILE} has no port: {:?}; {SETUP_LEFT}",
-            text.trim()
-        ))),
-        Err(err) => Err(io::Error::other(format!(
-            "{DNS_SETUP_PORT_FILE}: {err}; {SETUP_LEFT}"
-        ))),
-    }
+    crate::dns_setup_shared::setup(runtime, address, DNS_SETUP_PORT_FILE, SETUP_LEFT)
 }
 
-pub fn remove(runtime: &Runtime) -> io::Result<()> {
-    run(runtime, sudo(&["dns", "remove", "--apply"])?, "remove")
-}
+pub use crate::dns_setup_shared::remove;
 
-pub fn apply(nameserver: Option<&str>, port: Option<u16>) {
-    report(&apply_work(nameserver, port), SETUP_LEFT);
-}
-
-fn apply_work(nameserver: Option<&str>, port: Option<u16>) -> Result<(), Failure> {
-    let (Some(nameserver), Some(port)) = (nameserver, port) else {
-        return Err(io::Error::other(
-            "noos dns setup --apply takes a nameserver and a port",
-        ))
-        .at(false);
-    };
-    let nameserver: IpAddr = nameserver
-        .parse()
-        .map_err(|_| io::Error::other(format!("{nameserver} is not a numeric address")))
-        .at(false)?;
+pub(crate) fn apply_work(nameserver: IpAddr, port: u16) -> Result<(), Failure> {
     let lock = lock().at(false)?;
     let kept = State::read().at(false)?;
     if !kept.as_ref().is_some_and(|state| state.owns_anchor)
@@ -158,10 +124,7 @@ pub fn boot() {
             None => Ok(()),
         }
     })();
-    if let Err(err) = result {
-        eprintln!("noos: noos dns setup --boot: {err}");
-        std::process::exit(1);
-    }
+    exit_if_boot_failed(result);
 }
 
 pub fn undo() {
@@ -264,43 +227,12 @@ impl State {
     }
 
     fn read() -> io::Result<Option<State>> {
-        let text = match std::fs::read_to_string(state_path()) {
-            Ok(text) => text,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        Ok(Some(State::from_text(&text)))
-    }
-
-    fn from_text(text: &str) -> State {
-        let mut state = State::default();
-        for line in text.lines() {
-            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-            match key {
-                "address" => {
-                    if let Ok(address) = value.parse() {
-                        state.had_addresses.insert(address);
-                    }
-                }
-                "boot" => value.clone_into(&mut state.boot),
-                "token" => state.token = Some(value.to_owned()),
-                "port" => state.port = value.parse().ok(),
-                "loaded-main" => state.loaded_main = Some(value.replace("\\n", "\n")),
-                "main-boot" => value.clone_into(&mut state.main_boot),
-                "anchor" => state.owns_anchor = value == "owned",
-                _ => (),
-            }
-        }
-        state
+        read_state(&state_path(), State::from_text)
     }
 
     fn write(&self) -> io::Result<()> {
-        let text = self.to_text();
         make_state_dir()?;
-        let temp = state_path().with_extension("tmp");
-        std::fs::write(&temp, text)?;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::rename(&temp, state_path())
+        write_with_mode(&state_path(), &self.to_text(), 0o600)
     }
 
     fn to_text(&self) -> String {
@@ -327,26 +259,27 @@ impl State {
     }
 }
 
-fn lock() -> io::Result<std::fs::File> {
-    use std::os::unix::fs::MetadataExt;
-    loop {
-        make_state_dir()?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(lock_path())?;
-        file.lock()?;
-        let held = file.metadata()?;
-        match std::fs::metadata(lock_path()) {
-            Ok(there) if there.dev() == held.dev() && there.ino() == held.ino() => {
-                return Ok(file);
+impl StateLines for State {
+    fn take(&mut self, key: &str, value: &str) {
+        match key {
+            "address" => {
+                if let Ok(address) = value.parse() {
+                    self.had_addresses.insert(address);
+                }
             }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+            "boot" => value.clone_into(&mut self.boot),
+            "token" => self.token = Some(value.to_owned()),
+            "port" => self.port = value.parse().ok(),
+            "loaded-main" => self.loaded_main = Some(value.replace("\\n", "\n")),
+            "main-boot" => value.clone_into(&mut self.main_boot),
+            "anchor" => self.owns_anchor = value == "owned",
+            _ => (),
         }
     }
+}
+
+fn lock() -> io::Result<std::fs::File> {
+    lock_at(&lock_path(), make_state_dir)
 }
 
 fn make_state_dir() -> io::Result<()> {
@@ -548,23 +481,7 @@ fn pf_load(anchor: Option<&str>, rules: &str) -> io::Result<()> {
         args.extend(["-a", anchor]);
     }
     args.extend(["-f", "-"]);
-    let mut child = Command::new(PFCTL)
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .expect("a piped stdin")
-        .write_all(rules.as_bytes())?;
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(failed(PFCTL, &args, &output.stderr))
-    }
+    feed(PFCTL, &args, rules)
 }
 
 fn pf_rules(anchor: Option<&str>, kind: &str) -> io::Result<Vec<String>> {
@@ -671,12 +588,8 @@ fn sent_first(accepted: &TcpStream, nonce: &[u8; NONCE_LEN], deadline: Instant) 
 }
 
 fn write_port_file(port: u16) -> io::Result<()> {
-    let path = Path::new(DNS_SETUP_PORT_FILE);
     make_state_dir()?;
-    let temp = path.with_extension("tmp");
-    std::fs::write(&temp, format!("{port}\n"))?;
-    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644))?;
-    std::fs::rename(&temp, path)
+    write_with_mode(Path::new(DNS_SETUP_PORT_FILE), &format!("{port}\n"), 0o644)
 }
 
 fn close_from_the_client(client: TcpStream, accepted: &TcpStream) {
@@ -733,7 +646,11 @@ fn until_resolver(shown: impl Fn(Option<&BTreeMap<String, String>>) -> bool) -> 
 }
 
 fn noos_resolver() -> Option<BTreeMap<String, String>> {
-    let shown = checked(SCUTIL, &["--dns"]).ok()?;
+    noos_resolver_in(&checked(SCUTIL, &["--dns"]).ok()?)
+}
+
+#[must_use]
+pub fn noos_resolver_in(shown: &str) -> Option<BTreeMap<String, String>> {
     let mut blocks: Vec<BTreeMap<String, String>> = Vec::new();
     for line in shown.lines() {
         let line = line.trim();
@@ -753,11 +670,7 @@ fn install_helper() -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let dir = Path::new(HELPER).parent().expect("a path with a parent");
     std::fs::create_dir_all(dir)?;
-    let temp = Path::new(HELPER).with_extension("new");
-    std::fs::copy(&exe, &temp)?;
-    std::os::unix::fs::chown(&temp, Some(0), Some(0))?;
-    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))?;
-    std::fs::rename(&temp, HELPER)
+    install_as_root(&exe, HELPER)
 }
 
 fn install_job() -> io::Result<()> {
@@ -804,7 +717,8 @@ fn until_job_ran() -> io::Result<()> {
     }
 }
 
-fn job_ran(shown: &str) -> bool {
+#[must_use]
+pub fn job_ran(shown: &str) -> bool {
     let field = |name: &str| {
         shown
             .lines()
@@ -842,21 +756,10 @@ fn plist_text() -> String {
     )
 }
 
-fn checked_stderr(program: &str, args: &[&str]) -> io::Result<String> {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stderr).into_owned())
-    } else {
-        Err(failed(program, args, &output.stderr))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::State;
+    use crate::dns_setup_shared::StateLines;
 
     const MAIN: &str = "nat-anchor \"com.apple/*\" all\nrdr-anchor \"com.apple/*\" all";
 

@@ -10,12 +10,12 @@ use std::{
 
 use iroh::{
     EndpointAddr,
-    endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt},
+    endpoint::{Connection, RecvStream, SendStream, VarInt},
     protocol::{AcceptError, ProtocolHandler},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadHalf, WriteHalf},
     process::{Child, Command},
     sync::{Mutex, Semaphore, mpsc},
     time::{Instant, timeout, timeout_at},
@@ -24,6 +24,7 @@ use tokio::{
 use crate::{
     Error, NetworkId, NodeId, Result,
     accept_runs::AcceptRuns,
+    exchange::{self, CLOSE_DONE, first_message, joined_in},
     folder::{self, Copy, Ignore, Item, Manifest},
     frame, key_exchange,
     local::{ClientStream, ServerStream},
@@ -42,12 +43,6 @@ const START_LIMIT: Duration = Duration::from_secs(10);
 const HANG_UP_WAIT: Duration = Duration::from_secs(10);
 
 const REASON_WAIT: Duration = Duration::from_secs(1);
-
-const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
-
-const NOT_MEMBER_REASON: &[u8] = b"not a member of this node's network";
-
-const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 
 const CLOSE_STOPPED: VarInt = VarInt::from_u32(2);
 
@@ -114,21 +109,16 @@ impl ProtocolHandler for RunHandler {
         let remote = NodeId::from(connection.remote_id());
 
         if self.network.membership(remote).is_none() {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+            exchange::refuse(&connection);
             return Ok(());
         }
 
-        let started = timeout(START_LIMIT, async {
-            let (send, mut recv) = connection.accept_bi().await.ok()?;
-            let message = frame::recv(&mut recv).await.ok()??;
-            Some((send, recv, message))
-        })
-        .await;
+        let started = first_message(&connection, START_LIMIT).await;
         let (mut send, mut recv, network, command, here) = match started {
-            Ok(Some((send, recv, RunMessage::Start { network, command }))) => {
+            Some((send, recv, RunMessage::Start { network, command })) => {
                 (send, recv, network, command, None)
             }
-            Ok(Some((
+            Some((
                 send,
                 recv,
                 RunMessage::StartHere {
@@ -136,15 +126,14 @@ impl ProtocolHandler for RunHandler {
                     command,
                     ignore,
                 },
-            ))) => (send, recv, network, command, Some(ignore)),
+            )) => (send, recv, network, command, Some(ignore)),
             _ => {
-                connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+                exchange::refuse(&connection);
                 return Ok(());
             }
         };
-        let same_network = self.network.network_id() == Some(NetworkId::from_bytes(network));
-        if !same_network || self.network.membership(remote).is_none() {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+        if joined_in(&self.network, remote, network).is_none() {
+            exchange::refuse(&connection);
             return Ok(());
         }
 
@@ -345,6 +334,11 @@ impl Drop for Running {
 }
 
 pub(crate) fn exit_code(status: std::process::ExitStatus) -> i32 {
+    exit_code_or(status, -1)
+}
+
+#[must_use]
+pub fn exit_code_or(status: std::process::ExitStatus, without: i32) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -352,7 +346,21 @@ pub(crate) fn exit_code(status: std::process::ExitStatus) -> i32 {
             return 128 + signal;
         }
     }
-    status.code().unwrap_or(-1)
+    status.code().unwrap_or(without)
+}
+
+#[must_use]
+pub fn arg_bytes(arg: impl AsRef<std::ffi::OsStr>) -> Vec<u8> {
+    let arg = arg.as_ref();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        arg.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
 async fn serve(
@@ -373,7 +381,7 @@ async fn serve(
 
     let feeding = tokio::spawn(async move {
         if let Some(mut stdin) = stdin {
-            copy(&mut recv, &mut stdin).await;
+            frame::copy(&mut recv, &mut stdin, CHUNK).await;
         }
     });
 
@@ -469,26 +477,9 @@ where
         return;
     }
     if let Some(mut from) = from {
-        copy(&mut from, &mut stream).await;
+        frame::copy(&mut from, &mut stream, CHUNK).await;
     }
     let _ = stream.finish();
-}
-
-async fn copy<R, W>(from: &mut R, to: &mut W)
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut chunk = vec![0; CHUNK];
-    loop {
-        let read = match from.read(&mut chunk).await {
-            Ok(0) | Err(_) => return,
-            Ok(read) => read,
-        };
-        if to.write_all(&chunk[..read]).await.is_err() {
-            return;
-        }
-    }
 }
 
 pub(crate) async fn open(
@@ -501,10 +492,6 @@ pub(crate) async fn open(
 ) -> Result<(Connection, SendStream, RecvStream), Failure> {
     let node = *member.id.as_bytes();
     let deadline = Instant::now() + limit;
-    let unreachable = |reason: &str| Failure::Unreachable {
-        node,
-        reason: reason.to_owned(),
-    };
     let not_accepted = || Failure::DoesNotAcceptRuns { node };
 
     dialler
@@ -512,7 +499,7 @@ pub(crate) async fn open(
         .connection(dialler.endpoint, member, limit)
         .await
         .map_err(|failure| match failure {
-            Failure::Timeout { .. } => unreachable("the member did not answer"),
+            Failure::Timeout { .. } => Failure::unreachable(node, "the member did not answer"),
             Failure::Rejected { .. } => not_accepted(),
             failure => failure,
         })?;
@@ -530,22 +517,16 @@ pub(crate) async fn open(
     };
 
     let in_copy = here.is_some();
-    let asked = timeout_at(deadline, async {
-        let (mut send, mut recv) = connection.open_bi().await.ok()?;
-        let network = *network.as_bytes();
-        let start = match here {
-            None => RunMessage::Start { network, command },
-            Some(ignore) => RunMessage::StartHere {
-                network,
-                command,
-                ignore,
-            },
-        };
-        frame::send(&mut send, &start).await.ok()?;
-        let answer = frame::recv(&mut recv).await.ok()??;
-        Some((send, recv, answer))
-    })
-    .await;
+    let network = *network.as_bytes();
+    let start = match here {
+        None => RunMessage::Start { network, command },
+        Some(ignore) => RunMessage::StartHere {
+            network,
+            command,
+            ignore,
+        },
+    };
+    let asked = timeout_at(deadline, exchange::ask(&connection, &start)).await;
 
     let failure = match asked {
         Ok(Some((send, recv, RunMessage::Started))) if !in_copy => {
@@ -557,23 +538,16 @@ pub(crate) async fn open(
         Ok(Some((_, _, RunMessage::NotAllowed))) => not_accepted(),
         Ok(Some((_, _, RunMessage::CouldNotStart))) => Failure::CouldNotStart { node },
         Ok(Some(_) | None) | Err(_) => {
-            if refused(&connection).await {
+            if exchange::refusal(&connection, REASON_WAIT).await.is_some() {
                 not_accepted()
             } else {
-                unreachable("the member did not answer")
+                Failure::unreachable(node, "the member did not answer")
             }
         }
     };
     connection.close(CLOSE_DONE, b"done");
 
     Err(failure)
-}
-
-async fn refused(connection: &Connection) -> bool {
-    match timeout(REASON_WAIT, connection.closed()).await {
-        Ok(ConnectionError::ApplicationClosed(close)) => close.error_code == CLOSE_NOT_MEMBER,
-        _ => false,
-    }
 }
 
 pub(crate) async fn relay_copy(

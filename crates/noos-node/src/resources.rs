@@ -1,43 +1,32 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    io::Write,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    sync::{Mutex, MutexGuard},
 };
 
-use iroh::{
-    Endpoint, EndpointAddr, EndpointId,
-    endpoint::{Connection, VarInt},
-    protocol::{AcceptError, ProtocolHandler},
-};
+use iroh::{EndpointId, endpoint::Connection, protocol::AcceptError};
 use serde::{Deserialize, Serialize};
-use tokio::{
-    sync::watch,
-    task::JoinSet,
-    time::{Instant, timeout},
-};
+use tokio::sync::{Notify, watch};
 
 use crate::{
-    Error, Hardware, NetworkId, NodeId, Result, frame, fs,
-    key_exchange::{self, Dialled},
-    membership::{Change, Stamp, Status},
+    Hardware, NetworkId, NodeId, Result,
+    exchange::{
+        Claim, Exchanged, Exchanger, Gens, Joined, StoredJoin, accept_first, keep_joined, refuse,
+        stored_members,
+    },
+    frame, fs,
+    membership::Change,
     network_store::NetworkStore,
 };
 
 pub(crate) const RESOURCES_ALPN: &[u8] = b"noos/resources/1";
 
-const TICK: Duration = Duration::from_secs(1);
+pub(crate) type ResourcesHandler = Exchanger<HardwareStore>;
 
-const RETRY: Duration = Duration::from_secs(2);
-
-const EXCHANGE_LIMIT: Duration = Duration::from_secs(4);
-
-const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
-
-const NOT_MEMBER_REASON: &[u8] = b"not a member of this node's network";
-
-const CLOSE_DONE: VarInt = VarInt::from_u32(0);
+pub(crate) async fn share(handler: ResourcesHandler) {
+    handler.store.own().await;
+    handler.share().await;
+}
 
 const FILE_VERSION: u32 = 1;
 
@@ -48,23 +37,39 @@ enum ResourcesMessage {
     Ack,
 }
 
+impl Claim for ResourcesMessage {
+    fn claimed(&self) -> Option<[u8; NetworkId::LEN]> {
+        match self {
+            ResourcesMessage::Ask { network, .. } => Some(*network),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct HardwareStore {
     path: PathBuf,
     own: watch::Sender<Option<Hardware>>,
     kept: Mutex<Kept>,
+    changed: Notify,
 }
 
 #[derive(Debug, Default)]
 struct Kept {
     received: BTreeMap<NodeId, Received>,
-    exchanged: HashSet<(NodeId, Change)>,
+    exchanged: Gens,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Received {
     join: Change,
     hardware: Hardware,
+}
+
+impl Joined for Received {
+    fn join(&self) -> Change {
+        self.join
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,15 +85,9 @@ struct StoredMember {
     hardware: Hardware,
 }
 
-#[derive(Serialize, Deserialize)]
-struct StoredJoin {
-    stamp: Stamp,
-    by: EndpointId,
-}
-
 impl HardwareStore {
     pub(crate) fn open(path: PathBuf) -> HardwareStore {
-        let _ = fs::remove_if_present(&temp_path(&path));
+        let _ = fs::remove_if_present(&fs::temp_path(&path));
         let received = read_file(&path).unwrap_or_default();
 
         HardwareStore {
@@ -96,8 +95,9 @@ impl HardwareStore {
             own: watch::Sender::new(None),
             kept: Mutex::new(Kept {
                 received,
-                exchanged: HashSet::new(),
+                exchanged: Gens::default(),
             }),
+            changed: Notify::new(),
         }
     }
 
@@ -143,29 +143,9 @@ impl HardwareStore {
         self.save(&kept);
     }
 
-    fn exchanged(&self, node: NodeId, join: Change) -> bool {
-        self.lock().exchanged.contains(&(node, join))
-    }
-
-    fn mark_exchanged(&self, node: NodeId, join: Change) {
-        self.lock().exchanged.insert((node, join));
-    }
-
-    fn prune(&self, members: &HashMap<NodeId, Change>) {
-        let mut kept = self.lock();
-        let before = kept.received.len();
-        kept.received
-            .retain(|node, received| members.get(node) == Some(&received.join));
-        kept.exchanged
-            .retain(|(node, join)| members.get(node) == Some(join));
-        if kept.received.len() != before {
-            self.save(&kept);
-        }
-    }
-
     pub(crate) fn forget(&self, node: NodeId) {
         let mut kept = self.lock();
-        kept.exchanged.retain(|(member, _)| *member != node);
+        kept.exchanged.forget(node);
         if kept.received.remove(&node).is_some() {
             self.save(&kept);
         }
@@ -195,96 +175,26 @@ impl HardwareStore {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct ResourcesHandler {
-    network: Arc<NetworkStore>,
-    hardware: Arc<HardwareStore>,
-    endpoint: Endpoint,
-    dialled: Dialled,
-}
+impl Exchanged for HardwareStore {
+    const ALPN: &'static [u8] = RESOURCES_ALPN;
 
-impl ResourcesHandler {
-    pub(crate) fn new(
-        network: Arc<NetworkStore>,
-        hardware: Arc<HardwareStore>,
-        endpoint: Endpoint,
-        dialled: Dialled,
-    ) -> Self {
-        Self {
-            network,
-            hardware,
-            endpoint,
-            dialled,
+    fn notify(&self) -> &Notify {
+        &self.changed
+    }
+
+    fn prune(&self, _network: &NetworkStore, members: &HashMap<NodeId, Change>) {
+        let mut kept = self.lock();
+        if keep_joined(&mut kept.received, members) {
+            self.save(&kept);
         }
     }
 
-    pub(crate) async fn share(self) {
-        self.hardware.own().await;
-
-        let mut attempts: JoinSet<(NodeId, bool)> = JoinSet::new();
-        let mut dialling: HashSet<NodeId> = HashSet::new();
-        let mut not_before: HashMap<NodeId, Instant> = HashMap::new();
-
-        loop {
-            while let Some(done) = attempts.try_join_next() {
-                match done {
-                    Ok((node, exchanged)) => {
-                        dialling.remove(&node);
-                        if !exchanged {
-                            not_before.insert(node, Instant::now() + RETRY);
-                        }
-                    }
-                    Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-                    Err(_) => {}
-                }
-            }
-
-            let members = self.network.members_with_joins();
-            let joins: HashMap<NodeId, Change> = members
-                .iter()
-                .map(|(addr, join)| (NodeId::from(addr.id), *join))
-                .collect();
-            self.hardware.prune(&joins);
-            not_before.retain(|node, _| joins.contains_key(node));
-
-            let now = Instant::now();
-            for (addr, join) in members {
-                let node = NodeId::from(addr.id);
-                let waiting = not_before.get(&node).is_some_and(|at| *at > now);
-                if waiting || dialling.contains(&node) || self.hardware.exchanged(node, join) {
-                    continue;
-                }
-
-                dialling.insert(node);
-                let me = self.clone();
-                attempts.spawn(async move {
-                    let exchanged = timeout(EXCHANGE_LIMIT, me.exchange(addr, join))
-                        .await
-                        .is_ok_and(|done| done.is_some());
-                    (node, exchanged)
-                });
-            }
-
-            tokio::time::sleep(TICK).await;
-        }
+    fn gens<R>(&self, read: impl FnOnce(&mut Gens) -> R) -> R {
+        read(&mut self.lock().exchanged)
     }
 
-    async fn exchange(&self, member: EndpointAddr, join: Change) -> Option<()> {
-        let node = NodeId::from(member.id);
-        let network = self.network.network_id()?;
-
-        let connection =
-            key_exchange::connect(&self.endpoint, &self.dialled, member, RESOURCES_ALPN)
-                .await
-                .ok()?;
-        let done = self.ask(&connection, node, network, join).await;
-        connection.close(CLOSE_DONE, b"done");
-
-        done
-    }
-
-    async fn ask(
-        &self,
+    async fn give(
+        handler: &ResourcesHandler,
         connection: &Connection,
         node: NodeId,
         network: NetworkId,
@@ -301,13 +211,13 @@ impl ResourcesHandler {
             return None;
         };
 
-        if self.network.membership(node) != Some(join) {
+        if handler.network.membership(node) != Some(join) {
             return None;
         }
-        self.hardware.receive(node, join, hardware);
+        handler.store.receive(node, join, hardware);
 
         let own = ResourcesMessage::Hardware {
-            hardware: self.hardware.own().await,
+            hardware: handler.store.own().await,
         };
         frame::send(&mut send, &own).await.ok()?;
         send.finish().ok()?;
@@ -315,77 +225,53 @@ impl ResourcesHandler {
         let Some(ResourcesMessage::Ack) = frame::recv(&mut recv).await.ok()? else {
             return None;
         };
-        self.hardware.mark_exchanged(node, join);
+        handler.store.mark_given(node, join, 0);
 
         Some(())
     }
 
-    async fn answer(&self, connection: &Connection) -> Result<bool, AcceptError> {
-        let remote = NodeId::from(connection.remote_id());
-
-        let Ok((mut send, mut recv)) = connection.accept_bi().await else {
-            return Ok(false);
+    async fn answer(
+        handler: &ResourcesHandler,
+        connection: &Connection,
+    ) -> Result<(), AcceptError> {
+        let Some(mut accepted) = accept_first(connection).await else {
+            return Ok(());
         };
-        let Some(ResourcesMessage::Ask { network }) = frame::recv(&mut recv)
-            .await
-            .map_err(AcceptError::from_err)?
+        let Some((ResourcesMessage::Ask { .. }, join)) =
+            accepted.admitted(&handler.network, connection).await?
         else {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
-            return Ok(false);
+            return Ok(());
         };
-
-        let same_network = self.network.network_id() == Some(NetworkId::from_bytes(network));
-        let join = self.network.membership(remote).filter(|_| same_network);
-        let Some(join) = join else {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
-            return Ok(false);
-        };
+        let remote = accepted.remote;
 
         let own = ResourcesMessage::Hardware {
-            hardware: self.hardware.own().await,
+            hardware: handler.store.own().await,
         };
-        frame::send(&mut send, &own)
+        frame::send(&mut accepted.send, &own)
             .await
             .map_err(AcceptError::from_err)?;
 
-        let Some(ResourcesMessage::Hardware { hardware }) = frame::recv(&mut recv)
-            .await
-            .map_err(AcceptError::from_err)?
-        else {
-            return Ok(false);
+        let Some(ResourcesMessage::Hardware { hardware }) = accepted.message().await? else {
+            return Ok(());
         };
-        if self.network.membership(remote) != Some(join) {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
-            return Ok(false);
+        if handler.network.membership(remote) != Some(join) {
+            refuse(connection);
+            return Ok(());
         }
-        self.hardware.receive(remote, join, hardware);
-        self.hardware.mark_exchanged(remote, join);
+        handler.store.receive(remote, join, hardware);
+        handler.store.mark_given(remote, join, 0);
 
-        frame::send(&mut send, &ResourcesMessage::Ack)
+        frame::send(&mut accepted.send, &ResourcesMessage::Ack)
             .await
             .map_err(AcceptError::from_err)?;
-        send.finish()?;
-
-        Ok(true)
-    }
-}
-
-impl ProtocolHandler for ResourcesHandler {
-    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let answered = timeout(EXCHANGE_LIMIT, self.answer(&connection)).await;
-        if let Ok(Err(err)) = answered {
-            return Err(err);
-        }
-
-        let _ = timeout(EXCHANGE_LIMIT, connection.closed()).await;
+        accepted.send.finish()?;
 
         Ok(())
     }
 }
 
 fn read_file(path: &Path) -> Option<BTreeMap<NodeId, Received>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let stored: StoredFile = serde_json::from_str(&text).ok()?;
+    let stored: StoredFile = fs::read_json(path)?;
     if stored.version != FILE_VERSION {
         return None;
     }
@@ -395,15 +281,10 @@ fn read_file(path: &Path) -> Option<BTreeMap<NodeId, Received>> {
             .members
             .into_iter()
             .map(|member| {
-                let join = Change {
-                    stamp: member.join.stamp,
-                    by: NodeId::from(member.join.by),
-                    status: Status::Joined,
-                };
                 (
                     NodeId::from(member.id),
                     Received {
-                        join,
+                        join: member.join.joined(),
                         hardware: member.hardware,
                     },
                 )
@@ -419,42 +300,13 @@ fn write_file(path: &Path, received: &BTreeMap<NodeId, Received>) -> Result<()> 
 
     let stored = StoredFile {
         version: FILE_VERSION,
-        members: received
-            .iter()
-            .map(|(node, received)| StoredMember {
-                id: (*node).into(),
-                join: StoredJoin {
-                    stamp: received.join.stamp,
-                    by: received.join.by.into(),
-                },
-                hardware: received.hardware.clone(),
-            })
-            .collect(),
+        members: stored_members(received, |id, join, received| StoredMember {
+            id,
+            join,
+            hardware: received.hardware.clone(),
+        }),
     };
-    let bytes = serde_json::to_vec_pretty(&stored).map_err(|err| {
-        Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{} could not be encoded: {err}", path.display()),
-        ))
-    })?;
-
-    let temp = temp_path(path);
-    fs::remove_if_present(&temp)?;
-    let mut file = fs::create_private_file(&temp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-
-    std::fs::rename(&temp, path)?;
-    if let Some(dir) = path.parent() {
-        fs::sync_dir(dir)?;
-    }
-
-    Ok(())
-}
-
-fn temp_path(path: &Path) -> PathBuf {
-    path.with_extension("json.tmp")
+    fs::write_json(path, &stored)
 }
 
 #[cfg(test)]
@@ -475,15 +327,11 @@ pub(crate) mod tests {
     }
 
     fn node(seed: u8) -> NodeId {
-        NodeId::from(iroh::SecretKey::from_bytes(&[seed; 32]).public())
+        NodeId::seeded(seed)
     }
 
     fn joined(by: NodeId) -> Change {
-        Change {
-            stamp: 1,
-            by,
-            status: Status::Joined,
-        }
+        Change::joined_by(by)
     }
 
     #[test]

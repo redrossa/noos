@@ -306,7 +306,7 @@ mod tests {
     use super::*;
 
     fn node(seed: u8) -> NodeId {
-        NodeId::from(iroh::SecretKey::from_bytes(&[seed; 32]).public())
+        NodeId::seeded(seed)
     }
 
     fn busy(percent: u8) -> Usage {

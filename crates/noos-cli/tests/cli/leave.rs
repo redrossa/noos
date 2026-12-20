@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::common::{Inviter, LocalNode, Noos, joined_node, network, node_id, node_running, noos};
+use crate::common::{Inviter, LocalNode, Noos, TwoNodes, network, node_id, node_running, noos};
 
 const NOT_IN_A_NETWORK: &str = "noos: this node is not in a network\n";
 
@@ -8,10 +8,11 @@ const ANNOUNCE_LIMIT: Duration = Duration::from_millis(300);
 
 #[test]
 fn leaving_a_network_prints_nothing_and_the_member_stops_listing_this_node() {
-    let inviter = Inviter::spawn();
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-
-    let mut run = joined_node(&dir, &inviter);
+    let TwoNodes {
+        mut run,
+        _home,
+        inviter,
+    } = TwoNodes::start();
     let this_node = node_id(run.config());
     assert!(
         network(inviter.config()).is_member(this_node),

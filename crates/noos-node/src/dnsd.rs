@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
     io,
-    io::Write,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
@@ -22,8 +21,8 @@ use tokio::{
 
 use crate::{
     Config, DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_LINUX_PORT_FILE,
-    DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DNS_SETUP_UNIT_FILE, Dns, DnsAddress, DnsService, Error,
-    NodeId, Result, SocketName,
+    DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DNS_SETUP_UNIT_FILE, Dns, DnsAddress, DnsService, NodeId,
+    Result, SocketName,
     forward::{self, FORWARD_ALPN},
     fs,
     key_exchange::Dialled,
@@ -75,7 +74,7 @@ pub(crate) struct DnsStore {
 
 impl DnsStore {
     pub(crate) fn open(path: PathBuf, first: Ipv4Addr) -> DnsStore {
-        let _ = fs::remove_if_present(&temp_path(&path));
+        let _ = fs::remove_if_present(&fs::temp_path(&path));
         let kept = read_file(&path).unwrap_or_default();
         DnsStore {
             path,
@@ -414,26 +413,26 @@ impl DnsServing {
         stop: watch::Receiver<bool>,
         id: u64,
     ) {
-        let stopped = stopped(stop);
-        tokio::pin!(stopped);
-        loop {
-            tokio::select! {
-                () = &mut stopped => break,
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => {
-                        let me = self.clone();
-                        let name = name.clone();
-                        tokio::spawn(async move { me.serve(name, stream).await });
-                    }
-                    Err(_) => break,
-                },
-            }
-        }
+        self.serve_name(&name, &listener, stop).await;
         self.serving
             .lock()
             .expect("dns serving lock")
             .0
             .retain(|_, served| served.id != id);
+    }
+
+    async fn serve_name(
+        &self,
+        name: &SocketName,
+        listener: &TcpListener,
+        stop: watch::Receiver<bool>,
+    ) {
+        accept_until_stopped(listener, stop, |stream| {
+            let me = self.clone();
+            let name = name.clone();
+            tokio::spawn(async move { me.serve(name, stream).await });
+        })
+        .await;
     }
 
     async fn serve(&self, name: SocketName, stream: TcpStream) {
@@ -621,24 +620,15 @@ impl DnsServing {
     }
 
     async fn serve_tcp(self, listener: TcpListener, stop: watch::Receiver<bool>, id: u64) {
-        let stopped = stopped(stop);
-        tokio::pin!(stopped);
-        loop {
-            tokio::select! {
-                () = &mut stopped => break,
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => {
-                        let me = self.clone();
-                        let task = QueryTask::new(&self);
-                        tokio::spawn(async move {
-                            let _task = task;
-                            me.serve_connection(stream).await;
-                        });
-                    }
-                    Err(_) => break,
-                },
-            }
-        }
+        accept_until_stopped(&listener, stop, |stream| {
+            let me = self.clone();
+            let task = QueryTask::new(&self);
+            tokio::spawn(async move {
+                let _task = task;
+                me.serve_connection(stream).await;
+            });
+        })
+        .await;
         self.retire_query(id);
     }
 
@@ -786,21 +776,7 @@ impl DnsServing {
         stop: watch::Receiver<bool>,
         id: u64,
     ) {
-        let stopped = stopped(stop);
-        tokio::pin!(stopped);
-        loop {
-            tokio::select! {
-                () = &mut stopped => break,
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => {
-                        let me = self.clone();
-                        let name = name.clone();
-                        tokio::spawn(async move { me.serve(name, stream).await });
-                    }
-                    Err(_) => break,
-                },
-            }
-        }
+        self.serve_name(&name, &listener, stop).await;
         self.retire_proxy(id);
     }
 
@@ -1026,6 +1002,24 @@ fn encode_name(labels: &[Vec<u8>], bytes: &mut Vec<u8>) {
     bytes.push(0);
 }
 
+async fn accept_until_stopped(
+    listener: &TcpListener,
+    stop: watch::Receiver<bool>,
+    mut accepted: impl FnMut(TcpStream),
+) {
+    let stopped = stopped(stop);
+    tokio::pin!(stopped);
+    loop {
+        tokio::select! {
+            () = &mut stopped => break,
+            next = listener.accept() => match next {
+                Ok((stream, _)) => accepted(stream),
+                Err(_) => break,
+            },
+        }
+    }
+}
+
 async fn stopped(mut stop: watch::Receiver<bool>) {
     loop {
         if *stop.borrow_and_update() {
@@ -1096,30 +1090,7 @@ fn write_file(path: &Path, kept: &Kept) -> Result<()> {
             })
             .collect(),
     };
-    let bytes = serde_json::to_vec_pretty(&stored).map_err(|err| {
-        Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{} could not be encoded: {err}", path.display()),
-        ))
-    })?;
-
-    let temp = temp_path(path);
-    fs::remove_if_present(&temp)?;
-    let mut file = fs::create_private_file(&temp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-
-    std::fs::rename(&temp, path)?;
-    if let Some(dir) = path.parent() {
-        fs::sync_dir(dir)?;
-    }
-
-    Ok(())
-}
-
-fn temp_path(path: &Path) -> PathBuf {
-    path.with_extension("json.tmp")
+    fs::write_json(path, &stored)
 }
 
 #[cfg(test)]

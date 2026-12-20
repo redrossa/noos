@@ -1,31 +1,15 @@
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
-    sync::atomic::{AtomicU16, Ordering},
+    net::{SocketAddr, TcpStream, UdpSocket},
     time::{Duration, Instant},
 };
 
 use crate::common::{TestNode, bounded, temp_config};
+use crate::kinds::free_port;
 
 const PROBE: Duration = Duration::from_millis(250);
 
 const QUIET: Duration = Duration::from_millis(500);
-
-fn free_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    const FIRST: u16 = 20_000;
-    const COUNT: u16 = 12_000;
-
-    let start = u16::try_from(std::process::id() & u32::from(u16::MAX)).expect("16 bits") % COUNT;
-    loop {
-        let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst)) % COUNT;
-        let free = TcpListener::bind(("127.0.0.1", port)).is_ok()
-            && UdpSocket::bind(("127.0.0.1", port)).is_ok();
-        if free {
-            return port;
-        }
-    }
-}
 
 const ID: [u8; 2] = [0x12, 0x34];
 

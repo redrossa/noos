@@ -1,15 +1,12 @@
 use std::{
     io::{Read, Write},
     os::unix::net::{UnixListener, UnixStream},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::JoinHandle,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use crate::common::{Noos, STRANGER_HEX};
+use crate::support::serving::Background;
 
 const HELLO: u8 = 0;
 
@@ -19,8 +16,7 @@ const RESOURCES_REPLY: u8 = 8;
 
 struct OldNode {
     requests: Arc<Mutex<Vec<Vec<u8>>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    _background: Background,
 }
 
 impl OldNode {
@@ -37,11 +33,10 @@ impl OldNode {
             .expect("a non-blocking listener");
 
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let (requests, stop) = (Arc::clone(&requests), Arc::clone(&stop));
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
+        let background = {
+            let requests = Arc::clone(&requests);
+            Background::spawn(move |stop| {
+                while !Background::stopped(&stop) {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             answer(stream, protocol, resources.as_deref(), &requests);
@@ -54,22 +49,12 @@ impl OldNode {
 
         OldNode {
             requests,
-            stop,
-            thread: Some(thread),
+            _background: background,
         }
     }
 
     fn requests(&self) -> Vec<Vec<u8>> {
         self.requests.lock().expect("requests lock").clone()
-    }
-}
-
-impl Drop for OldNode {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 

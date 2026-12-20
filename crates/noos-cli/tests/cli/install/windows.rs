@@ -197,7 +197,7 @@ fn fixture(key: &str, make: impl FnOnce(&Path)) -> PathBuf {
     done
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     Sha256::digest(bytes)
         .iter()
@@ -205,6 +205,67 @@ fn sha256_hex(bytes: &[u8]) -> String {
             let _ = write!(text, "{byte:02x}");
             text
         })
+}
+
+fn installed_names(world: &World) -> Vec<OsString> {
+    fs::read_dir(world.install_dir())
+        .expect("read the install folder")
+        .map(|entry| entry.unwrap().file_name())
+        .collect()
+}
+
+fn running_old() -> World {
+    let mut world = World::new();
+    world.place_old(&stub_exe(OLD));
+    world.set_state("running");
+    world.archive(&zip_of(&stub_exe(NEW)));
+    world
+}
+
+fn running_real() -> (World, NodeId) {
+    let world = World::new();
+    world.place_old(&real_exe());
+    let id = start_node(&world, &world.exe());
+    (world, id)
+}
+
+fn restarted_and_on_path(world: &World) -> Vec<String> {
+    vec![
+        say(&format!("downloading noos {LOCAL} for {TARGET}")),
+        say(&format!(
+            "installed noos {NEW} to {}",
+            world.exe().display()
+        )),
+        say(&format!("restarted the running node on noos {NEW}")),
+        say(&format!(
+            "added {} to your PATH",
+            world.install_dir().display()
+        )),
+    ]
+}
+
+fn dry_run_of_v987(world: &World) -> Vec<String> {
+    vec![
+        say("dry run: nothing is downloaded or changed"),
+        say(&format!("  target: {TARGET}")),
+        say("  version: v9.8.7"),
+        say(&format!("  download: {DOWNLOADS}/v9.8.7/{ZIP}")),
+        say(&format!("  install: {}", world.exe().display())),
+    ]
+}
+
+fn installs_v987(world: &mut World, shell: Shell) {
+    world
+        .run(shell)
+        .assert(0, &installed("v9.8.7", NEW, &world.exe()));
+    assert_eq!(version_of(&world.exe()), format!("noos {NEW}"));
+}
+
+fn installed_local_to_stderr(world: &World, run: &Run) {
+    assert_eq!(
+        run.stderr,
+        installed(LOCAL, NEW, &world.exe()).join("\n") + "\n"
+    );
 }
 
 fn short_hash(bytes: &[u8]) -> String {
@@ -725,10 +786,7 @@ fn assert_old_node_untouched(world: &World) {
         fs::read(stub_exe(OLD)).expect("read the old stub"),
         "noos.exe is the old one"
     );
-    let names: Vec<_> = fs::read_dir(world.install_dir())
-        .expect("read the install folder")
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
+    let names = installed_names(world);
     assert_eq!(names, ["noos.exe"], "nothing else is in the install folder");
     assert_eq!(world.state(), "running", "the node keeps running");
     let runs = world.stub_runs();
@@ -769,11 +827,7 @@ fn install_downloads_the_latest_release_without_a_token() {
         world.release_of("v9.8.7", true, &zip);
         world.env("GITHUB_TOKEN", "github_pat_never_sent");
 
-        world
-            .run(shell)
-            .assert(0, &installed("v9.8.7", NEW, &world.exe()));
-
-        assert_eq!(version_of(&world.exe()), format!("noos {NEW}"));
+        installs_v987(&mut world, shell);
         assert_eq!(
             world.web_calls(),
             [
@@ -851,16 +905,7 @@ fn dry_run_targets_x86_64_on_x64_arm64_and_32_bit_powershell() {
         if shell != Shell::Desktop32 {
             world.env("PROCESSOR_ARCHITECTURE", arch);
         }
-        world.run(shell).assert(
-            0,
-            &[
-                say("dry run: nothing is downloaded or changed"),
-                say(&format!("  target: {TARGET}")),
-                say("  version: v9.8.7"),
-                say(&format!("  download: {DOWNLOADS}/v9.8.7/{ZIP}")),
-                say(&format!("  install: {}", world.exe().display())),
-            ],
-        );
+        world.run(shell).assert(0, &dry_run_of_v987(&world));
     }
 }
 
@@ -888,10 +933,7 @@ fn install_goes_to_noos_install_dir_creating_it() {
             .run(shell)
             .assert(0, &installed(LOCAL, NEW, &world.exe()));
         assert_eq!(version_of(&world.exe()), format!("noos {NEW}"));
-        let names: Vec<_> = fs::read_dir(world.install_dir())
-            .expect("read the install folder")
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
+        let names = installed_names(&world);
         assert_eq!(names, ["noos.exe"], "only noos.exe is installed");
     }
 }
@@ -1047,10 +1089,7 @@ fn iex_success_leaves_nothing_behind_in_the_session() {
             [Console]::Out.Write(\"left: $($new -join ',')\")\n"
             .to_owned();
         let run = world.run(shell);
-        assert_eq!(
-            run.stderr,
-            installed(LOCAL, NEW, &world.exe()).join("\n") + "\n"
-        );
+        installed_local_to_stderr(&world, &run);
         assert_eq!(
             run.stdout, "left: ",
             "no variables or functions are left in the session"
@@ -1219,10 +1258,7 @@ fn zip_is_checked_before_the_install_folder() {
 
 #[test]
 fn install_folder_is_checked_before_the_node_is_stopped() {
-    let mut world = World::new();
-    world.place_old(&stub_exe(OLD));
-    world.set_state("running");
-    world.archive(&zip_of(&stub_exe(NEW)));
+    let mut world = running_old();
     let denied = DenyWrites::to(&world.install_dir());
     world.run(Shell::Desktop).assert_fails(&[
         say(&format!("downloading noos {LOCAL} for {TARGET}")),
@@ -1234,25 +1270,10 @@ fn install_folder_is_checked_before_the_node_is_stopped() {
 
 #[test]
 fn steps_run_in_order_stop_replace_start_path() {
-    let mut world = World::new();
-    world.place_old(&stub_exe(OLD));
-    world.set_state("running");
-    world.archive(&zip_of(&stub_exe(NEW)));
-    world.run(Shell::Core).assert(
-        0,
-        &[
-            say(&format!("downloading noos {LOCAL} for {TARGET}")),
-            say(&format!(
-                "installed noos {NEW} to {}",
-                world.exe().display()
-            )),
-            say(&format!("restarted the running node on noos {NEW}")),
-            say(&format!(
-                "added {} to your PATH",
-                world.install_dir().display()
-            )),
-        ],
-    );
+    let mut world = running_old();
+    world
+        .run(Shell::Core)
+        .assert(0, &restarted_and_on_path(&world));
     assert_eq!(
         world.stub_runs(),
         [
@@ -1548,10 +1569,7 @@ fn install_folder_that_cannot_be_written_fails() {
 
 #[test]
 fn running_node_that_cannot_be_stopped_fails() {
-    let mut world = World::new();
-    world.place_old(&stub_exe(OLD));
-    world.set_state("running");
-    world.archive(&zip_of(&stub_exe(NEW)));
+    let mut world = running_old();
     world.env("STUB_NOOS_FAIL", format!("{OLD}:stop"));
     world.run(Shell::Desktop).assert_fails(&[
         say(&format!("downloading noos {LOCAL} for {TARGET}")),
@@ -1562,10 +1580,7 @@ fn running_node_that_cannot_be_stopped_fails() {
         fs::read(stub_exe(OLD)).unwrap(),
         "noos.exe is the old one"
     );
-    let names: Vec<_> = fs::read_dir(world.install_dir())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
+    let names = installed_names(&world);
     assert_eq!(names, ["noos.exe"]);
     assert_eq!(world.state(), "running");
     assert_eq!(world.user_path.as_deref(), Some(USER_PATH));
@@ -1596,10 +1611,7 @@ impl Drop for DenyWrites {
 
 #[test]
 fn node_is_asked_about_and_restarted_at_the_install_path_in_this_environment() {
-    let mut world = World::new();
-    world.place_old(&stub_exe(OLD));
-    world.set_state("running");
-    world.archive(&zip_of(&stub_exe(NEW)));
+    let mut world = running_old();
     let run = world.run(Shell::Desktop);
     assert_eq!(run.code, Some(0), "{run:?}");
 
@@ -1654,9 +1666,7 @@ fn hold_open(exe: &Path) -> fs::File {
 #[test]
 fn failed_replace_restarts_the_node_on_the_old_noos() {
     for shell in SHELLS {
-        let mut world = World::new();
-        world.place_old(&real_exe());
-        let id = start_node(&world, &world.exe());
+        let (mut world, id) = running_real();
         world.archive(&zip_of(&stub_exe(NEW)));
 
         let held = hold_open(&world.exe());
@@ -1675,10 +1685,7 @@ fn failed_replace_restarts_the_node_on_the_old_noos() {
         );
         assert_eq!(status(&world, &world.exe()), "running");
         assert_eq!(node_id(&world.config()), id);
-        let names: Vec<_> = fs::read_dir(world.install_dir())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
+        let names = installed_names(&world);
         assert_eq!(names, ["noos.exe"], "nothing else is left");
         assert_eq!(world.user_path.as_deref(), Some(USER_PATH));
     }
@@ -1686,10 +1693,7 @@ fn failed_replace_restarts_the_node_on_the_old_noos() {
 
 #[test]
 fn failed_replace_and_restart_says_how_to_start_it() {
-    let mut world = World::new();
-    world.place_old(&stub_exe(OLD));
-    world.set_state("running");
-    world.archive(&zip_of(&stub_exe(NEW)));
+    let mut world = running_old();
     world.env("STUB_NOOS_FAIL", format!("{OLD}:start"));
 
     let held = hold_open(&world.exe());
@@ -1712,9 +1716,7 @@ fn failed_replace_and_restart_says_how_to_start_it() {
 #[test]
 fn upgrade_restarts_the_running_node_with_its_id() {
     for shell in SHELLS {
-        let mut world = World::new();
-        world.place_old(&real_exe());
-        let id = start_node(&world, &world.exe());
+        let (mut world, id) = running_real();
         world.archive(&zip_of(&real_exe()));
 
         world.run(shell).assert(
@@ -1740,25 +1742,10 @@ fn upgrade_restarts_the_running_node_with_its_id() {
 
 #[test]
 fn upgrade_restarts_the_node_on_the_new_version() {
-    let mut world = World::new();
-    world.place_old(&stub_exe(OLD));
-    world.set_state("running");
-    world.archive(&zip_of(&stub_exe(NEW)));
-    world.run(Shell::Desktop).assert(
-        0,
-        &[
-            say(&format!("downloading noos {LOCAL} for {TARGET}")),
-            say(&format!(
-                "installed noos {NEW} to {}",
-                world.exe().display()
-            )),
-            say(&format!("restarted the running node on noos {NEW}")),
-            say(&format!(
-                "added {} to your PATH",
-                world.install_dir().display()
-            )),
-        ],
-    );
+    let mut world = running_old();
+    world
+        .run(Shell::Desktop)
+        .assert(0, &restarted_and_on_path(&world));
     assert_eq!(version_of(&world.exe()), format!("noos {NEW}"));
     assert_eq!(world.state(), "running");
 }
@@ -1766,10 +1753,7 @@ fn upgrade_restarts_the_node_on_the_new_version() {
 #[test]
 fn new_noos_that_does_not_start_fails_before_the_path() {
     for shell in SHELLS {
-        let mut world = World::new();
-        world.place_old(&stub_exe(OLD));
-        world.set_state("running");
-        world.archive(&zip_of(&stub_exe(NEW)));
+        let mut world = running_old();
         world.env("STUB_NOOS_FAIL", format!("{NEW}:start"));
         world.run(shell).assert_fails(&[
             say(&format!("downloading noos {LOCAL} for {TARGET}")),
@@ -1946,10 +1930,7 @@ fn noos_runs_in_the_same_window_after_install() {
             "[Console]::Out.Write(\"before: $NoosTestBefore, after: $(noos --version)\")\n"
                 .to_owned();
         let run = world.run(shell);
-        assert_eq!(
-            run.stderr,
-            installed(LOCAL, NEW, &world.exe()).join("\n") + "\n"
-        );
+        installed_local_to_stderr(&world, &run);
         assert_eq!(run.stdout, format!("before: False, after: noos {NEW}"));
         assert_eq!(run.code, Some(0));
     }
@@ -1962,10 +1943,7 @@ fn noos_version_installs_that_release() {
         world.release_of("v9.8.7", false, &zip_of(&stub_exe(NEW)));
         world.release_of("v1.0.0", true, &zip_of(&stub_exe(OLD)));
         world.env("NOOS_VERSION", "v9.8.7");
-        world
-            .run(shell)
-            .assert(0, &installed("v9.8.7", NEW, &world.exe()));
-        assert_eq!(version_of(&world.exe()), format!("noos {NEW}"));
+        installs_v987(&mut world, shell);
         assert_eq!(
             world.web_calls()[0],
             format!("Invoke-RestMethod {API}/tags/v9.8.7 Accept,X-GitHub-Api-Version")
@@ -1981,16 +1959,7 @@ fn dry_run_prints_the_plan_and_changes_nothing() {
         world.set_state("running");
         world.release_of("v9.8.7", true, &zip_of(&stub_exe(NEW)));
         world.env("NOOS_DRY_RUN", "1");
-        world.run(shell).assert(
-            0,
-            &[
-                say("dry run: nothing is downloaded or changed"),
-                say(&format!("  target: {TARGET}")),
-                say("  version: v9.8.7"),
-                say(&format!("  download: {DOWNLOADS}/v9.8.7/{ZIP}")),
-                say(&format!("  install: {}", world.exe().display())),
-            ],
-        );
+        world.run(shell).assert(0, &dry_run_of_v987(&world));
         assert_eq!(
             world.web_calls(),
             [format!(
@@ -2291,10 +2260,7 @@ fn cases_write_no_programs_but_copies_of_cargo_built_ones() {
         assert!(status.success(), "tar unzipped {}", zip.display());
     }
 
-    let mut world = World::new();
-    world.place_old(&stub_exe(OLD));
-    world.set_state("running");
-    world.archive(&zip_of(&stub_exe(NEW)));
+    let mut world = running_old();
     let run = world.run(Shell::Desktop);
     assert_eq!(run.code, Some(0), "the upgrade succeeds: {run:?}");
     assert_eq!(version_of(&world.exe()), format!("noos {NEW}"));

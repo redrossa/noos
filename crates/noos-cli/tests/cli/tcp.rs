@@ -3,8 +3,7 @@ use std::{
     net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU16, Ordering},
-        mpsc,
+        atomic::{AtomicU16, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -14,8 +13,10 @@ use noos_node::NodeId;
 use tempfile::TempDir;
 
 use crate::common::{
-    Inviter, Noos, Running, STRANGER_HEX, joined_node, node_id, node_running, wait_until,
+    Inviter, Noos, Running, STRANGER_HEX, fails_with_code, joined_node, node_id, node_running, run,
+    stdout_of, wait_until,
 };
+use crate::support::serving::{Accepted, bind_tcp};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -87,92 +88,36 @@ pub(crate) fn v4(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
+pub(crate) type Loopback = fn(u16) -> SocketAddr;
+
+pub(crate) fn loopback_hosts() -> Vec<(&'static str, Vec<Loopback>)> {
+    let mut hosts = vec![("127.0.0.1", vec![v4 as Loopback])];
+    if has_ipv6() {
+        hosts.push(("[::1]", vec![v6]));
+        hosts.push(("localhost", vec![v4, v6]));
+    } else {
+        hosts.push(("localhost", vec![v4]));
+    }
+    hosts
+}
+
 pub(crate) fn v6(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv6Addr::LOCALHOST, port))
 }
 
-pub(crate) struct Server {
-    accepted: mpsc::Receiver<TcpStream>,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
-}
+pub(crate) struct Server(Accepted<TcpListener>);
 
 impl Server {
     pub(crate) fn bind(addr: SocketAddr) -> Self {
-        Self::serve(addr, false)
+        Self(Accepted::serve(bind_tcp(addr), false))
     }
 
     pub(crate) fn echo(addr: SocketAddr) -> Self {
-        Self::serve(addr, true)
-    }
-
-    fn serve(addr: SocketAddr, echo: bool) -> Self {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let listener = loop {
-            match TcpListener::bind(addr) {
-                Ok(listener) => break listener,
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::AddrInUse
-                        && std::time::Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => panic!("bind {addr}: {err}"),
-            }
-        };
-        listener
-            .set_nonblocking(true)
-            .expect("a listener that can be stopped");
-        let (tx, accepted) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        stream.set_nonblocking(false).expect("a blocking stream");
-                        if echo {
-                            thread::spawn(move || {
-                                let mut reader = stream.try_clone().expect("clone the stream");
-                                let mut writer = stream;
-                                let _ = std::io::copy(&mut reader, &mut writer);
-                            });
-                        } else if tx.send(stream).is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        Self {
-            accepted,
-            stop,
-            thread: Some(thread),
-        }
+        Self(Accepted::serve(bind_tcp(addr), true))
     }
 
     pub(crate) fn next(&self) -> TcpStream {
-        let stream = self
-            .accepted
-            .recv_timeout(WAIT)
-            .expect("a connection to the exposed address");
-        stream.set_read_timeout(Some(WAIT)).expect("a read timeout");
-        stream
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.0.next("address")
     }
 }
 
@@ -212,7 +157,26 @@ pub(crate) fn forward(
     (running, first_connection(addr, TcpStream::connect))
 }
 
-pub(crate) fn echoes(stream: &mut TcpStream, bytes: &[u8]) {
+fn alone_exposing(target: &str) -> (Noos, NodeId) {
+    let mut run = Noos::new();
+    stdout_of(&mut run, &["expose", "web", target]);
+    let this = node_id(run.config());
+    (run, this)
+}
+
+pub(crate) fn forward_on_v4(run: &mut Noos, node: NodeId, name: &str) -> (Running, TcpStream, u16) {
+    let local = free_port();
+    let (running, stream) = forward(
+        run,
+        node,
+        name,
+        &format!("tcp:127.0.0.1:{local}"),
+        v4(local),
+    );
+    (running, stream, local)
+}
+
+pub(crate) fn echoes(stream: &mut (impl Read + Write), bytes: &[u8]) {
     stream.write_all(bytes).expect("write to the forward");
     let mut back = vec![0; bytes.len()];
     stream
@@ -221,7 +185,20 @@ pub(crate) fn echoes(stream: &mut TcpStream, bytes: &[u8]) {
     assert_eq!(back, bytes, "the bytes came back unchanged");
 }
 
-pub(crate) fn read_to_close(stream: &mut TcpStream) -> Vec<u8> {
+pub(crate) fn round_trips_a_megabyte(
+    stream: &mut impl Read,
+    mut writer: impl Write + Send + 'static,
+) {
+    let big: Vec<u8> = (0..1 << 20).map(|i: u32| (i % 251) as u8).collect();
+    let sent = big.clone();
+    let writing = thread::spawn(move || writer.write_all(&sent).expect("write a megabyte"));
+    let mut back = vec![0; big.len()];
+    stream.read_exact(&mut back).expect("read a megabyte back");
+    writing.join().expect("the writer finished");
+    assert!(back == big, "a megabyte came back in order and unchanged");
+}
+
+pub(crate) fn read_to_close(stream: &mut impl Read) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut chunk = [0; 4096];
     loop {
@@ -243,48 +220,12 @@ pub(crate) fn read_to_close(stream: &mut TcpStream) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn stop(mut running: Running, signal: &str) {
+pub(crate) fn stop(mut running: Running, signal: &str) {
     running.signal(signal);
     let status = running.wait();
     assert!(status.success(), "`noos forward` exited with {status}");
     assert_eq!(running.stdout_text(), "", "printed nothing");
     assert_eq!(running.stderr_text(), "", "said nothing");
-}
-
-fn run(noos: &mut Noos, args: &[&str]) -> std::process::Output {
-    noos.reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary")
-}
-
-fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-    String::from_utf8(output.stdout).expect("UTF-8 output")
-}
-
-fn fails_with(noos: &mut Noos, args: &[&str], code: i32, error: &str) {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(code),
-        "`noos {}`: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, error, "`noos {}`", args.join(" "));
-    assert!(
-        output.stdout.is_empty(),
-        "`noos {}` printed",
-        args.join(" ")
-    );
 }
 
 pub(crate) fn refused(running: &mut Running, mut stream: TcpStream, error: &str) {
@@ -315,19 +256,7 @@ impl TwoNodes {
 }
 
 fn listing(entries: &[(&str, &str)]) -> String {
-    use std::fmt::Write as _;
-    let width = entries
-        .iter()
-        .map(|(name, _)| name.len())
-        .max()
-        .unwrap_or(0)
-        + 2;
-    entries
-        .iter()
-        .fold(String::new(), |mut text, (name, address)| {
-            let _ = writeln!(text, "{name:width$}{address}");
-            text
-        })
+    crate::common::listing_of(entries)
 }
 
 #[test]
@@ -343,11 +272,10 @@ fn a_tcp_address_not_of_the_stated_form_is_a_usage_error() {
     ] {
         let mut noos = Noos::new();
         let output = run(&mut noos, &args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(2), "`noos {args:?}`: {stderr}");
-        assert!(
-            stderr.starts_with("error: invalid value"),
-            "clap's usage error for `noos {args:?}`: {stderr}",
+        crate::common::assert_clap_refuses(
+            &output,
+            &format!("`noos {args:?}`"),
+            "error: invalid value",
         );
         assert_eq!(output.stdout, b"");
         assert!(
@@ -412,14 +340,8 @@ fn a_members_tcp_address_is_forwarded_to_a_tcp_address() {
     );
     echoes(&mut stream, b"hello");
 
-    let big: Vec<u8> = (0..1 << 20).map(|i: u32| (i % 251) as u8).collect();
-    let mut writer = stream.try_clone().expect("clone the stream");
-    let sent = big.clone();
-    let writing = thread::spawn(move || writer.write_all(&sent).expect("write a megabyte"));
-    let mut back = vec![0; big.len()];
-    stream.read_exact(&mut back).expect("read a megabyte back");
-    writing.join().expect("the writer finished");
-    assert!(back == big, "a megabyte came back in order and unchanged");
+    let writer = stream.try_clone().expect("clone the stream");
+    round_trips_a_megabyte(&mut stream, writer);
 
     let mut second = connect(v4(local));
     echoes(&mut second, b"second");
@@ -479,21 +401,8 @@ fn closing_either_end_closes_the_other_after_its_bytes() {
 fn this_nodes_own_tcp_address_is_forwarded() {
     let port = free_port();
     let _server = Server::echo(v4(port));
-    let mut run = Noos::new();
-    stdout_of(
-        &mut run,
-        &["expose", "web", &format!("tcp:127.0.0.1:{port}")],
-    );
-    let this = node_id(run.config());
-    let local = free_port();
-
-    let (running, mut stream) = forward(
-        &mut run,
-        this,
-        "web",
-        &format!("tcp:127.0.0.1:{local}"),
-        v4(local),
-    );
+    let (mut run, this) = alone_exposing(&format!("tcp:127.0.0.1:{port}"));
+    let (running, mut stream, _local) = forward_on_v4(&mut run, this, "web");
 
     echoes(&mut stream, b"to myself");
     stop_quietly(running);
@@ -515,15 +424,7 @@ fn an_exposed_localhost_is_reached_on_ipv4_or_ipv6() {
             &["expose", "web", &format!("tcp:localhost:{port}")],
         );
         let this = node_id(run.config());
-        let local = free_port();
-
-        let (running, mut stream) = forward(
-            &mut run,
-            this,
-            "web",
-            &format!("tcp:127.0.0.1:{local}"),
-            v4(local),
-        );
+        let (running, mut stream, _local) = forward_on_v4(&mut run, this, "web");
 
         echoes(&mut stream, format!("through {addr}").as_bytes());
         stop_quietly(running);
@@ -534,12 +435,7 @@ fn an_exposed_localhost_is_reached_on_ipv4_or_ipv6() {
 fn forward_listens_on_localhost_and_ipv6_loopback() {
     let port = free_port();
     let _server = Server::echo(v4(port));
-    let mut run = Noos::new();
-    stdout_of(
-        &mut run,
-        &["expose", "web", &format!("tcp:127.0.0.1:{port}")],
-    );
-    let this = node_id(run.config());
+    let (mut run, this) = alone_exposing(&format!("tcp:127.0.0.1:{port}"));
 
     let local = free_port();
     let (running, mut stream) = forward(
@@ -588,7 +484,7 @@ fn forward_refuses_a_host_that_is_not_loopback() {
     ] {
         let mut noos = Noos::new();
         let address = format!("tcp:{host}:{}", free_port());
-        fails_with(&mut noos, &["forward", &target, &address], 2, NOT_LOOPBACK);
+        fails_with_code(&mut noos, &["forward", &target, &address], 2, NOT_LOOPBACK);
         assert!(
             !node_running(noos.config()),
             "`noos forward {address}` started no node"
@@ -608,13 +504,13 @@ fn forward_fails_when_it_cannot_listen() {
         format!("tcp:127.0.0.1:{port}"),
         format!("tcp:localhost:{port}"),
     ] {
-        fails_with(
+        fails_with_code(
             &mut run,
             &["forward", &format!("{this}:web"), &address],
             1,
             &format!("noos: could not listen on {address}\n"),
         );
-        fails_with(
+        fails_with_code(
             &mut run,
             &["forward", &format!("{STRANGER_HEX}:web"), &address],
             1,
@@ -629,15 +525,7 @@ fn a_connection_that_cannot_be_joined_is_reported() {
     let _server = Server::echo(v4(port));
     let mut nodes = TwoNodes::exposing_tcp("web", &format!("tcp:127.0.0.1:{port}"));
     let member = nodes.inviter.id();
-    let local = free_port();
-
-    let (mut running, stream) = forward(
-        &mut nodes.run,
-        member,
-        "db",
-        &format!("tcp:127.0.0.1:{local}"),
-        v4(local),
-    );
+    let (mut running, stream, local) = forward_on_v4(&mut nodes.run, member, "db");
 
     refused(
         &mut running,
@@ -656,14 +544,7 @@ fn nothing_at_an_exposed_tcp_address_is_reported() {
     let port = free_port();
     let mut nodes = TwoNodes::exposing_tcp("web", &format!("tcp:127.0.0.1:{port}"));
     let member = nodes.inviter.id();
-    let local = free_port();
-    let (mut running, stream) = forward(
-        &mut nodes.run,
-        member,
-        "web",
-        &format!("tcp:127.0.0.1:{local}"),
-        v4(local),
-    );
+    let (mut running, stream, _local) = forward_on_v4(&mut nodes.run, member, "web");
     refused(
         &mut running,
         stream,
@@ -671,20 +552,8 @@ fn nothing_at_an_exposed_tcp_address_is_reported() {
     );
     drop(running);
 
-    let mut run = Noos::new();
-    stdout_of(
-        &mut run,
-        &["expose", "web", &format!("tcp:localhost:{port}")],
-    );
-    let this = node_id(run.config());
-    let local = free_port();
-    let (mut running, stream) = forward(
-        &mut run,
-        this,
-        "web",
-        &format!("tcp:127.0.0.1:{local}"),
-        v4(local),
-    );
+    let (mut run, this) = alone_exposing(&format!("tcp:localhost:{port}"));
+    let (mut running, stream, _local) = forward_on_v4(&mut run, this, "web");
     refused(
         &mut running,
         stream,
@@ -697,12 +566,7 @@ fn nothing_at_an_exposed_tcp_address_is_reported() {
 fn a_signal_stops_listening_and_exits_zero() {
     let port = free_port();
     let _server = Server::echo(v4(port));
-    let mut run = Noos::new();
-    stdout_of(
-        &mut run,
-        &["expose", "web", &format!("tcp:127.0.0.1:{port}")],
-    );
-    let this = node_id(run.config());
+    let (mut run, this) = alone_exposing(&format!("tcp:127.0.0.1:{port}"));
 
     for signal in ["INT", "TERM"] {
         let local = free_port();
@@ -736,8 +600,7 @@ fn a_signal_stops_listening_and_exits_zero() {
 #[cfg(unix)]
 #[test]
 fn a_unix_socket_is_forwarded_to_a_tcp_address() {
-    let sockets = tempfile::tempdir().expect("a folder for sockets");
-    let exposed = sockets.path().join("web.sock");
+    let (_sockets, exposed) = crate::common::web_socket();
     let listener = std::os::unix::net::UnixListener::bind(&exposed).expect("bind a socket");
     thread::spawn(move || {
         for stream in listener.incoming() {
@@ -753,15 +616,8 @@ fn a_unix_socket_is_forwarded_to_a_tcp_address() {
     inviter.node().expose("web", &exposed);
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
     let mut run = joined_node(&home, &inviter);
-    let local = free_port();
 
-    let (running, mut stream) = forward(
-        &mut run,
-        inviter.id(),
-        "web",
-        &format!("tcp:127.0.0.1:{local}"),
-        v4(local),
-    );
+    let (running, mut stream, _local) = forward_on_v4(&mut run, inviter.id(), "web");
 
     echoes(&mut stream, b"socket to port");
     stop(running, "TERM");

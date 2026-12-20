@@ -1,10 +1,9 @@
 use noos_node::{Client, Config, Error as NodeError, NodeId};
-use predicates::prelude::*;
-use predicates::str::contains;
 
 use crate::common::{
-    Inviter, LocalNode, Noos, STRANGER_HEX, block_on, help_section, joined_node, listed, network,
-    node_id, node_running, noos, wait_until,
+    LocalNode, Noos, STRANGER_HEX, TwoNodes, assert_invalid_values, assert_listed_between,
+    block_on, command_names, listed, network, node_id, node_running, noos, stdout_of,
+    top_level_help, wait_until,
 };
 
 const NOT_IN_A_NETWORK: &str = "noos: this node is not in a network\n";
@@ -27,32 +26,13 @@ fn ping_from(config: &Config, node: NodeId) -> Result<(), NodeError> {
     })
 }
 
-fn stdout_of(run: &mut Noos, args: &[&str]) -> String {
-    let output = run
-        .reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert!(
-        stderr.is_empty(),
-        "`noos {}` said: {stderr}",
-        args.join(" ")
-    );
-
-    String::from_utf8(output.stdout).expect("UTF-8 output")
-}
-
 #[test]
 fn removing_a_member_prints_nothing_and_stops_listing_it() {
-    let inviter = Inviter::spawn();
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = joined_node(&dir, &inviter);
+    let TwoNodes {
+        mut run,
+        _home,
+        inviter,
+    } = TwoNodes::start();
     let this_node = node_id(run.config());
     let member = inviter.id();
 
@@ -101,9 +81,11 @@ fn removing_a_member_prints_nothing_and_stops_listing_it() {
 
 #[test]
 fn the_other_members_learn_of_a_removal_within_10_seconds() {
-    let inviter = Inviter::spawn();
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = joined_node(&dir, &inviter);
+    let TwoNodes {
+        mut run,
+        _home,
+        inviter,
+    } = TwoNodes::start();
     let this_node = node_id(run.config());
 
     let removed = LocalNode::spawn();
@@ -135,9 +117,11 @@ fn the_other_members_learn_of_a_removal_within_10_seconds() {
 
 #[test]
 fn a_removed_node_still_lists_its_members_and_its_pings_are_refused() {
-    let inviter = Inviter::spawn();
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = joined_node(&dir, &inviter);
+    let TwoNodes {
+        mut run,
+        _home,
+        inviter,
+    } = TwoNodes::start();
     let this_node = node_id(run.config());
     let member = inviter.id();
 
@@ -166,9 +150,11 @@ fn a_removed_node_still_lists_its_members_and_its_pings_are_refused() {
 
 #[test]
 fn a_removed_node_cannot_join_the_network_again() {
-    let inviter = Inviter::spawn();
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = joined_node(&dir, &inviter);
+    let TwoNodes {
+        mut run,
+        _home,
+        inviter,
+    } = TwoNodes::start();
     let this_node = node_id(run.config());
 
     let before = inviter.invite();
@@ -232,9 +218,11 @@ fn removing_with_no_network_says_so() {
 
 #[test]
 fn removing_a_node_that_is_not_a_member_says_so() {
-    let inviter = Inviter::spawn();
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = joined_node(&dir, &inviter);
+    let TwoNodes {
+        mut run,
+        _home,
+        inviter,
+    } = TwoNodes::start();
 
     run.reset_args()
         .args(["remove", STRANGER_HEX])
@@ -253,9 +241,11 @@ fn removing_a_node_that_is_not_a_member_says_so() {
 
 #[test]
 fn removing_a_member_twice_says_it_is_not_a_member() {
-    let inviter = Inviter::spawn();
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = joined_node(&dir, &inviter);
+    let TwoNodes {
+        mut run,
+        _home,
+        inviter,
+    } = TwoNodes::start();
     let member = inviter.id();
 
     run.reset_args()
@@ -273,9 +263,11 @@ fn removing_a_member_twice_says_it_is_not_a_member() {
 
 #[test]
 fn removing_this_node_says_to_run_leave() {
-    let inviter = Inviter::spawn();
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = joined_node(&dir, &inviter);
+    let TwoNodes {
+        mut run,
+        _home,
+        inviter,
+    } = TwoNodes::start();
     let this_node = node_id(run.config());
 
     run.reset_args()
@@ -315,35 +307,17 @@ fn removing_this_node_with_no_network_says_it_is_in_no_network() {
 fn a_value_that_is_not_a_node_id_is_a_usage_error() {
     let upper = STRANGER_HEX[..10].to_uppercase();
 
-    for args in [
-        vec!["remove", "Abc123"],
-        vec!["remove", upper.as_str()],
-        vec!["remove", "forge-"],
-        vec!["remove", "abcdefghijklmnopqrstuvwxyz0123456"],
-        vec!["remove", ""],
-        vec!["remove", "--", "-starts-with-dash"],
-    ] {
-        let mut run = Noos::new();
-        run.args(&args)
-            .assert()
-            .code(2)
-            .stdout("")
-            .stderr(contains("error:").and(contains("invalid value")))
-            .stderr(contains("'<NODE_ID>'"))
-            .stderr(contains("For more information, try '--help'."));
-
-        assert!(
-            !node_running(run.config()),
-            "`noos {}` started a node",
-            args.join(" "),
-        );
-        assert!(
-            !run.config().data_dir.exists(),
-            "`noos {}` created {:?}",
-            args.join(" "),
-            run.config().data_dir,
-        );
-    }
+    assert_invalid_values(
+        &[
+            vec!["remove", "Abc123"],
+            vec!["remove", upper.as_str()],
+            vec!["remove", "forge-"],
+            vec!["remove", "abcdefghijklmnopqrstuvwxyz0123456"],
+            vec!["remove", ""],
+            vec!["remove", "--", "-starts-with-dash"],
+        ],
+        &["'<NODE_ID>'"],
+    );
 }
 
 #[test]
@@ -365,28 +339,15 @@ fn removing_with_no_node_running_starts_one() {
 
 #[test]
 fn help_lists_remove_in_alphabetical_order() {
-    let output = noos().arg("--help").output().expect("run the noos binary");
-    assert!(output.status.success());
-    let help = String::from_utf8(output.stdout).expect("UTF-8 help");
-
-    assert!(
-        help.lines()
-            .any(|line| line == "  remove       Remove a member from this network"),
-        "`noos --help` should list `remove` aligned with the other commands:\n{help}",
+    let help = top_level_help();
+    assert_listed_between(
+        &help,
+        "  remove       Remove a member from this network",
+        ("ping", "resources"),
     );
 
-    let names: Vec<String> = help_section(&help, "Commands:")
-        .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| name != "help")
-        .collect();
+    let names = command_names(&help);
     let mut sorted = names.clone();
     sorted.sort();
     assert_eq!(names, sorted, "commands in alphabetical order");
-    let at = names.iter().position(|name| name == "remove");
-    assert_eq!(
-        at.map(|at| (&names[at - 1][..], &names[at + 1][..])),
-        Some(("ping", "resources")),
-        "{names:?}",
-    );
 }

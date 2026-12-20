@@ -253,4 +253,4 @@ mod registry;
 mod unix;
 
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;

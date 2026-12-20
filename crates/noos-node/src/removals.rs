@@ -6,19 +6,19 @@ use std::{
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
-    endpoint::{Connection, VarInt},
+    endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
 };
 use serde::{Deserialize, Serialize};
-use tokio::{
-    sync::Notify,
-    task::JoinSet,
-    time::{Instant, timeout},
-};
+use tokio::{sync::Notify, time::Instant};
 
 use crate::{
     NetworkId, NodeId, Result,
     connections::Connections,
+    exchange::{
+        CLOSE_DONE, CLOSE_NOT_MEMBER, Dialling, EXCHANGE_LIMIT, NOT_MEMBER_REASON, RETRY, TICK,
+        accept_first, answer_within, refuse,
+    },
     frame,
     key_exchange::{self, Dialled},
     network_store::{NetworkStore, Removal},
@@ -27,19 +27,7 @@ use crate::{
 
 pub(crate) const REMOVALS_ALPN: &[u8] = b"noos/removals/1";
 
-const TICK: Duration = Duration::from_secs(1);
-
-const RETRY: Duration = Duration::from_secs(2);
-
 const RETRY_LIMIT: Duration = Duration::from_secs(8);
-
-const EXCHANGE_LIMIT: Duration = Duration::from_secs(4);
-
-pub(crate) const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
-
-pub(crate) const NOT_MEMBER_REASON: &[u8] = b"not a member of this node's network";
-
-const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 
 #[derive(Debug, Serialize, Deserialize)]
 enum RemovalsMessage {
@@ -130,26 +118,18 @@ impl RemovalsHandler {
     }
 
     pub(crate) async fn share(self) {
-        let mut attempts: JoinSet<(NodeId, bool)> = JoinSet::new();
-        let mut dialling: HashSet<NodeId> = HashSet::new();
+        let mut dialling = Dialling::default();
         let mut retry: HashMap<NodeId, (Instant, Duration)> = HashMap::new();
 
         loop {
-            while let Some(done) = attempts.try_join_next() {
-                match done {
-                    Ok((node, exchanged)) => {
-                        dialling.remove(&node);
-                        if exchanged {
-                            retry.remove(&node);
-                        } else {
-                            let wait = retry
-                                .get(&node)
-                                .map_or(RETRY, |(_, waited)| (*waited * 2).min(RETRY_LIMIT));
-                            retry.insert(node, (Instant::now() + wait, wait));
-                        }
-                    }
-                    Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-                    Err(_) => {}
+            for (node, exchanged) in dialling.finished() {
+                if exchanged {
+                    retry.remove(&node);
+                } else {
+                    let wait = retry
+                        .get(&node)
+                        .map_or(RETRY, |(_, waited)| (*waited * 2).min(RETRY_LIMIT));
+                    retry.insert(node, (Instant::now() + wait, wait));
                 }
             }
 
@@ -166,18 +146,12 @@ impl RemovalsHandler {
                     let node = NodeId::from(addr.id);
                     let waiting = retry.get(&node).is_some_and(|(at, _)| *at > now);
                     let given = self.lock().sets.get(&node) == Some(&(network, removed.len()));
-                    if waiting || given || dialling.contains(&node) {
+                    if waiting || given || dialling.has(node) {
                         continue;
                     }
 
-                    dialling.insert(node);
                     let me = self.clone();
-                    attempts.spawn(async move {
-                        let exchanged = timeout(EXCHANGE_LIMIT, me.exchange(addr))
-                            .await
-                            .is_ok_and(|done| done);
-                        (node, exchanged)
-                    });
+                    dialling.dial(node, async move { me.exchange(addr).await });
                 }
             }
 
@@ -257,16 +231,12 @@ impl RemovalsHandler {
     }
 
     async fn answer(&self, connection: &Connection) -> Result<(), AcceptError> {
-        let remote = NodeId::from(connection.remote_id());
-
-        let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+        let Some(mut accepted) = accept_first(connection).await else {
             return Ok(());
         };
-        let Some(RemovalsMessage::Removals { network, removed }) = frame::recv(&mut recv)
-            .await
-            .map_err(AcceptError::from_err)?
-        else {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+        let remote = accepted.remote;
+        let Some(RemovalsMessage::Removals { network, removed }) = accepted.message().await? else {
+            refuse(connection);
             return Ok(());
         };
         let network = NetworkId::from_bytes(network);
@@ -276,7 +246,7 @@ impl RemovalsHandler {
             .map_err(AcceptError::from_err)?;
         let ours = self.store.removals().filter(|(ours, _)| *ours == network);
         let (Some(()), Some((_, ours))) = (taken, ours) else {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+            refuse(connection);
             return Ok(());
         };
 
@@ -285,10 +255,10 @@ impl RemovalsHandler {
             network: *network.as_bytes(),
             removed: ours.into_iter().map(EndpointId::from).collect(),
         };
-        frame::send(&mut send, &answer)
+        frame::send(&mut accepted.send, &answer)
             .await
             .map_err(AcceptError::from_err)?;
-        send.finish()?;
+        accepted.send.finish()?;
         self.gave(remote, network, size);
 
         Ok(())
@@ -297,14 +267,7 @@ impl RemovalsHandler {
 
 impl ProtocolHandler for RemovalsHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let answered = timeout(EXCHANGE_LIMIT, self.answer(&connection)).await;
-        if let Ok(Err(err)) = answered {
-            return Err(err);
-        }
-
-        let _ = timeout(EXCHANGE_LIMIT, connection.closed()).await;
-
-        Ok(())
+        answer_within(EXCHANGE_LIMIT, &connection, self.answer(&connection)).await
     }
 }
 

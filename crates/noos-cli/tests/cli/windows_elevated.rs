@@ -7,8 +7,8 @@ use std::{
 use noos_sys::testing::elevated;
 
 use crate::{
-    common::{Noos, node_id, node_running, wait_for_client},
-    log_lifecycle::{assert_started, assert_stopped, lines, log, now, wait_for_lines},
+    common::{Noos, node_id, node_running, stdout_of, wait_for_client},
+    log_lifecycle::{assert_started_and_stopped, log, now, wait_for_lines},
     windows::{
         PseudoconsoleNode, can_administer, exits_0, foreground_in_own_console, run_helper,
         wait_for_stopped_line,
@@ -22,19 +22,6 @@ const ELEVATED_LEVELS: [&str; 2] = ["\"S-1-16-12288\"", "\"S-1-16-16384\""];
 const USERS: &str = "\"S-1-5-32-545\"";
 
 const WAIT: Duration = Duration::from_secs(10);
-
-#[track_caller]
-fn stdout_of(run: &mut Noos, args: &[&str]) -> String {
-    let output = run.reset_args().args(args).output().expect("run noos");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said", args.join(" "));
-    String::from_utf8(output.stdout).expect("UTF-8 output")
-}
 
 #[track_caller]
 fn groups_of_the_node(this: &mut Noos) -> Vec<String> {
@@ -152,11 +139,7 @@ fn ctrl_c_is_logged_for_an_elevated_foreground_node() {
     exits_0(&mut node);
     let to = now();
 
-    let text = log(this.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "Ctrl+C", stopping, to);
+    assert_started_and_stopped(&log(this.config()), from, stopping, "Ctrl+C", to);
 }
 
 #[test]
@@ -165,32 +148,11 @@ fn ctrl_break_is_logged_for_an_elevated_foreground_node() {
         return;
     }
     let mut this = Noos::new();
-    let from = now();
-    let mut node = PseudoconsoleNode::start(&mut this);
-
-    let stopping = now();
-    node.type_keys(b"\x1b[3;70;0;1;8;1_\x1b[3;70;0;0;8;1_");
-    let text = wait_for_stopped_line(this.config(), &mut *node.node);
-    let to = now();
-
-    let deadline = Instant::now() + WAIT;
-    let status = loop {
-        if let Some(status) = portable_pty::Child::try_wait(&mut *node.node).expect("poll") {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    node.end();
-
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "Ctrl+Break", stopping, to);
-    let status = status.expect("`noos start --foreground` exits within 10 seconds of Ctrl+Break");
-    assert_eq!(status.exit_code(), 0, "it exits 0");
+    crate::windows::ctrl_break_is_logged(
+        &mut this,
+        WAIT,
+        "`noos start --foreground` exits within 10 seconds of Ctrl+Break",
+    );
 }
 
 #[test]
@@ -212,10 +174,7 @@ fn a_console_closing_is_logged_for_an_elevated_foreground_node() {
     );
     let _ = portable_pty::ChildKiller::kill(&mut *node);
 
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "the console closing", stopping, to);
+    assert_started_and_stopped(&text, from, stopping, "the console closing", to);
 }
 
 #[test]
@@ -232,11 +191,7 @@ fn noos_stop_is_logged_for_an_elevated_foreground_node() {
     exits_0(&mut node);
     let to = now();
 
-    let text = log(this.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "noos stop", stopping, to);
+    assert_started_and_stopped(&log(this.config()), from, stopping, "noos stop", to);
 }
 
 fn system32(name: &str) -> PathBuf {
@@ -336,11 +291,7 @@ fn a_foreground_node_started_from_a_shell_that_is_not_elevated_runs_as_on_main()
     stop(&mut this);
     assert_eq!(node.exit_code(), 0, "`noos start --foreground` exits 0");
     let to = now();
-    let text = log(this.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "noos stop", stopping, to);
+    assert_started_and_stopped(&log(this.config()), from, stopping, "noos stop", to);
 }
 
 #[test]

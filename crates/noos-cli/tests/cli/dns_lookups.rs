@@ -1,7 +1,5 @@
 use std::{
-    io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
-    process::Output,
     sync::atomic::{AtomicU16, Ordering},
     thread,
     time::{Duration, Instant},
@@ -10,9 +8,12 @@ use std::{
 use noos_node::ENV_DNS_ADDRESS;
 use tempfile::TempDir;
 
-use crate::common::{Inviter, Noos, node_running};
+use crate::common::{
+    Inviter, Noos, node_running, quiet, refuses_to_start, run_to_exit, stdout_of, tcp_exchange,
+    udp_exchange,
+};
 use crate::services::{Member, services};
-use crate::tcp::{free_port, has_ipv6, v4, v6};
+use crate::tcp::{free_port, has_ipv6, loopback_hosts, v4, v6};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -293,49 +294,8 @@ fn exchange(
 ) -> Result<Message, String> {
     let bytes = encode(message);
     let answer = match transport {
-        Transport::Udp => {
-            let local: SocketAddr = if server.is_ipv4() { v4(0) } else { v6(0) };
-            let socket = UdpSocket::bind(local).map_err(|err| format!("bind {local}: {err}"))?;
-            socket
-                .connect(server)
-                .map_err(|err| format!("connect to {server}: {err}"))?;
-            socket
-                .set_read_timeout(Some(timeout))
-                .expect("a read timeout");
-            socket
-                .send(&bytes)
-                .map_err(|err| format!("send to {server}: {err}"))?;
-            let mut buffer = vec![0; 65_535];
-            let len = socket
-                .recv(&mut buffer)
-                .map_err(|err| format!("no answer from {server} over UDP: {err}"))?;
-            buffer.truncate(len);
-            buffer
-        }
-        Transport::Tcp => {
-            let mut stream = TcpStream::connect_timeout(&server, timeout)
-                .map_err(|err| format!("connect to {server}: {err}"))?;
-            stream
-                .set_read_timeout(Some(timeout))
-                .expect("a read timeout");
-            let mut framed = u16::try_from(bytes.len())
-                .expect("a length that fits")
-                .to_be_bytes()
-                .to_vec();
-            framed.extend_from_slice(&bytes);
-            stream
-                .write_all(&framed)
-                .map_err(|err| format!("send to {server}: {err}"))?;
-            let mut len = [0; 2];
-            stream
-                .read_exact(&mut len)
-                .map_err(|err| format!("no answer from {server} over TCP: {err}"))?;
-            let mut buffer = vec![0; u16::from_be_bytes(len) as usize];
-            stream
-                .read_exact(&mut buffer)
-                .map_err(|err| format!("a short answer from {server} over TCP: {err}"))?;
-            buffer
-        }
+        Transport::Udp => udp_exchange(server, &bytes, timeout)?,
+        Transport::Tcp => tcp_exchange(server, &bytes, timeout)?,
     };
     decode(&answer).map_err(|err| format!("{answer:?} is not a DNS message: {err}"))
 }
@@ -449,53 +409,6 @@ fn until_answers_nothing(server: SocketAddr) {
         );
         thread::sleep(Duration::from_millis(50));
     }
-}
-
-fn run(noos: &mut Noos, args: &[&str]) -> Output {
-    noos.reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary")
-}
-
-#[track_caller]
-fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-    String::from_utf8(output.stdout).expect("UTF-8 output")
-}
-
-#[track_caller]
-fn quiet(noos: &mut Noos, args: &[&str]) {
-    assert_eq!(
-        stdout_of(noos, args),
-        "",
-        "`noos {}` printed",
-        args.join(" ")
-    );
-}
-
-fn run_to_exit(noos: &mut Noos, args: &[&str]) -> (Option<i32>, String, String) {
-    let mut running = noos.reset_args().args(args).spawn();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = running.try_wait() {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "`noos {}` is still running",
-            args.join(" ")
-        );
-        thread::sleep(Duration::from_millis(50));
-    };
-    (status.code(), running.stdout_text(), running.stderr_text())
 }
 
 fn first_line(noos: &mut Noos) -> String {
@@ -625,6 +538,14 @@ impl Joined {
         }
     }
 
+    fn named_with_web() -> (Self, Ipv4Addr) {
+        let mut nodes = Joined::named();
+        quiet(&mut nodes.run, &["expose", "web", &somewhere()]);
+        let web = until_listed(&mut nodes.run, "web");
+        until_lookup(nodes.server, "web.reno.noos", A, Outcome::A(web));
+        (nodes, web)
+    }
+
     fn named() -> Self {
         let mut joined = Self::start();
         quiet(&mut joined.run, &["net", "name", "reno"]);
@@ -661,10 +582,7 @@ fn a_services_name_is_answered_with_its_address() {
 
 #[test]
 fn a_name_in_any_case_and_with_a_final_dot_is_answered() {
-    let mut nodes = Joined::named();
-    quiet(&mut nodes.run, &["expose", "web", &somewhere()]);
-    let web = until_listed(&mut nodes.run, "web");
-    until_lookup(nodes.server, "web.reno.noos", A, Outcome::A(web));
+    let (nodes, web) = Joined::named_with_web();
 
     for name in [
         "web.reno.noos.",
@@ -687,10 +605,7 @@ fn a_name_in_any_case_and_with_a_final_dot_is_answered() {
 
 #[test]
 fn other_types_for_a_services_name_have_no_records() {
-    let mut nodes = Joined::named();
-    quiet(&mut nodes.run, &["expose", "web", &somewhere()]);
-    let web = until_listed(&mut nodes.run, "web");
-    until_lookup(nodes.server, "web.reno.noos", A, Outcome::A(web));
+    let (nodes, _web) = Joined::named_with_web();
 
     for qtype in [NS, CNAME, SOA, MX, TXT, AAAA, SRV, HTTPS, ANY] {
         assert_lookup(nodes.server, "web.reno.noos", qtype, Outcome::NoRecords);
@@ -700,10 +615,7 @@ fn other_types_for_a_services_name_have_no_records() {
 
 #[test]
 fn other_names_ending_in_noos_are_nxdomain() {
-    let mut nodes = Joined::named();
-    quiet(&mut nodes.run, &["expose", "web", &somewhere()]);
-    let web = until_listed(&mut nodes.run, "web");
-    until_lookup(nodes.server, "web.reno.noos", A, Outcome::A(web));
+    let (nodes, _web) = Joined::named_with_web();
 
     for name in [
         "db.reno.noos",
@@ -725,10 +637,7 @@ fn other_names_ending_in_noos_are_nxdomain() {
 
 #[test]
 fn names_not_ending_in_noos_are_refused() {
-    let mut nodes = Joined::named();
-    quiet(&mut nodes.run, &["expose", "web", &somewhere()]);
-    let web = until_listed(&mut nodes.run, "web");
-    until_lookup(nodes.server, "web.reno.noos", A, Outcome::A(web));
+    let (nodes, _web) = Joined::named_with_web();
 
     for name in [
         "example.com",
@@ -780,10 +689,7 @@ fn a_node_in_no_network_has_no_names_under_noos() {
 
 #[test]
 fn lookups_follow_the_networks_name() {
-    let mut nodes = Joined::named();
-    quiet(&mut nodes.run, &["expose", "web", &somewhere()]);
-    let web = until_listed(&mut nodes.run, "web");
-    until_lookup(nodes.server, "web.reno.noos", A, Outcome::A(web));
+    let (mut nodes, web) = Joined::named_with_web();
 
     quiet(&mut nodes.run, &["net", "name", "granite"]);
     until_lookup(nodes.server, "web.granite.noos", A, Outcome::A(web));
@@ -832,13 +738,7 @@ fn lookups_follow_the_services_and_their_ports() {
 
 #[test]
 fn the_node_answers_on_each_loopback_host() {
-    let mut hosts = vec![("127.0.0.1", vec![v4 as fn(u16) -> SocketAddr])];
-    if has_ipv6() {
-        hosts.push(("[::1]", vec![v6]));
-        hosts.push(("localhost", vec![v4, v6]));
-    } else {
-        hosts.push(("localhost", vec![v4]));
-    }
+    let hosts = loopback_hosts();
 
     for (host, addrs) in hosts {
         let port = dns_port();
@@ -1028,27 +928,19 @@ fn an_invalid_address_starts_no_node() {
         let mut noos = Noos::in_dir(&home);
         noos.env(ENV_DNS_ADDRESS, value);
 
-        for args in [
-            &["start"][..],
-            &["start", "--foreground"],
-            &["invite"],
-            &["dns"],
-            &["dns", "on"],
-        ] {
-            let (code, stdout, stderr) = run_to_exit(&mut noos, args);
-            assert_eq!(
-                stderr,
-                invalid(value),
-                "`noos {}` with {value:?}",
-                args.join(" ")
-            );
-            assert_eq!(code, Some(1), "{value:?}");
-            assert_eq!(stdout, "", "{value:?}");
-            assert!(!node_running(noos.config()), "a node started on {value:?}");
-        }
-
-        let mut plain = Noos::in_dir(&home);
-        assert_eq!(stdout_of(&mut plain, &["status"]), "not running\n");
+        refuses_to_start(
+            &home,
+            &mut noos,
+            &[
+                &["start"][..],
+                &["start", "--foreground"],
+                &["invite"],
+                &["dns"],
+                &["dns", "on"],
+            ],
+            value,
+            &invalid(value),
+        );
     }
 
     let home = tempfile::tempdir().expect("temp NOOS_HOME");

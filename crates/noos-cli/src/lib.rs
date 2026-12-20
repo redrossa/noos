@@ -10,9 +10,8 @@ use std::{
 use clap::{Args, Parser, Subcommand};
 pub use noos_node::{Address, TcpAddress, format_rtt, format_size};
 use noos_node::{
-    Client, Config, ConnectEvent, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, NetworkName,
-    Node, NodeId, NodeName, Route, RunEvent, SocketName, exposed_text, ping_line, resources_text,
-    route_word,
+    Client, Config, ConnectEvent, ENV_HOME, ENV_NETWORK, Error as NodeError, Invite, Node, NodeId,
+    NodeName, Route, RunEvent, SocketName, exposed_text, ping_line, resources_text, route_word,
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -30,6 +29,13 @@ mod dns_setup_linux;
 
 #[cfg(windows)]
 mod dns_setup_windows;
+
+#[cfg(target_os = "macos")]
+use dns_setup as platform_dns;
+#[cfg(target_os = "macos")]
+pub use dns_setup::{job_ran, noos_resolver_in};
+#[cfg(target_os = "linux")]
+use dns_setup_linux as platform_dns;
 
 const DNS_REMOVE_PENDING: &str = "dns-remove-pending";
 
@@ -1031,15 +1037,7 @@ impl App {
             if let Some(node) = node
                 && node != client.node_id()
             {
-                let network = client.network().await.map_err(node_error)?;
-                if network.network.is_none() {
-                    return Err(io::Error::other("this node is not in a network"));
-                }
-                if !network.is_member(node) {
-                    return Err(io::Error::other(format!(
-                        "{node} is not a member of this network"
-                    )));
-                }
+                must_be_member(&mut client, node).await?;
             }
             drop(client);
 
@@ -1072,7 +1070,7 @@ impl App {
         out: &mut dyn Write,
     ) -> io::Result<i32> {
         let program = command[0].to_string_lossy().into_owned();
-        let command: Vec<Vec<u8>> = command.iter().map(|arg| os_bytes(arg)).collect();
+        let command: Vec<Vec<u8>> = command.iter().map(noos_node::arg_bytes).collect();
         let folder = if here {
             Some(std::env::current_dir().map_err(|_| {
                 io::Error::other(RunFailure("could not copy the current folder".to_owned()))
@@ -1217,25 +1215,14 @@ impl App {
             gpu_memory: args.gpu_memory,
         };
 
-        let (this_node, resources) = self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-            let this_node = client.node_id();
-            let resources = client.resources().await.map_err(node_error)?;
-            Ok::<_, io::Error>((this_node, resources))
-        })?;
+        let (this_node, resources) = self.ask_node(&config, node_and_resources)?;
 
         let places = placement::places(&needs, &resources);
         match places.first() {
             None => Err(io::Error::other(RunFailure(NO_ROOM.to_owned()))),
             Some(Place::Here) => self.run_on_this_node(this_node, &args.command),
             Some(Place::Member(_)) => {
-                let members: Vec<NodeId> = places
-                    .iter()
-                    .filter_map(|place| match place {
-                        Place::Member(node) => Some(*node),
-                        Place::Here => None,
-                    })
-                    .collect();
+                let members = noos_node::members(&places);
                 self.run_on_member(&config, &members, true, &args.command, out)
             }
         }
@@ -1272,14 +1259,7 @@ impl App {
 const NO_ROOM: &str = "no node has room for this command";
 
 fn exit_code(status: std::process::ExitStatus) -> i32 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return 128 + signal;
-        }
-    }
-    status.code().unwrap_or(1)
+    noos_node::exit_code_or(status, 1)
 }
 
 struct AbortOnDrop<const N: usize>([tokio::task::JoinHandle<()>; N]);
@@ -1289,18 +1269,6 @@ impl<const N: usize> Drop for AbortOnDrop<N> {
         for task in &self.0 {
             task.abort();
         }
-    }
-}
-
-fn os_bytes(arg: &std::ffi::OsStr) -> Vec<u8> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        arg.as_bytes().to_vec()
-    }
-    #[cfg(not(unix))]
-    {
-        arg.to_string_lossy().into_owned().into_bytes()
     }
 }
 
@@ -1348,9 +1316,7 @@ impl Handler for App {
             )),
         };
 
-        let listed = self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-
+        let listed = self.ask_node(&config, async |client: &mut Client| {
             match action {
                 None => client.accept_runs().await.map(Some),
                 Some((true, node)) => client.accept_runs_add(node).await.map(|()| None),
@@ -1444,17 +1410,14 @@ impl Handler for App {
         let config = self.ensure_node()?;
 
         match args.action {
-            Some(DnsAction::On) => self.runtime.block_on(async {
-                let mut client = Client::connect(&config).await.map_err(node_error)?;
+            Some(DnsAction::On) => self.ask_node(&config, async |client: &mut Client| {
                 client.set_dns(true).await.map_err(node_error)
             })?,
-            Some(DnsAction::Off) => self.runtime.block_on(async {
-                let mut client = Client::connect(&config).await.map_err(node_error)?;
+            Some(DnsAction::Off) => self.ask_node(&config, async |client: &mut Client| {
                 client.set_dns(false).await.map_err(node_error)
             })?,
             None => {
-                let dns = self.runtime.block_on(async {
-                    let mut client = Client::connect(&config).await.map_err(node_error)?;
+                let dns = self.ask_node(&config, async |client: &mut Client| {
                     client.dns().await.map_err(node_error)
                 })?;
 
@@ -1533,9 +1496,7 @@ impl Handler for App {
         }
         let config = self.ensure_node()?;
 
-        self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-
+        self.ask_node(&config, async |client: &mut Client| {
             match &args.address {
                 Address::Unix(path) => client.expose(&args.name, path).await,
                 Address::Tcp(address) => client.expose_tcp(&args.name, address).await,
@@ -1547,9 +1508,7 @@ impl Handler for App {
     fn exposed(&mut self, out: &mut dyn Write) -> io::Result<()> {
         let config = self.ensure_node()?;
 
-        let sockets = self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-
+        let sockets = self.ask_node(&config, async |client: &mut Client| {
             client.exposed().await.map_err(node_error)
         })?;
 
@@ -1571,9 +1530,7 @@ impl Handler for App {
     fn unexpose(&mut self, args: &UnexposeArgs, _out: &mut dyn Write) -> io::Result<()> {
         let config = self.ensure_node()?;
 
-        self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-
+        self.ask_node(&config, async |client: &mut Client| {
             client.unexpose(&args.name).await.map_err(sockets_error)
         })
     }
@@ -1581,8 +1538,7 @@ impl Handler for App {
     fn invite(&mut self, out: &mut dyn Write) -> io::Result<()> {
         let config = self.ensure_node()?;
 
-        let invite = self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
+        let invite = self.ask_node(&config, async |client: &mut Client| {
             client.invite().await.map_err(node_error)
         })?;
 
@@ -1592,9 +1548,7 @@ impl Handler for App {
     fn join(&mut self, args: &JoinArgs, _out: &mut dyn Write) -> io::Result<()> {
         let config = self.ensure_node()?;
 
-        self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-
+        self.ask_node(&config, async |client: &mut Client| {
             client.join(&args.invite).await.map_err(join_error)
         })
     }
@@ -1602,60 +1556,41 @@ impl Handler for App {
     fn leave(&mut self, _out: &mut dyn Write) -> io::Result<()> {
         let config = self.ensure_node()?;
 
-        self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-
+        self.ask_node(&config, async |client: &mut Client| {
             client.leave().await.map_err(leave_error)
         })
     }
 
     fn name(&mut self, args: &NameArgs, out: &mut dyn Write) -> io::Result<()> {
-        let name = match &args.name {
-            Some(text) => Some(
-                text.parse::<NodeName>()
-                    .map_err(|err: NodeError| usage_error(&err.to_string()))?,
-            ),
-            None => None,
-        };
-
-        let config = self.ensure_node()?;
-
-        self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-
-            match (name, args.clear) {
-                (Some(name), false) => client.set_name(Some(&name)).await.map_err(node_error),
-                (None, true) => client.set_name(None).await.map_err(node_error),
-                (None, false) => match client.name().await {
-                    Ok(Some(name)) => writeln!(out, "{name}"),
-                    Ok(None) => Ok(()),
-                    Err(err) => Err(node_error(err)),
-                },
-                (Some(_), true) => Ok(()),
-            }
-        })
+        self.name_command(
+            args.name.as_deref(),
+            args.clear,
+            out,
+            Client::set_name,
+            Client::name,
+        )
     }
 
     fn net(&mut self, out: &mut dyn Write) -> io::Result<()> {
         let config = Self::config()?;
 
-        let (this_node, network, names, network_name) = self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-            let this_node = client.node_id();
-            let network = client.network().await.map_err(node_error)?;
-            let names = client.names().await.map_err(node_error)?;
-            let network_name = if network.network.is_some() {
-                match client.network_name().await {
-                    Ok(name) => name,
-                    Err(NodeError::NodeOutdated { .. }) => None,
-                    Err(err) => return Err(node_error(err)),
-                }
-            } else {
-                None
-            };
+        let (this_node, network, names, network_name) =
+            self.ask_node(&config, async |client: &mut Client| {
+                let this_node = client.node_id();
+                let network = client.network().await.map_err(node_error)?;
+                let names = client.names().await.map_err(node_error)?;
+                let network_name = if network.network.is_some() {
+                    match client.network_name().await {
+                        Ok(name) => name,
+                        Err(NodeError::NodeOutdated { .. }) => None,
+                        Err(err) => return Err(node_error(err)),
+                    }
+                } else {
+                    None
+                };
 
-            Ok::<_, io::Error>((this_node, network, names, network_name))
-        })?;
+                Ok::<_, io::Error>((this_node, network, names, network_name))
+            })?;
 
         let Some(network_id) = network.network else {
             return writeln!(out, "not in a network");
@@ -1696,33 +1631,13 @@ impl Handler for App {
     }
 
     fn net_name(&mut self, args: &NetNameArgs, out: &mut dyn Write) -> io::Result<()> {
-        let name = match &args.name {
-            Some(text) => Some(
-                text.parse::<NetworkName>()
-                    .map_err(|err: NodeError| usage_error(&err.to_string()))?,
-            ),
-            None => None,
-        };
-
-        let config = self.ensure_node()?;
-
-        self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-
-            match (name, args.clear) {
-                (Some(name), false) => client
-                    .set_network_name(Some(&name))
-                    .await
-                    .map_err(node_error),
-                (None, true) => client.set_network_name(None).await.map_err(node_error),
-                (None, false) => match client.network_name().await {
-                    Ok(Some(name)) => writeln!(out, "{name}"),
-                    Ok(None) => Ok(()),
-                    Err(err) => Err(node_error(err)),
-                },
-                (Some(_), true) => Ok(()),
-            }
-        })
+        self.name_command(
+            args.name.as_deref(),
+            args.clear,
+            out,
+            Client::set_network_name,
+            Client::network_name,
+        )
     }
 
     fn ping(&mut self, args: &PingArgs, out: &mut dyn Write) -> io::Result<()> {
@@ -1731,9 +1646,7 @@ impl Handler for App {
             io::Error::other(format!("{name} is not a member of this network"))
         })?;
 
-        let pong = self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-
+        let pong = self.ask_node(&config, async |client: &mut Client| {
             client.ping(node).await.map_err(|err| ping_error(err, node))
         })?;
 
@@ -1746,9 +1659,7 @@ impl Handler for App {
             not_a_member_error(name, in_network)
         })?;
 
-        self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-
+        self.ask_node(&config, async |client: &mut Client| {
             client
                 .remove(node)
                 .await
@@ -1759,13 +1670,7 @@ impl Handler for App {
     fn resources(&mut self, out: &mut dyn Write) -> io::Result<()> {
         let config = Self::config()?;
 
-        let (this_node, resources) = self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-            let this_node = client.node_id();
-            let resources = client.resources().await.map_err(node_error)?;
-
-            Ok::<_, io::Error>((this_node, resources))
-        })?;
+        let (this_node, resources) = self.ask_node(&config, node_and_resources)?;
 
         out.write_all(resources_text(this_node, &resources).as_bytes())
     }
@@ -1773,9 +1678,7 @@ impl Handler for App {
     fn services(&mut self, out: &mut dyn Write) -> io::Result<()> {
         let config = self.ensure_node()?;
 
-        let services = self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
-
+        let services = self.ask_node(&config, async |client: &mut Client| {
             client.services().await.map_err(node_error)
         })?;
 
@@ -1842,63 +1745,25 @@ impl Handler for App {
 impl App {
     #[cfg(unix)]
     fn dns_setup(&mut self, setup: &DnsSetupArgs) -> io::Result<()> {
-        #[cfg(target_os = "macos")]
-        {
-            if setup.boot {
-                dns_setup::boot();
-                return Ok(());
-            }
-            if setup.apply {
-                dns_setup::apply(setup.nameserver.as_deref(), setup.port);
-                return Ok(());
-            }
-            let config = Self::config()?;
-            let address = if self.node_answers(&config) {
-                self.runtime.block_on(async {
-                    let mut client = Client::connect(&config).await.map_err(node_error)?;
-                    let dns = client.dns().await.map_err(node_error)?;
-                    Ok::<_, io::Error>(dns.address)
-                })?
-            } else {
-                config.dns_address.clone()
-            };
-            dns_setup::setup(&self.runtime, &address)?;
-            self.set_dns_on_node(true).map_err(|err| {
-                io::Error::other(format!(
-                    "{err}; this Mac is set up, but noos dns isn't on; run `noos dns setup` again \
-                     once the node starts, or `noos dns remove` to undo the setup"
-                ))
-            })
+        if setup.boot {
+            platform_dns::boot();
+            return Ok(());
+        }
+        if setup.apply {
+            dns_setup_shared::apply(
+                setup.nameserver.as_deref(),
+                setup.port,
+                platform_dns::SETUP_LEFT,
+                platform_dns::apply_work,
+            );
+            return Ok(());
         }
         #[cfg(target_os = "linux")]
-        {
-            if setup.boot {
-                dns_setup_linux::boot();
-                return Ok(());
-            }
-            if setup.apply {
-                dns_setup_linux::apply(setup.nameserver.as_deref(), setup.port);
-                return Ok(());
-            }
-            dns_setup_linux::check_system()?;
-            let config = Self::config()?;
-            let address = if self.node_answers(&config) {
-                self.runtime.block_on(async {
-                    let mut client = Client::connect(&config).await.map_err(node_error)?;
-                    let dns = client.dns().await.map_err(node_error)?;
-                    Ok::<_, io::Error>(dns.address)
-                })?
-            } else {
-                config.dns_address.clone()
-            };
-            dns_setup_linux::setup(&self.runtime, &address)?;
-            self.set_dns_on_node(true).map_err(|err| {
-                io::Error::other(format!(
-                    "{err}; this device is set up, but noos dns isn't on; run `noos dns setup` \
-                     again once the node starts, or `noos dns remove` to undo the setup"
-                ))
-            })
-        }
+        platform_dns::check_system()?;
+        let config = Self::config()?;
+        let address = self.dns_address_to_set_up(&config)?;
+        platform_dns::setup(&self.runtime, &address)?;
+        self.turn_dns_on(platform_dns::THIS)
     }
 
     #[cfg(windows)]
@@ -1908,21 +1773,28 @@ impl App {
         }
         let config = Self::config()?;
         self.refuse_an_administrator_node(&config)?;
-        let address = if self.node_answers(&config) {
-            self.runtime.block_on(async {
-                let mut client = Client::connect(&config).await.map_err(node_error)?;
-                let dns = client.dns().await.map_err(node_error)?;
-                Ok::<_, io::Error>(dns.address)
-            })?
-        } else {
-            config.dns_address.clone()
-        };
+        let address = self.dns_address_to_set_up(&config)?;
         let name_server = dns_setup_windows::name_server(&address)?;
         dns_setup_windows::setup(&name_server)?;
+        self.turn_dns_on("this device")
+    }
+
+    fn dns_address_to_set_up(&mut self, config: &Config) -> io::Result<noos_node::DnsAddress> {
+        if !self.node_answers(config) {
+            return Ok(config.dns_address.clone());
+        }
+        self.runtime.block_on(async {
+            let mut client = Client::connect(config).await.map_err(node_error)?;
+            let dns = client.dns().await.map_err(node_error)?;
+            Ok::<_, io::Error>(dns.address)
+        })
+    }
+
+    fn turn_dns_on(&mut self, this: &str) -> io::Result<()> {
         self.set_dns_on_node(true).map_err(|err| {
             io::Error::other(format!(
-                "{err}; this device is set up, but noos dns isn't on; run `noos dns setup` again \
-                 once the node starts, or `noos dns remove` to undo the setup"
+                "{err}; {this} is set up, but noos dns isn't on; run `noos dns setup` again once \
+                 the node starts, or `noos dns remove` to undo the setup"
             ))
         })
     }
@@ -1935,78 +1807,53 @@ impl App {
         Ok(())
     }
 
+    fn ask_node<T>(
+        &self,
+        config: &Config,
+        ask: impl AsyncFnOnce(&mut Client) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.runtime.block_on(async {
+            let mut client = Client::connect(config).await.map_err(node_error)?;
+            ask(&mut client).await
+        })
+    }
+
+    fn name_command<N: std::str::FromStr<Err = NodeError> + std::fmt::Display>(
+        &mut self,
+        text: Option<&str>,
+        clear: bool,
+        out: &mut dyn Write,
+        set: impl AsyncFnOnce(&mut Client, Option<&N>) -> Result<(), NodeError>,
+        get: impl AsyncFnOnce(&mut Client) -> Result<Option<N>, NodeError>,
+    ) -> io::Result<()> {
+        let name = parsed_name::<N>(text)?;
+
+        let config = self.ensure_node()?;
+
+        self.ask_node(&config, async |client: &mut Client| match (name, clear) {
+            (Some(name), false) => set(client, Some(&name)).await.map_err(node_error),
+            (None, true) => set(client, None).await.map_err(node_error),
+            (None, false) => print_name(out, get(client).await),
+            (Some(_), true) => Ok(()),
+        })
+    }
+
     fn set_dns_on_node(&mut self, on: bool) -> io::Result<()> {
         let config = self.ensure_node()?;
-        self.runtime.block_on(async {
-            let mut client = Client::connect(&config).await.map_err(node_error)?;
+        self.ask_node(&config, async |client: &mut Client| {
             client.set_dns(on).await.map_err(node_error)
         })
     }
 
     #[cfg(unix)]
     fn dns_remove(&mut self, remove: &DnsRemoveArgs) -> io::Result<()> {
-        #[cfg(target_os = "macos")]
-        {
-            if remove.apply {
-                dns_setup::undo();
-                return Ok(());
-            }
-            let config = Self::config()?;
-            let pending = config.data_dir.join(DNS_REMOVE_PENDING);
-            let set_up = dns_setup::is_set_up();
-            if !set_up && !pending.exists() {
-                return Ok(());
-            }
-            let left = |err: io::Error| {
-                io::Error::other(format!(
-                    "{err}; this Mac's setup is undone, but noos dns may still be on; run `noos \
-                     dns remove` again once the node starts"
-                ))
-            };
-            if set_up {
-                let made = Note::make(&config, &pending)?;
-                if let Err(err) = dns_setup::remove(&self.runtime) {
-                    made.take_back();
-                    return Err(err);
-                }
-            }
-            self.set_dns_on_node(false).map_err(left)?;
-            match std::fs::remove_file(&pending) {
-                Err(err) if err.kind() != io::ErrorKind::NotFound => Err(left(err)),
-                _ => Ok(()),
-            }
+        if remove.apply {
+            platform_dns::undo();
+            return Ok(());
         }
-        #[cfg(target_os = "linux")]
-        {
-            if remove.apply {
-                dns_setup_linux::undo();
-                return Ok(());
-            }
-            let config = Self::config()?;
-            let pending = config.data_dir.join(DNS_REMOVE_PENDING);
-            let set_up = dns_setup_linux::is_set_up();
-            if !set_up && !pending.exists() {
-                return Ok(());
-            }
-            let left = |err: io::Error| {
-                io::Error::other(format!(
-                    "{err}; this device's setup is undone, but noos dns may still be on; run \
-                     `noos dns remove` again once the node starts"
-                ))
-            };
-            if set_up {
-                let made = Note::make(&config, &pending)?;
-                if let Err(err) = dns_setup_linux::remove(&self.runtime) {
-                    made.take_back();
-                    return Err(err);
-                }
-            }
-            self.set_dns_on_node(false).map_err(left)?;
-            match std::fs::remove_file(&pending) {
-                Err(err) if err.kind() != io::ErrorKind::NotFound => Err(left(err)),
-                _ => Ok(()),
-            }
-        }
+        let config = Self::config()?;
+        let set_up = platform_dns::is_set_up();
+        self.undo_dns_setup(&config, set_up, platform_dns::THIS, platform_dns::remove)
     }
 
     #[cfg(windows)]
@@ -2021,15 +1868,31 @@ impl App {
             return Ok(());
         }
         self.refuse_an_administrator_node(&config)?;
+        self.undo_dns_setup(&config, set_up, "this device", |_| {
+            dns_setup_windows::remove()
+        })
+    }
+
+    fn undo_dns_setup(
+        &mut self,
+        config: &Config,
+        set_up: bool,
+        this: &str,
+        remove: impl FnOnce(&Runtime) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let pending = config.data_dir.join(DNS_REMOVE_PENDING);
+        if !set_up && !pending.exists() {
+            return Ok(());
+        }
         let left = |err: io::Error| {
             io::Error::other(format!(
-                "{err}; this device's setup is undone, but noos dns may still be on; run `noos \
-                 dns remove` again once the node starts"
+                "{err}; {this}'s setup is undone, but noos dns may still be on; run `noos dns \
+                 remove` again once the node starts"
             ))
         };
         if set_up {
-            let made = Note::make(&config, &pending)?;
-            if let Err(err) = dns_setup_windows::remove() {
+            let made = Note::make(config, &pending)?;
+            if let Err(err) = remove(&self.runtime) {
                 made.take_back();
                 return Err(err);
             }
@@ -2192,24 +2055,10 @@ impl LocalListener {
 }
 
 async fn bind_tcp(address: &TcpAddress) -> io::Result<Vec<tokio::net::TcpListener>> {
-    let could_not_listen = || io::Error::other(format!("could not listen on {address}"));
-    let mut listeners = Vec::new();
-
-    for (at, addr) in address.socket_addrs().into_iter().enumerate() {
-        match tokio::net::TcpListener::bind(addr).await {
-            Ok(listener) => listeners.push(listener),
-            Err(err)
-                if address.is_localhost()
-                    && at > 0
-                    && !matches!(
-                        err.kind(),
-                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-                    ) => {}
-            Err(_) => return Err(could_not_listen()),
-        }
-    }
-
-    Ok(listeners)
+    address
+        .bind_listeners()
+        .await
+        .map_err(|_| io::Error::other(format!("could not listen on {address}")))
 }
 
 #[cfg(unix)]
@@ -2358,15 +2207,7 @@ async fn connect_targets(
 
     match node {
         Some(node) if node != this => {
-            let network = client.network().await.map_err(node_error)?;
-            if network.network.is_none() {
-                return Err(io::Error::other("this node is not in a network"));
-            }
-            if !network.is_member(node) {
-                return Err(io::Error::other(format!(
-                    "{node} is not a member of this network"
-                )));
-            }
+            must_be_member(&mut client, node).await?;
             Ok(vec![node])
         }
         Some(node) => Ok(vec![node]),
@@ -2379,6 +2220,44 @@ async fn connect_targets(
             Ok(nodes)
         }
     }
+}
+
+fn parsed_name<N: std::str::FromStr<Err = NodeError>>(text: Option<&str>) -> io::Result<Option<N>> {
+    text.map(|text| {
+        text.parse()
+            .map_err(|err: NodeError| usage_error(&err.to_string()))
+    })
+    .transpose()
+}
+
+fn print_name(
+    out: &mut dyn Write,
+    name: Result<Option<impl std::fmt::Display>, NodeError>,
+) -> io::Result<()> {
+    match name {
+        Ok(Some(name)) => writeln!(out, "{name}"),
+        Ok(None) => Ok(()),
+        Err(err) => Err(node_error(err)),
+    }
+}
+
+async fn node_and_resources(client: &mut Client) -> io::Result<(NodeId, noos_node::Resources)> {
+    let this_node = client.node_id();
+    let resources = client.resources().await.map_err(node_error)?;
+    Ok((this_node, resources))
+}
+
+async fn must_be_member(client: &mut Client, node: NodeId) -> io::Result<()> {
+    let network = client.network().await.map_err(node_error)?;
+    if network.network.is_none() {
+        return Err(io::Error::other("this node is not in a network"));
+    }
+    if !network.is_member(node) {
+        return Err(io::Error::other(format!(
+            "{node} is not a member of this network"
+        )));
+    }
+    Ok(())
 }
 
 fn forward_error(err: NodeError, node: NodeId, name: &SocketName) -> io::Error {

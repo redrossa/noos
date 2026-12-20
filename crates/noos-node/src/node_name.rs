@@ -39,21 +39,11 @@ impl FromStr for NodeName {
     type Err = Error;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let invalid = || Error::InvalidNodeName {
-            input: input.to_owned(),
-        };
-        let len = input.chars().count();
-        if input.is_empty()
-            || len > Self::MAX_LEN
-            || !input
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-            || input.starts_with('-')
-            || input.ends_with('-')
-        {
-            return Err(invalid());
-        }
-        Ok(NodeName(input.to_owned()))
+        crate::text::label(input, Self::MAX_LEN)
+            .map(NodeName)
+            .ok_or_else(|| Error::InvalidNodeName {
+                input: input.to_owned(),
+            })
     }
 }
 

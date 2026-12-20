@@ -39,7 +39,7 @@ use crate::{
     },
     remote::{self, JoinBudget, JoinHandler},
     removals::{REMOVALS_ALPN, RemovalsHandler},
-    resources::{HardwareStore, RESOURCES_ALPN, ResourcesHandler},
+    resources::{self, HardwareStore, RESOURCES_ALPN, ResourcesHandler},
     run::{RUN_ALPN, RunHandler},
     runs_log::RunsLog,
     services::{SERVICES_ALPN, ServicesHandler, ServicesStore},
@@ -621,7 +621,7 @@ impl Node {
             probing: probed.probing,
             sharing: handlers
                 .resources
-                .map(|resources| tokio::spawn(resources.share())),
+                .map(|resources| tokio::spawn(resources::share(resources))),
             removing: shares_removals.then(|| tokio::spawn(handlers.removals.share())),
             measuring: handlers
                 .usage
@@ -1280,11 +1280,7 @@ async fn join_target(
 ) -> Result<Joined, Failure> {
     use crate::sockets::Refusal;
 
-    let target = EndpointId::from_bytes(&node)
-        .map(NodeId::from)
-        .map_err(|err| Failure::Io {
-            message: format!("that is not a node id: {err}"),
-        })?;
+    let target = node_from(node)?;
 
     if target == NodeId::from(requests.endpoint.id()) {
         let socket = requests
@@ -1304,11 +1300,7 @@ async fn join_target(
         return Ok(Joined::Own(socket));
     }
 
-    let network = requests.store.network_id().ok_or(Failure::NotInNetwork)?;
-    let member = requests
-        .store
-        .member_addr(target)
-        .ok_or(Failure::NotMember { node })?;
+    let (network, member) = member_of_network(requests, node, target)?;
 
     let (connection, send, recv) = crate::forward::open(
         requests.dialler(),
@@ -1324,6 +1316,19 @@ async fn join_target(
         send,
         recv,
     })
+}
+
+fn member_of_network(
+    requests: &LocalRequests,
+    node: [u8; 32],
+    target: NodeId,
+) -> Result<(crate::NetworkId, EndpointAddr), Failure> {
+    let network = requests.store.network_id().ok_or(Failure::NotInNetwork)?;
+    let member = requests
+        .store
+        .member_addr(target)
+        .ok_or(Failure::NotMember { node })?;
+    Ok((network, member))
 }
 
 fn node_from(node: [u8; 32]) -> Result<NodeId, Failure> {
@@ -1367,12 +1372,7 @@ async fn run_on(
     node: [u8; 32],
     command: Vec<Vec<u8>>,
 ) -> Result<(), Failure> {
-    let target = node_from(node)?;
-    let network = requests.store.network_id().ok_or(Failure::NotInNetwork)?;
-    let member = requests
-        .store
-        .member_addr(target)
-        .ok_or(Failure::NotMember { node })?;
+    let (network, member) = member_of_network(requests, node, node_from(node)?)?;
 
     let (connection, send, recv) = crate::run::open(
         requests.dialler(),
@@ -1383,12 +1383,7 @@ async fn run_on(
         requests.ping_limit,
     )
     .await?;
-    if frame::send(stream, &Reply::Running).await.is_ok() {
-        crate::run::carry(stream, connection, send, recv).await;
-    } else {
-        connection.close(0u32.into(), b"stopped");
-    }
-
+    carry_run(stream, Reply::Running, connection, send, recv).await;
     Ok(())
 }
 
@@ -1399,12 +1394,7 @@ async fn run_here_on(
     command: Vec<Vec<u8>>,
     ignore: Vec<u8>,
 ) -> Result<(), Failure> {
-    let target = node_from(node)?;
-    let network = requests.store.network_id().ok_or(Failure::NotInNetwork)?;
-    let member = requests
-        .store
-        .member_addr(target)
-        .ok_or(Failure::NotMember { node })?;
+    let (network, member) = member_of_network(requests, node, node_from(node)?)?;
 
     let (connection, mut send, mut recv) = crate::run::open(
         requests.dialler(),
@@ -1424,16 +1414,22 @@ async fn run_here_on(
         Err(Some(failure)) => return Err(failure),
         Err(None) => return Ok(()),
     };
-    if frame::send(stream, &Reply::RunningHere { run })
-        .await
-        .is_ok()
-    {
+    carry_run(stream, Reply::RunningHere { run }, connection, send, recv).await;
+    Ok(())
+}
+
+async fn carry_run(
+    stream: &mut ServerStream,
+    reply: Reply,
+    connection: Connection,
+    send: SendStream,
+    recv: RecvStream,
+) {
+    if frame::send(stream, &reply).await.is_ok() {
         crate::run::carry(stream, connection, send, recv).await;
     } else {
         connection.close(0u32.into(), b"stopped");
     }
-
-    Ok(())
 }
 
 fn io_failure(err: &Error) -> Failure {

@@ -10,9 +10,14 @@ mod dns;
 mod dns_lookups;
 #[cfg(target_os = "linux")]
 mod dns_setup;
+mod duplication;
 mod e2e;
 mod errors;
 mod expose;
+#[cfg(target_os = "linux")]
+#[path = "../../../noos-node/tests/support/fake_machine.rs"]
+#[allow(dead_code)]
+mod fake_machine;
 mod foreground;
 #[cfg(unix)]
 mod forward;
@@ -23,6 +28,7 @@ mod install;
 mod interop;
 mod invite;
 mod join;
+mod kept_tests;
 mod leave;
 #[cfg(unix)]
 mod leftover;
@@ -35,6 +41,9 @@ mod ninep;
 mod node_log;
 #[cfg(unix)]
 mod outdated;
+#[path = "../../../noos-node/tests/support/peer.rs"]
+#[allow(dead_code)]
+mod peer;
 mod ping;
 mod post_quantum;
 mod readme;
@@ -52,6 +61,9 @@ mod smoke;
 mod start;
 mod status;
 mod stop;
+#[path = "../support/mod.rs"]
+#[allow(dead_code)]
+mod support;
 mod tcp;
 mod tree;
 mod tree_tcp;

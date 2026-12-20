@@ -1,16 +1,13 @@
 use std::time::{Duration, Instant};
 
-use iroh::{
-    Endpoint, EndpointAddr, SecretKey,
-    endpoint::{Connection, PortmapperConfig, presets},
-    protocol::{AcceptError, ProtocolHandler, Router},
-};
+use iroh::{EndpointAddr, SecretKey};
 use noos_node::{Error, Invite, NetworkId, NodeId};
 
 use crate::common::{
-    SECRET, Status, TestNode, bounded, invite_for, issue, keyed_config, read_record, record_entry,
-    spawn_changing_config, stranger, until_network, write_record,
+    SECRET, Status, TestNode, bounded, entry_for, invite_for, issue, keyed_config, pair_joined,
+    read_record, record_entry, spawn_changing_config, stranger, until_network, write_record,
 };
+use crate::protocols::{Peer, SilentMemberHandler};
 
 const ANNOUNCE_LIMIT: Duration = Duration::from_millis(200);
 
@@ -147,19 +144,14 @@ async fn a_node_cannot_join_its_own_invite() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_joiner_lists_the_members_its_inviter_had() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-
-        let invite_b = issue(&a).await;
-        let mut client_b = b.client().await;
-        client_b.join(&invite_b).await.expect("B joins A");
+        let (a, b, _, _client_b) = pair_joined().await;
 
         let invite_c = issue(&a).await;
         let c = TestNode::spawn().await;
         let mut client_c = c.client().await;
         client_c.join(&invite_c).await.expect("C joins A");
 
-        let network_a = a.client().await.network().await.expect("A");
+        let network_a = a.network().await;
         let network_c = client_c.network().await.expect("C");
 
         assert_eq!(
@@ -186,14 +178,9 @@ async fn a_joiner_lists_the_members_its_inviter_had() {
 #[tokio::test(flavor = "multi_thread")]
 async fn neither_node_lists_itself_after_a_join() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
+        let (a, b, _, mut client_b) = pair_joined().await;
 
-        let invite = issue(&a).await;
-        let mut client_b = b.client().await;
-        client_b.join(&invite).await.expect("B joins A");
-
-        let network_a = a.client().await.network().await.expect("network on A");
+        let network_a = a.network().await;
         let network_b = client_b.network().await.expect("network on B");
 
         let on_a: Vec<NodeId> = network_a.members.iter().map(|m| m.node).collect();
@@ -216,12 +203,7 @@ async fn neither_node_lists_itself_after_a_join() {
 #[tokio::test(flavor = "multi_thread")]
 async fn both_nodes_keep_the_network_after_restarting() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-
-        let invite = issue(&a).await;
-        let mut client_b = b.client().await;
-        client_b.join(&invite).await.expect("B joins A");
+        let (a, b, _, mut client_b) = pair_joined().await;
 
         let network = client_b
             .network()
@@ -266,12 +248,7 @@ async fn both_nodes_keep_the_network_after_restarting() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_whose_join_was_lost_can_join_again() {
     bounded(async {
-        let a = TestNode::spawn().await;
-        let b = TestNode::spawn().await;
-
-        let invite = issue(&a).await;
-        let mut client_b = b.client().await;
-        client_b.join(&invite).await.expect("B joins A");
+        let (a, b, _, mut client_b) = pair_joined().await;
 
         let network: NetworkId = client_b
             .network()
@@ -386,15 +363,6 @@ async fn a_rejoin_beats_a_leave_the_inviter_never_heard_of() {
     .await;
 }
 
-fn entry_for(record: &serde_json::Value, node: NodeId) -> &serde_json::Value {
-    record["nodes"]
-        .as_array()
-        .expect("a node list")
-        .iter()
-        .find(|entry| entry["id"].as_str() == Some(node.to_string().as_str()))
-        .unwrap_or_else(|| panic!("no entry for {node}: {record}"))
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_joiner_moves_its_counter_past_the_state_it_was_given() {
     bounded(async {
@@ -506,15 +474,7 @@ async fn a_join_to_a_node_that_is_not_running_is_unreachable() {
         let inviter = a.id();
         let _a_offline = a.stop().await;
 
-        let c = spawn_changing_config(|config| config.join_limit = JOIN_LIMIT).await;
-        let mut client_c = c.client().await;
-
-        let started = Instant::now();
-        let err = client_c
-            .join(&invite)
-            .await
-            .expect_err("nothing is running on the address the invite carries");
-        let took = started.elapsed();
+        let (c, err, took) = failed_join(&invite).await;
 
         match err {
             Error::Unreachable { node, reason } => {
@@ -544,18 +504,10 @@ async fn a_join_to_a_node_that_is_not_running_is_unreachable() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_inviter_that_answers_nothing_is_a_timeout() {
     bounded(async {
-        let silent = SilentInviter::bind().await;
-        let invite = silent.invite();
+        let silent = Peer::bind_with(JOIN_ALPN, SilentMemberHandler).await;
+        let invite = Invite::new(silent.addr(), SECRET);
 
-        let c = spawn_changing_config(|config| config.join_limit = JOIN_LIMIT).await;
-        let mut client_c = c.client().await;
-
-        let started = Instant::now();
-        let err = client_c
-            .join(&invite)
-            .await
-            .expect_err("the inviter answers nothing at all");
-        let took = started.elapsed();
+        let (c, err, took) = failed_join(&invite).await;
 
         match err {
             Error::Timeout { after } => assert_eq!(
@@ -602,46 +554,16 @@ async fn a_join_inside_its_limit_is_not_cut_short() {
     .await;
 }
 
-#[derive(Debug)]
-struct SilentInviter {
-    endpoint: Endpoint,
-    router: Router,
-}
+async fn failed_join(invite: &Invite) -> (TestNode, Error, Duration) {
+    let c = spawn_changing_config(|config| config.join_limit = JOIN_LIMIT).await;
+    let mut client_c = c.client().await;
 
-impl SilentInviter {
-    async fn bind() -> SilentInviter {
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .portmapper_config(PortmapperConfig::Disabled)
-            .bind()
-            .await
-            .expect("bind a silent inviter");
-
-        let router = Router::builder(endpoint.clone())
-            .accept(JOIN_ALPN, SilentJoinHandler)
-            .spawn();
-
-        SilentInviter { endpoint, router }
-    }
-
-    fn invite(&self) -> Invite {
-        Invite::new(self.endpoint.addr(), SECRET)
-    }
-
-    async fn close(self) {
-        let _ = self.router.shutdown().await;
-        self.endpoint.close().await;
-    }
-}
-
-#[derive(Debug, Clone)]
-struct SilentJoinHandler;
-
-impl ProtocolHandler for SilentJoinHandler {
-    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let _streams = connection.accept_bi().await?;
-        let _ = connection.closed().await;
-        Ok(())
-    }
+    let started = Instant::now();
+    let err = client_c
+        .join(invite)
+        .await
+        .expect_err("the inviter does not answer the join");
+    (c, err, started.elapsed())
 }
 
 async fn assert_node_in_no_network(node: &TestNode) {

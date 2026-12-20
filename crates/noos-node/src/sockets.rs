@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
     fmt, io,
-    io::Write,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     str::FromStr,
@@ -142,6 +141,24 @@ impl TcpAddress {
     pub fn is_localhost(&self) -> bool {
         self.host == TcpHost::Localhost
     }
+
+    pub async fn bind_listeners(&self) -> io::Result<Vec<tokio::net::TcpListener>> {
+        let mut listeners = Vec::new();
+        for (at, addr) in self.socket_addrs().into_iter().enumerate() {
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => listeners.push(listener),
+                Err(err)
+                    if self.is_localhost()
+                        && at > 0
+                        && !matches!(
+                            err.kind(),
+                            io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                        ) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(listeners)
+    }
 }
 
 impl fmt::Display for TcpAddress {
@@ -268,7 +285,7 @@ struct Held {
 
 impl ExposedStore {
     pub(crate) fn open(path: PathBuf, data_dir: &Path) -> Result<ExposedStore> {
-        fs::remove_if_present(&temp_path(&path))?;
+        fs::remove_if_present(&fs::temp_path(&path))?;
         let names = read_file(&path)?;
 
         Ok(ExposedStore {
@@ -441,26 +458,12 @@ async fn connect_tcp(address: &TcpAddress) -> Option<TcpStream> {
 }
 
 fn read_file(path: &Path) -> Result<Names> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Names::default()),
-        Err(err) => return Err(Error::Io(err)),
+    let Some(stored) =
+        fs::read_known_json(path, FILE_VERSION, |stored: &StoredFile| stored.version)?
+    else {
+        return Ok(Names::default());
     };
-    let unreadable = |why: String| {
-        Error::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{} could not be read: {why}", path.display()),
-        ))
-    };
-
-    let stored: StoredFile =
-        serde_json::from_str(&text).map_err(|err| unreadable(err.to_string()))?;
-    if stored.version != FILE_VERSION {
-        return Err(unreadable(format!(
-            "version {} is not one this build knows",
-            stored.version
-        )));
-    }
+    let unreadable = |why: String| fs::unreadable(path, why);
 
     let exposed = stored
         .exposed
@@ -496,56 +499,33 @@ fn read_file(path: &Path) -> Result<Names> {
 
 fn write_file(path: &Path, names: &Names) -> Result<()> {
     if names.exposed.is_empty() && names.unexposed.is_empty() {
-        fs::remove_if_present(path)?;
-    } else {
-        let stored = StoredFile {
-            version: FILE_VERSION,
-            exposed: names
-                .exposed
-                .iter()
-                .map(|(name, held)| StoredSocket {
-                    name: name.to_string(),
-                    path: match &held.address {
-                        Address::Unix(path) => path.clone(),
-                        address @ Address::Tcp(_) => PathBuf::from(address_text(address)),
-                    },
-                    exposed_at: held.at,
-                })
-                .collect(),
-            unexposed: names
-                .unexposed
-                .iter()
-                .map(|(name, at)| StoredUnexposed {
-                    name: name.to_string(),
-                    at: *at,
-                })
-                .collect(),
-        };
-        let bytes = serde_json::to_vec_pretty(&stored).map_err(|err| {
-            Error::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{} could not be encoded: {err}", path.display()),
-            ))
-        })?;
-
-        let temp = temp_path(path);
-        fs::remove_if_present(&temp)?;
-        let mut file = fs::create_private_file(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-
-        std::fs::rename(&temp, path)?;
+        return fs::remove_synced(path);
     }
 
-    if let Some(dir) = path.parent() {
-        fs::sync_dir(dir)?;
-    }
-    Ok(())
-}
-
-fn temp_path(path: &Path) -> PathBuf {
-    path.with_extension("json.tmp")
+    let stored = StoredFile {
+        version: FILE_VERSION,
+        exposed: names
+            .exposed
+            .iter()
+            .map(|(name, held)| StoredSocket {
+                name: name.to_string(),
+                path: match &held.address {
+                    Address::Unix(path) => path.clone(),
+                    address @ Address::Tcp(_) => PathBuf::from(address_text(address)),
+                },
+                exposed_at: held.at,
+            })
+            .collect(),
+        unexposed: names
+            .unexposed
+            .iter()
+            .map(|(name, at)| StoredUnexposed {
+                name: name.to_string(),
+                at: *at,
+            })
+            .collect(),
+    };
+    fs::write_json(path, &stored)
 }
 
 #[cfg(test)]

@@ -3,22 +3,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, SecretKey,
-    endpoint::{ConnectError, Connection, ConnectionError, PortmapperConfig, presets},
-    protocol::{AcceptError, ProtocolHandler, Router},
+    EndpointAddr, EndpointId, SecretKey,
+    endpoint::{Connection, ConnectionError},
+    protocol::{AcceptError, ProtocolHandler},
 };
 use noos_node::{Error, NetworkId, NodeId, Route};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::common::{
-    Status, TestNode, bounded, issue, read_record, record_entry, seeded_config,
-    spawn_changing_config, temp_config, until_held, write_record,
+    Status, TestNode, bounded, entry_for, issue, member_ids, pair_joined_with, read_record,
+    record_entry, seeded_node, seeded_node_with, spawn_changing_config, temp_config, until_held,
+    write_record,
 };
 
 const JOIN_ALPN: &[u8] = b"noos/join/2";
-
-const MEMBER_ALPN: &[u8] = b"noos/member/2";
 
 const UNKNOWN_ALPN: &[u8] = b"noos/nope/1";
 
@@ -114,18 +113,29 @@ fn joined(addr: &EndpointAddr, stamp: u64, by: NodeId) -> EntryWire {
     }
 }
 
+pub(crate) async fn member_node() -> (Peer, TestNode, NetworkId) {
+    let member = Peer::bind().await;
+    let (node, network) = seeded_node(&[member.addr()]).await;
+    (member, node, network)
+}
+
+async fn allowed_member_node() -> (Peer, TestNode, NetworkId) {
+    let (member, node, network) = member_node().await;
+    node.client()
+        .await
+        .accept_runs_add(member.id())
+        .await
+        .expect("let the member run commands");
+    (member, node, network)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_members_may_open_the_member_protocol() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (_member, node, network) = member_node().await;
         let stranger = Peer::bind().await;
 
-        let connection = stranger
-            .dial(node.addr(), MEMBER_ALPN)
-            .await
-            .expect("a node offers the member protocol to anyone who asks");
+        let connection = stranger.open(&node, MEMBER_ALPN).await;
         let _streams = hello(&connection, network, 0).await;
 
         let reason = refusal(&connection).await;
@@ -142,16 +152,11 @@ async fn only_members_may_open_the_member_protocol() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_cannot_sync() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (member, node, network) = member_node().await;
         let stranger = Peer::bind().await;
         let pushed = Peer::bind().await;
 
-        let connection = stranger
-            .dial(node.addr(), MEMBER_ALPN)
-            .await
-            .expect("a node offers the member protocol to anyone who asks");
+        let connection = stranger.open(&node, MEMBER_ALPN).await;
         let (mut send, _recv) = hello(&connection, network, 0).await;
         let sync = MemberWire::Sync {
             counter: 0,
@@ -164,14 +169,9 @@ async fn a_stranger_cannot_sync() {
         let reason = refusal(&connection).await;
         assert!(reason.contains("not a member"), "{reason:?}");
 
-        let network = node
-            .client()
-            .await
-            .network()
-            .await
-            .expect("the node reports its network");
+        let network = node.network().await;
         assert_eq!(
-            network.members.iter().map(|m| m.node).collect::<Vec<_>>(),
+            member_ids(&network),
             vec![member.id()],
             "nothing the stranger sent was merged: {network:?}",
         );
@@ -186,15 +186,10 @@ async fn a_stranger_cannot_sync() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hello_for_another_network_is_answered_not_in_your_network() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (member, node, network) = member_node().await;
         let pushed = Peer::bind().await;
 
-        let connection = member
-            .dial(node.addr(), MEMBER_ALPN)
-            .await
-            .expect("a node offers the member protocol to anyone who asks");
+        let connection = member.open(&node, MEMBER_ALPN).await;
         let (mut send, mut recv) = hello(&connection, NetworkId::generate(), 7).await;
 
         let answer = read_frame(&mut recv).await;
@@ -212,15 +207,10 @@ async fn a_hello_for_another_network_is_answered_not_in_your_network() {
         let _ = send.finish();
         close_connection(&connection);
 
-        let own = node
-            .client()
-            .await
-            .network()
-            .await
-            .expect("the node reports its network");
+        let own = node.network().await;
         assert_eq!(own.network, Some(network), "still its own network");
         assert_eq!(
-            own.members.iter().map(|m| m.node).collect::<Vec<_>>(),
+            member_ids(&own),
             vec![member.id()],
             "nothing from another network was merged: {own:?}",
         );
@@ -239,15 +229,10 @@ async fn a_hello_for_another_network_is_answered_not_in_your_network() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_syncs_before_anything_else_on_a_new_connection() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (member, node, network) = member_node().await;
         let other = Peer::bind().await;
 
-        let connection = member
-            .dial(node.addr(), MEMBER_ALPN)
-            .await
-            .expect("a member of this node's network is let in");
+        let connection = member.open(&node, MEMBER_ALPN).await;
         let answer = greet(
             &connection,
             network,
@@ -270,12 +255,7 @@ async fn a_member_syncs_before_anything_else_on_a_new_connection() {
             "its whole state, the member's own entry included: {entries:?}",
         );
 
-        let own = node
-            .client()
-            .await
-            .network()
-            .await
-            .expect("the node reports its network");
+        let own = node.network().await;
         assert!(
             own.is_member(other.id()),
             "merged by the time it answered: {own:?}"
@@ -290,14 +270,9 @@ async fn a_member_syncs_before_anything_else_on_a_new_connection() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sync_carries_the_senders_own_address() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (member, node, network) = member_node().await;
 
-        let connection = member
-            .dial(node.addr(), MEMBER_ALPN)
-            .await
-            .expect("a member of this node's network is let in");
+        let connection = member.open(&node, MEMBER_ALPN).await;
         let answer = greet(&connection, network, Vec::new()).await;
 
         let MemberWire::Sync { addr, .. } = answer else {
@@ -314,13 +289,9 @@ async fn a_sync_carries_the_senders_own_address() {
 async fn a_members_own_address_in_its_sync_replaces_an_older_one() {
     bounded(async {
         let member = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[stale(member.id())]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (node, network) = seeded_node(&[stale(member.id())]).await;
 
-        let connection = member
-            .dial(node.addr(), MEMBER_ALPN)
-            .await
-            .expect("a member of this node's network is let in");
+        let connection = member.open(&node, MEMBER_ALPN).await;
         let answer = greet_with(&connection, network, 5, Vec::new(), member.addr()).await;
         assert!(matches!(answer, MemberWire::Sync { .. }), "{answer:?}");
 
@@ -343,14 +314,10 @@ async fn an_address_in_a_sync_for_another_node_is_ignored() {
     bounded(async {
         let member = Peer::bind().await;
         let other = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[stale(member.id()), stale(other.id())]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (node, network) = seeded_node(&[stale(member.id()), stale(other.id())]).await;
         let before = sorted_record(&node.config);
 
-        let connection = member
-            .dial(node.addr(), MEMBER_ALPN)
-            .await
-            .expect("a member of this node's network is let in");
+        let connection = member.open(&node, MEMBER_ALPN).await;
         let answer = greet_with(&connection, network, 0, Vec::new(), other.addr()).await;
         assert!(matches!(answer, MemberWire::Sync { .. }), "{answer:?}");
 
@@ -397,10 +364,7 @@ async fn a_node_part_way_through_a_join_refuses_a_hello_without_a_stamp() {
         let joining = tokio::spawn(async move { client.join(&invite).await });
         offered.notified().await;
 
-        let connection = member
-            .dial(joiner.addr(), MEMBER_ALPN)
-            .await
-            .expect("a node offers the member protocol to anyone who asks");
+        let connection = member.open(&joiner, MEMBER_ALPN).await;
         let (_send, mut recv) = hello(&connection, NetworkId::generate(), 50).await;
         let read = recv.read_to_end(1 << 16).await;
         assert!(read.is_err(), "answered rather than refused: {read:?}");
@@ -423,10 +387,7 @@ async fn a_node_part_way_through_a_join_refuses_a_hello_without_a_stamp() {
             "{outcome:?}"
         );
 
-        let connection = member
-            .dial(joiner.addr(), MEMBER_ALPN)
-            .await
-            .expect("a node offers the member protocol to anyone who asks");
+        let connection = member.open(&joiner, MEMBER_ALPN).await;
         let (_send, mut recv) = hello(&connection, NetworkId::generate(), 50).await;
         let answer = read_frame(&mut recv).await;
         assert!(
@@ -443,14 +404,9 @@ async fn a_node_part_way_through_a_join_refuses_a_hello_without_a_stamp() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_connection_that_does_not_start_with_a_hello_is_closed() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, _network, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (member, node, _network) = member_node().await;
 
-        let connection = member
-            .dial(node.addr(), MEMBER_ALPN)
-            .await
-            .expect("a member of this node's network is let in");
+        let connection = member.open(&node, MEMBER_ALPN).await;
         let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
         write_frame(
             &mut send,
@@ -478,9 +434,8 @@ async fn a_sync_for_another_network_is_not_merged() {
             entries: vec![joined(&pushed.addr(), 2, pushed.id())],
         };
         let member = Peer::bind_member(handler).await;
-        let (mut config, _network, dir) = seeded_config(&[member.addr()]);
-        config.ping_limit = PING_LIMIT;
-        let node = TestNode::spawn_in(config, dir).await;
+        let (node, _network) =
+            seeded_node_with(&[member.addr()], |config| config.ping_limit = PING_LIMIT).await;
 
         let mut client = node.client().await;
         client
@@ -510,10 +465,7 @@ async fn an_announcement_from_a_stranger_changes_nothing() {
         let stranger = Peer::bind().await;
         let announced = Peer::bind().await;
 
-        let connection = stranger
-            .dial(node.addr(), MEMBER_ALPN)
-            .await
-            .expect("a node offers the member protocol to anyone who asks");
+        let connection = stranger.open(&node, MEMBER_ALPN).await;
 
         if let Ok((mut send, _recv)) = connection.open_bi().await {
             write_frame(
@@ -550,13 +502,7 @@ async fn an_announcement_from_a_stranger_changes_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_announcement_from_a_member_adds_the_node_it_names() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network_id, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
-        let joiner = Peer::bind().await;
-
-        let connection = member_dial(&member, &node, network_id).await;
-        announce(&connection, joined(&joiner.addr(), 2, member.id())).await;
+        let (member, node, network_id, joiner, _connection) = announce_new_member(2).await;
 
         let mut client = node.client().await;
         let network = client
@@ -569,7 +515,7 @@ async fn an_announcement_from_a_member_adds_the_node_it_names() {
             Some(network_id),
             "the announcement did not start a second network"
         );
-        let members: Vec<NodeId> = network.members.iter().map(|member| member.node).collect();
+        let members = member_ids(&network);
         assert_eq!(members.len(), 2, "both members are listed: {network:?}");
         assert!(
             members.contains(&member.id()) && members.contains(&joiner.id()),
@@ -628,26 +574,23 @@ async fn a_late_older_announcement_does_not_re_add_a_node_that_left() {
         let connection = member_dial(&member, &node, network_id).await;
         announce(&connection, joined(&gone, 3, member.id())).await;
 
-        let network = node
-            .client()
-            .await
-            .network()
-            .await
-            .expect("the node reports its network");
+        let network = node.network().await;
         assert!(
             !network.is_member(NodeId::from(gone.id)),
             "the older join did not undo the leave: {network:?}",
         );
 
         let record = read_record(&node.config);
-        let entry = record["nodes"]
-            .as_array()
-            .expect("a node list")
-            .iter()
-            .find(|entry| entry["id"].as_str() == Some(NodeId::from(gone.id).to_string().as_str()))
-            .unwrap_or_else(|| panic!("the removal marker is kept: {record}"));
-        assert_eq!(entry["change"]["status"].as_str(), Some("left"), "{record}");
-        assert_eq!(entry["change"]["stamp"].as_u64(), Some(5), "{record}");
+        let entry = entry_for(&record, NodeId::from(gone.id));
+        assert_eq!(
+            change_of(entry),
+            (
+                Some("left"),
+                Some(5),
+                Some(NodeId::from(gone.id).to_string().as_str())
+            ),
+            "the removal marker is kept: {record}"
+        );
 
         member.close().await;
     })
@@ -657,24 +600,24 @@ async fn a_late_older_announcement_does_not_re_add_a_node_that_left() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_says_it_is_leaving_is_recorded_as_left() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network_id, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (member, node, network_id) = member_node().await;
 
         let connection = member_dial(&member, &node, network_id).await;
         let reply = leaving(&connection, 9, member.id(), StatusWire::Left).await;
         assert!(matches!(reply, Some(MemberWire::Ack)), "{reply:?}");
 
-        let network = node.client().await.network().await.expect("network");
+        let network = node.network().await;
         assert!(!network.is_member(member.id()), "{network:?}");
 
         let record = read_record(&node.config);
         let entry = &record["nodes"][0];
-        assert_eq!(entry["change"]["status"].as_str(), Some("left"), "{record}");
-        assert_eq!(entry["change"]["stamp"].as_u64(), Some(9), "{record}");
         assert_eq!(
-            entry["change"]["by"].as_str(),
-            Some(member.id().to_string().as_str()),
+            change_of(entry),
+            (
+                Some("left"),
+                Some(9),
+                Some(member.id().to_string().as_str())
+            ),
             "{record}"
         );
         assert!(
@@ -693,8 +636,7 @@ async fn a_leaving_that_is_not_the_senders_own_leave_changes_nothing() {
     bounded(async {
         let member = Peer::bind().await;
         let other = Peer::bind().await;
-        let (config, network_id, dir) = seeded_config(&[member.addr(), other.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (node, network_id) = seeded_node(&[member.addr(), other.addr()]).await;
         let connection = member_dial(&member, &node, network_id).await;
         let before = sorted_record(&node.config);
 
@@ -714,25 +656,17 @@ async fn a_leaving_that_is_not_the_senders_own_leave_changes_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_announcement_keeps_its_stamp_and_moves_the_counter_past_it() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network_id, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
-        let joiner = Peer::bind().await;
-
-        let connection = member_dial(&member, &node, network_id).await;
-        announce(&connection, joined(&joiner.addr(), 9, member.id())).await;
+        let (member, node, _network_id, joiner, _connection) = announce_new_member(9).await;
 
         let record = read_record(&node.config);
-        let entry = record["nodes"]
-            .as_array()
-            .expect("a node list")
-            .iter()
-            .find(|entry| entry["id"].as_str() == Some(joiner.id().to_string().as_str()))
-            .unwrap_or_else(|| panic!("the announced node is listed: {record}"));
-        assert_eq!(entry["change"]["stamp"].as_u64(), Some(9), "{record}");
+        let entry = entry_for(&record, joiner.id());
         assert_eq!(
-            entry["change"]["by"].as_str(),
-            Some(member.id().to_string().as_str()),
+            change_of(entry),
+            (
+                Some("joined"),
+                Some(9),
+                Some(member.id().to_string().as_str())
+            ),
             "recorded by the node that made the change, not the one it was told to: {record}",
         );
         assert_eq!(record["counter"].as_u64(), Some(9), "{record}");
@@ -746,9 +680,7 @@ async fn an_announcement_keeps_its_stamp_and_moves_the_counter_past_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_announcement_naming_this_node_is_dropped() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network_id, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (member, node, network_id) = member_node().await;
 
         let connection = member_dial(&member, &node, network_id).await;
         announce(&connection, joined(&node.addr(), 2, member.id())).await;
@@ -758,7 +690,7 @@ async fn an_announcement_naming_this_node_is_dropped() {
             .network()
             .await
             .expect("the node reports its network");
-        let members: Vec<NodeId> = network.members.iter().map(|member| member.node).collect();
+        let members = member_ids(&network);
         assert_eq!(
             members,
             [member.id()],
@@ -797,7 +729,7 @@ async fn the_join_protocol_does_not_ask_whether_the_dialler_is_a_member() {
             "the node made a network out of the join"
         );
         assert_eq!(
-            own.members.iter().map(|m| m.node).collect::<Vec<_>>(),
+            member_ids(&own),
             vec![stranger.id()],
             "the dialler became a member: {own:?}"
         );
@@ -865,10 +797,7 @@ async fn a_join_connection_that_offers_nothing_is_closed() {
         let node = TestNode::spawn().await;
         let stranger = Peer::bind().await;
 
-        let connection = stranger
-            .dial(node.addr(), JOIN_ALPN)
-            .await
-            .expect("a node offers the join protocol to anyone who asks");
+        let connection = stranger.open(&node, JOIN_ALPN).await;
         let (mut send, _recv) = connection
             .open_bi()
             .await
@@ -896,35 +825,16 @@ async fn a_join_connection_that_offers_nothing_is_closed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_is_answered_a_pong_for_the_nonce_it_sent() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network_id, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (member, node, network_id) = member_node().await;
 
         let connection = member_dial(&member, &node, network_id).await;
-        let (mut send, mut recv) = connection
-            .open_bi()
-            .await
-            .expect("a member may open a stream");
-
         let nonce = [0x11u8; NONCE_LEN];
-        write_frame(&mut send, &MemberWire::Ping { nonce })
-            .await
-            .expect("send a ping");
-        send.finish().expect("finish the stream");
-
-        let answer = read_frame(&mut recv).await;
-        let MemberWire::Pong { nonce: echoed } = answer else {
-            panic!("a ping was answered with {answer:?}, not a pong");
-        };
+        let echoed = ping_on(&connection, nonce).await;
         assert_eq!(echoed, nonce, "a pong answers the ping it was sent for");
 
-        let mut client = node.client().await;
-        let network = client
-            .network()
-            .await
-            .expect("the node reports its network");
+        let network = node.network().await;
         assert_eq!(
-            network.members.iter().map(|m| m.node).collect::<Vec<_>>(),
+            member_ids(&network),
             vec![member.id()],
             "a ping added no member: {network:?}",
         );
@@ -938,9 +848,8 @@ async fn a_member_is_answered_a_pong_for_the_nonce_it_sent() {
 async fn a_pong_for_another_ping_is_not_taken_as_an_answer() {
     bounded(async {
         let member = Peer::bind_member(WrongNonceMember).await;
-        let (mut config, _network_id, dir) = seeded_config(&[member.addr()]);
-        config.ping_limit = PING_LIMIT;
-        let node = TestNode::spawn_in(config, dir).await;
+        let (node, _network_id) =
+            seeded_node_with(&[member.addr()], |config| config.ping_limit = PING_LIMIT).await;
 
         let mut client = node.client().await;
         until_held(&mut client, member.id()).await;
@@ -976,28 +885,14 @@ async fn a_pong_for_another_ping_is_not_taken_as_an_answer() {
 async fn a_member_may_ping_again_on_the_connection_it_already_has() {
     bounded(async {
         let member = Peer::bind().await;
-        let (mut config, network_id, dir) = seeded_config(&[member.addr()]);
-        config.idle_limit = IDLE;
-        let node = TestNode::spawn_in(config, dir).await;
+        let (node, network_id) =
+            seeded_node_with(&[member.addr()], |config| config.idle_limit = IDLE).await;
 
         let connection = member_dial(&member, &node, network_id).await;
 
         for round in 0..2 {
-            let (mut send, mut recv) = connection
-                .open_bi()
-                .await
-                .expect("a member may open another stream on the connection it has");
-
             let nonce = [0x20u8 + round; NONCE_LEN];
-            write_frame(&mut send, &MemberWire::Ping { nonce })
-                .await
-                .expect("send a ping");
-            send.finish().expect("finish the stream");
-
-            let answer = read_frame(&mut recv).await;
-            let MemberWire::Pong { nonce: echoed } = answer else {
-                panic!("the second ping was answered with {answer:?}, not a pong");
-            };
+            let echoed = ping_on(&connection, nonce).await;
             assert_eq!(
                 echoed, nonce,
                 "the pong answers the ping it was sent for: {round}"
@@ -1015,8 +910,7 @@ async fn a_second_ping_reuses_the_connection_this_node_already_holds() {
         let member = CountingMember::default();
         let s = Peer::bind_member(member.clone()).await;
 
-        let (config, _network_id, dir) = seeded_config(&[s.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (node, _network_id) = seeded_node(&[s.addr()]).await;
         let mut client = node.client().await;
         until_held(&mut client, s.id()).await;
 
@@ -1050,10 +944,7 @@ async fn a_join_that_never_offers_anything_is_dropped_within_the_limit() {
         let node = spawn_changing_config(|config| config.join_limit = JOIN_LIMIT).await;
         let stranger = Peer::bind().await;
 
-        let connection = stranger
-            .dial(node.addr(), JOIN_ALPN)
-            .await
-            .expect("a node offers the join protocol to anyone who asks");
+        let connection = stranger.open(&node, JOIN_ALPN).await;
 
         let started = Instant::now();
         let reason = refusal(&connection).await;
@@ -1097,12 +988,8 @@ async fn a_node_does_not_answer_a_protocol_it_did_not_register() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_never_answers_costs_only_the_announcement_limit() {
     bounded(async {
-        let a = spawn_changing_config(|config| config.announce_timeout = ANNOUNCE_LIMIT).await;
-        let b = TestNode::spawn().await;
-
-        let invite_b = issue(&a).await;
-        let mut client_b = b.client().await;
-        client_b.join(&invite_b).await.expect("B joins A");
+        let (a, b, _, mut client_b) =
+            pair_joined_with(|config| config.announce_timeout = ANNOUNCE_LIMIT).await;
 
         let silent = Peer::bind_member(SilentMemberHandler).await;
         let invite_s = issue(&a).await;
@@ -1160,7 +1047,7 @@ async fn a_node_holds_a_connection_to_a_member_it_reached() {
         b.client().await.join(&invite_b).await.expect("B joins A");
         reach(&a, b.id()).await;
 
-        let network_a = a.client().await.network().await.expect("network on A");
+        let network_a = a.network().await;
         assert_eq!(
             network_a
                 .member(b.id())
@@ -1180,76 +1067,14 @@ async fn reach(node: &TestNode, member: NodeId) {
         .expect("the node reaches its member");
 }
 
-#[derive(Debug)]
-pub struct Peer {
-    endpoint: Endpoint,
-    router: Option<Router>,
-}
+use crate::peer::MEMBER_ALPN;
+pub(crate) use crate::peer::Peer;
 
 impl Peer {
-    pub async fn bind() -> Peer {
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .portmapper_config(PortmapperConfig::Disabled)
-            .bind()
+    pub async fn open(&self, node: &TestNode, alpn: &[u8]) -> Connection {
+        self.dial(node.addr(), alpn)
             .await
-            .expect("bind a test peer");
-        Peer {
-            endpoint,
-            router: None,
-        }
-    }
-
-    pub async fn bind_member(handler: impl ProtocolHandler) -> Peer {
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .portmapper_config(PortmapperConfig::Disabled)
-            .bind()
-            .await
-            .expect("bind a test peer");
-
-        let router = Router::builder(endpoint.clone())
-            .accept(MEMBER_ALPN, handler)
-            .spawn();
-
-        Peer {
-            endpoint,
-            router: Some(router),
-        }
-    }
-
-    pub async fn bind_with(alpn: &[u8], handler: impl ProtocolHandler) -> Peer {
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .portmapper_config(PortmapperConfig::Disabled)
-            .bind()
-            .await
-            .expect("bind a test peer");
-
-        let router = Router::builder(endpoint.clone())
-            .accept(alpn, handler)
-            .spawn();
-
-        Peer {
-            endpoint,
-            router: Some(router),
-        }
-    }
-
-    pub fn id(&self) -> NodeId {
-        self.endpoint.id().into()
-    }
-
-    pub fn addr(&self) -> EndpointAddr {
-        self.endpoint.addr()
-    }
-
-    pub async fn dial(&self, node: EndpointAddr, alpn: &[u8]) -> Result<Connection, ConnectError> {
-        self.endpoint.connect(node, alpn).await
-    }
-
-    pub async fn close(self) {
-        if let Some(router) = self.router {
-            let _ = router.shutdown().await;
-        }
-        self.endpoint.close().await;
+            .expect("a node offers its protocols to anyone who asks")
     }
 }
 
@@ -1498,10 +1323,7 @@ async fn greet_with(
 }
 
 async fn member_dial(member: &Peer, node: &TestNode, network: NetworkId) -> Connection {
-    let connection = member
-        .dial(node.addr(), MEMBER_ALPN)
-        .await
-        .expect("a member of this node's network is let in");
+    let connection = member.open(node, MEMBER_ALPN).await;
     let answer = greet(&connection, network, Vec::new()).await;
     assert!(
         matches!(answer, MemberWire::Sync { .. }),
@@ -1509,6 +1331,16 @@ async fn member_dial(member: &Peer, node: &TestNode, network: NetworkId) -> Conn
     );
 
     connection
+}
+
+pub(crate) async fn assert_refused_before_anything_was_sent(
+    connection: &iroh::endpoint::Connection,
+    recv: &mut iroh::endpoint::RecvStream,
+) {
+    let reason = refusal(connection).await;
+    assert!(reason.contains("not a member"), "refused: {reason:?}");
+    let rest = recv.read_to_end(1 << 16).await.unwrap_or_default();
+    assert!(rest.is_empty(), "nothing was sent before the refusal");
 }
 
 pub(crate) async fn refusal(connection: &Connection) -> String {
@@ -1526,10 +1358,7 @@ async fn offer(
     secret: [u8; 32],
     joiner: EndpointAddr,
 ) -> JoinWire {
-    let connection = dialler
-        .dial(node.addr(), JOIN_ALPN)
-        .await
-        .expect("a node offers the join protocol to anyone who asks");
+    let connection = dialler.open(node, JOIN_ALPN).await;
 
     let (mut send, mut recv) = connection.open_bi().await.expect("open a join stream");
 
@@ -1567,6 +1396,43 @@ async fn announce(connection: &Connection, entry: EntryWire) {
         matches!(reply, MemberWire::Ack),
         "the node answered {reply:?}, not an acknowledgement"
     );
+}
+
+async fn ping_on(connection: &Connection, nonce: [u8; NONCE_LEN]) -> [u8; NONCE_LEN] {
+    let (mut send, mut recv) = connection
+        .open_bi()
+        .await
+        .expect("a member may open another stream on the connection it has");
+
+    write_frame(&mut send, &MemberWire::Ping { nonce })
+        .await
+        .expect("send a ping");
+    send.finish().expect("finish the stream");
+
+    let answer = read_frame(&mut recv).await;
+    let MemberWire::Pong { nonce: echoed } = answer else {
+        panic!("a ping was answered with {answer:?}, not a pong");
+    };
+    echoed
+}
+
+async fn announce_new_member(stamp: u64) -> (Peer, TestNode, NetworkId, Peer, Connection) {
+    let (member, node, network_id) = member_node().await;
+    let joiner = Peer::bind().await;
+
+    let connection = member_dial(&member, &node, network_id).await;
+    announce(&connection, joined(&joiner.addr(), stamp, member.id())).await;
+
+    (member, node, network_id, joiner, connection)
+}
+
+fn change_of(entry: &serde_json::Value) -> (Option<&str>, Option<u64>, Option<&str>) {
+    let change = &entry["change"];
+    (
+        change["status"].as_str(),
+        change["stamp"].as_u64(),
+        change["by"].as_str(),
+    )
 }
 
 fn sorted_record(config: &noos_node::Config) -> serde_json::Value {
@@ -1650,7 +1516,7 @@ enum ForwardWire {
 
 #[cfg(unix)]
 async fn exposing_node(member: &Peer) -> (TestNode, NetworkId, tokio::net::UnixListener) {
-    let (config, network, dir) = seeded_config(&[member.addr()]);
+    let (config, network, dir) = crate::common::seeded_config(&[member.addr()]);
     let path = dir.path().join("web.sock");
     let listener = tokio::net::UnixListener::bind(&path).expect("bind the exposed socket");
     let node = TestNode::spawn_in(config, dir).await;
@@ -1689,6 +1555,31 @@ async fn open_forward(
 }
 
 #[cfg(unix)]
+async fn assert_forward_refused(
+    dialler: &Peer,
+    node: &TestNode,
+    network: NetworkId,
+    listener: &tokio::net::UnixListener,
+) {
+    let connection = dialler.open(node, FORWARD_ALPN).await;
+    let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
+    let open = ForwardWire::Open {
+        network: *network.as_bytes(),
+        name: "web".to_owned(),
+    };
+    write_frame(&mut send, &open).await.ok();
+
+    let reason = refusal(&connection).await;
+    assert!(reason.contains("not a member"), "{reason:?}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err(),
+        "the exposed socket was never connected to"
+    );
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_cannot_reach_an_exposed_socket() {
     bounded(async {
@@ -1696,25 +1587,7 @@ async fn a_stranger_cannot_reach_an_exposed_socket() {
         let (node, network, listener) = exposing_node(&member).await;
         let stranger = Peer::bind().await;
 
-        let connection = stranger
-            .dial(node.addr(), FORWARD_ALPN)
-            .await
-            .expect("a node offers the forward protocol to anyone who asks");
-        let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
-        let open = ForwardWire::Open {
-            network: *network.as_bytes(),
-            name: "web".to_owned(),
-        };
-        write_frame(&mut send, &open).await.ok();
-
-        let reason = refusal(&connection).await;
-        assert!(reason.contains("not a member"), "{reason:?}");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), listener.accept())
-                .await
-                .is_err(),
-            "the exposed socket was never connected to"
-        );
+        assert_forward_refused(&stranger, &node, network, &listener).await;
 
         stranger.close().await;
         member.close().await;
@@ -1729,25 +1602,7 @@ async fn a_member_claiming_another_network_cannot_reach_an_exposed_socket() {
         let member = Peer::bind().await;
         let (node, _network, listener) = exposing_node(&member).await;
 
-        let connection = member
-            .dial(node.addr(), FORWARD_ALPN)
-            .await
-            .expect("a node offers the forward protocol");
-        let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
-        let open = ForwardWire::Open {
-            network: *NetworkId::generate().as_bytes(),
-            name: "web".to_owned(),
-        };
-        write_frame(&mut send, &open).await.ok();
-
-        let reason = refusal(&connection).await;
-        assert!(reason.contains("not a member"), "{reason:?}");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), listener.accept())
-                .await
-                .is_err(),
-            "the exposed socket was never connected to"
-        );
+        assert_forward_refused(&member, &node, NetworkId::generate(), &listener).await;
 
         member.close().await;
     })
@@ -1761,18 +1616,12 @@ async fn a_member_reaches_only_the_names_a_node_exposes() {
         let member = Peer::bind().await;
         let (node, network, listener) = exposing_node(&member).await;
 
-        let connection = member
-            .dial(node.addr(), FORWARD_ALPN)
-            .await
-            .expect("a node offers the forward protocol");
+        let connection = member.open(&node, FORWARD_ALPN).await;
         let (_send, _recv, answer) = open_forward(&connection, network, "db").await;
         assert!(matches!(answer, ForwardWire::NotExposed), "{answer:?}");
         close_connection(&connection);
 
-        let connection = member
-            .dial(node.addr(), FORWARD_ALPN)
-            .await
-            .expect("a node offers the forward protocol");
+        let connection = member.open(&node, FORWARD_ALPN).await;
         let (mut send, mut recv, answer) = open_forward(&connection, network, "web").await;
         assert!(matches!(answer, ForwardWire::Connected), "{answer:?}");
 
@@ -1802,10 +1651,7 @@ async fn a_name_with_nothing_accepting_is_answered_could_not_connect() {
         let (node, network, listener) = exposing_node(&member).await;
         drop(listener);
 
-        let connection = member
-            .dial(node.addr(), FORWARD_ALPN)
-            .await
-            .expect("a node offers the forward protocol");
+        let connection = member.open(&node, FORWARD_ALPN).await;
         let (_send, _recv, answer) = open_forward(&connection, network, "web").await;
         assert!(matches!(answer, ForwardWire::CouldNotConnect), "{answer:?}");
 
@@ -1835,12 +1681,7 @@ fn some_command() -> Vec<Vec<u8>> {
     vec![b"noos-no-such-program".to_vec(), b"an argument".to_vec()]
 }
 
-fn runs_log(config: &noos_node::Config) -> Vec<String> {
-    match std::fs::read_to_string(config.runs_log_path()) {
-        Ok(text) => text.lines().map(str::to_owned).collect(),
-        Err(_) => Vec::new(),
-    }
-}
+use crate::peer::runs_log;
 
 async fn start_run(
     connection: &Connection,
@@ -1856,18 +1697,24 @@ async fn start_run(
     (send, recv)
 }
 
+async fn run_some_command(
+    member: &Peer,
+    node: &TestNode,
+    network: NetworkId,
+) -> (Connection, RunWire) {
+    let connection = member.open(node, RUN_ALPN).await;
+    let (_send, mut recv) = start_run(&connection, network, some_command()).await;
+    let answer: RunWire = read_frame(&mut recv).await;
+    (connection, answer)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_cannot_run_a_command() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (member, node, network) = member_node().await;
         let stranger = Peer::bind().await;
 
-        let connection = stranger
-            .dial(node.addr(), RUN_ALPN)
-            .await
-            .expect("a node offers the run protocol to anyone who asks");
+        let connection = stranger.open(&node, RUN_ALPN).await;
         if let Ok((mut send, _recv)) = connection.open_bi().await {
             let start = RunWire::Start {
                 network: *network.as_bytes(),
@@ -1889,19 +1736,9 @@ async fn a_stranger_cannot_run_a_command() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_claiming_another_network_cannot_run_a_command() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, _network, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
-        node.client()
-            .await
-            .accept_runs_add(member.id())
-            .await
-            .expect("let the member run commands");
+        let (member, node, _network) = allowed_member_node().await;
 
-        let connection = member
-            .dial(node.addr(), RUN_ALPN)
-            .await
-            .expect("a node offers the run protocol");
+        let connection = member.open(&node, RUN_ALPN).await;
         let _streams = start_run(&connection, NetworkId::generate(), some_command()).await;
 
         let reason = refusal(&connection).await;
@@ -1916,16 +1753,9 @@ async fn a_member_claiming_another_network_cannot_run_a_command() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_not_allowed_is_refused_and_the_refusal_logged() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
+        let (member, node, network) = member_node().await;
 
-        let connection = member
-            .dial(node.addr(), RUN_ALPN)
-            .await
-            .expect("a node offers the run protocol");
-        let (_send, mut recv) = start_run(&connection, network, some_command()).await;
-        let answer: RunWire = read_frame(&mut recv).await;
+        let (connection, answer) = run_some_command(&member, &node, network).await;
 
         assert!(matches!(answer, RunWire::NotAllowed), "{answer:?}");
         let lines = runs_log(&node.config);
@@ -1948,21 +1778,9 @@ async fn a_member_not_allowed_is_refused_and_the_refusal_logged() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_that_cannot_start_is_answered_could_not_start() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
-        node.client()
-            .await
-            .accept_runs_add(member.id())
-            .await
-            .expect("let the member run commands");
+        let (member, node, network) = allowed_member_node().await;
 
-        let connection = member
-            .dial(node.addr(), RUN_ALPN)
-            .await
-            .expect("a node offers the run protocol");
-        let (_send, mut recv) = start_run(&connection, network, some_command()).await;
-        let answer: RunWire = read_frame(&mut recv).await;
+        let (connection, answer) = run_some_command(&member, &node, network).await;
 
         assert!(matches!(answer, RunWire::CouldNotStart), "{answer:?}");
 
@@ -1976,19 +1794,9 @@ async fn a_command_that_cannot_start_is_answered_could_not_start() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_allowed_member_runs_a_command() {
     bounded(async {
-        let member = Peer::bind().await;
-        let (config, network, dir) = seeded_config(&[member.addr()]);
-        let node = TestNode::spawn_in(config, dir).await;
-        node.client()
-            .await
-            .accept_runs_add(member.id())
-            .await
-            .expect("let the member run commands");
+        let (member, node, network) = allowed_member_node().await;
 
-        let connection = member
-            .dial(node.addr(), RUN_ALPN)
-            .await
-            .expect("a node offers the run protocol");
+        let connection = member.open(&node, RUN_ALPN).await;
         let command = vec![b"printf".to_vec(), b"%s".to_vec(), b"hi there".to_vec()];
         let (mut send, mut recv) = start_run(&connection, network, command).await;
         let answer: RunWire = read_frame(&mut recv).await;

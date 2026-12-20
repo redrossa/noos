@@ -1,61 +1,20 @@
-use std::process::Output;
+#[cfg(unix)]
+use std::path::PathBuf;
 
-use crate::common::Noos;
+#[cfg(unix)]
+use tempfile::TempDir;
+
 #[cfg(unix)]
 use crate::common::{Inviter, joined_node};
-
-fn run(noos: &mut Noos, args: &[&str]) -> Output {
-    noos.reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary")
-}
-
-fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-
-    String::from_utf8(output.stdout).expect("UTF-8 output")
-}
-
-fn fails_with(noos: &mut Noos, args: &[&str], error: &str) {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "`noos {}`: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, error, "`noos {}`", args.join(" "));
-    assert!(
-        output.stdout.is_empty(),
-        "`noos {}` printed",
-        args.join(" ")
-    );
-}
+use crate::common::{Noos, fails_with, stdout_of};
 
 #[cfg(unix)]
 fn listing(entries: &[(&str, &std::path::Path)]) -> String {
-    use std::fmt::Write as _;
-    let width = entries
+    let shown: Vec<(&str, std::path::Display)> = entries
         .iter()
-        .map(|(name, _)| name.len())
-        .max()
-        .unwrap_or(0)
-        + 2;
-    entries
-        .iter()
-        .fold(String::new(), |mut text, (name, path)| {
-            let _ = writeln!(text, "{name:width$}{}", path.display());
-            text
-        })
+        .map(|(name, path)| (*name, path.display()))
+        .collect();
+    crate::common::listing_of(&shown)
 }
 
 #[test]
@@ -87,11 +46,10 @@ fn a_name_that_is_not_valid_is_a_usage_error() {
     ] {
         for args in [vec!["expose", name, "web.sock"], vec!["unexpose", name]] {
             let output = Noos::new().args(&args).output().expect("run noos");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.code(), Some(2), "`noos {args:?}`: {stderr}");
-            assert!(
-                stderr.starts_with("error: invalid value"),
-                "clap's usage error for `noos {args:?}`: {stderr}",
+            crate::common::assert_clap_refuses(
+                &output,
+                &format!("`noos {args:?}`"),
+                "error: invalid value",
             );
             assert_eq!(output.stdout, b"");
         }
@@ -280,12 +238,18 @@ fn unexposing_a_name_stops_listing_it() {
 }
 
 #[cfg(unix)]
-#[test]
-fn exposed_names_survive_a_restart() {
+fn exposing_web() -> (TempDir, PathBuf, Noos) {
     let sockets = tempfile::tempdir().expect("a folder for sockets");
     let web = sockets.path().join("web.sock");
     let mut noos = Noos::new();
     stdout_of(&mut noos, &["expose", "web", web.to_str().unwrap()]);
+    (sockets, web, noos)
+}
+
+#[cfg(unix)]
+#[test]
+fn exposed_names_survive_a_restart() {
+    let (_sockets, web, mut noos) = exposing_web();
 
     stdout_of(&mut noos, &["stop"]);
     assert!(
@@ -304,10 +268,7 @@ fn exposed_names_survive_a_restart() {
 fn the_exposed_names_are_kept_private() {
     use std::os::unix::fs::PermissionsExt;
 
-    let sockets = tempfile::tempdir().expect("a folder for sockets");
-    let web = sockets.path().join("web.sock");
-    let mut noos = Noos::new();
-    stdout_of(&mut noos, &["expose", "web", web.to_str().unwrap()]);
+    let (_sockets, _web, noos) = exposing_web();
 
     let mode = std::fs::metadata(noos.config().exposed_path())
         .expect("the exposed names are kept")

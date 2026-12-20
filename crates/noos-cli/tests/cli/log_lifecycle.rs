@@ -123,6 +123,25 @@ fn utc(secs: u64) -> String {
     format!("{secs} seconds after 1970-01-01T00:00:00Z")
 }
 
+pub(crate) fn assert_started_and_stopped(
+    text: &str,
+    from: u64,
+    stopping: u64,
+    reason: &str,
+    to: u64,
+) {
+    let lines = lines(text);
+    assert_eq!(lines.len(), 2, "two lines: {text:?}");
+    assert_started(lines[0], from, stopping);
+    assert_stopped(lines[1], reason, stopping, to);
+}
+
+fn assert_only_started(text: &str, from: u64, to: u64) {
+    let lines = lines(text);
+    assert_eq!(lines.len(), 1, "only the started line: {text:?}");
+    assert_started(lines[0], from, to);
+}
+
 pub(crate) fn lines(log: &str) -> Vec<&str> {
     assert!(
         log.is_empty() || log.ends_with('\n'),
@@ -137,6 +156,49 @@ fn foreground(dir: &tempfile::TempDir, before: usize) -> (Noos, Running) {
     node.client();
     wait_for_lines(node.config(), before + 1);
     (node, running)
+}
+
+fn home() -> (tempfile::TempDir, Noos) {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let run = Noos::in_dir(&dir);
+    (dir, run)
+}
+
+fn broken_after_a_run() -> (tempfile::TempDir, Noos, [u64; 3]) {
+    let (dir, run) = home();
+    let times = run_and_stop(&dir, 0);
+    fs::write(run.config().network_path(), "not a record").expect("write a broken record");
+    (dir, run, times)
+}
+
+fn foreground_node() -> (tempfile::TempDir, u64, Noos, Running) {
+    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
+    let from = now();
+    let (node, running) = foreground(&dir, 0);
+    (dir, from, node, running)
+}
+
+fn assert_stop_logged(
+    node: &Noos,
+    from: u64,
+    running: &mut Running,
+    reason: &str,
+    stop: impl FnOnce(&mut Running),
+) {
+    let stopping = now();
+    stop(running);
+    exits_quietly(running);
+    let to = now();
+
+    assert_started_and_stopped(&log(node.config()), from, stopping, reason, to);
+}
+
+fn background_node() -> (tempfile::TempDir, Noos, u64) {
+    let (dir, mut run) = home();
+    let from = now();
+    run.arg("start").assert().success();
+    wait_for_lines(run.config(), 1);
+    (dir, run, from)
 }
 
 fn exits_quietly(running: &mut Running) {
@@ -189,26 +251,19 @@ fn the_stopped_line_names_the_time_and_reason() {
 
 #[test]
 fn a_background_node_logs_that_it_started() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
+    let (_dir, mut run) = home();
 
     let from = now();
     run.arg("start").assert().success().stdout("").stderr("");
     let text = wait_for_lines(run.config(), 1);
     let to = now();
 
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 1, "one line: {text:?}");
-    assert_started(lines[0], from, to);
+    assert_only_started(&text, from, to);
 }
 
 #[test]
 fn noos_stop_is_logged_for_a_background_node() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
-    let from = now();
-    run.arg("start").assert().success();
-    wait_for_lines(run.config(), 1);
+    let (_dir, mut run, from) = background_node();
 
     let stopping = now();
     run.reset_args()
@@ -220,10 +275,7 @@ fn noos_stop_is_logged_for_a_background_node() {
     let text = wait_for_lines(run.config(), 2);
     let to = now();
 
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "noos stop", stopping, to);
+    assert_started_and_stopped(&text, from, stopping, "noos stop", to);
 }
 
 #[cfg(target_os = "linux")]
@@ -231,11 +283,7 @@ fn noos_stop_is_logged_for_a_background_node() {
 fn sigterm_is_logged_for_a_background_node() {
     use crate::common::{node_processes, signal};
 
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
-    let from = now();
-    run.arg("start").assert().success();
-    wait_for_lines(run.config(), 1);
+    let (_dir, run, from) = background_node();
     let nodes = node_processes(run.config());
     assert_eq!(nodes.len(), 1, "one node runs there: {nodes:?}");
 
@@ -246,98 +294,56 @@ fn sigterm_is_logged_for_a_background_node() {
     });
     let to = now();
 
-    let text = log(run.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "SIGTERM", stopping, to);
+    assert_started_and_stopped(&log(run.config()), from, stopping, "SIGTERM", to);
 }
 
 #[test]
 fn noos_stop_is_logged_for_a_foreground_node() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let from = now();
-    let (node, mut running) = foreground(&dir, 0);
+    let (dir, from, node, mut running) = foreground_node();
 
-    let stopping = now();
-    Noos::in_dir(&dir)
-        .arg("stop")
-        .assert()
-        .success()
-        .stdout("")
-        .stderr("");
-    exits_quietly(&mut running);
-    let to = now();
-
-    let text = log(node.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "noos stop", stopping, to);
+    assert_stop_logged(&node, from, &mut running, "noos stop", |_| {
+        Noos::in_dir(&dir)
+            .arg("stop")
+            .assert()
+            .success()
+            .stdout("")
+            .stderr("");
+    });
 }
 
 #[test]
 fn a_shutdown_request_is_logged_as_noos_stop() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let from = now();
-    let (node, mut running) = foreground(&dir, 0);
+    let (_dir, from, node, mut running) = foreground_node();
 
-    let stopping = now();
-    shutdown_node(node.config()).expect("the node answers the shutdown request");
-    exits_quietly(&mut running);
-    let to = now();
-
-    let text = log(node.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "noos stop", stopping, to);
+    assert_stop_logged(&node, from, &mut running, "noos stop", |_| {
+        shutdown_node(node.config()).expect("the node answers the shutdown request");
+    });
 }
 
 #[cfg(unix)]
 #[test]
 fn sigterm_is_logged_for_a_foreground_node() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let from = now();
-    let (node, mut running) = foreground(&dir, 0);
+    let (_dir, from, node, mut running) = foreground_node();
 
-    let stopping = now();
-    running.signal("TERM");
-    exits_quietly(&mut running);
-    let to = now();
-
-    let text = log(node.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "SIGTERM", stopping, to);
+    assert_stop_logged(&node, from, &mut running, "SIGTERM", |running| {
+        running.signal("TERM");
+    });
 }
 
 #[cfg(unix)]
 #[test]
 fn sigint_is_logged_as_ctrl_c() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let from = now();
-    let (node, mut running) = foreground(&dir, 0);
+    let (_dir, from, node, mut running) = foreground_node();
 
-    let stopping = now();
-    running.signal("INT");
-    exits_quietly(&mut running);
-    let to = now();
-
-    let text = log(node.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "Ctrl+C", stopping, to);
+    assert_stop_logged(&node, from, &mut running, "Ctrl+C", |running| {
+        running.signal("INT");
+    });
 }
 
 #[cfg(unix)]
 #[test]
 fn sighup_writes_nothing() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let from = now();
-    let (node, mut running) = foreground(&dir, 0);
+    let (_dir, from, node, mut running) = foreground_node();
     let id = node.client().node_id();
 
     running.signal("HUP");
@@ -347,23 +353,14 @@ fn sighup_writes_nothing() {
         "SIGHUP must not stop the node"
     );
 
-    let stopping = now();
-    running.signal("TERM");
-    exits_quietly(&mut running);
-    let to = now();
-
-    let text = log(node.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "SIGTERM", stopping, to);
+    assert_stop_logged(&node, from, &mut running, "SIGTERM", |running| {
+        running.signal("TERM");
+    });
 }
 
 #[test]
 fn a_killed_node_leaves_only_its_started_line() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let from = now();
-    let (node, mut running) = foreground(&dir, 0);
+    let (_dir, from, node, mut running) = foreground_node();
     let to = now();
 
     #[cfg(unix)]
@@ -376,30 +373,24 @@ fn a_killed_node_leaves_only_its_started_line() {
     running.kill();
 
     let text = log(node.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 1, "only the started line: {text:?}");
-    assert_started(lines[0], from, to);
+    assert_only_started(&text, from, to);
 }
 
 #[test]
 fn the_started_line_is_there_when_noos_start_returns() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
+    let (_dir, mut run) = home();
 
     let from = now();
     run.arg("start").assert().success();
     let to = now();
 
     let text = log(run.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 1, "the started line is there: {text:?}");
-    assert_started(lines[0], from, to);
+    assert_only_started(&text, from, to);
 }
 
 #[test]
 fn a_foreground_node_has_logged_its_start_once_it_answers() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut node = Noos::in_dir(&dir);
+    let (_dir, mut node) = home();
 
     let from = now();
     let _running = node.args(FOREGROUND).spawn();
@@ -407,15 +398,12 @@ fn a_foreground_node_has_logged_its_start_once_it_answers() {
     let to = now();
 
     let text = log(node.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 1, "the started line is there: {text:?}");
-    assert_started(lines[0], from, to);
+    assert_only_started(&text, from, to);
 }
 
 #[test]
 fn a_restart_logs_the_stop_before_the_next_start() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
+    let (_dir, mut run) = home();
 
     let from = now();
     run.arg("start").assert().success();
@@ -443,8 +431,7 @@ fn a_restart_logs_the_stop_before_the_next_start() {
 
 #[test]
 fn the_log_is_only_appended_to() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
+    let (dir, mut run) = home();
     write_log(run.config(), EARLIER);
 
     let first = now();
@@ -481,10 +468,7 @@ fn run_and_stop(dir: &tempfile::TempDir, before: usize) -> [u64; 3] {
 
 #[test]
 fn a_failed_background_start_ends_the_log_with_its_error() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
-    let [from, stopping, to] = run_and_stop(&dir, 0);
-    fs::write(run.config().network_path(), "not a record").expect("write a broken record");
+    let (_dir, mut run, [from, stopping, to]) = broken_after_a_run();
 
     let output = run.arg("start").output().expect("run noos start");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -517,10 +501,7 @@ fn a_failed_background_start_ends_the_log_with_its_error() {
 
 #[test]
 fn a_failed_foreground_start_leaves_the_log_as_it_was() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
-    let [from, stopping, to] = run_and_stop(&dir, 0);
-    fs::write(run.config().network_path(), "not a record").expect("write a broken record");
+    let (_dir, mut run, [from, stopping, to]) = broken_after_a_run();
     let before = log(run.config());
 
     let output = run.args(FOREGROUND).output().expect("run noos start");
@@ -542,17 +523,12 @@ fn a_failed_foreground_start_leaves_the_log_as_it_was() {
 
     let text = log(run.config());
     assert_eq!(text, before, "the log is as it was");
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "the first node's two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "noos stop", stopping, to);
+    assert_started_and_stopped(&text, from, stopping, "noos stop", to);
 }
 
 #[test]
 fn a_start_refused_for_a_taken_folder_writes_nothing() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let from = now();
-    let (node, mut running) = foreground(&dir, 0);
+    let (dir, from, node, mut running) = foreground_node();
 
     let mut second = Noos::in_dir(&dir);
     let output = second.args(FOREGROUND).output().expect("run noos start");
@@ -562,16 +538,9 @@ fn a_start_refused_for_a_taken_folder_writes_nothing() {
         "{output:?}",
     );
 
-    let stopping = now();
-    Noos::in_dir(&dir).arg("stop").assert().success();
-    exits_quietly(&mut running);
-    let to = now();
-
-    let text = log(node.config());
-    let lines = lines(&text);
-    assert_eq!(lines.len(), 2, "the first node's two lines: {text:?}");
-    assert_started(lines[0], from, stopping);
-    assert_stopped(lines[1], "noos stop", stopping, to);
+    assert_stop_logged(&node, from, &mut running, "noos stop", |_| {
+        Noos::in_dir(&dir).arg("stop").assert().success();
+    });
 }
 
 #[cfg(unix)]
@@ -588,8 +557,7 @@ fn log_mode(config: &Config) -> u32 {
 #[cfg(unix)]
 #[test]
 fn a_background_node_s_log_is_private() {
-    let dir = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = Noos::in_dir(&dir);
+    let (_dir, mut run) = home();
     run.arg("start").assert().success();
     wait_for_lines(run.config(), 1);
 

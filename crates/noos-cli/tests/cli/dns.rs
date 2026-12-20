@@ -1,21 +1,15 @@
 use std::{
-    io::{Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     thread,
     time::{Duration, Instant},
 };
 
-use noos_node::NodeId;
-use tempfile::TempDir;
-
-use crate::common::{Inviter, LocalNode, Noos, node_id, node_running};
+use crate::common::stdout_of;
+use crate::common::{Inviter, LocalNode, Noos, TwoNodes, node_running, quiet};
 use crate::dns_lookups::{answer_on_a_port_of_its_own, dns_at, dns_port};
 use crate::services::{Member, listing as services_listing, until_services};
-use crate::tcp::{echoes, free_port, has_ipv6, read_to_close};
+use crate::support::serving::{Serving, label};
+use crate::tcp::{connect, echoes, free_port, has_ipv6, read_to_close};
 
 const DNS_VAR: &str = "NOOS_TEST_DNS_ADDRESSES";
 
@@ -54,90 +48,17 @@ fn tcp(port: u16) -> String {
 
 struct Backend {
     port: u16,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    _serving: Serving,
 }
 
 impl Backend {
     fn serve(label: &'static str) -> Self {
         let port = free_port();
-        let addr = SocketAddr::new(BACKEND_HOST, port);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let listener = loop {
-            match TcpListener::bind(addr) {
-                Ok(listener) => break listener,
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => panic!("bind {addr}: {err}"),
-            }
-        };
-        listener
-            .set_nonblocking(true)
-            .expect("a listener that can be stopped");
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        stream.set_nonblocking(false).expect("a blocking stream");
-                        thread::spawn(move || {
-                            let mut writer = stream.try_clone().expect("clone the stream");
-                            let mut reader = stream;
-                            if writer.write_all(format!("{label}\n").as_bytes()).is_ok() {
-                                let _ = std::io::copy(&mut reader, &mut writer);
-                            }
-                        });
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
         Self {
             port,
-            stop,
-            thread: Some(thread),
+            _serving: Serving::labelled(SocketAddr::new(BACKEND_HOST, port), label),
         }
     }
-}
-
-impl Drop for Backend {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn connect(addr: SocketAddr) -> TcpStream {
-    let stream = TcpStream::connect_timeout(&addr, WAIT)
-        .unwrap_or_else(|err| panic!("connect {addr}: {err}"));
-    stream.set_read_timeout(Some(WAIT)).expect("a read timeout");
-    stream
-}
-
-fn label(stream: &mut TcpStream) -> String {
-    let mut line = Vec::new();
-    let mut byte = [0];
-    loop {
-        match stream.read(&mut byte) {
-            Ok(0) => panic!("the connection closed before a label: {line:?}"),
-            Ok(_) if byte[0] == b'\n' => break,
-            Ok(_) => line.push(byte[0]),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => (),
-            Err(err) => panic!("no label within {WAIT:?}: {err}"),
-        }
-    }
-    String::from_utf8(line).expect("a UTF-8 label")
 }
 
 fn listens(addr: SocketAddr) -> bool {
@@ -162,32 +83,30 @@ fn this_node() -> Noos {
     run
 }
 
-fn run(noos: &mut Noos, args: &[&str]) -> std::process::Output {
-    noos.reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary")
+fn counting_from_254() -> (Noos, String) {
+    let mut run = Noos::new();
+    run.env(DNS_VAR, "127.77.0.254");
+    let server = answer_on_a_port_of_its_own(&mut run);
+    (run, server)
 }
 
-fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-    String::from_utf8(output.stdout).expect("UTF-8 output")
+fn web_with_dns_on(port: u16) -> (Noos, String) {
+    let mut run = this_node();
+    let server = dns_at(&run);
+    quiet(&mut run, &["expose", "web", &tcp(port)]);
+    quiet(&mut run, &["dns", "on"]);
+    (run, server)
 }
 
-fn quiet(noos: &mut Noos, args: &[&str]) {
-    assert_eq!(
-        stdout_of(noos, args),
-        "",
-        "`noos {}` printed",
-        args.join(" ")
+fn connected_to_this_nodes_web(backend: &Backend) -> (Noos, String, TcpStream) {
+    let (mut run, server) = web_with_dns_on(backend.port);
+    until_dns(
+        &mut run,
+        &listing(&server, &[served("web", 0, backend.port)]),
     );
+    let mut stream = connect(at(0, backend.port));
+    assert_eq!(label(&mut stream), "this node");
+    (run, server, stream)
 }
 
 fn dns(noos: &mut Noos) -> String {
@@ -201,24 +120,7 @@ fn served(name: &str, k: u32, port: u16) -> Line<'_> {
 }
 
 fn listing(server: &str, lines: &[Line]) -> String {
-    use std::fmt::Write as _;
-    let width = lines.iter().map(|(name, ..)| name.len()).max().unwrap_or(0) + 2;
-    let addresses: Vec<String> = lines
-        .iter()
-        .map(|(_, address, port, _)| format!("{address}:{port}"))
-        .collect();
-    let address_width = addresses.iter().map(String::len).max().unwrap_or(0) + 2;
-
-    let mut text = format!("on, answering on {server}\n");
-    for ((name, _, _, listening), address) in lines.iter().zip(&addresses) {
-        let state = if *listening {
-            "listening"
-        } else {
-            "not listening"
-        };
-        let _ = writeln!(text, "{name:width$}{address:address_width$}{state}");
-    }
-    text
+    crate::support::outputs::dns_listing(server, lines)
 }
 
 fn until_dns(noos: &mut Noos, expected: &str) {
@@ -236,30 +138,14 @@ fn until_dns(noos: &mut Noos, expected: &str) {
     }
 }
 
-struct TwoNodes {
-    run: Noos,
-    _home: TempDir,
-    inviter: Inviter,
-}
-
-impl TwoNodes {
-    fn start() -> Self {
-        let inviter = Inviter::spawn();
-        let home = tempfile::tempdir().expect("temp NOOS_HOME");
-        let mut run = Noos::in_dir(&home);
+fn two_nodes() -> TwoNodes {
+    TwoNodes::joining(Inviter::spawn(), |home, inviter| {
+        let mut run = Noos::in_dir(home);
         run.env(DNS_VAR, FIRST.to_string());
         answer_on_a_port_of_its_own(&mut run);
         quiet(&mut run, &["join", &inviter.invite().to_string()]);
-        Self {
-            run,
-            _home: home,
-            inviter,
-        }
-    }
-
-    fn this(&self) -> NodeId {
-        node_id(self.run.config())
-    }
+        run
+    })
 }
 
 #[test]
@@ -296,10 +182,7 @@ fn on_and_off_print_nothing_and_start_the_node() {
 #[test]
 fn on_and_off_are_kept_across_restarts() {
     let backend = Backend::serve("this node");
-    let mut run = this_node();
-    let server = dns_at(&run);
-    quiet(&mut run, &["expose", "web", &tcp(backend.port)]);
-    quiet(&mut run, &["dns", "on"]);
+    let (mut run, server) = web_with_dns_on(backend.port);
     let expected = listing(&server, &[served("web", 0, backend.port)]);
     until_dns(&mut run, &expected);
 
@@ -323,9 +206,7 @@ fn on_and_off_are_kept_across_restarts() {
 #[test]
 fn dns_prints_each_name_with_its_address_and_port_padded() {
     let (web, long, db) = (free_port(), free_port(), free_port());
-    let mut run = Noos::new();
-    run.env(DNS_VAR, "127.77.0.254");
-    let server = answer_on_a_port_of_its_own(&mut run);
+    let (mut run, server) = counting_from_254();
     quiet(&mut run, &["expose", "web", &tcp(web)]);
     quiet(&mut run, &["expose", "a-much-longer-name", &tcp(long)]);
     quiet(&mut run, &["expose", "db", &tcp(db)]);
@@ -376,9 +257,7 @@ fn the_first_address_is_127_77_0_1() {
 #[test]
 fn addresses_count_through_every_address_from_the_test_variable() {
     let (a, b, c) = (free_port(), free_port(), free_port());
-    let mut run = Noos::new();
-    run.env(DNS_VAR, "127.77.0.254");
-    let server = answer_on_a_port_of_its_own(&mut run);
+    let (mut run, server) = counting_from_254();
     quiet(&mut run, &["expose", "a", &tcp(a)]);
     quiet(&mut run, &["expose", "b", &tcp(b)]);
     quiet(&mut run, &["expose", "c", &tcp(c)]);
@@ -432,7 +311,7 @@ fn names_take_addresses_in_the_order_the_node_learns_them() {
 
 #[test]
 fn a_name_with_no_port_takes_an_address_and_has_no_line() {
-    let mut nodes = TwoNodes::start();
+    let mut nodes = two_nodes();
     let server = dns_at(&nodes.run);
     let old = Member::join_with(&nodes.inviter, |config| {
         config.withhold(noos_node::Shared::ExposureTimes);
@@ -493,7 +372,7 @@ fn a_name_keeps_its_address_while_unexposed_and_across_restarts() {
 
 #[test]
 fn connections_go_to_the_node_that_exposes_the_name_and_follow_its_port() {
-    let mut nodes = TwoNodes::start();
+    let mut nodes = two_nodes();
     let server = dns_at(&nodes.run);
     let this = nodes.this();
     let member = nodes.inviter.id();
@@ -540,27 +419,14 @@ fn connections_go_to_the_node_that_exposes_the_name_and_follow_its_port() {
 #[test]
 fn this_nodes_own_names_are_served_outside_a_network() {
     let backend = Backend::serve("this node");
-    let mut run = this_node();
-    let server = dns_at(&run);
-    quiet(&mut run, &["expose", "web", &tcp(backend.port)]);
-    quiet(&mut run, &["dns", "on"]);
-    until_dns(
-        &mut run,
-        &listing(&server, &[served("web", 0, backend.port)]),
-    );
-
-    let mut stream = connect(at(0, backend.port));
-    assert_eq!(label(&mut stream), "this node");
+    let (_run, _server, mut stream) = connected_to_this_nodes_web(&backend);
     echoes(&mut stream, b"to myself");
 }
 
 #[test]
 fn a_connection_no_node_accepts_is_closed_without_any_bytes() {
     let port = free_port();
-    let mut run = this_node();
-    let server = dns_at(&run);
-    quiet(&mut run, &["expose", "web", &tcp(port)]);
-    quiet(&mut run, &["dns", "on"]);
+    let (mut run, server) = web_with_dns_on(port);
     let expected = listing(&server, &[served("web", 0, port)]);
     until_dns(&mut run, &expected);
 
@@ -607,16 +473,7 @@ fn a_connection_for_a_node_that_cannot_be_reached_is_closed_without_any_bytes() 
 #[test]
 fn unexposing_a_name_stops_listening_and_open_connections_stay_open() {
     let backend = Backend::serve("this node");
-    let mut run = this_node();
-    let server = dns_at(&run);
-    quiet(&mut run, &["expose", "web", &tcp(backend.port)]);
-    quiet(&mut run, &["dns", "on"]);
-    until_dns(
-        &mut run,
-        &listing(&server, &[served("web", 0, backend.port)]),
-    );
-    let mut open = connect(at(0, backend.port));
-    assert_eq!(label(&mut open), "this node");
+    let (mut run, server, mut open) = connected_to_this_nodes_web(&backend);
 
     quiet(&mut run, &["unexpose", "web"]);
     until_dns(&mut run, &listing(&server, &[]));
@@ -628,16 +485,7 @@ fn unexposing_a_name_stops_listening_and_open_connections_stay_open() {
 #[test]
 fn dns_off_stops_listening_and_open_connections_stay_open() {
     let backend = Backend::serve("this node");
-    let mut run = this_node();
-    let server = dns_at(&run);
-    quiet(&mut run, &["expose", "web", &tcp(backend.port)]);
-    quiet(&mut run, &["dns", "on"]);
-    until_dns(
-        &mut run,
-        &listing(&server, &[served("web", 0, backend.port)]),
-    );
-    let mut open = connect(at(0, backend.port));
-    assert_eq!(label(&mut open), "this node");
+    let (mut run, _server, mut open) = connected_to_this_nodes_web(&backend);
 
     quiet(&mut run, &["dns", "off"]);
     assert_eq!(dns(&mut run), "off\n");
@@ -650,10 +498,7 @@ fn dns_off_stops_listening_and_open_connections_stay_open() {
 fn a_port_in_use_shows_not_listening_until_it_is_free() {
     let backend = Backend::serve("this node");
     let taken = TcpListener::bind(at(0, backend.port)).expect("take the name's address and port");
-    let mut run = this_node();
-    let server = dns_at(&run);
-    quiet(&mut run, &["expose", "web", &tcp(backend.port)]);
-    quiet(&mut run, &["dns", "on"]);
+    let (mut run, server) = web_with_dns_on(backend.port);
 
     until_dns(
         &mut run,
@@ -673,10 +518,7 @@ fn a_port_in_use_shows_not_listening_until_it_is_free() {
 #[test]
 fn the_node_listens_only_on_the_names_own_address() {
     let port = free_port();
-    let mut run = this_node();
-    let server = dns_at(&run);
-    quiet(&mut run, &["expose", "web", &tcp(port)]);
-    quiet(&mut run, &["dns", "on"]);
+    let (mut run, server) = web_with_dns_on(port);
     until_dns(&mut run, &listing(&server, &[served("web", 0, port)]));
     assert!(
         listens(at(0, port)),

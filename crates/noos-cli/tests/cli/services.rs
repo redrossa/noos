@@ -1,12 +1,7 @@
 use std::{
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     panic::{self, AssertUnwindSafe},
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     thread,
     time::{Duration, Instant},
 };
@@ -15,117 +10,30 @@ use noos_node::{Client, NodeId};
 use tempfile::TempDir;
 
 use crate::common::{
-    Inviter, LocalNode, Noos, Running, block_on, joined_node, listed, network, node_id,
-    node_running, wait_until,
+    Inviter, LocalNode, Noos, Running, TwoNodes, block_on, impatient_node, listed, network,
+    node_id, node_running, run, stdout_of, wait_until,
 };
+use crate::support::serving::{Serving, label};
 use crate::tcp::{connect, echoes, first_connection, free_port, refused, stop_quietly, v4};
-
-const WAIT: Duration = Duration::from_secs(10);
 
 const MEMBER_WAIT: Duration = Duration::from_secs(10);
 
 const MEMBER_POLL: Duration = Duration::from_millis(50);
 
 pub(crate) struct Labelled {
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    _serving: Serving,
 }
 
 impl Labelled {
     pub(crate) fn serve(port: u16, label: &'static str) -> Self {
-        let addr = v4(port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let listener = loop {
-            match TcpListener::bind(addr) {
-                Ok(listener) => break listener,
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::AddrInUse
-                        && std::time::Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => panic!("bind {addr}: {err}"),
-            }
-        };
-        listener
-            .set_nonblocking(true)
-            .expect("a listener that can be stopped");
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        stream.set_nonblocking(false).expect("a blocking stream");
-                        thread::spawn(move || {
-                            let mut writer = stream.try_clone().expect("clone the stream");
-                            let mut reader = stream;
-                            if writer.write_all(format!("{label}\n").as_bytes()).is_ok() {
-                                let _ = std::io::copy(&mut reader, &mut writer);
-                            }
-                        });
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
         Self {
-            stop,
-            thread: Some(thread),
+            _serving: Serving::labelled(v4(port), label),
         }
     }
-}
-
-impl Drop for Labelled {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn label(stream: &mut TcpStream) -> String {
-    let mut line = Vec::new();
-    let mut byte = [0];
-    loop {
-        match stream.read(&mut byte) {
-            Ok(0) => panic!("the connection closed before a label: {line:?}"),
-            Ok(_) if byte[0] == b'\n' => break,
-            Ok(_) => line.push(byte[0]),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => (),
-            Err(err) => panic!("no label within {WAIT:?}: {err}"),
-        }
-    }
-    String::from_utf8(line).expect("a UTF-8 label")
 }
 
 pub(crate) fn tcp(port: u16) -> String {
     format!("tcp:127.0.0.1:{port}")
-}
-
-fn run(noos: &mut Noos, args: &[&str]) -> std::process::Output {
-    noos.reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary")
-}
-
-fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-    String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
 pub(crate) fn services(noos: &mut Noos) -> String {
@@ -203,6 +111,14 @@ pub(crate) fn until_member(noos: &Noos, member: NodeId) {
     }
 }
 
+fn forwarding_unserved_web() -> (TwoNodes, u16, Running) {
+    let mut nodes = TwoNodes::start();
+    let local = free_port();
+    let (mut running, first) = forward_name(&mut nodes.run, "web", local);
+    refused(&mut running, first, "noos: no node serves web");
+    (nodes, local, running)
+}
+
 fn forward_name(noos: &mut Noos, name: &str, port: u16) -> (Running, TcpStream) {
     let running = noos
         .reset_args()
@@ -212,27 +128,124 @@ fn forward_name(noos: &mut Noos, name: &str, port: u16) -> (Running, TcpStream) 
     (running, first_connection(v4(port), TcpStream::connect))
 }
 
-struct TwoNodes {
-    run: Noos,
-    _home: TempDir,
-    inviter: Inviter,
+pub(crate) struct WebOnBoth {
+    pub(crate) ours: u16,
+    pub(crate) theirs: u16,
+    _ours: Labelled,
+    _theirs: Labelled,
 }
 
-impl TwoNodes {
-    fn start() -> Self {
-        let inviter = Inviter::spawn();
-        let home = tempfile::tempdir().expect("temp NOOS_HOME");
-        let run = joined_node(&home, &inviter);
+impl WebOnBoth {
+    pub(crate) fn serve() -> Self {
+        let (ours, theirs) = (free_port(), free_port());
         Self {
-            run,
-            _home: home,
-            inviter,
+            ours,
+            theirs,
+            _ours: Labelled::serve(ours, "this node"),
+            _theirs: Labelled::serve(theirs, "member"),
         }
     }
+}
 
-    fn this(&self) -> NodeId {
-        node_id(self.run.config())
+pub(crate) fn member_exposes_web(nodes: &mut TwoNodes, port: u16) {
+    nodes.inviter.node().expose_tcp("web", &tcp(port));
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", Some(port), &[nodes.inviter.id()])]),
+    );
+}
+
+fn member_serves_web(nodes: &mut TwoNodes) -> Labelled {
+    let port = free_port();
+    let server = Labelled::serve(port, "member");
+    member_exposes_web(nodes, port);
+    server
+}
+
+fn second_member(nodes: &mut TwoNodes) -> Member {
+    reach(&mut nodes.run, nodes.inviter.id());
+    let second = Member::join(&nodes.inviter);
+    until_member(&nodes.run, second.id());
+    second
+}
+
+fn second_exposes_web(nodes: &mut TwoNodes, second: &Member) -> u16 {
+    let port = free_port();
+    second.node.expose_tcp("web", &tcp(port));
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", Some(port), &[second.id()])]),
+    );
+    port
+}
+
+pub(crate) fn this_node_exposes_web(nodes: &mut TwoNodes, port: u16) {
+    let this = nodes.this();
+    stdout_of(&mut nodes.run, &["expose", "web", &tcp(port)]);
+    until_services(&mut nodes.run, &listing(&[("web", Some(port), &[this])]));
+}
+
+pub(crate) fn this_node_alone_with_web() -> (Noos, Labelled) {
+    let port = free_port();
+    let server = Labelled::serve(port, "this node");
+    let mut run = Noos::new();
+    stdout_of(&mut run, &["expose", "web", &tcp(port)]);
+    (run, server)
+}
+
+pub(crate) struct GoneMember {
+    pub(crate) run: Noos,
+    _node: LocalNode,
+    _home: TempDir,
+    _inviter: Inviter,
+    _server: Labelled,
+}
+
+impl GoneMember {
+    pub(crate) fn listed() -> Self {
+        let inviter = Inviter::spawn();
+        let home = tempfile::tempdir().expect("temp NOOS_HOME");
+        let (node, mut run) = impatient_node(&home, &inviter);
+        let member = Member::join(&inviter);
+        let port = free_port();
+        let server = Labelled::serve(port, "member");
+        member.node.expose_tcp("web", &tcp(port));
+        let gone = member.id();
+        until_services(&mut run, &listing(&[("web", Some(port), &[gone])]));
+
+        drop(member);
+        assert_eq!(services(&mut run), listing(&[("web", Some(port), &[gone])]));
+        Self {
+            run,
+            _node: node,
+            _home: home,
+            _inviter: inviter,
+            _server: server,
+        }
     }
+}
+
+pub(crate) fn old_members_exposing_web(nodes: &mut TwoNodes) -> ([Member; 2], Labelled) {
+    let old = |inviter: &Inviter| {
+        Member::join_with(inviter, |config| {
+            config.withhold(noos_node::Shared::ExposureTimes);
+        })
+    };
+    reach(&mut nodes.run, nodes.inviter.id());
+    let mut members = [old(&nodes.inviter), old(&nodes.inviter)];
+    members.sort_by_key(Member::id);
+    for member in &members {
+        until_member(&nodes.run, member.id());
+    }
+    let port = free_port();
+    let server = Labelled::serve(port, "second");
+    members[0].node.expose_tcp("web", &tcp(free_port()));
+    members[1].node.expose_tcp("web", &tcp(port));
+    until_services(
+        &mut nodes.run,
+        &listing(&[("web", None, &[members[0].id(), members[1].id()])]),
+    );
+    (members, server)
 }
 
 pub(crate) struct Member {
@@ -434,15 +447,8 @@ fn a_member_that_cannot_be_reached_is_listed_with_the_names_it_last_gave() {
 #[test]
 fn a_member_that_leaves_is_no_longer_listed() {
     let mut nodes = TwoNodes::start();
-    reach(&mut nodes.run, nodes.inviter.id());
-    let second = Member::join(&nodes.inviter);
-    until_member(&nodes.run, second.id());
-    let port = free_port();
-    second.node.expose_tcp("web", &tcp(port));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(port), &[second.id()])]),
-    );
+    let second = second_member(&mut nodes);
+    let _port = second_exposes_web(&mut nodes, &second);
     reach(&mut nodes.run, second.id());
 
     second.node.leave();
@@ -454,12 +460,7 @@ fn a_member_that_leaves_is_no_longer_listed() {
 fn a_removed_member_is_no_longer_listed() {
     let mut nodes = TwoNodes::start();
     let second = Member::join(&nodes.inviter);
-    let port = free_port();
-    second.node.expose_tcp("web", &tcp(port));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(port), &[second.id()])]),
-    );
+    let _port = second_exposes_web(&mut nodes, &second);
 
     stdout_of(&mut nodes.run, &["remove", &second.id().to_string()]);
 
@@ -469,13 +470,7 @@ fn a_removed_member_is_no_longer_listed() {
 #[test]
 fn forward_by_name_carries_bytes_and_prints_nothing() {
     let mut nodes = TwoNodes::start();
-    let port = free_port();
-    let _server = Labelled::serve(port, "member");
-    nodes.inviter.node().expose_tcp("web", &tcp(port));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(port), &[nodes.inviter.id()])]),
-    );
+    let _server = member_serves_web(&mut nodes);
 
     let local = free_port();
     let (running, mut stream) = forward_name(&mut nodes.run, "web", local);
@@ -494,28 +489,16 @@ fn forward_by_name_carries_bytes_and_prints_nothing() {
 #[test]
 fn forward_by_name_uses_the_node_that_exposed_the_name_last() {
     let mut nodes = TwoNodes::start();
-    let this = nodes.this();
-    let (ours, theirs) = (free_port(), free_port());
-    let _ours = Labelled::serve(ours, "this node");
-    let _theirs = Labelled::serve(theirs, "member");
-    nodes.inviter.node().expose_tcp("web", &tcp(theirs));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(theirs), &[nodes.inviter.id()])]),
-    );
-    stdout_of(&mut nodes.run, &["expose", "web", &tcp(ours)]);
-    until_services(&mut nodes.run, &listing(&[("web", Some(ours), &[this])]));
+    let web = WebOnBoth::serve();
+    member_exposes_web(&mut nodes, web.theirs);
+    this_node_exposes_web(&mut nodes, web.ours);
 
     let local = free_port();
     let (running, mut stream) = forward_name(&mut nodes.run, "web", local);
     assert_eq!(label(&mut stream), "this node");
     drop(stream);
 
-    nodes.inviter.node().expose_tcp("web", &tcp(theirs));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(theirs), &[nodes.inviter.id()])]),
-    );
+    member_exposes_web(&mut nodes, web.theirs);
     let mut stream = connect(v4(local));
     assert_eq!(label(&mut stream), "member");
     drop(stream);
@@ -548,21 +531,13 @@ fn exposing_a_name_a_member_exposes_takes_it_over_and_prints_nothing() {
 #[test]
 fn a_connection_open_to_the_node_a_name_was_taken_from_stays_open() {
     let mut nodes = TwoNodes::start();
-    let this = nodes.this();
-    let (ours, theirs) = (free_port(), free_port());
-    let _ours = Labelled::serve(ours, "this node");
-    let _theirs = Labelled::serve(theirs, "member");
-    nodes.inviter.node().expose_tcp("web", &tcp(theirs));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(theirs), &[nodes.inviter.id()])]),
-    );
+    let web = WebOnBoth::serve();
+    member_exposes_web(&mut nodes, web.theirs);
     let local = free_port();
     let (running, mut open) = forward_name(&mut nodes.run, "web", local);
     assert_eq!(label(&mut open), "member");
 
-    stdout_of(&mut nodes.run, &["expose", "web", &tcp(ours)]);
-    until_services(&mut nodes.run, &listing(&[("web", Some(ours), &[this])]));
+    this_node_exposes_web(&mut nodes, web.ours);
 
     echoes(&mut open, b"still open");
     let mut new = connect(v4(local));
@@ -574,10 +549,7 @@ fn a_connection_open_to_the_node_a_name_was_taken_from_stays_open() {
 
 #[test]
 fn forward_by_name_uses_this_node_outside_a_network() {
-    let port = free_port();
-    let _server = Labelled::serve(port, "this node");
-    let mut run = Noos::new();
-    stdout_of(&mut run, &["expose", "web", &tcp(port)]);
+    let (mut run, _server) = this_node_alone_with_web();
 
     let (running, mut stream) = forward_name(&mut run, "web", free_port());
 
@@ -589,61 +561,24 @@ fn forward_by_name_uses_this_node_outside_a_network() {
 
 #[test]
 fn forward_by_name_reports_the_node_that_exposes_it_when_it_cannot_be_reached() {
-    let inviter = Inviter::spawn();
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    let node = LocalNode::in_dir_with(&home, |config| {
-        config.ping_limit = Duration::from_secs(2);
-    });
-    node.join(&inviter);
-    let mut run = Noos::in_dir(&home);
-    let member = Member::join(&inviter);
-    let port = free_port();
-    let _server = Labelled::serve(port, "member");
-    member.node.expose_tcp("web", &tcp(port));
-    let gone = member.id();
-    until_services(&mut run, &listing(&[("web", Some(port), &[gone])]));
+    let mut gone = GoneMember::listed();
 
-    drop(member);
-    assert_eq!(services(&mut run), listing(&[("web", Some(port), &[gone])]));
-
-    let (mut running, first) = forward_name(&mut run, "web", free_port());
+    let (mut running, first) = forward_name(&mut gone.run, "web", free_port());
 
     refused(&mut running, first, "noos: no node serves web");
 }
 
 #[test]
 fn a_connection_no_node_serves_is_closed_and_reported() {
-    let mut nodes = TwoNodes::start();
-    let local = free_port();
+    let (_nodes, local, mut running) = forwarding_unserved_web();
 
-    let (mut running, first) = forward_name(&mut nodes.run, "web", local);
-
-    refused(&mut running, first, "noos: no node serves web");
     refused(&mut running, connect(v4(local)), "noos: no node serves web");
 }
 
 #[test]
 fn forward_by_name_tries_each_previous_release_member_in_turn() {
     let mut nodes = TwoNodes::start();
-    let old = |inviter: &Inviter| {
-        Member::join_with(inviter, |config| {
-            config.withhold(noos_node::Shared::ExposureTimes);
-        })
-    };
-    reach(&mut nodes.run, nodes.inviter.id());
-    let mut members = [old(&nodes.inviter), old(&nodes.inviter)];
-    members.sort_by_key(Member::id);
-    for member in &members {
-        until_member(&nodes.run, member.id());
-    }
-    let port = free_port();
-    let _server = Labelled::serve(port, "second");
-    members[0].node.expose_tcp("web", &tcp(free_port()));
-    members[1].node.expose_tcp("web", &tcp(port));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", None, &[members[0].id(), members[1].id()])]),
-    );
+    let _old = old_members_exposing_web(&mut nodes);
 
     let (running, mut stream) = forward_name(&mut nodes.run, "web", free_port());
 
@@ -655,15 +590,8 @@ fn forward_by_name_tries_each_previous_release_member_in_turn() {
 #[test]
 fn a_connection_no_node_accepts_is_closed_and_reported() {
     let mut nodes = TwoNodes::start();
-    let this = nodes.this();
-    let (theirs, ours) = (free_port(), free_port());
-    nodes.inviter.node().expose_tcp("web", &tcp(theirs));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(theirs), &[nodes.inviter.id()])]),
-    );
-    stdout_of(&mut nodes.run, &["expose", "web", &tcp(ours)]);
-    until_services(&mut nodes.run, &listing(&[("web", Some(ours), &[this])]));
+    member_exposes_web(&mut nodes, free_port());
+    this_node_exposes_web(&mut nodes, free_port());
 
     let (mut running, first) = forward_name(&mut nodes.run, "web", free_port());
 
@@ -672,18 +600,9 @@ fn a_connection_no_node_accepts_is_closed_and_reported() {
 
 #[test]
 fn forward_by_name_starts_before_any_node_exposes_the_name() {
-    let mut nodes = TwoNodes::start();
-    let local = free_port();
-    let (mut running, first) = forward_name(&mut nodes.run, "web", local);
-    refused(&mut running, first, "noos: no node serves web");
+    let (mut nodes, local, running) = forwarding_unserved_web();
 
-    let port = free_port();
-    let _server = Labelled::serve(port, "member");
-    nodes.inviter.node().expose_tcp("web", &tcp(port));
-    until_services(
-        &mut nodes.run,
-        &listing(&[("web", Some(port), &[nodes.inviter.id()])]),
-    );
+    let _server = member_serves_web(&mut nodes);
 
     let mut stream = connect(v4(local));
     assert_eq!(label(&mut stream), "member");
@@ -878,10 +797,7 @@ fn a_join_after_this_node_reached_the_inviter_is_listed_when_it_returns() {
 #[test]
 fn until_member_returns_once_this_node_lists_the_member() {
     let mut nodes = TwoNodes::start();
-    reach(&mut nodes.run, nodes.inviter.id());
-    let second = Member::join(&nodes.inviter);
-
-    until_member(&nodes.run, second.id());
+    let second = second_member(&mut nodes);
 
     assert!(listed(&network(nodes.run.config())).contains(&second.id()));
 }
@@ -922,9 +838,7 @@ fn until_member_gives_up_within_10_seconds_when_this_node_never_answers() {
 #[test]
 fn a_member_this_node_reached_has_told_it_of_its_leave_when_leave_returns() {
     let mut nodes = TwoNodes::start();
-    reach(&mut nodes.run, nodes.inviter.id());
-    let second = Member::join(&nodes.inviter);
-    until_member(&nodes.run, second.id());
+    let second = second_member(&mut nodes);
     reach(&mut nodes.run, second.id());
 
     second.node.leave();

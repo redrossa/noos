@@ -10,15 +10,7 @@ use std::{
 mod tree;
 
 fn bytes_of(arg: &OsString) -> Vec<u8> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        arg.as_bytes().to_vec()
-    }
-    #[cfg(not(unix))]
-    {
-        arg.to_string_lossy().into_owned().into_bytes()
-    }
+    noos_node::arg_bytes(arg)
 }
 
 fn text(arg: Option<OsString>, step: &str) -> String {

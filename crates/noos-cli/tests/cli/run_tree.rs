@@ -1,22 +1,20 @@
 use std::{
-    path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
 
-use noos_node::{Config, NodeId};
+use noos_node::Config;
 use tempfile::TempDir;
 
+use crate::common::{TREE_ROOT, assert_errno, lines_ran_in, tree};
 use crate::{
-    common::{LocalNode, Noos, STRANGER_HEX, node_id, seed_network, test_run_program, wait_until},
+    common::{LocalNode, Noos, node_id, test_run_program, wait_until},
     ninep::{
         Client, EACCES, EHOSTUNREACH, EINVAL, EIO, ENOENT, ENOSPC, EPIPE, Error, O_RDONLY, O_RDWR,
         O_TRUNC, O_WRONLY,
     },
     run::{MEMBER_VALUE, MEMBER_VAR, Pair},
 };
-
-const ROOT: [&str; 6] = ["network", "nodes", "resources", "run", "self", "version"];
 
 const RUN_FILES: [&str; 5] = ["node", "status", "stderr", "stdin", "stdout"];
 
@@ -27,11 +25,6 @@ const STILL_WAITING: Duration = Duration::from_millis(700);
 const MEASURED_WITHIN: Duration = Duration::from_secs(30);
 
 const ANSWERED_WITHIN: Duration = Duration::from_secs(15);
-
-fn tree(config: &Config) -> Client {
-    Client::connect(&config.tree_path())
-        .unwrap_or_else(|err| panic!("no tree served on {}: {err}", config.tree_path().display()))
-}
 
 fn command(steps: &[&str]) -> Vec<String> {
     let mut command = vec![test_run_program().to_string_lossy().into_owned()];
@@ -70,19 +63,19 @@ fn read_run(client: &mut Client, dir: &str, run: u64, file: &str) -> String {
         .unwrap_or_else(|err| panic!("read {dir}/{run}/{file}: {err}"))
 }
 
-#[track_caller]
-fn assert_errno<T: std::fmt::Debug>(request: Result<T, Error>, errno: u32, what: &str) {
-    match request {
-        Err(Error::Errno(got)) => assert_eq!(got, errno, "{what}"),
-        other => panic!("{what}: expected errno {errno}, got {other:?}"),
-    }
+fn alone_waiting() -> (Noos, TempDir, String, Client) {
+    let noos = alone(&[]);
+    let files = tempfile::tempdir().expect("a folder for the signal");
+    let go = signal_file(&files, "go");
+    let client = tree(noos.config());
+    (noos, files, go, client)
 }
 
-fn same_dir(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+fn pair_runs() -> (Pair, String, Client) {
+    let pair = Pair::start();
+    let dir = format!("nodes/{}/run", pair.there_id);
+    let client = tree(pair.here.config());
+    (pair, dir, client)
 }
 
 fn alone(vars: &[(&str, &str)]) -> Noos {
@@ -120,7 +113,7 @@ fn the_root_and_each_member_have_a_run_directory() {
     let (here, there) = (pair.here_id, pair.there_id);
     let mut client = tree(pair.here.config());
 
-    assert_eq!(client.list("").unwrap(), ROOT);
+    assert_eq!(client.list("").unwrap(), TREE_ROOT);
     assert_eq!(client.list("run").unwrap(), ["new"]);
     assert_eq!(
         client.list(&format!("nodes/{there}")).unwrap(),
@@ -234,13 +227,7 @@ fn a_run_from_the_root_runs_here_in_the_home_of_the_nodes_user() {
         format!("{}\n", pair.here_id)
     );
     let stdout = read_run(&mut client, "run", run, "stdout");
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 2, "{stdout}");
-    assert!(
-        same_dir(Path::new(lines[0]), here_home.path()),
-        "ran in {}",
-        lines[0]
-    );
+    let lines = lines_ran_in(&stdout, 2, here_home.path());
     assert_eq!(lines[1], "set on here's node");
     assert_eq!(read_run(&mut client, "run", run, "status"), "0\n");
     assert_eq!(pair.there_log(), Vec::<String>::new());
@@ -248,9 +235,7 @@ fn a_run_from_the_root_runs_here_in_the_home_of_the_nodes_user() {
 
 #[test]
 fn a_run_from_a_member_runs_on_that_member() {
-    let pair = Pair::start();
-    let dir = format!("nodes/{}/run", pair.there_id);
-    let mut client = tree(pair.here.config());
+    let (pair, dir, mut client) = pair_runs();
 
     let run = started(&mut client, &dir, &request(&["cwd", "env", MEMBER_VAR]));
 
@@ -259,13 +244,7 @@ fn a_run_from_a_member_runs_on_that_member() {
         format!("{}\n", pair.there_id)
     );
     let stdout = read_run(&mut client, &dir, run, "stdout");
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 2, "{stdout}");
-    assert!(
-        same_dir(Path::new(lines[0]), pair.there_home.path()),
-        "ran in {}",
-        lines[0]
-    );
+    let lines = lines_ran_in(&stdout, 2, pair.there_home.path());
     assert_eq!(lines[1], MEMBER_VALUE);
     assert_eq!(read_run(&mut client, &dir, run, "status"), "0\n");
     let here = pair.here_id.to_string();
@@ -338,10 +317,7 @@ fn stdin_takes_writes_until_its_last_handle_closes() {
 
 #[test]
 fn stdout_and_stderr_give_everything_and_wait_at_the_end() {
-    let noos = alone(&[]);
-    let files = tempfile::tempdir().expect("a folder for the signal");
-    let go = signal_file(&files, "go");
-    let mut client = tree(noos.config());
+    let (noos, _files, go, mut client) = alone_waiting();
     let run = started(
         &mut client,
         "run",
@@ -417,10 +393,7 @@ fn a_large_output_reads_back_whole_in_small_reads() {
 
 #[test]
 fn status_waits_for_the_end_and_gives_the_exit_code() {
-    let noos = alone(&[]);
-    let files = tempfile::tempdir().expect("a folder for the signal");
-    let go = signal_file(&files, "go");
-    let mut client = tree(noos.config());
+    let (noos, _files, go, mut client) = alone_waiting();
     let run = started(&mut client, "run", &request(&["wait", &go, "exit", "3"]));
 
     let path = format!("run/{run}/status");
@@ -445,9 +418,7 @@ fn status_waits_for_the_end_and_gives_the_exit_code() {
 
 #[test]
 fn a_member_run_gives_its_exit_code_or_255_when_lost() {
-    let pair = Pair::start();
-    let dir = format!("nodes/{}/run", pair.there_id);
-    let mut client = tree(pair.here.config());
+    let (pair, dir, mut client) = pair_runs();
 
     let run = started(&mut client, &dir, &request(&["err", "bad", "exit", "4"]));
     assert_eq!(read_run(&mut client, &dir, run, "status"), "4\n");
@@ -592,9 +563,7 @@ fn a_run_that_cannot_start_fails_the_write() {
 
 #[test]
 fn a_member_that_cannot_be_reached_fails_with_ehostunreach() {
-    let stranger: NodeId = STRANGER_HEX.parse().expect("a valid node id");
-    let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    seed_network(&home, &[iroh::EndpointAddr::new(stranger.into())]);
+    let (stranger, home) = crate::common::seeded_with_a_stranger();
     let node = LocalNode::in_dir_with(&home, |config| {
         config.ping_limit = Duration::from_secs(2);
     });
@@ -611,10 +580,7 @@ fn a_member_that_cannot_be_reached_fails_with_ehostunreach() {
 
 #[test]
 fn closing_every_handle_leaves_the_command_running() {
-    let noos = alone(&[]);
-    let files = tempfile::tempdir().expect("a folder for the signal");
-    let go = signal_file(&files, "go");
-    let mut client = tree(noos.config());
+    let (noos, _files, go, mut client) = alone_waiting();
     let run = started(
         &mut client,
         "run",
@@ -714,7 +680,7 @@ fn writes_to_a_runs_other_files_fail_with_eacces() {
 mod machines {
     use super::{command, read_run, started, tree};
     use crate::{
-        common::{Inviter, Noos, node_id},
+        common::{Inviter, node_id},
         resources::{MEMBER_WITHIN, Machine, until_shown},
     };
 
@@ -734,12 +700,7 @@ mod machines {
             machine("Most CPU", 41_943_040),
         ];
         let most = Inviter::spawn_with(|config| machines[1].host_config(config));
-        let here_dir = tempfile::tempdir().expect("here's NOOS_HOME");
-        let mut here = Noos::in_dir(&here_dir);
-        machines[0]
-            .host(here.args(["join", &most.invite().to_string()]))
-            .assert()
-            .success();
+        let (_here_dir, mut here) = crate::resources::joined_on(&machines[0], &most);
         until_shown(&mut here, MEMBER_WITHIN, "every node's usage", |shown| {
             shown.contains("\n  free    19.5 GiB\n") && shown.contains("\n  free    40.0 GiB\n")
         });
@@ -768,7 +729,7 @@ mod machines {
         let cwd = read_run(&mut client, "run", run, "stdout");
         let home = std::env::home_dir().expect("the home folder of this test's user");
         assert!(
-            super::same_dir(std::path::Path::new(cwd.trim_end()), &home),
+            crate::common::same_dir(std::path::Path::new(cwd.trim_end()), &home),
             "ran in {cwd}"
         );
     }

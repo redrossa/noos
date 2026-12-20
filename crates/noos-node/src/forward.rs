@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use iroh::{
     EndpointAddr,
-    endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt},
+    endpoint::{Connection, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,9 @@ use tokio::{
 };
 
 use crate::{
-    NetworkId, NodeId, frame, key_exchange,
+    NetworkId, NodeId,
+    exchange::{self, CLOSE_DONE, first_message, joined_in},
+    frame, key_exchange,
     local::ServerStream,
     network_store::NetworkStore,
     protocol::{self, Failure},
@@ -27,12 +29,6 @@ pub(crate) const CONNECT_ALPN: &[u8] = b"noos/forward/2";
 const OPEN_LIMIT: Duration = Duration::from_secs(10);
 
 const REASON_WAIT: Duration = Duration::from_secs(1);
-
-const CLOSE_NOT_MEMBER: VarInt = VarInt::from_u32(1);
-
-const NOT_MEMBER_REASON: &[u8] = b"not a member of this node's network";
-
-const CLOSE_DONE: VarInt = VarInt::from_u32(0);
 
 const CHUNK: usize = 64 * 1024;
 
@@ -68,20 +64,14 @@ impl ProtocolHandler for ForwardHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let remote = NodeId::from(connection.remote_id());
 
-        let opened = timeout(OPEN_LIMIT, async {
-            let (send, mut recv) = connection.accept_bi().await.ok()?;
-            let message = frame::recv(&mut recv).await.ok()??;
-            Some((send, recv, message))
-        })
-        .await;
-        let Ok(Some((send, recv, ForwardMessage::Open { network, name }))) = opened else {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+        let opened = first_message(&connection, OPEN_LIMIT).await;
+        let Some((send, recv, ForwardMessage::Open { network, name })) = opened else {
+            exchange::refuse(&connection);
             return Ok(());
         };
 
-        let same_network = self.network.network_id() == Some(NetworkId::from_bytes(network));
-        if !same_network || self.network.membership(remote).is_none() {
-            connection.close(CLOSE_NOT_MEMBER, NOT_MEMBER_REASON);
+        if joined_in(&self.network, remote, network).is_none() {
+            exchange::refuse(&connection);
             return Ok(());
         }
 
@@ -140,10 +130,6 @@ pub(crate) async fn open(
 ) -> Result<(Connection, SendStream, RecvStream), Failure> {
     let node = *member.id.as_bytes();
     let deadline = Instant::now() + limit;
-    let unreachable = |reason: &str| Failure::Unreachable {
-        node,
-        reason: reason.to_owned(),
-    };
     let does_not_expose = || Failure::DoesNotExpose {
         node,
         name: name.to_owned(),
@@ -154,7 +140,7 @@ pub(crate) async fn open(
         .connection(dialler.endpoint, member, limit)
         .await
         .map_err(|failure| match failure {
-            Failure::Timeout { .. } => unreachable("the member did not answer"),
+            Failure::Timeout { .. } => Failure::unreachable(node, "the member did not answer"),
             failure => failure,
         })?;
 
@@ -166,20 +152,14 @@ pub(crate) async fn open(
     {
         Ok(Ok(connection)) => connection,
         Ok(Err(_refused)) => return Err(does_not_expose()),
-        Err(_expired) => return Err(unreachable("no connection within the limit")),
+        Err(_expired) => return Err(Failure::unreachable(node, "no connection within the limit")),
     };
 
-    let asked = timeout_at(deadline, async {
-        let (mut send, mut recv) = connection.open_bi().await.ok()?;
-        let open = ForwardMessage::Open {
-            network: *network.as_bytes(),
-            name: name.to_owned(),
-        };
-        frame::send(&mut send, &open).await.ok()?;
-        let answer = frame::recv(&mut recv).await.ok()??;
-        Some((send, recv, answer))
-    })
-    .await;
+    let open = ForwardMessage::Open {
+        network: *network.as_bytes(),
+        name: name.to_owned(),
+    };
+    let asked = timeout_at(deadline, exchange::ask(&connection, &open)).await;
 
     let failure = match asked {
         Ok(Some((send, recv, ForwardMessage::Connected))) => return Ok((connection, send, recv)),
@@ -189,25 +169,15 @@ pub(crate) async fn open(
             name: name.to_owned(),
         },
         Ok(Some((_, _, ForwardMessage::Open { .. })) | None) | Err(_) => {
-            match refusal(&connection).await {
+            match exchange::refusal(&connection, REASON_WAIT).await {
                 Some(reason) => Failure::Rejected { node, reason },
-                None => unreachable("the member did not answer"),
+                None => Failure::unreachable(node, "the member did not answer"),
             }
         }
     };
     connection.close(CLOSE_DONE, b"done");
 
     Err(failure)
-}
-
-async fn refusal(connection: &Connection) -> Option<String> {
-    let closed = timeout(REASON_WAIT, connection.closed()).await.ok()?;
-    match closed {
-        ConnectionError::ApplicationClosed(close) if close.error_code == CLOSE_NOT_MEMBER => {
-            Some(String::from_utf8_lossy(close.reason.as_ref()).into_owned())
-        }
-        _ => None,
-    }
 }
 
 pub(crate) async fn carry<S>(
@@ -221,12 +191,12 @@ pub(crate) async fn carry<S>(
     let (mut local_read, mut local_write) = tokio::io::split(local);
 
     let outward = async {
-        copy(&mut local_read, &mut send).await;
+        frame::copy(&mut local_read, &mut send, CHUNK).await;
         let _ = send.finish();
         let _ = connection.closed().await;
     };
     let inward = async {
-        copy(&mut recv, &mut local_write).await;
+        frame::copy(&mut recv, &mut local_write, CHUNK).await;
         let _ = local_write.shutdown().await;
     };
 
@@ -358,33 +328,16 @@ where
     let (mut b_read, mut b_write) = tokio::io::split(b);
 
     let a_to_b = async {
-        copy(&mut a_read, &mut b_write).await;
+        frame::copy(&mut a_read, &mut b_write, CHUNK).await;
         let _ = b_write.shutdown().await;
     };
     let b_to_a = async {
-        copy(&mut b_read, &mut a_write).await;
+        frame::copy(&mut b_read, &mut a_write, CHUNK).await;
         let _ = a_write.shutdown().await;
     };
 
     tokio::select! {
         () = a_to_b => (),
         () = b_to_a => (),
-    }
-}
-
-async fn copy<R, W>(from: &mut R, to: &mut W)
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut chunk = vec![0; CHUNK];
-    loop {
-        let read = match from.read(&mut chunk).await {
-            Ok(0) | Err(_) => return,
-            Ok(read) => read,
-        };
-        if to.write_all(&chunk[..read]).await.is_err() {
-            return;
-        }
     }
 }

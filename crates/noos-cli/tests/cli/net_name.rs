@@ -1,10 +1,12 @@
-use std::{process::Output, thread, time::Duration};
+use std::{thread, time::Duration};
 
 use tempfile::TempDir;
 
 use crate::common::{
-    Inviter, LocalNode, Noos, help_section, listed, network, node_id, node_running, wait_until,
+    Inviter, LocalNode, Noos, TwoNodes, assert_clap_refuses, fails_with_code, help_section, listed,
+    network, node_id, node_running, refused_before_starting, run, stdout_of, wait_until,
 };
+use crate::help::option_rows;
 
 const QUIET: Duration = Duration::from_secs(3);
 
@@ -16,49 +18,6 @@ fn not_valid(name: &str) -> String {
 }
 
 const NOT_IN_A_NETWORK: &str = "noos: this node is not in a network\n";
-
-fn run(noos: &mut Noos, args: &[&str]) -> Output {
-    noos.reset_args()
-        .args(args)
-        .output()
-        .expect("run the noos binary")
-}
-
-#[track_caller]
-fn stdout_of(noos: &mut Noos, args: &[&str]) -> String {
-    let output = run(noos, args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "`noos {}` failed: {stderr}",
-        args.join(" ")
-    );
-    assert_eq!(stderr, "", "`noos {}` said something", args.join(" "));
-    String::from_utf8(output.stdout).expect("UTF-8 output")
-}
-
-#[track_caller]
-fn fails(noos: &mut Noos, args: &[&str], code: i32, stderr: &str) {
-    let output = run(noos, args);
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        stderr,
-        "`noos {}`",
-        args.join(" ")
-    );
-    assert_eq!(
-        output.status.code(),
-        Some(code),
-        "`noos {}`",
-        args.join(" ")
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "",
-        "`noos {}` printed",
-        args.join(" ")
-    );
-}
 
 fn net_name(noos: &mut Noos) -> String {
     stdout_of(noos, &["net", "name"])
@@ -87,25 +46,12 @@ fn until_known(node: &LocalNode, expected: Option<&str>) {
     );
 }
 
-struct Joined {
-    run: Noos,
-    _home: TempDir,
-    inviter: Inviter,
-}
-
-impl Joined {
-    fn start() -> Self {
-        let inviter = Inviter::spawn();
-        let home = tempfile::tempdir().expect("temp NOOS_HOME");
-        let mut run = Noos::in_dir(&home);
+fn joined() -> TwoNodes {
+    TwoNodes::joining(Inviter::spawn(), |home, inviter| {
+        let mut run = Noos::in_dir(home);
         stdout_of(&mut run, &["join", &inviter.invite().to_string()]);
-
-        Self {
-            run,
-            _home: home,
-            inviter,
-        }
-    }
+        run
+    })
 }
 
 struct Named {
@@ -131,32 +77,6 @@ impl Named {
     }
 }
 
-fn option_rows(help: &str) -> Vec<(String, String)> {
-    let mut rows: Vec<(String, String)> = Vec::new();
-
-    for line in help
-        .lines()
-        .skip_while(|line| *line != "Options:")
-        .skip(1)
-        .take_while(|line| line.is_empty() || line.starts_with(' '))
-    {
-        let line = line.trim();
-        if line.starts_with('-') {
-            let (flag, description) = line.split_once("  ").unwrap_or((line, ""));
-            rows.push((flag.to_owned(), description.trim().to_owned()));
-        } else if let Some((_, description)) = rows.last_mut()
-            && !line.is_empty()
-        {
-            if !description.is_empty() {
-                description.push(' ');
-            }
-            description.push_str(line);
-        }
-    }
-
-    rows
-}
-
 #[test]
 fn net_name_in_no_network_starts_the_node_and_says_so() {
     for args in [
@@ -167,7 +87,7 @@ fn net_name_in_no_network_starts_the_node_and_says_so() {
         let mut run = Noos::new();
         assert!(!node_running(run.config()), "no node before the command");
 
-        fails(&mut run, args, 1, NOT_IN_A_NETWORK);
+        fails_with_code(&mut run, args, 1, NOT_IN_A_NETWORK);
         assert!(
             node_running(run.config()),
             "`noos {}` started the node, and left it running",
@@ -178,7 +98,7 @@ fn net_name_in_no_network_starts_the_node_and_says_so() {
 
 #[test]
 fn a_new_network_has_no_name() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
 
     assert_eq!(net_name(&mut nodes.run), "");
     assert_eq!(nodes.inviter.node().network_name(), None);
@@ -186,7 +106,7 @@ fn a_new_network_has_no_name() {
 
 #[test]
 fn net_name_sets_and_clears_the_name() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     let run = &mut nodes.run;
 
     assert_eq!(stdout_of(run, &["net", "name", "reno"]), "");
@@ -204,7 +124,7 @@ fn net_name_sets_and_clears_the_name() {
 
 #[test]
 fn names_at_the_limits_are_taken() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
 
     for name in ["a", "0", "a--b", "abcdefghijklmnopqrstuvwxyz012345"] {
         assert_eq!(stdout_of(&mut nodes.run, &["net", "name", name]), "");
@@ -235,28 +155,16 @@ fn a_name_that_is_not_valid_is_a_usage_error() {
         let mut run = Noos::new();
         let mut args = vec!["net", "name"];
         args.extend_from_slice(tokens);
-        fails(&mut run, &args, 2, &not_valid(name));
-
-        assert!(
-            !node_running(run.config()),
-            "`noos {}` started a node",
-            args.join(" "),
-        );
-        assert!(
-            !run.config().data_dir.exists(),
-            "`noos {}` created {:?}",
-            args.join(" "),
-            run.config().data_dir,
-        );
+        refused_before_starting(&mut run, &args, 2, &not_valid(name));
     }
 }
 
 #[test]
 fn a_name_that_is_not_valid_changes_nothing() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
 
-    fails(
+    fails_with_code(
         &mut nodes.run,
         &["net", "name", "Reno"],
         2,
@@ -274,9 +182,7 @@ fn a_name_with_clear_is_a_usage_error() {
     ] {
         let mut node = Noos::new();
         let output = run(&mut node, args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
-        assert!(stderr.starts_with("error: "), "clap's format: {stderr}");
+        let stderr = assert_clap_refuses(&output, &format!("{args:?}"), "error: ");
         assert!(stderr.contains("cannot be used with"), "{stderr}");
         assert!(
             stderr.contains("Usage: noos net name [OPTIONS] [NAME]"),
@@ -289,7 +195,7 @@ fn a_name_with_clear_is_a_usage_error() {
 
 #[test]
 fn members_learn_the_name_and_its_changes_within_10_seconds() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     let member = nodes.inviter.node();
 
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
@@ -320,7 +226,7 @@ fn a_node_that_joins_learns_the_name() {
 
 #[test]
 fn net_ends_the_network_row_with_the_name() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     let id = network(nodes.run.config())
         .network
         .expect("the join put this node in a network");
@@ -358,10 +264,10 @@ fn net_ends_the_network_row_with_the_name() {
 
 #[test]
 fn the_name_is_kept_across_restarts() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
     until_known(nodes.inviter.node(), Some("reno"));
-    let Joined {
+    let TwoNodes {
         mut run,
         _home,
         inviter,
@@ -378,16 +284,16 @@ fn the_name_is_kept_across_restarts() {
 
 #[test]
 fn leave_forgets_the_name() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
     until_known(nodes.inviter.node(), Some("reno"));
 
     stdout_of(&mut nodes.run, &["leave"]);
-    fails(&mut nodes.run, &["net", "name"], 1, NOT_IN_A_NETWORK);
+    fails_with_code(&mut nodes.run, &["net", "name"], 1, NOT_IN_A_NETWORK);
     assert_eq!(stdout_of(&mut nodes.run, &["net"]), "not in a network\n");
 
     stdout_of(&mut nodes.run, &["stop"]);
-    fails(&mut nodes.run, &["net", "name"], 1, NOT_IN_A_NETWORK);
+    fails_with_code(&mut nodes.run, &["net", "name"], 1, NOT_IN_A_NETWORK);
 
     let other = Inviter::spawn();
     stdout_of(&mut nodes.run, &["join", &other.invite().to_string()]);
@@ -412,7 +318,7 @@ fn leave_forgets_the_name() {
 
 #[test]
 fn a_node_that_joins_another_network_takes_its_name() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
     until_known(nodes.inviter.node(), Some("reno"));
     let named = Named::start("home");
@@ -488,7 +394,7 @@ fn help_lists_and_describes_net_name() {
 
 #[test]
 fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
-    let mut nodes = Joined::start();
+    let mut nodes = joined();
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
     let this = node_id(nodes.run.config());
 
@@ -497,15 +403,7 @@ fn a_member_on_the_previous_release_still_joins_lists_and_pings() {
         config.withhold(noos_node::Shared::NetworkName);
     });
     let code = stdout_of(&mut nodes.run, &["invite"]);
-    old.block_on(async {
-        let mut client = noos_node::Client::connect(old.config())
-            .await
-            .expect("connect to the old member");
-        client
-            .join(&code.trim_end().parse().expect("an invite"))
-            .await
-            .expect("the old member joins");
-    });
+    old.join_with_code(&code);
     wait_until("the old member to list this node", || {
         listed(&network(old.config())).contains(&this)
     });

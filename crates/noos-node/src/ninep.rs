@@ -154,25 +154,12 @@ const F_UNLCK: u8 = 2;
 const V9FS_MAGIC: u32 = 0x0102_1997;
 
 pub(crate) async fn bind_tcp(address: &TreeAddress) -> Result<Vec<TcpListener>> {
-    let mut listeners = Vec::new();
-    for (at, addr) in address.socket_addrs().into_iter().enumerate() {
-        match TcpListener::bind(addr).await {
-            Ok(listener) => listeners.push(listener),
-            Err(err)
-                if address.is_localhost()
-                    && at > 0
-                    && !matches!(
-                        err.kind(),
-                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-                    ) => {}
-            Err(_) => {
-                return Err(Error::CouldNotListen {
-                    address: address.clone(),
-                });
-            }
-        }
-    }
-    Ok(listeners)
+    address
+        .bind_listeners()
+        .await
+        .map_err(|_| Error::CouldNotListen {
+            address: address.clone(),
+        })
 }
 
 #[cfg(unix)]
@@ -1015,6 +1002,16 @@ mod tests {
         client
     }
 
+    async fn open_slow(client: &mut (impl AsyncRead + AsyncWrite + Unpin), tag: u16) {
+        send(client, TWALK, 2, walk_fields(0, 1, &["slow"])).await;
+        assert_eq!(next(client).await.0, TWALK + 1);
+
+        let mut fields = Vec::new();
+        put_u32(&mut fields, 1);
+        put_u32(&mut fields, 0);
+        send(client, TLOPEN, tag, fields).await;
+    }
+
     async fn versioned(client: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
         let mut fields = Vec::new();
         put_u32(&mut fields, 8192);
@@ -1079,13 +1076,7 @@ mod tests {
     #[tokio::test]
     async fn a_flushed_request_is_never_answered() {
         let mut client = attached().await;
-        send(&mut client, TWALK, 2, walk_fields(0, 1, &["slow"])).await;
-        assert_eq!(next(&mut client).await.0, TWALK + 1);
-
-        let mut fields = Vec::new();
-        put_u32(&mut fields, 1);
-        put_u32(&mut fields, 0);
-        send(&mut client, TLOPEN, 5, fields).await;
+        open_slow(&mut client, 5).await;
         send(&mut client, TFLUSH, 6, 5u16.to_le_bytes().to_vec()).await;
         let (kind, tag, _) = next(&mut client).await;
         assert_eq!((kind, tag), (TFLUSH + 1, 6));
@@ -1122,12 +1113,7 @@ mod tests {
         let server = serve(bind(&socket).unwrap(), Arc::clone(&tree));
 
         let mut client = handshake(tokio::net::UnixStream::connect(&socket).await.unwrap()).await;
-        send(&mut client, TWALK, 2, walk_fields(0, 1, &["slow"])).await;
-        assert_eq!(next(&mut client).await.0, TWALK + 1);
-        let mut fields = Vec::new();
-        put_u32(&mut fields, 1);
-        put_u32(&mut fields, 0);
-        send(&mut client, TLOPEN, 3, fields).await;
+        open_slow(&mut client, 3).await;
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while Arc::strong_count(&tree) < 4 {

@@ -1,19 +1,16 @@
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-use noos_node::{Client, Config, Hardware, NodeId, Resources};
+use noos_node::{Client, Hardware, NodeId, Resources};
 use serde::{Deserialize, Serialize};
-use tempfile::TempDir;
 
-use crate::common::{
-    Status, TRIO_ANNOUNCE_LIMIT, TestNode, bounded, issue, record_entry, seeded_config,
-    spawn_changing_config, temp_config, write_record,
+use crate::common::{TestNode, bounded, join, seeded_node_with};
+use crate::machine::{
+    Machine, all_list_and_ping_each_other, config_with_a_left_node, listed, member_node_on,
+    node_on, old_node_on, resources, until_shown,
 };
-use crate::protocols::{Peer, read_frame, refusal, write_frame};
+use crate::protocols::{
+    Peer, assert_refused_before_anything_was_sent, read_frame, refusal, write_frame,
+};
 
 const RESOURCES_ALPN: &[u8] = b"noos/resources/1";
 
@@ -25,71 +22,6 @@ enum ResourcesWire {
 }
 
 const WITHIN: Duration = Duration::from_secs(10);
-
-struct Machine {
-    dir: TempDir,
-}
-
-impl Machine {
-    fn new(model: &str) -> Machine {
-        let dir = tempfile::tempdir().expect("a temp dir for a machine");
-        let machine = Machine { dir };
-        fs::create_dir_all(machine.bin()).expect("a tools dir");
-        machine.set_model(model);
-        machine
-    }
-
-    fn root(&self) -> PathBuf {
-        self.dir.path().join("root")
-    }
-
-    fn bin(&self) -> PathBuf {
-        self.dir.path().join("bin")
-    }
-
-    fn set_model(&self, model: &str) {
-        let proc = self.root().join("proc");
-        fs::create_dir_all(&proc).expect("a proc dir in the root");
-        fs::write(
-            proc.join("cpuinfo"),
-            format!("processor\t: 0\nmodel name\t: {model}\n"),
-        )
-        .expect("write a cpuinfo");
-
-        let sysctl = self.bin().join("sysctl");
-        let quoted = model.replace('\'', "'\\''");
-        fs::write(
-            &sysctl,
-            format!(
-                "#!/bin/sh\ncase \"$2\" in\n\
-                 machdep.cpu.brand_string) echo '{quoted}' ;;\n\
-                 hw.logicalcpu) echo 1 ;;\n\
-                 *) exit 1 ;;\n\
-                 esac\n"
-            ),
-        )
-        .expect("write a sysctl");
-        fs::set_permissions(&sysctl, fs::Permissions::from_mode(0o755)).expect("make it runnable");
-    }
-
-    fn host(&self, config: &mut Config) {
-        config.test_root = Some(self.root());
-        config.tool_path = Some(self.bin().into_os_string());
-        config.announce_timeout = TRIO_ANNOUNCE_LIMIT;
-    }
-}
-
-async fn node_on(machine: &Machine) -> TestNode {
-    spawn_changing_config(|config| machine.host(config)).await
-}
-
-async fn old_node_on(machine: &Machine) -> TestNode {
-    spawn_changing_config(|config| {
-        machine.host(config);
-        config.withhold(noos_node::Shared::Hardware);
-    })
-    .await
-}
 
 fn model(hardware: Option<&Hardware>) -> Option<String> {
     hardware.and_then(|hardware| hardware.cpu.as_ref().map(|cpu| cpu.model.clone()))
@@ -104,30 +36,12 @@ fn member_model(resources: &Resources, node: NodeId) -> Option<String> {
     model(member.hardware.as_ref())
 }
 
-async fn resources(client: &mut Client) -> Resources {
-    client
-        .resources()
-        .await
-        .expect("the node reports resources")
-}
-
 async fn until_resources(
     client: &mut Client,
     what: &str,
     settled: impl Fn(&Resources) -> bool,
 ) -> Resources {
-    let deadline = Instant::now() + WITHIN;
-    loop {
-        let shown = resources(client).await;
-        if settled(&shown) {
-            return shown;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{what}: still not so after {WITHIN:?}: {shown:?}",
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    until_shown(client, WITHIN, what, settled).await.1
 }
 
 async fn until_shows(client: &mut Client, node: NodeId, expected: &str) -> Resources {
@@ -139,14 +53,59 @@ async fn until_shows(client: &mut Client, node: NodeId, expected: &str) -> Resou
     .await
 }
 
-async fn join(inviter: &TestNode, joiner: &TestNode) {
-    let invite = issue(inviter).await;
-    joiner
-        .client()
-        .await
-        .join(&invite)
-        .await
-        .expect("join the inviter");
+async fn three_joined() -> ([Machine; 3], TestNode, TestNode, TestNode) {
+    let machines = [
+        Machine::new("CPU A"),
+        Machine::new("CPU B"),
+        Machine::new("CPU C"),
+    ];
+    let (a, b, c) = three_joined_on(&machines).await;
+    (machines, a, b, c)
+}
+
+async fn three_joined_on(machines: &[Machine]) -> (TestNode, TestNode, TestNode) {
+    let a = node_on(&machines[0]).await;
+    let b = node_on(&machines[1]).await;
+    let c = node_on(&machines[2]).await;
+    join(&b, &a).await;
+    join(&c, &a).await;
+    (a, b, c)
+}
+
+async fn two_joined(model_a: &str, model_b: &str) -> (Machine, Machine, TestNode, TestNode) {
+    let (machine_a, machine_b) = (Machine::new(model_a), Machine::new(model_b));
+    let a = node_on(&machine_a).await;
+    let b = node_on(&machine_b).await;
+    join(&b, &a).await;
+    (machine_a, machine_b, a, b)
+}
+
+async fn a_shows_b() -> ((Machine, Machine), TestNode, TestNode) {
+    let (machine_a, machine_b, a, b) = two_joined("CPU A", "CPU B").await;
+    until_shows(&mut a.client().await, b.id(), "CPU B").await;
+    ((machine_a, machine_b), a, b)
+}
+
+async fn ask_for_hardware(
+    dialler: &Peer,
+    node: &TestNode,
+    network: noos_node::NetworkId,
+) -> (
+    iroh::endpoint::Connection,
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+) {
+    let connection = dialler.open(node, RESOURCES_ALPN).await;
+    let (mut send, recv) = connection.open_bi().await.expect("open a stream");
+    write_frame(
+        &mut send,
+        &ResourcesWire::Ask {
+            network: *network.as_bytes(),
+        },
+    )
+    .await
+    .expect("ask for hardware");
+    (connection, send, recv)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -168,9 +127,7 @@ async fn a_slow_tool_does_not_hold_up_a_node_starting() {
     bounded(async {
         let machine = Machine::new("Slow CPU");
         for tool in ["nvidia-smi", "system_profiler"] {
-            let at = machine.bin().join(tool);
-            fs::write(&at, "#!/bin/sh\n/bin/sleep 6\n").expect("write a slow tool");
-            fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).expect("make it runnable");
+            machine.tool(tool, "/bin/sleep 6");
         }
 
         let started = Instant::now();
@@ -195,13 +152,7 @@ async fn a_slow_tool_does_not_hold_up_a_node_starting() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_joiner_and_its_inviter_see_each_other_within_10_seconds() {
     bounded(async {
-        let (machine_a, machine_b) = (Machine::new("CPU A"), Machine::new("CPU B"));
-        let a = node_on(&machine_a).await;
-        let b = node_on(&machine_b).await;
-
-        join(&a, &b).await;
-
-        until_shows(&mut a.client().await, b.id(), "CPU B").await;
+        let (_machines, a, b) = a_shows_b().await;
         let shown = until_shows(&mut b.client().await, a.id(), "CPU A").await;
         assert_eq!(model(Some(&shown.hardware)).as_deref(), Some("CPU B"));
     })
@@ -211,17 +162,7 @@ async fn a_joiner_and_its_inviter_see_each_other_within_10_seconds() {
 #[tokio::test(flavor = "multi_thread")]
 async fn members_see_a_new_member_they_never_dialled_within_10_seconds() {
     bounded(async {
-        let machines = [
-            Machine::new("CPU A"),
-            Machine::new("CPU B"),
-            Machine::new("CPU C"),
-        ];
-        let a = node_on(&machines[0]).await;
-        let b = node_on(&machines[1]).await;
-        let c = node_on(&machines[2]).await;
-
-        join(&a, &b).await;
-        join(&a, &c).await;
+        let (_machines, _a, b, c) = three_joined().await;
 
         until_shows(&mut b.client().await, c.id(), "CPU C").await;
         until_shows(&mut c.client().await, b.id(), "CPU B").await;
@@ -232,23 +173,13 @@ async fn members_see_a_new_member_they_never_dialled_within_10_seconds() {
 #[tokio::test(flavor = "multi_thread")]
 async fn members_are_reported_in_node_id_order() {
     bounded(async {
-        let machines = [
-            Machine::new("CPU A"),
-            Machine::new("CPU B"),
-            Machine::new("CPU C"),
-        ];
-        let a = node_on(&machines[0]).await;
-        let b = node_on(&machines[1]).await;
-        let c = node_on(&machines[2]).await;
-        join(&a, &b).await;
-        join(&a, &c).await;
+        let (_machines, a, b, c) = three_joined().await;
 
         let shown = resources(&mut a.client().await).await;
 
-        let listed: Vec<NodeId> = shown.members.iter().map(|member| member.node).collect();
         let mut sorted = vec![b.id(), c.id()];
         sorted.sort();
-        assert_eq!(listed, sorted);
+        assert_eq!(listed(&shown), sorted);
         assert!(
             sorted
                 .windows(2)
@@ -262,10 +193,7 @@ async fn members_are_reported_in_node_id_order() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_restarted_with_new_hardware_is_seen_within_10_seconds() {
     bounded(async {
-        let (machine_a, machine_b) = (Machine::new("CPU A"), Machine::new("Old CPU"));
-        let a = node_on(&machine_a).await;
-        let b = node_on(&machine_b).await;
-        join(&a, &b).await;
+        let (_machine_a, machine_b, a, b) = two_joined("CPU A", "Old CPU").await;
         let mut client_a = a.client().await;
         until_shows(&mut client_a, b.id(), "Old CPU").await;
 
@@ -284,10 +212,7 @@ async fn a_member_restarted_with_new_hardware_is_seen_within_10_seconds() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_node_is_given_its_members_hardware_again_within_10_seconds() {
     bounded(async {
-        let (machine_a, machine_b) = (Machine::new("Old A"), Machine::new("CPU B"));
-        let a = node_on(&machine_a).await;
-        let b = node_on(&machine_b).await;
-        join(&a, &b).await;
+        let (machine_a, _machine_b, a, b) = two_joined("Old A", "CPU B").await;
         let mut client_b = b.client().await;
         until_shows(&mut client_b, a.id(), "Old A").await;
 
@@ -305,11 +230,7 @@ async fn a_restarted_node_is_given_its_members_hardware_again_within_10_seconds(
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreachable_member_shows_what_it_last_gave_across_restarts() {
     bounded(async {
-        let (machine_a, machine_b) = (Machine::new("CPU A"), Machine::new("CPU B"));
-        let a = node_on(&machine_a).await;
-        let b = node_on(&machine_b).await;
-        join(&a, &b).await;
-        until_shows(&mut a.client().await, b.id(), "CPU B").await;
+        let (_machines, a, b) = a_shows_b().await;
 
         let b_id = b.id();
         let _b = b.stop().await;
@@ -340,18 +261,14 @@ async fn a_members_hardware_is_never_passed_on_by_another_member() {
             Machine::new("CPU C"),
             Machine::new("CPU D"),
         ];
-        let a = node_on(&machines[0]).await;
-        let b = node_on(&machines[1]).await;
-        let c = node_on(&machines[2]).await;
-        join(&a, &b).await;
-        join(&a, &c).await;
+        let (a, b, c) = three_joined_on(&machines).await;
         until_shows(&mut a.client().await, c.id(), "CPU C").await;
         until_shows(&mut b.client().await, c.id(), "CPU C").await;
 
         let c_id = c.id();
         let _c = c.stop().await;
         let d = node_on(&machines[3]).await;
-        join(&a, &d).await;
+        join(&d, &a).await;
 
         let mut client_d = d.client().await;
         until_shows(&mut client_d, a.id(), "CPU A").await;
@@ -374,9 +291,7 @@ async fn a_member_that_has_given_nothing_shows_unknown() {
         member.close().await;
 
         let machine = Machine::new("CPU A");
-        let (mut config, _network, dir) = seeded_config(&[member_addr]);
-        machine.host(&mut config);
-        let a = TestNode::spawn_in(config, dir).await;
+        let (a, _network) = seeded_node_with(&[member_addr], |config| machine.host(config)).await;
 
         let shown = resources(&mut a.client().await).await;
 
@@ -396,10 +311,10 @@ async fn a_member_on_noos_0_1_0_shows_unknown() {
             Machine::new("CPU C"),
         ];
         let a = node_on(&machines[0]).await;
-        let old = old_node_on(&machines[1]).await;
+        let old = old_node_on(&machines[1], noos_node::Shared::Hardware).await;
         let c = node_on(&machines[2]).await;
-        join(&a, &old).await;
-        join(&a, &c).await;
+        join(&old, &a).await;
+        join(&c, &a).await;
 
         let shown = until_shows(&mut a.client().await, c.id(), "CPU C").await;
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -424,30 +339,13 @@ async fn members_on_noos_0_1_0_still_join_net_and_ping_this_version() {
             Machine::new("New 2"),
         ];
         let new = node_on(&machines[0]).await;
-        let old = old_node_on(&machines[1]).await;
+        let old = old_node_on(&machines[1], noos_node::Shared::Hardware).await;
         let new_2 = node_on(&machines[2]).await;
 
-        join(&new, &old).await;
-        join(&old, &new_2).await;
+        join(&old, &new).await;
+        join(&new_2, &old).await;
 
-        let mut client_new = new.client().await;
-        let mut client_old = old.client().await;
-        let mut client_new_2 = new_2.client().await;
-        for (client, others) in [
-            (&mut client_new, [old.id(), new_2.id()]),
-            (&mut client_old, [new.id(), new_2.id()]),
-            (&mut client_new_2, [new.id(), old.id()]),
-        ] {
-            let network =
-                crate::common::until_network(client, "every node lists the others", |network| {
-                    others.iter().all(|other| network.is_member(*other))
-                })
-                .await;
-            assert_eq!(network.members.len(), 2, "{network:?}");
-            for other in others {
-                client.ping(other).await.expect("a member answers a ping");
-            }
-        }
+        all_list_and_ping_each_other(&new, &old, &new_2).await;
     })
     .await;
 }
@@ -476,16 +374,7 @@ async fn a_node_reports_the_hardware_it_had_when_it_started() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_leaves_is_forgotten_until_its_hardware_comes_again() {
     bounded(async {
-        let machines = [
-            Machine::new("CPU A"),
-            Machine::new("CPU B"),
-            Machine::new("CPU C"),
-        ];
-        let a = node_on(&machines[0]).await;
-        let b = node_on(&machines[1]).await;
-        let c = node_on(&machines[2]).await;
-        join(&a, &b).await;
-        join(&a, &c).await;
+        let (_machines, a, b, c) = three_joined().await;
         let mut client_a = a.client().await;
         until_shows(&mut client_a, c.id(), "CPU C").await;
 
@@ -500,7 +389,7 @@ async fn a_member_that_leaves_is_forgotten_until_its_hardware_comes_again() {
         let mut stopped = c.stop().await;
         stopped.config.withhold(noos_node::Shared::Hardware);
         let c = stopped.start().await;
-        join(&a, &c).await;
+        join(&c, &a).await;
         until_shows(&mut client_a, b.id(), "CPU B").await;
         tokio::time::sleep(Duration::from_secs(2)).await;
 
@@ -513,16 +402,7 @@ async fn a_member_that_leaves_is_forgotten_until_its_hardware_comes_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn leaving_forgets_every_members_hardware() {
     bounded(async {
-        let machines = [
-            Machine::new("CPU A"),
-            Machine::new("CPU B"),
-            Machine::new("CPU C"),
-        ];
-        let a = node_on(&machines[0]).await;
-        let b = node_on(&machines[1]).await;
-        let c = node_on(&machines[2]).await;
-        join(&a, &b).await;
-        join(&a, &c).await;
+        let (_machines, a, b, c) = three_joined().await;
         let mut client_a = a.client().await;
         until_shows(&mut client_a, b.id(), "CPU B").await;
         until_shows(&mut client_a, c.id(), "CPU C").await;
@@ -535,7 +415,7 @@ async fn leaving_forgets_every_members_hardware() {
         assert_eq!(shown.members, [], "after a leave, only this node");
         assert_eq!(model(Some(&shown.hardware)).as_deref(), Some("CPU A"));
 
-        join(&b, &a).await;
+        join(&a, &b).await;
         let shown = until_shows(&mut client_a, b.id(), "CPU B").await;
         assert_eq!(member_model(&shown, c_id), None, "{shown:?}");
     })
@@ -545,35 +425,20 @@ async fn leaving_forgets_every_members_hardware() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_is_given_no_hardware_and_is_never_listed() {
     bounded(async {
-        let member = Peer::bind().await;
         let machine = Machine::new("CPU A");
-        let (mut config, network, dir) = seeded_config(&[member.addr()]);
-        machine.host(&mut config);
-        let a = TestNode::spawn_in(config, dir).await;
+        let (member, a, network) = member_node_on(&machine).await;
         let stranger = Peer::bind().await;
 
-        let connection = stranger
-            .dial(a.addr(), RESOURCES_ALPN)
-            .await
-            .expect("a node offers the resources protocol to anyone who asks");
-        let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
-        write_frame(
-            &mut send,
-            &ResourcesWire::Ask {
-                network: *network.as_bytes(),
-            },
-        )
-        .await
-        .expect("ask for hardware");
+        let (connection, _send, mut recv) = ask_for_hardware(&stranger, &a, network).await;
 
-        let reason = refusal(&connection).await;
-        assert!(reason.contains("not a member"), "refused: {reason:?}");
-        let rest = recv.read_to_end(1 << 16).await.unwrap_or_default();
-        assert!(rest.is_empty(), "nothing was sent before the refusal");
+        assert_refused_before_anything_was_sent(&connection, &mut recv).await;
 
         let shown = resources(&mut a.client().await).await;
-        let listed: Vec<NodeId> = shown.members.iter().map(|member| member.node).collect();
-        assert_eq!(listed, [member.id()], "the stranger is never listed");
+        assert_eq!(
+            listed(&shown),
+            [member.id()],
+            "the stranger is never listed"
+        );
 
         stranger.close().await;
         member.close().await;
@@ -587,29 +452,10 @@ async fn a_node_that_left_is_given_no_hardware() {
         let left = Peer::bind().await;
         let member = Peer::bind().await;
         let machine = Machine::new("CPU A");
-        let (mut config, dir) = temp_config();
-        machine.host(&mut config);
-        let network = noos_node::NetworkId::generate();
-        let nodes = [
-            record_entry(&left.addr(), Status::Left, 3, left.id()),
-            record_entry(&member.addr(), Status::Joined, 1, member.id()),
-        ];
-        write_record(&config, 3, Some(network), &nodes);
+        let (config, network, dir) = config_with_a_left_node(&machine, &left, &member);
         let a = TestNode::spawn_in(config, dir).await;
 
-        let connection = left
-            .dial(a.addr(), RESOURCES_ALPN)
-            .await
-            .expect("a node offers the resources protocol to anyone who asks");
-        let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
-        write_frame(
-            &mut send,
-            &ResourcesWire::Ask {
-                network: *network.as_bytes(),
-            },
-        )
-        .await
-        .expect("ask for hardware");
+        let (connection, _send, _recv) = ask_for_hardware(&left, &a, network).await;
 
         let reason = refusal(&connection).await;
         assert!(reason.contains("not a member"), "refused: {reason:?}");
@@ -623,25 +469,10 @@ async fn a_node_that_left_is_given_no_hardware() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_asks_is_given_hardware_and_gives_its_own() {
     bounded(async {
-        let member = Peer::bind().await;
         let machine = Machine::new("CPU A");
-        let (mut config, network, dir) = seeded_config(&[member.addr()]);
-        machine.host(&mut config);
-        let a = TestNode::spawn_in(config, dir).await;
+        let (member, a, network) = member_node_on(&machine).await;
 
-        let connection = member
-            .dial(a.addr(), RESOURCES_ALPN)
-            .await
-            .expect("a member may open the resources protocol");
-        let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
-        write_frame(
-            &mut send,
-            &ResourcesWire::Ask {
-                network: *network.as_bytes(),
-            },
-        )
-        .await
-        .expect("ask for hardware");
+        let (connection, mut send, mut recv) = ask_for_hardware(&member, &a, network).await;
 
         let ResourcesWire::Hardware { hardware } = read_frame(&mut recv).await else {
             panic!("a member's ask is answered with hardware");

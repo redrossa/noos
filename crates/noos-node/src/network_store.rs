@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeSet,
     fmt,
-    io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, OnceLock},
 };
@@ -184,7 +183,7 @@ enum StoredStatus {
 
 impl NetworkStore {
     pub(crate) fn open(path: PathBuf, this_node: NodeId) -> Result<NetworkStore> {
-        fs::remove_if_present(&temp_path(&path))?;
+        fs::remove_if_present(&fs::temp_path(&path))?;
 
         let state = read_record(&path)?.unwrap_or_else(NetworkState::empty);
 
@@ -629,34 +628,12 @@ impl NetworkStore {
 }
 
 fn write_record(path: &Path, state: &NetworkState) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(&to_stored(state)).map_err(|err| {
-        Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{} could not be encoded: {err}", path.display()),
-        ))
-    })?;
-
-    let temp = temp_path(path);
-    fs::remove_if_present(&temp)?;
-
-    let mut file = fs::create_private_file(&temp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-
-    std::fs::rename(&temp, path)?;
-    if let Some(dir) = path.parent() {
-        fs::sync_dir(dir)?;
-    }
-
-    Ok(())
+    fs::write_json(path, &to_stored(state))
 }
 
 fn read_record(path: &Path) -> Result<Option<NetworkState>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(Error::Io(err)),
+    let Some(text) = fs::read_if_present(path)? else {
+        return Ok(None);
     };
 
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
@@ -788,10 +765,6 @@ fn unreadable_record(message: String) -> Error {
     ))
 }
 
-fn temp_path(path: &Path) -> PathBuf {
-    path.with_extension("json.tmp")
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -800,13 +773,13 @@ mod tests {
         net::{Ipv4Addr, SocketAddr},
     };
 
-    use iroh::{EndpointAddr, SecretKey, TransportAddr};
+    use iroh::{EndpointAddr, TransportAddr};
     use tempfile::TempDir;
 
     use super::*;
 
     fn node(seed: u8) -> NodeId {
-        NodeId::from(SecretKey::from_bytes(&[seed; 32]).public())
+        NodeId::seeded(seed)
     }
 
     fn me() -> NodeId {
@@ -871,6 +844,34 @@ mod tests {
         }
     }
 
+    fn assert_sync_changes_nothing(given: &EndpointAddr) {
+        let (_dir, store) = filled();
+        let before = store.lock().entries.clone();
+
+        store
+            .sync(network_id(7), node(1), 5, &[], given)
+            .expect("save")
+            .expect("the same network");
+
+        assert_eq!(store.lock().entries, before);
+    }
+
+    fn filled() -> (Dir, NetworkStore) {
+        let dir = Dir::new();
+        let store = dir.open();
+        fill(&store);
+        (dir, store)
+    }
+
+    fn node_one_left(store: &NetworkStore, stamp: Stamp) {
+        store
+            .update(|state| {
+                state.absorb(&[entry(node(1), 44300, Status::Left, stamp)]);
+                Ok(())
+            })
+            .expect("record that node 1 left");
+    }
+
     fn fill(store: &NetworkStore) {
         store
             .update(|state| {
@@ -907,9 +908,7 @@ mod tests {
 
     #[test]
     fn the_network_name_is_kept_in_the_record() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
         store
             .set_network_name(Some(named("reno")), 1000)
             .expect("name the network");
@@ -941,9 +940,7 @@ mod tests {
 
     #[test]
     fn a_change_made_after_learning_one_from_a_fast_clock_still_wins() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
         let member = node(1);
         let fast = name_change("fast", 9000, member);
         assert!(
@@ -963,9 +960,7 @@ mod tests {
 
     #[test]
     fn a_change_is_taken_only_from_a_member_for_this_network_when_newer() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
         let member = node(1);
         let join = join_of(&store, member);
         let take = |network, from, join, change| {
@@ -1013,9 +1008,7 @@ mod tests {
 
     #[test]
     fn forgetting_the_network_forgets_its_name() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
         store
             .set_network_name(Some(named("reno")), 1000)
             .expect("name the network");
@@ -1100,9 +1093,7 @@ mod tests {
     fn the_record_is_private_to_its_owner() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, _store) = filled();
 
         let mode = std::fs::metadata(dir.path())
             .expect("the record should exist")
@@ -1117,9 +1108,7 @@ mod tests {
 
     #[test]
     fn the_record_is_json_that_names_its_version() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, _store) = filled();
 
         let text = dir.text();
         let value: serde_json::Value = serde_json::from_str(&text).expect("a JSON record");
@@ -1234,7 +1223,7 @@ mod tests {
         fill(&first);
 
         std::fs::write(
-            temp_path(&dir.path()),
+            fs::temp_path(&dir.path()),
             "{\"version\":2,\"network\":\"half-writt",
         )
         .expect("leave a half-written write behind");
@@ -1246,7 +1235,7 @@ mod tests {
             "the old record is the record",
         );
         assert!(
-            !temp_path(&dir.path()).exists(),
+            !fs::temp_path(&dir.path()).exists(),
             "and the leftover goes before anything reads the directory again",
         );
     }
@@ -1285,9 +1274,7 @@ mod tests {
 
     #[test]
     fn members_are_reported_without_a_link() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
 
         let network = store.network();
         for member in &network.members {
@@ -1326,9 +1313,7 @@ mod tests {
 
     #[test]
     fn a_record_says_who_is_a_member() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
 
         assert!(store.is_member(node(1)), "the record names this one");
         assert!(store.is_member(node(2)), "and this one");
@@ -1340,15 +1325,8 @@ mod tests {
 
     #[test]
     fn a_removal_marker_is_kept_and_is_not_a_member() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
-        store
-            .update(|state| {
-                state.absorb(&[entry(node(1), 44300, Status::Left, 5)]);
-                Ok(())
-            })
-            .expect("record that node 1 left");
+        let (dir, store) = filled();
+        node_one_left(&store, 5);
 
         for store in [store, dir.open()] {
             let network = store.network();
@@ -1370,15 +1348,8 @@ mod tests {
 
     #[test]
     fn a_node_that_left_is_not_named_to_a_joiner() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
-        store
-            .update(|state| {
-                state.absorb(&[entry(node(1), 44300, Status::Left, 5)]);
-                Ok(())
-            })
-            .expect("record that node 1 left");
+        let (_dir, store) = filled();
+        node_one_left(&store, 5);
 
         let admitted = store
             .accept_join(addr(node(3), 44302), 0)
@@ -1401,9 +1372,7 @@ mod tests {
 
     #[test]
     fn each_join_gets_the_next_stamp() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
 
         store.accept_join(addr(node(3), 44302), 0).expect("admit");
         store.accept_join(addr(node(4), 44303), 0).expect("admit");
@@ -1471,9 +1440,7 @@ mod tests {
 
     #[test]
     fn the_counter_survives_having_no_network() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
         store
             .update(|state| {
                 state.tick();
@@ -1497,9 +1464,7 @@ mod tests {
 
     #[test]
     fn an_older_address_does_not_replace_a_newer_one() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
         store
             .merge(&[joined(node(1), 45000, 5)])
             .expect("announce node 1 somewhere new");
@@ -1517,9 +1482,7 @@ mod tests {
 
     #[test]
     fn an_announcement_adds_a_member_and_is_kept() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
 
         store
             .merge(&[joined(node(3), 44302, 3)])
@@ -1573,9 +1536,7 @@ mod tests {
 
     #[test]
     fn accepting_a_join_answers_with_the_other_members_only() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
 
         let admitted = store
             .accept_join(addr(node(3), 44302), 0)
@@ -1636,35 +1597,21 @@ mod tests {
 
     #[test]
     fn accepting_a_join_from_a_node_that_left_makes_it_a_member_again() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
-        store
-            .update(|state| {
-                state.absorb(&[entry(node(1), 44300, Status::Left, 50)]);
-                Ok(())
-            })
-            .expect("record that node 1 left");
+        let (_dir, store) = filled();
+        node_one_left(&store, 50);
 
         store
             .accept_join(addr(node(1), 45000), 0)
             .expect("admit it again");
 
         assert!(store.is_member(node(1)), "{:?}", store.network());
-        let state = store.lock();
-        let entry = state
-            .entries
-            .iter()
-            .find(|entry| entry.node == node(1))
-            .expect("listed");
+        let entry = entry_for(&store, node(1)).expect("listed");
         assert_eq!(entry.change.stamp, 51, "above the leave: {entry:?}");
     }
 
     #[test]
     fn accepting_a_join_stamps_it_above_the_joiners_counter() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
 
         let admitted = store
             .accept_join(addr(node(3), 44302), 10)
@@ -1684,9 +1631,7 @@ mod tests {
 
     #[test]
     fn accepting_a_join_stamps_it_above_this_nodes_counter() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
 
         let admitted = store
             .accept_join(addr(node(3), 44302), 0)
@@ -1697,9 +1642,7 @@ mod tests {
 
     #[test]
     fn accepting_a_join_hands_over_the_whole_record() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
 
         let admitted = store.accept_join(addr(node(3), 44302), 0).expect("admit");
 
@@ -1709,9 +1652,7 @@ mod tests {
 
     #[test]
     fn a_late_older_announcement_does_not_re_add_a_node_that_left() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
         store
             .merge(&[entry(node(3), 44302, Status::Left, 5)])
             .expect("hear that node 3 left");
@@ -1726,9 +1667,7 @@ mod tests {
 
     #[test]
     fn an_announcement_keeps_its_stamp_and_moves_the_counter_past_it() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
 
         let mut announced = joined(node(3), 44302, 9);
         announced.change.by = node(1);
@@ -1743,9 +1682,7 @@ mod tests {
 
     #[test]
     fn an_entry_about_this_node_is_dropped_but_its_stamp_counts() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
 
         store
             .merge(&[joined(me(), 44399, 12)])
@@ -1821,9 +1758,7 @@ mod tests {
 
     #[test]
     fn recording_a_join_into_another_network_is_refused_and_changes_nothing() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
         let before = store.lock().clone();
 
         let err = store
@@ -1843,9 +1778,7 @@ mod tests {
 
     #[test]
     fn an_announcement_moves_a_member_rather_than_duplicating_it() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
 
         store
             .merge(&[joined(node(1), 45000, 3)])
@@ -1861,9 +1794,7 @@ mod tests {
 
     #[test]
     fn a_members_hello_for_this_network_is_welcomed() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
         let before = store.lock().clone();
 
         let greeting = store
@@ -1886,9 +1817,7 @@ mod tests {
 
     #[test]
     fn a_strangers_hello_for_this_network_is_refused() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
 
         let greeting = store
             .greet(network_id(7), node(9), 0)
@@ -1899,9 +1828,7 @@ mod tests {
 
     #[test]
     fn a_hello_for_another_network_is_answered_with_a_new_stamp() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
 
         assert_eq!(
             store.greet(network_id(8), node(1), 9).expect("answer"),
@@ -1945,9 +1872,7 @@ mod tests {
 
     #[test]
     fn a_sync_merges_and_answers_with_the_merged_state() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
 
         let theirs = [joined(node(3), 44302, 6), joined(me(), 44399, 8)];
         let (counter, entries) = store
@@ -1967,9 +1892,7 @@ mod tests {
 
     #[test]
     fn a_sync_for_another_network_is_not_merged() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
         let before = store.lock().clone();
 
         let merged = store
@@ -2006,19 +1929,12 @@ mod tests {
 
     #[test]
     fn a_member_that_says_it_left_is_recorded_as_left() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
 
         store.record_left(node(1), 30).expect("record the leave");
 
         assert!(!store.is_member(node(1)), "{:?}", store.network());
-        let state = store.lock();
-        let entry = state
-            .entries
-            .iter()
-            .find(|entry| entry.node == node(1))
-            .expect("kept as a removal marker");
+        let entry = entry_for(&store, node(1)).expect("kept as a removal marker");
         assert_eq!(
             entry.change,
             Change {
@@ -2028,14 +1944,12 @@ mod tests {
             }
         );
         assert_eq!(entry.addr.addr, addr(node(1), 44300), "{entry:?}");
-        assert_eq!(state.counter, 30, "past the stamp it was given");
+        assert_eq!(store.lock().counter, 30, "past the stamp it was given");
     }
 
     #[test]
     fn a_leave_is_stamped_with_the_next_counter_value() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
 
         let (left, mut members) = store
             .stamp_leave()
@@ -2064,9 +1978,7 @@ mod tests {
 
     #[test]
     fn a_leave_is_told_to_members_only() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
         store.record_left(node(1), 5).expect("record a leave");
 
         let (_, members) = store.stamp_leave().expect("save").expect("in a network");
@@ -2086,9 +1998,7 @@ mod tests {
 
     #[test]
     fn forgetting_the_network_keeps_only_the_counter() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
         store.stamp_leave().expect("save").expect("in a network");
 
         store.forget_network().expect("save");
@@ -2110,9 +2020,7 @@ mod tests {
 
     #[test]
     fn a_senders_own_address_replaces_an_older_one() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
         let before = entry_for(&store, node(1)).expect("an entry");
 
         store
@@ -2133,9 +2041,7 @@ mod tests {
 
     #[test]
     fn a_senders_address_does_not_replace_a_newer_one() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
         store
             .merge(&[joined(node(1), 46000, 9)])
             .expect("a newer address");
@@ -2153,45 +2059,17 @@ mod tests {
 
     #[test]
     fn an_address_naming_another_node_is_ignored() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
-        let before = store.lock().entries.clone();
-
-        store
-            .sync(network_id(7), node(1), 5, &[], &addr(node(2), 45000))
-            .expect("save")
-            .expect("the same network");
-
-        assert_eq!(store.lock().entries, before);
+        assert_sync_changes_nothing(&addr(node(2), 45000));
     }
 
     #[test]
     fn an_address_with_nothing_to_dial_is_ignored() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
-        let before = store.lock().entries.clone();
-
-        store
-            .sync(
-                network_id(7),
-                node(1),
-                5,
-                &[],
-                &EndpointAddr::new(node(1).into()),
-            )
-            .expect("save")
-            .expect("the same network");
-
-        assert_eq!(store.lock().entries, before);
+        assert_sync_changes_nothing(&EndpointAddr::new(node(1).into()));
     }
 
     #[test]
     fn an_address_for_a_node_with_no_entry_adds_nothing() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
 
         store
             .sync(network_id(7), node(3), 5, &[], &addr(node(3), 45000))
@@ -2203,9 +2081,7 @@ mod tests {
 
     #[test]
     fn advertising_a_new_address_moves_the_counter() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
         assert_eq!(store.counter(), 2);
 
         store.advertise(&addr(me(), 40000)).expect("save");
@@ -2245,9 +2121,7 @@ mod tests {
 
     #[test]
     fn a_removed_member_is_not_a_member() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
         let entries = store.lock().entries.clone();
 
         assert_eq!(store.remove(node(1)).expect("save"), Removal::Removed);
@@ -2271,9 +2145,7 @@ mod tests {
 
     #[test]
     fn a_removed_members_hello_is_refused() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
         store.remove(node(1)).expect("save");
 
         assert_eq!(
@@ -2308,9 +2180,7 @@ mod tests {
 
     #[test]
     fn a_removed_node_is_not_admitted() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
         store.remove(node(1)).expect("save");
         let before = store.lock().clone();
 
@@ -2327,9 +2197,7 @@ mod tests {
 
     #[test]
     fn a_later_join_does_not_undo_a_removal() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (_dir, store) = filled();
         store.remove(node(1)).expect("save");
 
         let mut rejoined = joined(node(1), 45000, 50);
@@ -2341,9 +2209,7 @@ mod tests {
 
     #[test]
     fn removals_are_learned_from_members_only() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
 
         assert_eq!(
             store
@@ -2391,9 +2257,7 @@ mod tests {
 
     #[test]
     fn the_record_lists_removals_only_when_there_are_some() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
         let value: serde_json::Value = serde_json::from_str(&dir.text()).expect("JSON");
         assert!(value.get("removed").is_none(), "{value}");
 
@@ -2409,9 +2273,7 @@ mod tests {
 
     #[test]
     fn forgetting_the_network_forgets_its_removals() {
-        let dir = Dir::new();
-        let store = dir.open();
-        fill(&store);
+        let (dir, store) = filled();
         store.remove(node(1)).expect("save");
 
         store.forget_network().expect("save");
