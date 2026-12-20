@@ -6,6 +6,7 @@ These must pass before a PR merges. CI runs them on every PR, through
 ```sh
 cargo fmt --check				# checks Rust formatting
 cargo clippy --all-targets --locked -- -D warnings	# lints Rust
+sh scripts/no-clippy-allow.sh			# fails on code that silences a clippy lint
 cargo deny check				# checks dependencies' advisories, licenses and sources
 cargo machete crates				# checks for unused dependencies
 rumdl check .					# lints Markdown
@@ -16,6 +17,7 @@ sh scripts/test-install.sh			# tests install.sh against stubs
 sh scripts/test-checks.sh			# tests checks.sh against stubs
 sh scripts/test-gate-inputs.sh		# tests the Gate workflow's inputs
 sh scripts/test-flaky.sh			# tests the Flaky workflow's scripts
+sh scripts/test-no-clippy-allow.sh		# tests no-clippy-allow.sh
 ```
 
 `cargo deny check` fails on a dependency with a security advisory, a yanked
@@ -104,18 +106,21 @@ self-hosted run only for a commit you trust.
 CONTRIBUTING.md's [code rules](../CONTRIBUTING.md#code) each have a check:
 
 ```sh
-cargo clippy --all-targets --locked -- -D warnings -W clippy::pedantic \
-  -A clippy::missing_errors_doc -A clippy::missing_panics_doc	# pedantic lints
+cargo clippy --all-targets --locked -- -D warnings	# pedantic lints
+sh scripts/no-clippy-allow.sh			# no clippy lint silenced
 sh scripts/no-comments.sh $(git ls-files 'crates/*.rs')	# no comments
 jscpd						# no duplicated code, as .jscpd.json says
 git diff origin/main... > change.diff	# your change, then:
 cargo mutants --in-diff change.diff	# mutants caught
 ```
 
-The existing code doesn't meet the first three yet: #220, #221 and #222 bring
-it up to them, one at a time. Each check joins `scripts/checks.sh`, and so every
-PR, once the code meets it; the pedantic lints then come from the workspace's
-lints, so the usual clippy check holds them.
+The pedantic lints are in the workspace's lints and `noos-sys`'s, with
+`missing_errors_doc` and `missing_panics_doc` left out, so the usual clippy
+check holds every crate to them, and `scripts/no-clippy-allow.sh` fails on any
+`#[allow]` or `#[expect]` that would switch one off. Both are in
+`scripts/checks.sh`. The existing code doesn't meet the comment and
+duplication rules yet: #221 and #222 bring it up to them, and each check then
+joins `scripts/checks.sh`.
 
 `cargo mutants --in-diff` mutates only the code a change touches, and runs the
 tests of each mutated crate for every mutant, so it takes minutes to an hour.
