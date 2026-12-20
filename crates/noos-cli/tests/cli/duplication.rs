@@ -221,3 +221,21 @@ fn jscpd_finds_no_duplicated_code_in_the_repository() {
     let output = jscpd_in(&repo());
     assert_exits(&output, 0, "the repository");
 }
+
+#[test]
+fn jscpd_json_looks_for_rust_under_crates_outside_noos_sys_and_exits_1() {
+    let path = repo().join(".jscpd.json");
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let config: serde_json::Value = serde_json::from_str(&text).expect(".jscpd.json is JSON");
+    assert_eq!(
+        config,
+        serde_json::json!({
+            "path": ["crates"],
+            "format": ["rust"],
+            "ignore": ["crates/noos-sys/**"],
+            "exitCode": 1,
+        }),
+        ".jscpd.json looks for Rust under crates/ outside noos-sys, with jscpd's default \
+         minimum size, and exits 1 on a clone"
+    );
+}
