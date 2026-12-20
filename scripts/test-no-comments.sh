@@ -187,6 +187,50 @@ second"]
 fn g() {}
 EOF
 
+case_ "#[doc = ...] attributes with spaces inside" "1 3 5" <<'EOF'
+#[ doc = "note"]
+fn f() {}
+#! [ doc = "the crate" ]
+fn g() {}
+	# [	doc	= "tabs"]
+fn h() {}
+EOF
+
+case_ "#[doc = ...] attributes split over several lines" "1 6 11" <<'EOF'
+#[
+    doc = "note"
+]
+fn f() {}
+
+#![doc
+    = "the crate"]
+fn g() {}
+
+fn h() {}
+#
+[
+doc
+=
+"note"
+]
+fn i() {}
+EOF
+
+case_ "attributes that only look like #[doc = ...] are no comments" "" <<'EOF'
+#[ doc (hidden)]
+pub fn f() {}
+#[
+    doc(alias = "g")
+]
+pub fn g() {}
+#[docs = "x"]
+pub fn h() {}
+#[cfg(doc)]
+pub fn i() {}
+let doc = 1;
+let x = [doc];
+EOF
+
 case_ "#[doc(...)] attributes are no comments" "" <<'EOF'
 #[doc(hidden)]
 pub fn f() {}
@@ -387,6 +431,28 @@ EOF
 case_ "a comment after a byte string and a raw byte string" "1 2" <<'EOF'
 let a = b"a"; // yes
 let b = br#"a"#; /* yes */
+EOF
+
+case_ "raw identifiers open no raw string" "1 3 4" <<'EOF'
+fn f() { let r#type = 1; // note
+}
+let r#match = r#"// not"#; /* yes */
+let r#br = 2; // yes
+EOF
+
+case_ "identifiers ending in r or b open no string" "1 2" <<'EOF'
+let bar = 1; let sub = 2; // yes
+let r = 1; let b = 2; let br = 3; /* yes */
+EOF
+
+case_ "// and /* inside a C string and a raw C string" "" <<'EOF'
+let a = c"// not";
+let b = cr#"/* not "quoted" */"#;
+EOF
+
+case_ "a comment after a C string and a raw C string" "1 2" <<'EOF'
+let a = c"a"; // yes
+let b = cr#"a"#; /* yes */
 EOF
 
 # Character literals and lifetimes.
