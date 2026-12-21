@@ -16,6 +16,7 @@ use crate::{
     frame, fs,
     membership::Change,
     network_store::NetworkStore,
+    test_hold::TestHold,
 };
 
 pub(crate) const NAMES_ALPN: &[u8] = b"noos/names/1";
@@ -49,6 +50,8 @@ pub(crate) struct NamesStore {
     path: PathBuf,
     kept: Mutex<Kept>,
     changed: Notify,
+    answer_hold: Option<TestHold>,
+    message_hold: Option<TestHold>,
 }
 
 #[derive(Debug, Default)]
@@ -91,6 +94,20 @@ impl NamesStore {
                 ..Kept::default()
             }),
             changed: Notify::new(),
+            answer_hold: None,
+            message_hold: None,
+        }
+    }
+
+    pub(crate) fn held(
+        self,
+        answer_hold: Option<TestHold>,
+        message_hold: Option<TestHold>,
+    ) -> NamesStore {
+        NamesStore {
+            answer_hold,
+            message_hold,
+            ..self
         }
     }
 
@@ -183,13 +200,16 @@ impl Exchanged for NamesStore {
             return None;
         };
 
-        if handler.network.membership(node) != Some(join) {
-            return None;
-        }
-        names.receive(node, join, name.as_deref());
-        names.mark_given(node, join, generation);
+        TestHold::pass(names.answer_hold.as_ref(), || {
+            if handler.network.membership(node) != Some(join) {
+                return None;
+            }
+            names.receive(node, join, name.as_deref());
+            names.mark_given(node, join, generation);
 
-        Some(())
+            Some(())
+        })
+        .await
     }
 
     async fn answer(handler: &NamesHandler, connection: &Connection) -> Result<(), AcceptError> {
@@ -202,9 +222,11 @@ impl Exchanged for NamesStore {
             return Ok(());
         };
         let remote = accepted.remote;
-        handler.store.receive(remote, join, name.as_deref());
-
-        let (generation, name) = handler.store.current();
+        let (generation, name) = TestHold::pass(handler.store.message_hold.as_ref(), || {
+            handler.store.receive(remote, join, name.as_deref());
+            handler.store.current()
+        })
+        .await;
         frame::send(
             &mut accepted.send,
             &NamesMessage::Answer {

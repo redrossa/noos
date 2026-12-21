@@ -39,6 +39,7 @@ mod run;
 mod runs_log;
 mod services;
 mod sockets;
+mod test_hold;
 mod text;
 mod tree;
 mod tree_runs;
@@ -76,6 +77,7 @@ pub use placement::{
 pub use run::{RunEvent, RunInput, RunOutput, RunStop, arg_bytes, exit_code_or};
 pub use services::Service;
 pub use sockets::{Address, Exposed, SocketName, TcpAddress, absolute_path};
+pub use test_hold::TestHold;
 pub use text::{
     exposed_text, format_rtt, format_size, hardware_lines, ping_line, resources_text, route_word,
 };
