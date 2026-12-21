@@ -179,14 +179,12 @@ impl NetworkNameStore {
 
     fn holds(&self, network: NetworkId) -> bool {
         let mut kept = self.lock();
-        let at = match kept.networks.iter().position(|seen| *seen == network) {
-            Some(at) => at,
-            None => {
-                kept.networks.push(network);
-                kept.networks.len() - 1
-            }
-        };
-        self.hold == Some(at + 1)
+        if !kept.networks.contains(&network) {
+            kept.networks.push(network);
+        }
+        self.hold
+            .and_then(|hold| kept.networks.get(hold.checked_sub(1)?))
+            .is_some_and(|held| *held == network)
     }
 
     async fn hold(&self, network: NetworkId) {
