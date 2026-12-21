@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{Error, Result, TcpAddress};
+use crate::{Error, Result, TcpAddress, TestHold, TestIdle};
 
 pub const ENV_HOME: &str = "NOOS_HOME";
 
@@ -175,7 +175,7 @@ pub enum Shared {
     ExposureTimes,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Config {
     pub data_dir: PathBuf,
     pub socket_path: PathBuf,
@@ -195,6 +195,9 @@ pub struct Config {
     pub tree_address: Option<TreeAddress>,
     pub test_hostname: Option<String>,
     pub test_exposed_at: Option<u64>,
+    pub test_names_answer_hold: Option<TestHold>,
+    pub test_names_message_hold: Option<TestHold>,
+    pub test_names_idle: Option<TestIdle>,
     pub dns_addresses: Ipv4Addr,
     pub dns_address: DnsAddress,
 }
@@ -336,6 +339,9 @@ impl Config {
             run_keep: DEFAULT_RUN_KEEP,
             test_hostname: None,
             test_exposed_at: None,
+            test_names_answer_hold: None,
+            test_names_message_hold: None,
+            test_names_idle: None,
             dns_addresses: DEFAULT_DNS_ADDRESSES,
             dns_address: DnsAddress::default_on(platform),
         }

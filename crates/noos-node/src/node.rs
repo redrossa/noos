@@ -217,7 +217,13 @@ impl Stores {
             Some(hostname) => Some(hostname.clone()),
             None => names::machine_hostname(),
         };
-        let names = Arc::new(NamesStore::open(config.name_path(), hostname.as_deref()));
+        let names = Arc::new(
+            NamesStore::open(config.name_path(), hostname.as_deref()).held(
+                config.test_names_answer_hold.clone(),
+                config.test_names_message_hold.clone(),
+                config.test_names_idle.clone(),
+            ),
+        );
 
         let network_name = Arc::new(NetworkNameStore::new(Arc::clone(&network)));
 
