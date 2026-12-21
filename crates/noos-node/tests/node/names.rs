@@ -406,7 +406,7 @@ async fn held_by_b(place: impl FnOnce(&mut Config, TestHold)) -> (TestNode, Test
     let b_hold = held.clone();
     let (a_idle, b_idle) = (TestIdle::default(), TestIdle::default());
     let a = named_by_host("alpha", |config| {
-        config.test_names_idle = Some(a_idle.clone())
+        config.test_names_idle = Some(a_idle.clone());
     })
     .await;
     let b = named_by_host("beta", |config| {
