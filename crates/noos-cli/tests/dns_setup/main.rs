@@ -1816,6 +1816,18 @@ fn redirects() -> BTreeMap<Ipv4Addr, u16> {
     sent
 }
 
+fn listeners_on(port: u16) -> Vec<String> {
+    run(
+        "lsof",
+        &["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fcn"],
+    )
+    .1
+    .lines()
+    .filter(|line| !line.starts_with('p') && !line.starts_with('f'))
+    .map(str::to_owned)
+    .collect()
+}
+
 #[test]
 fn the_anchor_sends_each_setup_address_to_its_own_port_on_localhost() {
     let Some(_machine) = Snapshot::machine() else {
@@ -1833,9 +1845,11 @@ fn the_anchor_sends_each_setup_address_to_its_own_port_on_localhost() {
     );
     let ports: BTreeSet<u16> = sent.values().copied().collect();
     assert_eq!(ports.len(), sent.len(), "each address has its own port");
-    until_answered(
-        at(Ipv4Addr::LOCALHOST, sent[&FIRST]),
-        "next at its own port",
+    let port = sent[&FIRST];
+    assert_eq!(
+        listeners_on(port),
+        ["cnoos", &format!("n127.0.0.1:{port}")],
+        "the program listening on port {port}"
     );
     shared::next_at_every_port(&server, "next at its own port");
     no_setup_addresses_on_lo0("while next is served");
