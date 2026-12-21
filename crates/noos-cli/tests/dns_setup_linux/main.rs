@@ -980,7 +980,7 @@ fn global_answer(query: &[u8]) -> Option<Vec<u8>> {
     Some(answer)
 }
 
-fn sends_noos_names_past(global: GlobalDns) {
+fn sends_noos_names_past(global: GlobalDns) -> Network {
     let net = Network::start();
     let server = Http::serve("next");
     net.this.quiet(&["expose", "next", &server.tcp()]);
@@ -1002,6 +1002,7 @@ fn sends_noos_names_past(global: GlobalDns) {
         until_looked_up("ordinary.example", ORDINARY);
     }
     drop(global);
+    net
 }
 
 #[test]
@@ -1020,7 +1021,8 @@ fn past_a_later_drop_in_that_empties_dns(name: &str) {
     assert!(restart_resolved(), "restart systemd-resolved");
     let before = Resolved::take();
 
-    sends_noos_names_past(GlobalDns::start());
+    let net = sends_noos_names_past(GlobalDns::start());
+    net.this.quiet(&["dns", "remove"]);
 
     assert_eq!(
         Resolved::take(),
