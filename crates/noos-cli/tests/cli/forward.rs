@@ -12,9 +12,10 @@ use noos_node::NodeId;
 use tempfile::TempDir;
 
 use crate::common::{
-    self, Inviter, NodeWatch, Noos, NotListed, Running, STRANGER_HEX, assert_usage_error,
-    impatient_node, joined_node, node_id, wait_until, web_socket,
+    self, Inviter, Noos, NotListed, Running, STRANGER_HEX, assert_usage_error, impatient_node,
+    joined_node, node_id, wait_until, web_socket,
 };
+use crate::node_process::NodeWatch;
 use crate::support::serving::Accepted;
 use crate::tcp::{echoes, read_to_close, round_trips_a_megabyte, stop};
 

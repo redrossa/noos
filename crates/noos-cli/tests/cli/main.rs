@@ -40,6 +40,7 @@ mod net;
 mod net_name;
 mod ninep;
 mod node_log;
+mod node_process;
 #[cfg(unix)]
 mod outdated;
 #[path = "../../../noos-node/tests/support/peer.rs"]
