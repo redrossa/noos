@@ -409,6 +409,20 @@ mod tests {
         assert!(!names.holds(first) && !names.holds(second), "no hold");
     }
 
+    #[tokio::test]
+    async fn an_exchange_in_a_held_network_waits_and_any_other_goes_on() {
+        let brief = std::time::Duration::from_millis(100);
+        let (first, second) = (NetworkId::generate(), NetworkId::generate());
+        let (_dir, names) = names_holding(Some(2));
+        assert!(tokio::time::timeout(brief, names.hold(first)).await.is_ok());
+        assert!(
+            tokio::time::timeout(brief, names.hold(second))
+                .await
+                .is_err(),
+            "the second network's exchange waits"
+        );
+    }
+
     #[test]
     fn a_join_carries_a_change_unchanged_or_carries_none() {
         let made = change(Some("home"), 1234, node(4));
