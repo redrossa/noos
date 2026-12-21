@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{Error, Result, TcpAddress, TestHold};
+use crate::{Error, Result, TcpAddress, TestHold, TestIdle};
 
 pub const ENV_HOME: &str = "NOOS_HOME";
 
@@ -197,6 +197,7 @@ pub struct Config {
     pub test_exposed_at: Option<u64>,
     pub test_names_answer_hold: Option<TestHold>,
     pub test_names_message_hold: Option<TestHold>,
+    pub test_names_idle: Option<TestIdle>,
     pub dns_addresses: Ipv4Addr,
     pub dns_address: DnsAddress,
 }
@@ -340,6 +341,7 @@ impl Config {
             test_exposed_at: None,
             test_names_answer_hold: None,
             test_names_message_hold: None,
+            test_names_idle: None,
             dns_addresses: DEFAULT_DNS_ADDRESSES,
             dns_address: DnsAddress::default_on(platform),
         }

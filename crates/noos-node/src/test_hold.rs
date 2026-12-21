@@ -64,6 +64,29 @@ impl TestHold {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Exchanges {
+    pub(crate) members: usize,
+    pub(crate) dialling: usize,
+    pub(crate) ungiven: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TestIdle(Arc<watch::Sender<Option<Exchanges>>>);
+
+impl TestIdle {
+    #[must_use]
+    pub fn is_idle_with(&self, members: usize) -> bool {
+        self.0.borrow().is_some_and(|exchanges| {
+            exchanges.members == members && exchanges.dialling == 0 && exchanges.ungiven == 0
+        })
+    }
+
+    pub(crate) fn report(&self, exchanges: Exchanges) {
+        self.0.send_replace(Some(exchanges));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{future::Future, time::Duration};
@@ -141,5 +164,24 @@ mod tests {
         hold.release();
         assert_eq!(taken(passing).await, 2);
         passes_at_once(Some(&hold), "a hold that let its one go").await;
+    }
+
+    fn reported(members: usize, dialling: usize, ungiven: usize) -> TestIdle {
+        let idle = TestIdle::default();
+        idle.report(Exchanges {
+            members,
+            dialling,
+            ungiven,
+        });
+        idle
+    }
+
+    #[test]
+    fn a_node_is_idle_once_it_gave_every_member_its_change_and_dials_none() {
+        assert!(!TestIdle::default().is_idle_with(0), "nothing reported");
+        assert!(reported(1, 0, 0).is_idle_with(1));
+        assert!(!reported(1, 0, 0).is_idle_with(2), "another member count");
+        assert!(!reported(1, 1, 0).is_idle_with(1), "a dial is outstanding");
+        assert!(!reported(1, 0, 1).is_idle_with(1), "a member isn't given");
     }
 }

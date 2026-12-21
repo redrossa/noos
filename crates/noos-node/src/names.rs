@@ -17,7 +17,7 @@ use crate::{
     membership::Change,
     network_name::now_ms,
     network_store::NetworkStore,
-    test_hold::TestHold,
+    test_hold::{Exchanges, TestHold, TestIdle},
 };
 
 pub(crate) const NAMES_ALPN: &[u8] = b"noos/names/1";
@@ -56,6 +56,7 @@ pub(crate) struct NamesStore {
     changed: Notify,
     answer_hold: Option<TestHold>,
     message_hold: Option<TestHold>,
+    idle: Option<TestIdle>,
 }
 
 #[derive(Debug, Default)]
@@ -102,6 +103,7 @@ impl NamesStore {
             changed: Notify::new(),
             answer_hold: None,
             message_hold: None,
+            idle: None,
         }
     }
 
@@ -109,10 +111,12 @@ impl NamesStore {
         self,
         answer_hold: Option<TestHold>,
         message_hold: Option<TestHold>,
+        idle: Option<TestIdle>,
     ) -> NamesStore {
         NamesStore {
             answer_hold,
             message_hold,
+            idle,
             ..self
         }
     }
@@ -195,6 +199,12 @@ impl Exchanged for NamesStore {
 
     fn gens<R>(&self, read: impl FnOnce(&mut Gens) -> R) -> R {
         read(&mut self.lock().gens)
+    }
+
+    fn report(&self, exchanges: Exchanges) {
+        if let Some(idle) = &self.idle {
+            idle.report(exchanges);
+        }
     }
 
     async fn give(

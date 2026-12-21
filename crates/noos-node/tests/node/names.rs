@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use noos_node::{Client, Config, Error, NamedNode, NodeId, NodeName, TestHold};
+use noos_node::{Client, Config, Error, NamedNode, NodeId, NodeName, TestHold, TestIdle};
 
 use crate::common::{
     SETTLE_TIMEOUT, TestNode, a_reaches_the_old_member, bounded, join, spawn_changing_config,
@@ -404,13 +404,34 @@ async fn a_member_on_the_previous_release_has_no_name() {
 async fn held_by_b(place: impl FnOnce(&mut Config, TestHold)) -> (TestNode, TestNode, TestHold) {
     let held = TestHold::default();
     let b_hold = held.clone();
-    let a = named_by_host("alpha", |_| ()).await;
-    let b = named_by_host("beta", |config| place(config, b_hold)).await;
+    let (a_idle, b_idle) = (TestIdle::default(), TestIdle::default());
+    let a = named_by_host("alpha", |config| {
+        config.test_names_idle = Some(a_idle.clone())
+    })
+    .await;
+    let b = named_by_host("beta", |config| {
+        config.test_names_idle = Some(b_idle.clone());
+        place(config, b_hold);
+    })
+    .await;
     join(&b, &a).await;
     let both = by_id(&[(a.id(), "alpha"), (b.id(), "beta")]);
     until_names(&mut a.client().await, "A learns B's name", &both).await;
     until_names(&mut b.client().await, "B learns A's name", &both).await;
+    until_both_idle(&a_idle, &b_idle).await;
     (a, b, held)
+}
+
+async fn until_both_idle(a: &TestIdle, b: &TestIdle) {
+    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+    while !(a.is_idle_with(1) && b.is_idle_with(1)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "after {SETTLE_TIMEOUT:?} A and B still exchange names: each has not given the other \
+             its name, or still dials it"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 async fn until_held(hold: &TestHold, what: &str) {
