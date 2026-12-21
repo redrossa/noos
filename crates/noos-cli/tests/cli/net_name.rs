@@ -267,11 +267,7 @@ fn the_name_is_kept_across_restarts() {
     let mut nodes = joined();
     stdout_of(&mut nodes.run, &["net", "name", "reno"]);
     until_known(nodes.inviter.node(), Some("reno"));
-    let TwoNodes {
-        mut run,
-        _home,
-        inviter,
-    } = nodes;
+    let TwoNodes { mut run, inviter } = nodes;
     drop(inviter);
 
     stdout_of(&mut run, &["stop"]);

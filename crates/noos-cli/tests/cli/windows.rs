@@ -9,8 +9,7 @@ use std::{
 
 use noos_node::{Config, ENV_HOME, NodeId};
 use noos_sys::testing::{
-    LoggedOnUser, attach_console, elevated, pipe_server_pid, terminate, visible_windows,
-    wait_for_exit,
+    LoggedOnUser, attach_console, elevated, terminate, visible_windows, wait_for_exit,
 };
 use windows_sys::Win32::{
     Foundation::ERROR_INVALID_HANDLE,
@@ -88,24 +87,8 @@ pub(crate) fn run_helper(action: &str, pid: u32) -> i32 {
 
 pub(crate) fn node_pid(config: &Config) -> u32 {
     wait_for_client(config);
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let pipe = loop {
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&config.socket_path)
-        {
-            Ok(pipe) => break pipe,
-            Err(err) if Instant::now() < deadline => {
-                let _ = err;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(err) => panic!("open {}: {err}", config.socket_path.display()),
-        }
-    };
-
-    pipe_server_pid(&pipe).unwrap_or_else(|err| panic!("ask the pipe for its server: {err}"))
+    crate::node_process::node_pid(config)
+        .unwrap_or_else(|| panic!("no node answers on {}", config.socket_path.display()))
 }
 
 fn started_alone() -> (Noos, NodeId) {

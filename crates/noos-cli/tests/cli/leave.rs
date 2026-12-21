@@ -8,11 +8,7 @@ const ANNOUNCE_LIMIT: Duration = Duration::from_millis(300);
 
 #[test]
 fn leaving_a_network_prints_nothing_and_the_member_stops_listing_this_node() {
-    let TwoNodes {
-        mut run,
-        _home,
-        inviter,
-    } = TwoNodes::start();
+    let TwoNodes { mut run, inviter } = TwoNodes::start();
     let this_node = node_id(run.config());
     assert!(
         network(inviter.config()).is_member(this_node),
