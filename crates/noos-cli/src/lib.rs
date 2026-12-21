@@ -18,6 +18,9 @@ use tokio::runtime::{Builder, Runtime};
 pub mod node_log;
 pub mod placement;
 
+#[cfg(target_os = "linux")]
+pub mod resolved_conf;
+
 #[cfg(feature = "testing")]
 pub mod testing;
 
