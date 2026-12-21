@@ -801,14 +801,66 @@ fn names_not_ending_in_noos_resolve_as_before() {
 
 const ORDINARY: Ipv4Addr = Ipv4Addr::new(127, 78, 9, 9);
 
-struct GlobalDns {
-    file: PathBuf,
+const DROP_INS: &str = "/etc/systemd/resolved.conf.d";
+
+const READ_DROP_INS: [&str; 5] = [
+    DROP_INS,
+    "/run/systemd/resolved.conf.d",
+    "/usr/local/lib/systemd/resolved.conf.d",
+    "/usr/lib/systemd/resolved.conf.d",
+    "/lib/systemd/resolved.conf.d",
+];
+
+const EMPTY_DNS: &str = "[Resolve]\nDNS=\n";
+
+fn drop_in_names() -> Vec<String> {
+    let mut all = BTreeSet::new();
+    for folder in READ_DROP_INS {
+        all.extend(names(folder));
+    }
+    all.into_iter().collect()
+}
+
+struct DropIn {
+    path: PathBuf,
     made_dir: bool,
+}
+
+impl DropIn {
+    fn write(name: &str, text: &str) -> Self {
+        let made_dir = !Path::new(DROP_INS).exists();
+        assert!(sudo(&["mkdir", "-p", DROP_INS]).0, "make {DROP_INS}");
+        let drop_in = Self {
+            path: Path::new(DROP_INS).join(name),
+            made_dir,
+        };
+        let settings = tempfile::NamedTempFile::new().expect("a file for the settings");
+        std::fs::write(settings.path(), text).expect("write the settings");
+        let path = drop_in.path.to_string_lossy().into_owned();
+        assert!(sudo(&["cp", &settings.path().to_string_lossy(), &path]).0);
+        assert!(sudo(&["chmod", "644", &path]).0);
+        drop_in
+    }
+}
+
+impl Drop for DropIn {
+    fn drop(&mut self) {
+        sudo(&["rm", "-f", &self.path.to_string_lossy()]);
+        if self.made_dir {
+            sudo(&["rmdir", DROP_INS]);
+        }
+        restart_resolved();
+    }
+}
+
+struct GlobalDns {
+    port: u16,
+    drop_in: Option<DropIn>,
     _background: Background,
 }
 
 impl GlobalDns {
-    fn start() -> Self {
+    fn serve() -> Self {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, free_port())).expect("a DNS socket");
         socket
             .set_read_timeout(Some(Duration::from_millis(100)))
@@ -824,38 +876,65 @@ impl GlobalDns {
                 }
             }
         });
-
-        let dir = Path::new("/etc/systemd/resolved.conf.d");
-        let made_dir = !dir.exists();
-        assert!(sudo(&["mkdir", "-p", "/etc/systemd/resolved.conf.d"]).0);
-        let file = dir.join("00-noos-test-global.conf");
-        let text = tempfile::NamedTempFile::new().expect("a file for the settings");
-        std::fs::write(
-            text.path(),
-            format!("[Resolve]\nDNS=127.0.0.1:{port}\nDomains=~example\n"),
-        )
-        .expect("write the settings");
-        let path = file.to_string_lossy().into_owned();
-        assert!(sudo(&["cp", &text.path().to_string_lossy(), &path]).0);
-        assert!(sudo(&["chmod", "644", &path]).0);
-        let global = Self {
-            file,
-            made_dir,
+        Self {
+            port,
+            drop_in: None,
             _background: background,
-        };
-        assert!(restart_resolved(), "restart systemd-resolved");
-        until_looked_up("ordinary.example", ORDINARY);
+        }
+    }
+
+    fn start() -> Self {
+        let mut global = Self::serve();
+        global.point_resolved_at_it(&noos_cli::resolved_conf::drop_in_after(&drop_in_names()));
         global
+    }
+
+    fn server(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    fn point_resolved_at_it(&mut self, name: &str) {
+        self.drop_in = Some(DropIn::write(
+            name,
+            &format!("[Resolve]\nDNS={}\nDomains=~example\n", self.server()),
+        ));
+        assert!(restart_resolved(), "restart systemd-resolved");
+        let files: Vec<String> = names(DROP_INS).into_iter().collect();
+        if let Some(missing) = noos_cli::resolved_conf::global_dns_missing(
+            &self.server(),
+            &run("resolvectl", &["dns"]).1,
+            &files,
+        ) {
+            panic!("{missing}");
+        }
+        until_looked_up("ordinary.example", ORDINARY);
     }
 }
 
-impl Drop for GlobalDns {
-    fn drop(&mut self) {
-        sudo(&["rm", "-f", &self.file.to_string_lossy()]);
-        if self.made_dir {
-            sudo(&["rmdir", "/etc/systemd/resolved.conf.d"]);
+#[derive(Debug, PartialEq, Eq)]
+struct Resolved {
+    drop_ins: BTreeMap<PathBuf, Entry>,
+    running: bool,
+    global: (String, String),
+}
+
+impl Resolved {
+    fn take() -> Self {
+        let mut drop_ins = BTreeMap::new();
+        walk(Path::new(DROP_INS), &mut drop_ins);
+        let global = |args: &[&str]| {
+            run("resolvectl", args)
+                .1
+                .lines()
+                .find(|line| line.starts_with("Global:"))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Self {
+            drop_ins,
+            running: resolved_running(),
+            global: (global(&["dns"]), global(&["domain"])),
         }
-        restart_resolved();
     }
 }
 
@@ -901,12 +980,7 @@ fn global_answer(query: &[u8]) -> Option<Vec<u8>> {
     Some(answer)
 }
 
-#[test]
-fn setup_sends_noos_names_to_the_node_past_a_global_dns_server() {
-    let Some(_machine) = Snapshot::machine() else {
-        return;
-    };
-    let global = GlobalDns::start();
+fn sends_noos_names_past(global: GlobalDns) {
     let net = Network::start();
     let server = Http::serve("next");
     net.this.quiet(&["expose", "next", &server.tcp()]);
@@ -928,6 +1002,200 @@ fn setup_sends_noos_names_to_the_node_past_a_global_dns_server() {
         until_looked_up("ordinary.example", ORDINARY);
     }
     drop(global);
+}
+
+#[test]
+fn setup_sends_noos_names_to_the_node_past_a_global_dns_server() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    sends_noos_names_past(GlobalDns::start());
+}
+
+fn past_a_later_drop_in_that_empties_dns(name: &str) {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let empty = DropIn::write(name, EMPTY_DNS);
+    assert!(restart_resolved(), "restart systemd-resolved");
+    let before = Resolved::take();
+
+    sends_noos_names_past(GlobalDns::start());
+
+    assert_eq!(
+        Resolved::take(),
+        before,
+        "{DROP_INS} holds what it held before, and systemd-resolved runs with it"
+    );
+    drop(empty);
+}
+
+#[test]
+fn setup_sends_noos_names_past_a_global_dns_server_and_a_90_drop_in_that_empties_dns() {
+    past_a_later_drop_in_that_empties_dns("90-noos-test-empty-dns.conf");
+}
+
+#[test]
+fn setup_sends_noos_names_past_a_global_dns_server_and_a_drop_in_after_99_that_empties_dns() {
+    past_a_later_drop_in_that_empties_dns("zz-noos-test-empty-dns.conf");
+}
+
+#[test]
+fn the_global_dns_server_leaves_the_drop_ins_and_systemd_resolved_as_they_were() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let before = Resolved::take();
+    let global = GlobalDns::start();
+    assert_ne!(
+        Resolved::take(),
+        before,
+        "the global DNS server has a drop-in"
+    );
+    drop(global);
+    assert_eq!(
+        Resolved::take(),
+        before,
+        "{DROP_INS} holds what it held before, and systemd-resolved runs with it"
+    );
+}
+
+#[test]
+fn a_global_dns_server_that_systemd_resolved_drops_fails_at_once_naming_the_drop_ins() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let empty = DropIn::write("90-noos-test-empty-dns.conf", EMPTY_DNS);
+    let mut files = names(DROP_INS);
+    files.insert("00-noos-test-global.conf".to_owned());
+    let mut global = GlobalDns::serve();
+
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        global.point_resolved_at_it("00-noos-test-global.conf");
+    }));
+
+    let message = failed.expect_err("the test's setup fails");
+    let message = message
+        .downcast_ref::<String>()
+        .expect("a message that says why");
+    assert_eq!(
+        *message,
+        format!(
+            "`resolvectl dns` shows no {} among the global DNS servers; {DROP_INS} holds {}",
+            global.server(),
+            files.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    );
+    drop(global);
+    drop(empty);
+}
+
+fn strings(names: &[&str]) -> Vec<String> {
+    names.iter().map(|&name| name.to_owned()).collect()
+}
+
+#[test]
+fn the_global_drop_in_is_named_99_when_that_sorts_after_every_other() {
+    for names in [
+        vec![],
+        vec!["00-noos-test-global.conf"],
+        vec!["90-egress-proxy.conf", "50-a.conf"],
+        vec!["99-noos-test-global.con", "1.conf"],
+    ] {
+        assert_eq!(
+            noos_cli::resolved_conf::drop_in_after(&strings(&names)),
+            "99-noos-test-global.conf",
+            "the drop-in after {names:?}"
+        );
+    }
+}
+
+#[test]
+fn the_global_drop_in_is_named_after_the_last_drop_in_by_bytes() {
+    for (names, expected) in [
+        (
+            vec!["zz-noos-test-empty-dns.conf", "90-egress-proxy.conf"],
+            "zz-noos-test-empty-dns.conf-noos-test-global.conf",
+        ),
+        (
+            vec!["99-noos-test-global.conf"],
+            "99-noos-test-global.conf-noos-test-global.conf",
+        ),
+        (
+            vec!["a.conf", "Z.conf", "99-z.conf"],
+            "a.conf-noos-test-global.conf",
+        ),
+        (vec!["Z.conf", "50-a.conf"], "Z.conf-noos-test-global.conf"),
+        (vec!["~b", "zz.conf"], "~b-noos-test-global.conf"),
+    ] {
+        assert_eq!(
+            noos_cli::resolved_conf::drop_in_after(&strings(&names)),
+            expected,
+            "the drop-in after {names:?}"
+        );
+    }
+}
+
+#[test]
+fn a_global_dns_server_that_resolvectl_lists_is_not_missing() {
+    for shown in [
+        "Global: 127.0.0.1:5380\nLink 2 (eth0): 10.0.0.1\n",
+        "Link 2 (eth0): 10.0.0.1\nGlobal: 10.0.0.53 127.0.0.1:5380 ::1\n",
+        "Global: 127.0.0.1:5380",
+    ] {
+        assert_eq!(
+            noos_cli::resolved_conf::global_dns_missing(
+                "127.0.0.1:5380",
+                shown,
+                &strings(&["99-noos-test-global.conf"])
+            ),
+            None,
+            "`resolvectl dns` shows:\n{shown}"
+        );
+    }
+}
+
+#[test]
+fn a_global_dns_server_that_resolvectl_does_not_list_is_missing() {
+    for shown in [
+        "Global:\nLink 2 (eth0): 10.0.0.1\n",
+        "Global:\nLink 2 (eth0): 127.0.0.1:5380\n",
+        "Global: 127.0.0.1:53800 127.0.0.1\n",
+        "Global: 127.0.0.1:538\n",
+        "Link 2 (eth0): 127.0.0.1:5380\n",
+        "",
+    ] {
+        assert_eq!(
+            noos_cli::resolved_conf::global_dns_missing(
+                "127.0.0.1:5380",
+                shown,
+                &strings(&[
+                    "90-egress-proxy.conf",
+                    "00-noos-test-global.conf",
+                    "50-a.conf"
+                ])
+            )
+            .as_deref(),
+            Some(
+                "`resolvectl dns` shows no 127.0.0.1:5380 among the global DNS servers; \
+                 /etc/systemd/resolved.conf.d holds 00-noos-test-global.conf, 50-a.conf, \
+                 90-egress-proxy.conf"
+            ),
+            "`resolvectl dns` shows:\n{shown}"
+        );
+    }
+    assert_eq!(
+        noos_cli::resolved_conf::global_dns_missing(
+            "127.0.0.1:1053",
+            "Global:\n",
+            &strings(&["b.conf", "A.conf"])
+        )
+        .as_deref(),
+        Some(
+            "`resolvectl dns` shows no 127.0.0.1:1053 among the global DNS servers; \
+             /etc/systemd/resolved.conf.d holds A.conf, b.conf"
+        )
+    );
 }
 
 #[test]
