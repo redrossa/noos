@@ -23,6 +23,7 @@ use crate::{
     key_exchange::{self, Dialled},
     membership::{Change, Stamp, Status},
     network_store::NetworkStore,
+    test_hold::Exchanges,
 };
 
 pub(crate) const TICK: Duration = Duration::from_secs(1);
@@ -290,6 +291,10 @@ impl Dialling {
         finished
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
     pub(crate) fn has(&self, node: NodeId) -> bool {
         self.nodes.contains(&node)
     }
@@ -317,6 +322,8 @@ pub(crate) trait Exchanged: fmt::Debug + Send + Sync + Sized + 'static {
     fn gens<R>(&self, read: impl FnOnce(&mut Gens) -> R) -> R;
 
     fn notify(&self) -> &Notify;
+
+    fn report(&self, _exchanges: Exchanges) {}
 
     fn given(&self) -> impl Fn(NodeId, Change) -> bool + Send + '_ {
         let generation = self.gens(|gens| gens.generation());
@@ -401,6 +408,11 @@ impl<S: Exchanged> Exchanger<S> {
 
             let now = Instant::now();
             let given = self.store.given();
+            let count = members.len();
+            let ungiven = members
+                .iter()
+                .filter(|(addr, join)| !given(NodeId::from(addr.id), *join))
+                .count();
             for (addr, join) in members {
                 let node = NodeId::from(addr.id);
                 let waiting = not_before.get(&node).is_some_and(|at| *at > now);
@@ -411,6 +423,11 @@ impl<S: Exchanged> Exchanger<S> {
                 let me = self.clone();
                 dialling.dial(node, async move { me.exchange(addr, join).await.is_some() });
             }
+            self.store.report(Exchanges {
+                members: count,
+                dialling: dialling.len(),
+                ungiven,
+            });
 
             tokio::select! {
                 () = tokio::time::sleep(TICK) => (),
@@ -436,5 +453,34 @@ impl<S: Exchanged> Exchanger<S> {
 impl<S: Exchanged> ProtocolHandler for Exchanger<S> {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         answer_within(EXCHANGE_LIMIT, &connection, S::answer(self, &connection)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dialling_counts_the_dials_not_yet_finished() {
+        let mut dialling = Dialling::default();
+        assert_eq!(dialling.len(), 0);
+
+        dialling.dial(NodeId::seeded(1), std::future::pending());
+        dialling.dial(NodeId::seeded(2), async { true });
+        assert_eq!(dialling.len(), 2);
+
+        let finished = timeout(EXCHANGE_LIMIT, async {
+            loop {
+                let finished = dialling.finished();
+                if !finished.is_empty() {
+                    return finished;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the dial that ends finishes");
+        assert_eq!(finished, vec![(NodeId::seeded(2), true)]);
+        assert_eq!(dialling.len(), 1);
     }
 }

@@ -15,7 +15,9 @@ use crate::{
     },
     frame, fs,
     membership::Change,
+    network_name::now_ms,
     network_store::NetworkStore,
+    test_hold::{Exchanges, TestHold, TestIdle},
 };
 
 pub(crate) const NAMES_ALPN: &[u8] = b"noos/names/1";
@@ -23,6 +25,8 @@ pub(crate) const NAMES_ALPN: &[u8] = b"noos/names/1";
 pub(crate) type NamesHandler = Exchanger<NamesStore>;
 
 const FILE_VERSION: u32 = 1;
+
+type NameStamp = (u64, u64);
 
 #[derive(Debug, Serialize, Deserialize)]
 enum NamesMessage {
@@ -47,8 +51,12 @@ impl Claim for NamesMessage {
 #[derive(Debug)]
 pub(crate) struct NamesStore {
     path: PathBuf,
+    opened: u64,
     kept: Mutex<Kept>,
     changed: Notify,
+    answer_hold: Option<TestHold>,
+    message_hold: Option<TestHold>,
+    idle: Option<TestIdle>,
 }
 
 #[derive(Debug, Default)]
@@ -62,6 +70,7 @@ struct Kept {
 struct Received {
     join: Change,
     name: Option<NodeName>,
+    stamp: Option<NameStamp>,
 }
 
 impl Joined for Received {
@@ -86,11 +95,29 @@ impl NamesStore {
 
         NamesStore {
             path,
+            opened: now_ms(),
             kept: Mutex::new(Kept {
                 own,
                 ..Kept::default()
             }),
             changed: Notify::new(),
+            answer_hold: None,
+            message_hold: None,
+            idle: None,
+        }
+    }
+
+    pub(crate) fn held(
+        self,
+        answer_hold: Option<TestHold>,
+        message_hold: Option<TestHold>,
+        idle: Option<TestIdle>,
+    ) -> NamesStore {
+        NamesStore {
+            answer_hold,
+            message_hold,
+            idle,
+            ..self
         }
     }
 
@@ -109,6 +136,10 @@ impl NamesStore {
     pub(crate) fn current(&self) -> (u64, Option<NodeName>) {
         let kept = self.lock();
         (kept.gens.generation(), kept.own.clone())
+    }
+
+    fn stamp(&self, generation: u64) -> NameStamp {
+        (self.opened, generation)
     }
 
     pub(crate) fn report(&self, network: &NetworkStore, this: NodeId) -> Vec<NamedNode> {
@@ -130,12 +161,20 @@ impl NamesStore {
             .collect()
     }
 
-    fn receive(&self, node: NodeId, join: Change, name: Option<&str>) {
+    fn receive(&self, node: NodeId, join: Change, name: Option<&str>, stamp: Option<NameStamp>) {
         let name = name.and_then(|name| name.parse().ok());
-        let received = Received { join, name };
+        let received = Received { join, name, stamp };
 
         let mut kept = self.lock();
-        kept.received.insert(node, received);
+        let older = kept
+            .received
+            .get(&node)
+            .and_then(|held| held.stamp)
+            .zip(stamp)
+            .is_some_and(|(held, stamp)| stamp < held);
+        if !older {
+            kept.received.insert(node, received);
+        }
     }
 
     pub(crate) fn forget_received(&self) {
@@ -162,6 +201,12 @@ impl Exchanged for NamesStore {
         read(&mut self.lock().gens)
     }
 
+    fn report(&self, exchanges: Exchanges) {
+        if let Some(idle) = &self.idle {
+            idle.report(exchanges);
+        }
+    }
+
     async fn give(
         handler: &NamesHandler,
         connection: &Connection,
@@ -176,40 +221,51 @@ impl Exchanged for NamesStore {
             network: *network.as_bytes(),
             name: name.map(|name| name.to_string()),
         };
-        frame::send(&mut send, &message).await.ok()?;
+        frame::send_with_tail(&mut send, &message, &names.stamp(generation))
+            .await
+            .ok()?;
         send.finish().ok()?;
 
-        let Some(NamesMessage::Answer { name }) = frame::recv(&mut recv).await.ok()? else {
+        let Some((NamesMessage::Answer { name }, stamp)) =
+            frame::recv_with_tail(&mut recv).await.ok()?
+        else {
             return None;
         };
 
-        if handler.network.membership(node) != Some(join) {
-            return None;
-        }
-        names.receive(node, join, name.as_deref());
-        names.mark_given(node, join, generation);
+        TestHold::pass(names.answer_hold.as_ref(), || {
+            if handler.network.membership(node) != Some(join) {
+                return None;
+            }
+            names.receive(node, join, name.as_deref(), stamp);
+            names.mark_given(node, join, generation);
 
-        Some(())
+            Some(())
+        })
+        .await
     }
 
     async fn answer(handler: &NamesHandler, connection: &Connection) -> Result<(), AcceptError> {
         let Some(mut accepted) = accept_first(connection).await else {
             return Ok(());
         };
-        let Some((NamesMessage::Names { name, .. }, join)) =
-            accepted.admitted(&handler.network, connection).await?
+        let Some(((NamesMessage::Names { name, .. }, stamp), join)) = accepted
+            .admitted_with_tail(&handler.network, connection)
+            .await?
         else {
             return Ok(());
         };
         let remote = accepted.remote;
-        handler.store.receive(remote, join, name.as_deref());
-
-        let (generation, name) = handler.store.current();
-        frame::send(
+        let (generation, name) = TestHold::pass(handler.store.message_hold.as_ref(), || {
+            handler.store.receive(remote, join, name.as_deref(), stamp);
+            handler.store.current()
+        })
+        .await;
+        frame::send_with_tail(
             &mut accepted.send,
             &NamesMessage::Answer {
                 name: name.map(|name| name.to_string()),
             },
+            &handler.store.stamp(generation),
         )
         .await
         .map_err(AcceptError::from_err)?;
@@ -246,4 +302,93 @@ fn write_file(path: &Path, name: Option<&NodeName>) -> Result<()> {
         name: name.map(std::string::ToString::to_string),
     };
     fs::write_json(path, &stored)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct Receiving {
+        _dir: TempDir,
+        names: NamesStore,
+        node: NodeId,
+        join: Change,
+    }
+
+    impl Receiving {
+        fn new() -> Receiving {
+            let dir = TempDir::new().expect("a temp dir");
+            let names = store(&dir);
+            Receiving {
+                _dir: dir,
+                names,
+                node: NodeId::seeded(1),
+                join: Change::joined_by(NodeId::seeded(2)),
+            }
+        }
+
+        fn receive(&self, name: &str, stamp: Option<NameStamp>) -> &Self {
+            self.names.receive(self.node, self.join, Some(name), stamp);
+            self
+        }
+
+        fn holds(&self, expected: &str, what: &str) {
+            let held = self
+                .names
+                .lock()
+                .received
+                .get(&self.node)
+                .and_then(|received| received.name.as_ref().map(ToString::to_string));
+            assert_eq!(held.as_deref(), Some(expected), "{what}");
+        }
+    }
+
+    fn store(dir: &TempDir) -> NamesStore {
+        NamesStore::open(dir.path().join("name.json"), None)
+    }
+
+    #[test]
+    fn a_member_keeps_the_newest_name_a_node_sent() {
+        let receiving = Receiving::new();
+        receiving
+            .receive("new", Some((5, 2)))
+            .receive("old", Some((5, 1)))
+            .holds("new", "an older stamp is dropped");
+        receiving
+            .receive("same", Some((5, 2)))
+            .holds("same", "of two with the same stamp, the last read");
+        receiving
+            .receive("restarted", Some((6, 0)))
+            .holds("restarted", "a later opening");
+    }
+
+    #[test]
+    fn a_name_with_no_stamp_is_always_taken() {
+        let receiving = Receiving::new();
+        receiving
+            .receive("stamped", Some((5, 2)))
+            .receive("unstamped", None)
+            .holds("unstamped", "a name from the previous release");
+        receiving
+            .receive("stamped-again", Some((5, 1)))
+            .holds("stamped-again", "a stamp after none");
+    }
+
+    #[test]
+    fn a_node_stamps_its_name_with_when_it_opened_and_its_generation() {
+        let dir = TempDir::new().expect("a temp dir");
+        let names = store(&dir);
+        let before = names.stamp(names.current().0);
+
+        names
+            .set(Some("next".parse().expect("a valid name")))
+            .expect("the name is set");
+        let after = names.stamp(names.current().0);
+
+        assert_eq!(before.0, after.0);
+        assert!(after > before);
+        assert!(store(&dir).stamp(0).0 >= after.0, "a later opening");
+    }
 }

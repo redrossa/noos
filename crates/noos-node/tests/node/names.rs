@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use noos_node::{Client, Config, Error, NamedNode, NodeId, NodeName};
+use noos_node::{Client, Config, Error, NamedNode, NodeId, NodeName, TestHold, TestIdle};
 
 use crate::common::{
     SETTLE_TIMEOUT, TestNode, a_reaches_the_old_member, bounded, join, spawn_changing_config,
@@ -399,4 +399,133 @@ async fn a_member_on_the_previous_release_has_no_name() {
             .expect("the old member pings A");
     })
     .await;
+}
+
+async fn held_by_b(place: impl FnOnce(&mut Config, TestHold)) -> (TestNode, TestNode, TestHold) {
+    let held = TestHold::default();
+    let b_hold = held.clone();
+    let (a_idle, b_idle) = (TestIdle::default(), TestIdle::default());
+    let a = named_by_host("alpha", |config| {
+        config.test_names_idle = Some(a_idle.clone());
+    })
+    .await;
+    let b = named_by_host("beta", |config| {
+        config.test_names_idle = Some(b_idle.clone());
+        place(config, b_hold);
+    })
+    .await;
+    join(&b, &a).await;
+    let both = by_id(&[(a.id(), "alpha"), (b.id(), "beta")]);
+    until_names(&mut a.client().await, "A learns B's name", &both).await;
+    until_names(&mut b.client().await, "B learns A's name", &both).await;
+    until_both_idle(&a_idle, &b_idle).await;
+    (a, b, held)
+}
+
+async fn until_both_idle(a: &TestIdle, b: &TestIdle) {
+    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+    while !(a.is_idle_with(1) && b.is_idle_with(1)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "after {SETTLE_TIMEOUT:?} A and B still exchange names: each has not given the other \
+             its name, or still dials it"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn until_held(hold: &TestHold, what: &str) {
+    if tokio::time::timeout(SETTLE_TIMEOUT, hold.until_held())
+        .await
+        .is_err()
+    {
+        panic!("{what}: nothing was held after {SETTLE_TIMEOUT:?}");
+    }
+}
+
+async fn until_passed(hold: &TestHold, what: &str) {
+    if tokio::time::timeout(SETTLE_TIMEOUT, hold.until_passed())
+        .await
+        .is_err()
+    {
+        panic!("{what}: what was held was still not taken {SETTLE_TIMEOUT:?} after it was let go");
+    }
+}
+
+fn named_after(a: NodeId, a_name: Option<&str>, b: NodeId, b_name: &str) -> Vec<(NodeId, String)> {
+    let mut entries = vec![(b, b_name)];
+    entries.extend(a_name.map(|name| (a, name)));
+    by_id(&entries)
+}
+
+async fn an_older_answer_taken_late(change: Option<&str>) {
+    let (a, b, held) = held_by_b(|config, hold| config.test_names_answer_hold = Some(hold)).await;
+    let mut on_b = b.client().await;
+
+    held.arm();
+    set_name(&b, Some("gamma")).await;
+    until_held(&held, "B holds A's answer to B's new name").await;
+
+    set_name(&a, change).await;
+    let changed = named_after(a.id(), change, b.id(), "gamma");
+    until_names(&mut on_b, "B learns A's change", &changed).await;
+
+    held.release();
+    until_passed(&held, "B takes A's older answer").await;
+
+    until_names(
+        &mut on_b,
+        "B still knows A's change once it took A's older answer",
+        &changed,
+    )
+    .await;
+}
+
+async fn an_older_name_taken_late(change: Option<&str>) {
+    let (a, b, held) = held_by_b(|config, hold| config.test_names_message_hold = Some(hold)).await;
+    let mut on_b = b.client().await;
+
+    held.arm();
+    set_name(&a, Some("studio")).await;
+    until_held(&held, "B holds the name A sent it").await;
+    assert_eq!(
+        names(&mut on_b).await,
+        named_after(a.id(), Some("alpha"), b.id(), "beta"),
+        "B has not taken the name it holds"
+    );
+
+    set_name(&a, change).await;
+    set_name(&b, Some("gamma")).await;
+    let changed = named_after(a.id(), change, b.id(), "gamma");
+    until_names(&mut on_b, "B learns A's change in A's answer", &changed).await;
+
+    held.release();
+    until_passed(&held, "B takes the older name A sent it").await;
+
+    until_names(
+        &mut on_b,
+        "B still knows A's change once it took the older name",
+        &changed,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleared_name_outlasts_an_older_answer_that_arrives_after_it() {
+    bounded(an_older_answer_taken_late(None)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_name_outlasts_an_older_answer_that_arrives_after_it() {
+    bounded(an_older_answer_taken_late(Some("tower"))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleared_name_outlasts_an_older_name_that_arrives_after_it() {
+    bounded(an_older_name_taken_late(None)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_name_outlasts_an_older_name_that_arrives_after_it() {
+    bounded(an_older_name_taken_late(Some("tower"))).await;
 }
