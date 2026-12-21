@@ -2,7 +2,7 @@ const DEFAULT: &str = "99-noos-test-global.conf";
 const SUFFIX: &str = "-noos-test-global.conf";
 
 #[must_use]
-pub fn drop_in_after(names: &[String]) -> String {
+pub(crate) fn drop_in_after(names: &[String]) -> String {
     if names
         .iter()
         .all(|name| name.as_bytes() < DEFAULT.as_bytes())
@@ -17,7 +17,7 @@ pub fn drop_in_after(names: &[String]) -> String {
 }
 
 #[must_use]
-pub fn global_dns_missing(server: &str, shown: &str, files: &[String]) -> Option<String> {
+pub(crate) fn global_dns_missing(server: &str, shown: &str, files: &[String]) -> Option<String> {
     let listed = shown
         .lines()
         .find_map(|line| line.strip_prefix("Global:"))
