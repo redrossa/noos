@@ -12,8 +12,8 @@ use noos_node::NodeId;
 use tempfile::TempDir;
 
 use crate::common::{
-    self, Inviter, Noos, NotListed, Running, STRANGER_HEX, assert_usage_error, impatient_node,
-    joined_node, node_id, wait_until, web_socket,
+    self, Inviter, NodeWatch, Noos, NotListed, Running, STRANGER_HEX, assert_usage_error,
+    impatient_node, joined_node, node_id, wait_until, web_socket,
 };
 use crate::support::serving::Accepted;
 use crate::tcp::{echoes, read_to_close, round_trips_a_megabyte, stop};
@@ -179,6 +179,22 @@ fn closing_the_exposed_end_closes_the_local_end_after_its_bytes() {
     assert_eq!(read_to_close(&mut stream), b"goodbye");
 
     stop(running, "TERM");
+}
+
+#[test]
+fn the_node_of_a_forwarding_to_a_server_is_stopped_once_it_is_dropped() {
+    let watch = {
+        let (_server, forwarding, running, _stream) = forwarding_to_a_server();
+        let watch = NodeWatch::of(forwarding.3.config());
+        assert!(watch.running(), "the forwarding node runs during the test");
+        stop(running, "TERM");
+        watch
+    };
+
+    assert!(
+        !watch.running(),
+        "the forwarding node still runs after its test"
+    );
 }
 
 #[test]

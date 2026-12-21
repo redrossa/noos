@@ -887,6 +887,29 @@ pub fn node_processes(config: &Config) -> Vec<NodeProcess> {
     found
 }
 
+#[derive(Debug)]
+pub struct NodeWatch(std::fs::File);
+
+impl NodeWatch {
+    pub fn of(config: &Config) -> Self {
+        let path = config.lock_path();
+        let file = std::fs::File::open(&path)
+            .unwrap_or_else(|err| panic!("open {}: {err}", path.display()));
+        Self(file)
+    }
+
+    pub fn running(&self) -> bool {
+        match self.0.try_lock() {
+            Ok(()) => {
+                self.0.unlock().expect("unlock the node lock");
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(err)) => panic!("try the node lock: {err}"),
+        }
+    }
+}
+
 pub fn node_running(config: &Config) -> bool {
     block_on(Client::connect(config)).is_ok()
 }

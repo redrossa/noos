@@ -66,6 +66,7 @@ mod stop;
 #[allow(dead_code)]
 mod support;
 mod tcp;
+mod test_nodes;
 mod tree;
 mod tree_tcp;
 #[cfg(windows)]
