@@ -3,6 +3,8 @@
 #[path = "../dns_setup_shared/mod.rs"]
 mod shared;
 
+mod after_setup;
+
 use shared::{
     ATTEMPT, Background, Device, FIRST, Http, Machine, Network, Node, Refusal, Serving, SudoStub,
     WAIT, answer_http, at, free_port, get, listing, machine_lock, needs_rights, on_ci, run, sudo,
@@ -198,6 +200,7 @@ fn noos_files() -> BTreeSet<PathBuf> {
             "dns-setup.state",
             "dns-setup.lock",
             "dns-setup-port",
+            "dns-setup-first-port",
             "resolver-noos",
         ]
         .into_iter()

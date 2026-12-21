@@ -20,9 +20,9 @@ use tokio::{
 };
 
 use crate::{
-    Config, DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_LINUX_PORT_FILE,
-    DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DNS_SETUP_UNIT_FILE, Dns, DnsAddress, DnsService, NodeId,
-    Result, SocketName, dns_setup_port,
+    Config, DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT_FILE, DNS_SETUP_LAST_ADDRESS,
+    DNS_SETUP_LINUX_PORT_FILE, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DNS_SETUP_UNIT_FILE, Dns,
+    DnsAddress, DnsService, NodeId, Result, SocketName, dns_setup_port,
     forward::{self, FORWARD_ALPN},
     fs,
     key_exchange::Dialled,
@@ -389,18 +389,7 @@ impl DnsServing {
     }
 
     fn setup(&self) -> Option<Setup> {
-        let (marked, port_file, setup): (_, _, fn(u16) -> Setup) = if cfg!(target_os = "macos") {
-            (DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, Setup::Mac)
-        } else if cfg!(target_os = "linux") {
-            (DNS_SETUP_UNIT_FILE, DNS_SETUP_LINUX_PORT_FILE, Setup::Linux)
-        } else {
-            return None;
-        };
-        if !self.inside(marked).exists() {
-            return None;
-        }
-        let port = std::fs::read_to_string(self.inside(port_file)).ok()?;
-        Some(setup(port.trim().parse().ok()?))
+        read_setup(setup_os()?, |path| self.inside(path))
     }
 
     fn inside(&self, path: &str) -> PathBuf {
@@ -804,17 +793,52 @@ impl DnsServing {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Setup {
-    Mac(u16),
-    Linux(u16),
+    Localhost(u16),
+    Aliases(u16),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupOs {
+    Mac,
+    Linux,
+}
+
+fn setup_os() -> Option<SetupOs> {
+    if cfg!(target_os = "macos") {
+        Some(SetupOs::Mac)
+    } else if cfg!(target_os = "linux") {
+        Some(SetupOs::Linux)
+    } else {
+        None
+    }
+}
+
+fn read_setup(os: SetupOs, inside: impl Fn(&str) -> PathBuf) -> Option<Setup> {
+    let port = |file: &str| -> Option<u16> {
+        std::fs::read_to_string(inside(file))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    match os {
+        SetupOs::Mac if inside(DNS_SETUP_PLIST).exists() => port(DNS_SETUP_FIRST_PORT_FILE)
+            .map(Setup::Localhost)
+            .or_else(|| port(DNS_SETUP_PORT_FILE).map(Setup::Aliases)),
+        SetupOs::Linux if inside(DNS_SETUP_UNIT_FILE).exists() => {
+            port(DNS_SETUP_LINUX_PORT_FILE).map(Setup::Aliases)
+        }
+        _ => None,
+    }
 }
 
 fn proxy_at(setup: Option<Setup>, address: Ipv4Addr, port: u16) -> Option<SocketAddr> {
     match setup? {
-        Setup::Mac(first) => {
+        Setup::Localhost(first) => {
             let port = dns_setup_port(first, address)?;
             Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
         }
-        Setup::Linux(setup_port) => {
+        Setup::Aliases(setup_port) => {
             let in_range =
                 (DNS_SETUP_FIRST_ADDRESS..=Ipv4Addr::from(LAST_ADDRESS)).contains(&address);
             (in_range && port != setup_port).then(|| SocketAddr::from((address, setup_port)))
@@ -824,7 +848,7 @@ fn proxy_at(setup: Option<Setup>, address: Ipv4Addr, port: u16) -> Option<Socket
 
 fn serves_directly(setup: Option<Setup>, address: Ipv4Addr, port: u16) -> bool {
     match setup {
-        Some(Setup::Mac(_)) => proxy_at(setup, address, port).is_none(),
+        Some(Setup::Localhost(_)) => proxy_at(setup, address, port).is_none(),
         _ => true,
     }
 }
@@ -1144,7 +1168,7 @@ mod tests {
 
     #[test]
     fn a_mac_setup_sends_each_setup_address_to_its_own_port_on_localhost_at_every_port() {
-        let setup = Some(Setup::Mac(40_000));
+        let setup = Some(Setup::Localhost(40_000));
         for port in [80, 40_000, 40_002] {
             assert_eq!(
                 proxy_at(setup, NAMED, port),
@@ -1156,15 +1180,15 @@ mod tests {
 
     #[test]
     fn a_mac_setup_leaves_addresses_past_127_77_0_254_alone() {
-        let setup = Some(Setup::Mac(40_000));
+        let setup = Some(Setup::Localhost(40_000));
         let past = Ipv4Addr::new(127, 77, 1, 1);
         assert_eq!(proxy_at(setup, past, 80), None);
         assert!(serves_directly(setup, past, 80));
     }
 
     #[test]
-    fn a_linux_setup_sends_other_ports_to_the_setup_port_of_the_same_address() {
-        let setup = Some(Setup::Linux(40_000));
+    fn an_aliases_setup_sends_other_ports_to_the_setup_port_of_the_same_address() {
+        let setup = Some(Setup::Aliases(40_000));
         let far = Ipv4Addr::new(127, 77, 255, 254);
         assert_eq!(proxy_at(setup, NAMED, 80), Some(at(NAMED, 40_000)));
         assert_eq!(proxy_at(setup, far, 80), Some(at(far, 40_000)));
@@ -1176,6 +1200,73 @@ mod tests {
         assert_eq!(proxy_at(setup, Ipv4Addr::new(127, 78, 0, 1), 80), None);
         assert!(serves_directly(setup, NAMED, 80));
         assert!(serves_directly(setup, NAMED, 40_000));
+    }
+
+    fn placed(files: &[(&str, &str)]) -> TempDir {
+        let dir = TempDir::new().expect("a temp dir");
+        for (path, text) in files {
+            let path = dir.path().join(path.trim_start_matches('/'));
+            std::fs::create_dir_all(path.parent().expect("a path with a parent"))
+                .expect("make the folder");
+            std::fs::write(path, text).expect("write the file");
+        }
+        dir
+    }
+
+    fn read_in(os: SetupOs, files: &[(&str, &str)]) -> Option<Setup> {
+        let dir = placed(files);
+        read_setup(os, |path| dir.path().join(path.trim_start_matches('/')))
+    }
+
+    #[test]
+    fn a_mac_setup_with_a_first_port_sends_to_localhost_ports() {
+        let new = [
+            (DNS_SETUP_PLIST, ""),
+            (DNS_SETUP_FIRST_PORT_FILE, "40100\n"),
+        ];
+        assert_eq!(read_in(SetupOs::Mac, &new), Some(Setup::Localhost(40_100)));
+        let both = [
+            (DNS_SETUP_PLIST, ""),
+            (DNS_SETUP_FIRST_PORT_FILE, "40100\n"),
+            (DNS_SETUP_PORT_FILE, "40000\n"),
+        ];
+        assert_eq!(read_in(SetupOs::Mac, &both), Some(Setup::Localhost(40_100)));
+    }
+
+    #[test]
+    fn an_older_mac_setup_with_only_a_port_keeps_its_aliases() {
+        let old = [(DNS_SETUP_PLIST, ""), (DNS_SETUP_PORT_FILE, "40000\n")];
+        assert_eq!(read_in(SetupOs::Mac, &old), Some(Setup::Aliases(40_000)));
+    }
+
+    #[test]
+    fn a_setup_without_its_marker_or_port_is_no_setup() {
+        let unmarked = [
+            (DNS_SETUP_FIRST_PORT_FILE, "40100\n"),
+            (DNS_SETUP_PORT_FILE, "40000\n"),
+            (DNS_SETUP_LINUX_PORT_FILE, "40000\n"),
+        ];
+        assert_eq!(read_in(SetupOs::Mac, &unmarked), None);
+        assert_eq!(read_in(SetupOs::Linux, &unmarked), None);
+        assert_eq!(read_in(SetupOs::Mac, &[(DNS_SETUP_PLIST, "")]), None);
+        assert_eq!(read_in(SetupOs::Linux, &[(DNS_SETUP_UNIT_FILE, "")]), None);
+    }
+
+    #[test]
+    fn a_linux_setup_keeps_its_aliases() {
+        let linux = [
+            (DNS_SETUP_UNIT_FILE, ""),
+            (DNS_SETUP_LINUX_PORT_FILE, " 40001\n"),
+        ];
+        assert_eq!(
+            read_in(SetupOs::Linux, &linux),
+            Some(Setup::Aliases(40_001))
+        );
+        let mac = [
+            (DNS_SETUP_PLIST, ""),
+            (DNS_SETUP_FIRST_PORT_FILE, "40100\n"),
+        ];
+        assert_eq!(read_in(SetupOs::Linux, &mac), None);
     }
 
     #[test]

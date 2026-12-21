@@ -11,8 +11,8 @@ use std::{
 use tokio::runtime::Runtime;
 
 use noos_node::{
-    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS,
-    DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DnsAddress, dns_setup_port,
+    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_FIRST_PORT_FILE, DNS_SETUP_JOB,
+    DNS_SETUP_LAST_ADDRESS, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DnsAddress, dns_setup_port,
 };
 
 use crate::dns_setup_shared::{
@@ -57,7 +57,7 @@ pub fn is_set_up() -> bool {
 }
 
 pub fn setup(runtime: &Runtime, address: &DnsAddress) -> io::Result<()> {
-    crate::dns_setup_shared::setup(runtime, address, DNS_SETUP_PORT_FILE, SETUP_LEFT)
+    crate::dns_setup_shared::setup(runtime, address, DNS_SETUP_FIRST_PORT_FILE, SETUP_LEFT)
 }
 
 pub use crate::dns_setup_shared::remove;
@@ -139,6 +139,7 @@ fn undo_work() -> Result<(), Failure> {
     let state = State::read().at(false)?;
     bootout_job().at(true)?;
     remove_file(Path::new(DNS_SETUP_PLIST)).at(true)?;
+    remove_file(Path::new(DNS_SETUP_FIRST_PORT_FILE)).at(true)?;
     remove_file(Path::new(DNS_SETUP_PORT_FILE)).at(true)?;
     remove_file(Path::new(HELPER)).at(true)?;
     fail_point("resolver").at(true)?;
@@ -595,7 +596,12 @@ fn sent_first(accepted: &TcpStream, nonce: &[u8; NONCE_LEN], deadline: Instant) 
 
 fn write_port_file(port: u16) -> io::Result<()> {
     make_state_dir()?;
-    write_with_mode(Path::new(DNS_SETUP_PORT_FILE), &format!("{port}\n"), 0o644)
+    write_with_mode(
+        Path::new(DNS_SETUP_FIRST_PORT_FILE),
+        &format!("{port}\n"),
+        0o644,
+    )?;
+    remove_file(Path::new(DNS_SETUP_PORT_FILE))
 }
 
 fn close_from_the_client(client: TcpStream, accepted: &TcpStream) {

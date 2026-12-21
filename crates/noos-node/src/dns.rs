@@ -12,6 +12,9 @@ pub const DNS_SETUP_LAST_PORT: u16 = 40_999;
 
 pub const DNS_SETUP_PORT_FILE: &str = "/Library/Application Support/noos/dns-setup-port";
 
+pub const DNS_SETUP_FIRST_PORT_FILE: &str =
+    "/Library/Application Support/noos/dns-setup-first-port";
+
 pub const DNS_SETUP_UNIT: &str = "noos-dns.service";
 
 pub const DNS_SETUP_UNIT_FILE: &str = "/etc/systemd/system/noos-dns.service";
