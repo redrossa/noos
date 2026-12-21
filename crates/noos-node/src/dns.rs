@@ -24,8 +24,11 @@ pub const DNS_SETUP_PLIST: &str = "/Library/LaunchDaemons/com.github.redrossa.no
 
 #[must_use]
 pub fn dns_setup_port(first: u16, address: Ipv4Addr) -> Option<u16> {
-    let _ = (first, address);
-    todo!()
+    if !(DNS_SETUP_FIRST_ADDRESS..=DNS_SETUP_LAST_ADDRESS).contains(&address) {
+        return None;
+    }
+    let offset = u32::from(address) - u32::from(DNS_SETUP_FIRST_ADDRESS);
+    u16::try_from(u32::from(first) + offset).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

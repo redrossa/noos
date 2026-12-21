@@ -22,7 +22,7 @@ use tokio::{
 use crate::{
     Config, DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_LINUX_PORT_FILE,
     DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DNS_SETUP_UNIT_FILE, Dns, DnsAddress, DnsService, NodeId,
-    Result, SocketName,
+    Result, SocketName, dns_setup_port,
     forward::{self, FORWARD_ALPN},
     fs,
     key_exchange::Dialled,
@@ -173,8 +173,7 @@ static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
 struct ProxyListener {
-    address: Ipv4Addr,
-    port: u16,
+    at: SocketAddr,
     stop: watch::Sender<bool>,
     id: u64,
 }
@@ -314,11 +313,13 @@ impl DnsServing {
             .assign(&fresh.into_iter().map(|(_, name)| name).collect::<Vec<_>>());
 
         let mut desired: BTreeMap<SocketName, (Ipv4Addr, u16)> = BTreeMap::new();
+        let setup_port = setup_port();
         if self.store.on() {
             for service in &report {
                 if let Some(port) = service.port
                     && let Some(address) = self.store.address(&service.name)
                     && !above_mac_limit(address)
+                    && serves_directly(setup_port, address, port)
                 {
                     desired.insert(service.name.clone(), (address, port));
                 }
@@ -349,15 +350,13 @@ impl DnsServing {
             self.listed()
                 .into_iter()
                 .map(|(name, address, port)| {
-                    let listening = if needs_proxy(setup_port, address, port) {
+                    let listening = if let Some(at) = proxy_at(setup_port, address, port) {
                         self.proxies
                             .lock()
                             .expect("dns proxies lock")
                             .0
                             .get(&name)
-                            .is_some_and(|proxy| {
-                                proxy.address == address && Some(proxy.port) == setup_port
-                            })
+                            .is_some_and(|proxy| proxy.at == at)
                     } else {
                         self.serving
                             .lock()
@@ -720,20 +719,16 @@ impl DnsServing {
 
     async fn refresh_proxies(&self) {
         let setup_port = setup_port().filter(|_| self.store.on());
-        let desired: BTreeMap<SocketName, (Ipv4Addr, u16)> = match setup_port {
-            Some(proxy_port) => self
-                .listed()
-                .into_iter()
-                .filter(|(_, address, port)| needs_proxy(setup_port, *address, *port))
-                .map(|(name, address, _)| (name, (address, proxy_port)))
-                .collect(),
-            None => BTreeMap::new(),
-        };
+        let desired: BTreeMap<SocketName, SocketAddr> = self
+            .listed()
+            .into_iter()
+            .filter_map(|(name, address, port)| Some((name, proxy_at(setup_port, address, port)?)))
+            .collect();
 
-        let wanting: Vec<(SocketName, (Ipv4Addr, u16))> = {
+        let wanting: Vec<(SocketName, SocketAddr)> = {
             let mut proxies = self.proxies.lock().expect("dns proxies lock");
             proxies.0.retain(|name, proxy| {
-                let kept = desired.get(name) == Some(&(proxy.address, proxy.port));
+                let kept = desired.get(name) == Some(&proxy.at);
                 if !kept {
                     let _ = proxy.stop.send(true);
                 }
@@ -745,9 +740,8 @@ impl DnsServing {
                 .collect()
         };
 
-        for (name, (address, port)) in wanting {
-            let addr = SocketAddr::from((address, port));
-            let bound = timeout(BIND_LIMIT, TcpListener::bind(addr)).await;
+        for (name, at) in wanting {
+            let bound = timeout(BIND_LIMIT, TcpListener::bind(at)).await;
             let Ok(Ok(listener)) = bound else {
                 continue;
             };
@@ -760,12 +754,7 @@ impl DnsServing {
                 .expect("dns proxies lock")
                 .0
                 .entry(name)
-                .or_insert(ProxyListener {
-                    address,
-                    port,
-                    stop,
-                    id,
-                });
+                .or_insert(ProxyListener { at, stop, id });
         }
     }
 
@@ -806,8 +795,18 @@ fn setup_port() -> Option<u16> {
     std::fs::read_to_string(port_file).ok()?.trim().parse().ok()
 }
 
-fn needs_proxy(setup_port: Option<u16>, address: Ipv4Addr, port: u16) -> bool {
-    setup_port.is_some_and(|setup_port| in_setup_range(address) && port != setup_port)
+fn proxy_at(setup_port: Option<u16>, address: Ipv4Addr, port: u16) -> Option<SocketAddr> {
+    let setup_port = setup_port.filter(|_| in_setup_range(address))?;
+    if cfg!(target_os = "macos") {
+        let port = dns_setup_port(setup_port, address)?;
+        Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+    } else {
+        (port != setup_port).then(|| SocketAddr::from((address, setup_port)))
+    }
+}
+
+fn serves_directly(setup_port: Option<u16>, address: Ipv4Addr, port: u16) -> bool {
+    !cfg!(target_os = "macos") || proxy_at(setup_port, address, port).is_none()
 }
 
 fn in_setup_range(address: Ipv4Addr) -> bool {

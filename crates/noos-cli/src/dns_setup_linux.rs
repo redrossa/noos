@@ -14,7 +14,7 @@ use noos_node::{DNS_SETUP_LINUX_PORT_FILE, DNS_SETUP_UNIT, DNS_SETUP_UNIT_FILE, 
 
 use crate::dns_setup_shared::{
     Failure, SETTLE_LIMIT, StateLines, Step, checked, exit_if_boot_failed, fail_point, feed,
-    install_as_root, lock_at, pick_port, read_state, remove_file, report, write_with_mode,
+    install_as_root, lock_at, pick_ports, read_state, remove_file, report, write_with_mode,
 };
 
 pub const ENV_TEST_DNS_SETUP_SYSTEM: &str = "NOOS_TEST_DNS_SETUP_SYSTEM";
@@ -174,7 +174,7 @@ pub(crate) fn apply_work(nameserver: IpAddr, port: u16) -> Result<(), Failure> {
     until_resolved_routes(&server).at(true)?;
 
     fail_point("firewall").at(true)?;
-    let (setup_port, held) = pick_port().at(true)?;
+    let (setup_port, held) = pick_ports(1).at(true)?;
     if table_exists().at(true)? {
         checked(NFT, &["delete", "table", "ip", "noos"]).at(true)?;
     }
