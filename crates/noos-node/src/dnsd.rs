@@ -1202,20 +1202,16 @@ mod tests {
         assert!(serves_directly(setup, NAMED, 40_000));
     }
 
-    fn placed(files: &[(&str, &str)]) -> TempDir {
-        let dir = TempDir::new().expect("a temp dir");
-        for (path, text) in files {
-            let path = dir.path().join(path.trim_start_matches('/'));
-            std::fs::create_dir_all(path.parent().expect("a path with a parent"))
-                .expect("make the folder");
-            std::fs::write(path, text).expect("write the file");
-        }
-        dir
+    fn flat(dir: &TempDir, path: &str) -> PathBuf {
+        dir.path().join(path.replace('/', "_"))
     }
 
     fn read_in(os: SetupOs, files: &[(&str, &str)]) -> Option<Setup> {
-        let dir = placed(files);
-        read_setup(os, |path| dir.path().join(path.trim_start_matches('/')))
+        let dir = TempDir::new().expect("a temp dir");
+        for (path, text) in files {
+            std::fs::write(flat(&dir, path), text).expect("write the file");
+        }
+        read_setup(os, |path| flat(&dir, path))
     }
 
     #[test]
