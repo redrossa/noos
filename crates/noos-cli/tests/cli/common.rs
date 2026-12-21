@@ -2,7 +2,7 @@ use std::{
     ffi::{OsStr, OsString},
     future::Future,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command as StdCommand, ExitStatus, Output, Stdio},
     sync::mpsc,
@@ -24,7 +24,7 @@ use noos_node::{
 };
 use tempfile::TempDir;
 
-use crate::dns_lookups::{answer_on_a_port_of_its_own, dns_port};
+use crate::dns_lookups::{answer_on_a_port_of_its_own, hold_dns_port};
 use crate::tcp::{free_port, v4};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2253,9 +2253,8 @@ fn dns_lookups_follow_changes_without_a_status_command() {
 
 #[test]
 fn a_freed_port_is_answered_on_without_a_status_command() {
-    let server = v4(dns_port());
-    let held_udp = UdpSocket::bind(server).expect("hold the UDP port");
-    let held_tcp = TcpListener::bind(server).expect("hold the TCP port");
+    let held = hold_dns_port();
+    let server = v4(held.port());
 
     let mut run = Noos::new();
     run.env(ENV_DNS_ADDRESS, server.to_string());
@@ -2272,8 +2271,7 @@ fn a_freed_port_is_answered_on_without_a_status_command() {
         "the status while the port is held"
     );
 
-    drop(held_udp);
-    drop(held_tcp);
+    drop(held);
     let deadline = Instant::now() + DNS_WAIT;
     dns_until(
         "the node to answer on the freed port",

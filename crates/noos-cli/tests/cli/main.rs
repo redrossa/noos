@@ -21,6 +21,7 @@ mod fake_machine;
 mod foreground;
 #[cfg(unix)]
 mod forward;
+mod held_port;
 mod help;
 mod help_pages;
 mod image;

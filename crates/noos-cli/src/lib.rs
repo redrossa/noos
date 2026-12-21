@@ -21,6 +21,9 @@ pub mod placement;
 #[cfg(target_os = "linux")]
 pub mod resolved_conf;
 
+#[cfg(feature = "testing")]
+pub mod testing;
+
 #[cfg(target_os = "macos")]
 mod dns_setup;
 

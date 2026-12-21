@@ -59,6 +59,8 @@ required-features = ["test-stub"]
 [features]
 # Only for the tests: builds the stub noos programs above.
 test-stub = []
+# Only for the tests: what they hold ports with, which the noos binary never has.
+testing = []
 
 [dependencies]
 clap.workspace = true
@@ -76,8 +78,8 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
-# Itself, with the test stubs on, so the tests build them.
-noos-cli = { path = ".", features = ["test-stub"] }
+# Itself, with the test stubs on, so the tests build them, and with what they hold ports with.
+noos-cli = { path = ".", features = ["test-stub", "testing"] }
 # Only to build invite tickets as test input: `noos join` takes an invite, and a failure
 # test needs one whose inviter it can name exactly.
 iroh.workspace = true
