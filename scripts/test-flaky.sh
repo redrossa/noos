@@ -123,6 +123,9 @@ inputs "a name starting with ::" 1 "" "tests is '::a'; $tests_err" "$sha" 10 git
 inputs "a single colon" 1 "" "tests is 'a:b'; $tests_err" "$sha" 10 github "" "a:b"
 inputs "three colons" 1 "" "tests is 'a:::b'; $tests_err" "$sha" 10 github "" "a:::b"
 inputs "a tab between names" 1 "" "tests is 'a	b'; $tests_err" "$sha" 10 github "" "a	b"
+inputs "a newline between names, which could add an output" 1 "" "tests is 'a
+matrix=x'; $tests_err" "$sha" 10 github "" "a
+matrix=x"
 inputs "a cargo option" 1 "" "tests is '--ignored'; $tests_err" "$sha" 10 github "" "--ignored"
 inputs "the platforms are checked before the tests" 1 "" "platforms is 'bsd'; $platforms_err" "$sha" 10 github bsd ";"
 
