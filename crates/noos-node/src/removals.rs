@@ -345,7 +345,7 @@ mod tests {
             Entry::joined(EndpointAddr::new(other.into()), 2, NodeId::from(this.id())),
         ];
         store
-            .record_join(network, 2, &entries)
+            .record_join(network, 2, &entries, None)
             .expect("a network with two members");
 
         let handler = RemovalsHandler::new(
@@ -403,7 +403,7 @@ mod tests {
             Entry::joined(EndpointAddr::new(kept.into()), 1, this_id),
         ];
         store
-            .record_join(network, 1, &entries)
+            .record_join(network, 1, &entries, None)
             .expect("a network with two members");
 
         let resources = dir.path().join("resources.json");

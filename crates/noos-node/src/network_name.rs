@@ -117,6 +117,24 @@ impl From<&NameChange> for WireChange {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct JoinedName(Option<WireChange>);
+
+impl JoinedName {
+    pub(crate) fn held(network: &NetworkStore) -> Self {
+        let held = network.network_name().and_then(|(_, change)| change);
+        Self(held.as_ref().map(WireChange::from))
+    }
+
+    pub(crate) fn none() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn read(self) -> Option<NameChange> {
+        self.0.and_then(WireChange::read)
+    }
+}
+
 impl WireChange {
     fn read(self) -> Option<NameChange> {
         let name = match self.name {
@@ -351,5 +369,13 @@ mod tests {
         let mut bad = WireChange::from(&made);
         bad.name = Some("Not A Name".to_owned());
         assert_eq!(bad.read(), None);
+    }
+
+    #[test]
+    fn a_join_carries_a_change_unchanged_or_carries_none() {
+        let made = change(Some("home"), 1234, node(4));
+        let carried = JoinedName(Some(WireChange::from(&made)));
+        assert_eq!(carried.read(), Some(made));
+        assert_eq!(JoinedName::none().read(), None);
     }
 }
