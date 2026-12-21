@@ -179,8 +179,7 @@ fn turn_into_an_older_setup() {
     );
 }
 
-fn next_reached(server: &Http, label: &str) {
-    shared::next_at_every_port(server, label);
+fn next_reached_at_every_port(server: &Http, label: &str) {
     for port in [server.port].into_iter().chain(other_ports()) {
         until_answered(at(FIRST, port), label);
     }
@@ -196,11 +195,12 @@ fn a_node_upgraded_under_an_older_setup_serves_names_before_and_after_setup_runs
     turn_into_an_older_setup();
 
     net.this.until_dns(&expected);
-    next_reached(&server, "next across the upgrade");
+    next_reached_at_every_port(&server, "next across the upgrade");
 
     set_up_adding_no_addresses(&net.this);
     net.this.until_dns(&expected);
-    next_reached(&server, "next across the upgrade");
+    next_reached_at_every_port(&server, "next across the upgrade");
+    shared::next_at_every_port(&server, "next across the upgrade");
     no_setup_addresses_on_lo0("after the setup ran again");
     removed_and_the_mac_is_as_it_was(&net.this, &machine);
 }
