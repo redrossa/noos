@@ -11,13 +11,13 @@ use std::{
 use tokio::runtime::Runtime;
 
 use noos_node::{
-    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS,
-    DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DnsAddress,
+    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_FIRST_PORT_FILE, DNS_SETUP_JOB,
+    DNS_SETUP_LAST_ADDRESS, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DnsAddress, dns_setup_port,
 };
 
 use crate::dns_setup_shared::{
     ENV_TEST_DNS_SETUP_BOOT, Failure, SETTLE_LIMIT, StateLines, Step, checked, checked_stderr,
-    exit_if_boot_failed, fail_point, fails, feed, install_as_root, lock_at, pick_port, read_state,
+    exit_if_boot_failed, fail_point, fails, feed, install_as_root, lock_at, pick_ports, read_state,
     remove_file, report, write_with_mode,
 };
 
@@ -57,7 +57,7 @@ pub fn is_set_up() -> bool {
 }
 
 pub fn setup(runtime: &Runtime, address: &DnsAddress) -> io::Result<()> {
-    crate::dns_setup_shared::setup(runtime, address, DNS_SETUP_PORT_FILE, SETUP_LEFT)
+    crate::dns_setup_shared::setup(runtime, address, DNS_SETUP_FIRST_PORT_FILE, SETUP_LEFT)
 }
 
 pub use crate::dns_setup_shared::remove;
@@ -82,7 +82,7 @@ pub(crate) fn apply_work(nameserver: IpAddr, port: u16) -> Result<(), Failure> {
         state
     };
 
-    let (setup_port, held) = pick_port().at(true)?;
+    let (setup_port, held) = pick_ports(setup_port_count()).at(true)?;
     state.port = Some(setup_port);
     state.write().at(true)?;
 
@@ -139,6 +139,7 @@ fn undo_work() -> Result<(), Failure> {
     let state = State::read().at(false)?;
     bootout_job().at(true)?;
     remove_file(Path::new(DNS_SETUP_PLIST)).at(true)?;
+    remove_file(Path::new(DNS_SETUP_FIRST_PORT_FILE)).at(true)?;
     remove_file(Path::new(DNS_SETUP_PORT_FILE)).at(true)?;
     remove_file(Path::new(HELPER)).at(true)?;
     fail_point("resolver").at(true)?;
@@ -170,7 +171,7 @@ fn remove_lock(lock: std::fs::File) {
 
 fn loopback(state: &mut State, at_boot: bool) -> io::Result<()> {
     fail_point("addresses")?;
-    add_addresses()?;
+    remove_addresses(&state.had_addresses)?;
     fail_point("firewall")?;
     load_rules(state, at_boot)
 }
@@ -299,16 +300,6 @@ fn backup_path() -> PathBuf {
     Path::new(STATE_DIR).join("resolver-noos")
 }
 
-fn add_addresses() -> io::Result<()> {
-    let have = lo0_addresses()?;
-    for address in setup_addresses() {
-        if !have.contains(&address) {
-            checked(IFCONFIG, &["lo0", "alias", &address.to_string()])?;
-        }
-    }
-    Ok(())
-}
-
 fn remove_addresses(had: &BTreeSet<Ipv4Addr>) -> io::Result<()> {
     for address in lo0_addresses()?
         .into_iter()
@@ -323,6 +314,10 @@ fn remove_addresses(had: &BTreeSet<Ipv4Addr>) -> io::Result<()> {
 
 fn setup_addresses() -> impl DoubleEndedIterator<Item = Ipv4Addr> {
     (u32::from(DNS_SETUP_FIRST_ADDRESS)..=u32::from(DNS_SETUP_LAST_ADDRESS)).map(Ipv4Addr::from)
+}
+
+fn setup_port_count() -> u16 {
+    u16::try_from(setup_addresses().count()).expect("254 setup addresses")
 }
 
 fn in_setup_range(address: Ipv4Addr) -> bool {
@@ -372,14 +367,23 @@ fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
     }
 
     let setup_port = state.port.unwrap_or(DNS_SETUP_FIRST_PORT);
-    let to_port = if fails("redirect") { 9 } else { setup_port };
     let mut rules =
         format!("nat pass on lo0 inet proto tcp from {SETUP_NET} to {SETUP_NET} -> 127.0.0.1\n");
     for address in setup_addresses() {
+        let to_port = if fails("redirect") {
+            Some(9)
+        } else {
+            dns_setup_port(setup_port, address)
+        }
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "{address} has no port from {setup_port}, which {} holds",
+                state_path().display()
+            ))
+        })?;
         let _ = writeln!(
             rules,
-            "rdr pass on lo0 inet proto tcp from any to {address} -> {address} port \
-             {to_port}"
+            "rdr pass on lo0 inet proto tcp from any to {address} -> 127.0.0.1 port {to_port}"
         );
     }
     if !state.owns_anchor {
@@ -515,12 +519,15 @@ fn boot_id() -> String {
 
 const NONCE_LEN: usize = 16;
 
-fn check_redirect(reserved: tokio::net::TcpSocket, port: u16) -> io::Result<()> {
-    let address = DNS_SETUP_LAST_ADDRESS;
+fn check_redirect(reserved: tokio::net::TcpSocket, first: u16) -> io::Result<()> {
+    let address = Ipv4Addr::LOCALHOST;
+    let port = dns_setup_port(first, DNS_SETUP_LAST_ADDRESS).ok_or_else(|| {
+        io::Error::other(format!("{DNS_SETUP_LAST_ADDRESS} has no port from {first}"))
+    })?;
     let listener = TcpListener::bind(SocketAddr::from((address, port)))?;
     listener.set_nonblocking(true)?;
     let nonce = nonce();
-    let target = SocketAddr::from((address, 9));
+    let target = SocketAddr::from((DNS_SETUP_LAST_ADDRESS, 9));
     let deadline = Instant::now() + SETTLE_LIMIT;
     let mut last = None;
     while Instant::now() < deadline {
@@ -589,7 +596,12 @@ fn sent_first(accepted: &TcpStream, nonce: &[u8; NONCE_LEN], deadline: Instant) 
 
 fn write_port_file(port: u16) -> io::Result<()> {
     make_state_dir()?;
-    write_with_mode(Path::new(DNS_SETUP_PORT_FILE), &format!("{port}\n"), 0o644)
+    write_with_mode(
+        Path::new(DNS_SETUP_FIRST_PORT_FILE),
+        &format!("{port}\n"),
+        0o644,
+    )?;
+    remove_file(Path::new(DNS_SETUP_PORT_FILE))
 }
 
 fn close_from_the_client(client: TcpStream, accepted: &TcpStream) {

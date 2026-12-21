@@ -798,11 +798,19 @@ pub fn next_at_every_port(server: &Http, label: &str) {
 
 #[cfg(unix)]
 pub fn next_is_set_up(label: &'static str) -> (Network, Http, String) {
+    next_is_set_up_by(label, Node::setup)
+}
+
+#[cfg(unix)]
+pub fn next_is_set_up_by(
+    label: &'static str,
+    setup: impl FnOnce(&Node),
+) -> (Network, Http, String) {
     let net = Network::start();
     let server = Http::serve(label);
     net.this.quiet(&["expose", "next", &server.tcp()]);
 
-    net.this.setup();
+    setup(&net.this);
 
     let expected = listing(&net.this.server(), &[("next", FIRST, server.port, true)]);
     net.this.until_dns(&expected);

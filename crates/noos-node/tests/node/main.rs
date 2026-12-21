@@ -26,5 +26,6 @@ mod remove;
 #[cfg(unix)]
 mod resources;
 mod services;
+mod setup_ports;
 #[cfg(unix)]
 mod usage;
