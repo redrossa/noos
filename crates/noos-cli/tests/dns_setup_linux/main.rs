@@ -1,6 +1,5 @@
 #![cfg(target_os = "linux")]
 
-mod resolved_conf;
 #[path = "../dns_setup_shared/mod.rs"]
 mod shared;
 
@@ -886,7 +885,7 @@ impl GlobalDns {
 
     fn start() -> Self {
         let mut global = Self::serve();
-        global.point_resolved_at_it(&resolved_conf::drop_in_after(&drop_in_names()));
+        global.point_resolved_at_it(&noos_cli::resolved_conf::drop_in_after(&drop_in_names()));
         global
     }
 
@@ -901,7 +900,7 @@ impl GlobalDns {
         ));
         assert!(restart_resolved(), "restart systemd-resolved");
         let files: Vec<String> = names(DROP_INS).into_iter().collect();
-        if let Some(missing) = resolved_conf::global_dns_missing(
+        if let Some(missing) = noos_cli::resolved_conf::global_dns_missing(
             &self.server(),
             &run("resolvectl", &["dns"]).1,
             &files,
@@ -1104,7 +1103,7 @@ fn the_global_drop_in_is_named_99_when_that_sorts_after_every_other() {
         vec!["99-noos-test-global.con", "1.conf"],
     ] {
         assert_eq!(
-            resolved_conf::drop_in_after(&strings(&names)),
+            noos_cli::resolved_conf::drop_in_after(&strings(&names)),
             "99-noos-test-global.conf",
             "the drop-in after {names:?}"
         );
@@ -1130,7 +1129,7 @@ fn the_global_drop_in_is_named_after_the_last_drop_in_by_bytes() {
         (vec!["~b", "zz.conf"], "~b-noos-test-global.conf"),
     ] {
         assert_eq!(
-            resolved_conf::drop_in_after(&strings(&names)),
+            noos_cli::resolved_conf::drop_in_after(&strings(&names)),
             expected,
             "the drop-in after {names:?}"
         );
@@ -1145,7 +1144,7 @@ fn a_global_dns_server_that_resolvectl_lists_is_not_missing() {
         "Global: 127.0.0.1:5380",
     ] {
         assert_eq!(
-            resolved_conf::global_dns_missing(
+            noos_cli::resolved_conf::global_dns_missing(
                 "127.0.0.1:5380",
                 shown,
                 &strings(&["99-noos-test-global.conf"])
@@ -1167,7 +1166,7 @@ fn a_global_dns_server_that_resolvectl_does_not_list_is_missing() {
         "",
     ] {
         assert_eq!(
-            resolved_conf::global_dns_missing(
+            noos_cli::resolved_conf::global_dns_missing(
                 "127.0.0.1:5380",
                 shown,
                 &strings(&[
@@ -1186,7 +1185,7 @@ fn a_global_dns_server_that_resolvectl_does_not_list_is_missing() {
         );
     }
     assert_eq!(
-        resolved_conf::global_dns_missing(
+        noos_cli::resolved_conf::global_dns_missing(
             "127.0.0.1:1053",
             "Global:\n",
             &strings(&["b.conf", "A.conf"])
