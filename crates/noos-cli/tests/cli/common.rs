@@ -568,8 +568,19 @@ impl Noos {
         wait_for_client(&self.config)
     }
 
+    pub fn owning(mut self, dir: TempDir) -> Self {
+        self.dir = Some(dir);
+        self
+    }
+
     pub fn stop_node(&self) {
+        let watch = NodeWatch::open(&self.config);
         let _ = shutdown_node(&self.config);
+        if let Some(watch) = watch
+            && !runs_in_this_process(&self.config)
+        {
+            watch.wait_stopped(&self.config);
+        }
     }
 }
 
@@ -892,10 +903,27 @@ pub struct NodeWatch(std::fs::File);
 
 impl NodeWatch {
     pub fn of(config: &Config) -> Self {
-        let path = config.lock_path();
-        let file = std::fs::File::open(&path)
-            .unwrap_or_else(|err| panic!("open {}: {err}", path.display()));
-        Self(file)
+        Self::open(config)
+            .unwrap_or_else(|| panic!("no node lock in {}", config.data_dir.display()))
+    }
+
+    fn open(config: &Config) -> Option<Self> {
+        std::fs::File::open(config.lock_path()).ok().map(Self)
+    }
+
+    fn wait_stopped(&self, config: &Config) {
+        let deadline = Instant::now() + READY_TIMEOUT;
+        while self.running() {
+            if Instant::now() >= deadline {
+                assert!(
+                    thread::panicking(),
+                    "the node in {} still runs {READY_TIMEOUT:?} after its shutdown",
+                    config.data_dir.display(),
+                );
+                return;
+            }
+            thread::sleep(POLL);
+        }
     }
 
     pub fn running(&self) -> bool {
@@ -908,6 +936,18 @@ impl NodeWatch {
             Err(std::fs::TryLockError::Error(err)) => panic!("try the node lock: {err}"),
         }
     }
+}
+
+static NODES_IN_THIS_PROCESS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn in_this_process() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    NODES_IN_THIS_PROCESS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn runs_in_this_process(config: &Config) -> bool {
+    in_this_process().contains(&config.data_dir)
 }
 
 pub fn node_running(config: &Config) -> bool {
@@ -1345,7 +1385,6 @@ impl NotListed {
 
 pub struct TwoNodes {
     pub run: Noos,
-    pub _home: TempDir,
     pub inviter: Inviter,
 }
 
@@ -1356,12 +1395,8 @@ impl TwoNodes {
 
     pub fn joining(inviter: Inviter, join: impl FnOnce(&TempDir, &Inviter) -> Noos) -> Self {
         let home = tempfile::tempdir().expect("temp NOOS_HOME");
-        let run = join(&home, &inviter);
-        Self {
-            run,
-            _home: home,
-            inviter,
-        }
+        let run = join(&home, &inviter).owning(home);
+        Self { run, inviter }
     }
 
     pub fn this(&self) -> NodeId {
@@ -1529,6 +1564,7 @@ impl LocalNode {
         let node = runtime
             .block_on(Node::spawn(config.clone()))
             .expect("start a node");
+        in_this_process().push(config.data_dir.clone());
 
         Self {
             dir,
@@ -1583,6 +1619,10 @@ impl Drop for LocalNode {
             self.runtime
                 .block_on(node.shutdown())
                 .expect("stop the node");
+            let mut nodes = in_this_process();
+            if let Some(at) = nodes.iter().position(|dir| *dir == self.config.data_dir) {
+                nodes.swap_remove(at);
+            }
         }
 
         if let Some(dir) = &self.dir {
