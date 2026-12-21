@@ -1,10 +1,11 @@
 use std::time::{Duration, Instant};
 
-use noos_node::{Client, Error, NetworkName};
+use noos_node::{Client, Config, Error, NetworkName, TestBlock};
 
 use crate::common::{
-    SETTLE_TIMEOUT, TestNode, a_reaches_the_old_member, bounded, join, network_name_of,
-    set_network_name, until_network, until_network_named_by,
+    SETTLE_TIMEOUT, TRIO_ANNOUNCE_LIMIT, TestNode, a_reaches_the_old_member, bounded, join,
+    network_name_of, set_network_name, spawn_changing_config, until_network,
+    until_network_named_by,
 };
 use crate::kinds::{FIXED, Kind, NEW, OLD, spawn_kind, spawn_kinds, three};
 
@@ -34,7 +35,10 @@ async fn reno_pair() -> (TestNode, TestNode) {
 }
 
 async fn reno_network() -> Vec<TestNode> {
-    let nodes = network_of(&[NEW, NEW]).await;
+    named_reno(network_of(&[NEW, NEW]).await).await
+}
+
+async fn named_reno(nodes: Vec<TestNode>) -> Vec<TestNode> {
     set(&nodes[0], Some("reno")).await;
     until_named(&nodes[1], "B learns the name", Some("reno")).await;
     nodes
@@ -52,7 +56,10 @@ async fn set_apart(early: TestNode, late: TestNode, last: Option<&str>) -> (Test
 }
 
 async fn network_of(kinds: &[Kind]) -> Vec<TestNode> {
-    let nodes = spawn_kinds(kinds, noos_node::Shared::NetworkName).await;
+    joined(spawn_kinds(kinds, noos_node::Shared::NetworkName).await).await
+}
+
+async fn joined(nodes: Vec<TestNode>) -> Vec<TestNode> {
     for (at, joiner) in nodes.iter().enumerate().skip(1) {
         join(joiner, &nodes[0]).await;
         let mut on_joiner = joiner.client().await;
@@ -350,27 +357,49 @@ async fn leaving_forgets_the_name() {
     .await;
 }
 
+async fn b_joins_another_network_and_takes_its_name(nodes: &[TestNode], block: Option<&TestBlock>) {
+    let [a, b] = nodes else {
+        unreachable!("two nodes")
+    };
+
+    let others = network_of(&[NEW, NEW]).await;
+    set(&others[0], Some("home")).await;
+    until_named(&others[1], "the other network is named", Some("home")).await;
+
+    b.client().await.leave().await.expect("B leaves");
+    if let Some(block) = block {
+        block.block();
+    }
+    join(b, &others[1]).await;
+
+    until_named(b, "B takes the other network's name", Some("home")).await;
+    tokio::time::sleep(QUIET).await;
+    for node in [b, &others[0], &others[1]] {
+        assert_eq!(name_of(node).await.as_deref(), Some("home"));
+    }
+    assert_eq!(name_of(a).await.as_deref(), Some("reno"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_joins_another_network_takes_its_name() {
     bounded(async {
-        let nodes = reno_network().await;
-        let [a, b] = nodes.as_slice() else {
-            unreachable!("two nodes")
-        };
+        b_joins_another_network_and_takes_its_name(&reno_network().await, None).await;
+    })
+    .await;
+}
 
-        let others = network_of(&[NEW, NEW]).await;
-        set(&others[0], Some("home")).await;
-        until_named(&others[1], "the other network is named", Some("home")).await;
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_joins_another_network_takes_its_name_when_no_exchange_brings_it() {
+    bounded(async {
+        let block = TestBlock::default();
+        let b = spawn_changing_config(|config: &mut Config| {
+            config.announce_timeout = TRIO_ANNOUNCE_LIMIT;
+            config.test_network_name_block = Some(block.clone());
+        })
+        .await;
+        let nodes = named_reno(joined(vec![spawn(NEW).await, b]).await).await;
 
-        b.client().await.leave().await.expect("B leaves");
-        join(b, &others[1]).await;
-
-        until_named(b, "B takes the other network's name", Some("home")).await;
-        tokio::time::sleep(QUIET).await;
-        for node in [b, &others[0], &others[1]] {
-            assert_eq!(name_of(node).await.as_deref(), Some("home"));
-        }
-        assert_eq!(name_of(a).await.as_deref(), Some("reno"));
+        b_joins_another_network_and_takes_its_name(&nodes, Some(&block)).await;
     })
     .await;
 }

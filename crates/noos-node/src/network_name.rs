@@ -15,6 +15,7 @@ use crate::{
     frame,
     membership::Change,
     network_store::NetworkStore,
+    test_hold::TestBlock,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -136,6 +137,7 @@ pub(crate) struct NetworkNameStore {
     network: Arc<NetworkStore>,
     kept: Mutex<Kept>,
     changed: Notify,
+    block: Option<TestBlock>,
 }
 
 #[derive(Debug, Default)]
@@ -149,7 +151,12 @@ impl NetworkNameStore {
             network,
             kept: Mutex::new(Kept::default()),
             changed: Notify::new(),
+            block: None,
         }
+    }
+
+    pub(crate) fn blocked(self, block: Option<TestBlock>) -> Self {
+        Self { block, ..self }
     }
 
     pub(crate) fn current(&self) -> Result<Option<NetworkName>> {
@@ -172,7 +179,7 @@ impl NetworkNameStore {
         join: Change,
         change: Option<NameChange>,
     ) -> bool {
-        let Some(change) = change else {
+        let Some(change) = change.filter(|_| !TestBlock::blocks(self.block.as_ref())) else {
             return false;
         };
         let kept = self

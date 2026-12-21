@@ -225,7 +225,10 @@ impl Stores {
             ),
         );
 
-        let network_name = Arc::new(NetworkNameStore::new(Arc::clone(&network)));
+        let network_name = Arc::new(
+            NetworkNameStore::new(Arc::clone(&network))
+                .blocked(config.test_network_name_block.clone()),
+        );
 
         let accept_runs = AcceptRuns::open(config.accept_runs_path(), &network)?;
 
