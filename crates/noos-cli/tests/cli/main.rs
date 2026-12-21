@@ -40,6 +40,7 @@ mod net;
 mod net_name;
 mod ninep;
 mod node_log;
+mod node_process;
 #[cfg(unix)]
 mod outdated;
 #[path = "../../../noos-node/tests/support/peer.rs"]
@@ -66,6 +67,7 @@ mod stop;
 #[allow(dead_code)]
 mod support;
 mod tcp;
+mod test_nodes;
 mod tree;
 mod tree_tcp;
 #[cfg(windows)]

@@ -27,9 +27,9 @@ use tempfile::TempDir;
 use crate::dns_lookups::{answer_on_a_port_of_its_own, hold_dns_port};
 use crate::tcp::{free_port, v4};
 
-const READY_TIMEOUT: Duration = Duration::from_secs(10);
+pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
-const POLL: Duration = Duration::from_millis(50);
+pub const POLL: Duration = Duration::from_millis(50);
 
 const LINE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -568,8 +568,13 @@ impl Noos {
         wait_for_client(&self.config)
     }
 
+    pub fn owning(mut self, dir: TempDir) -> Self {
+        self.dir = Some(dir);
+        self
+    }
+
     pub fn stop_node(&self) {
-        let _ = shutdown_node(&self.config);
+        crate::node_process::stop(&self.config);
     }
 }
 
@@ -1322,7 +1327,6 @@ impl NotListed {
 
 pub struct TwoNodes {
     pub run: Noos,
-    pub _home: TempDir,
     pub inviter: Inviter,
 }
 
@@ -1333,12 +1337,8 @@ impl TwoNodes {
 
     pub fn joining(inviter: Inviter, join: impl FnOnce(&TempDir, &Inviter) -> Noos) -> Self {
         let home = tempfile::tempdir().expect("temp NOOS_HOME");
-        let run = join(&home, &inviter);
-        Self {
-            run,
-            _home: home,
-            inviter,
-        }
+        let run = join(&home, &inviter).owning(home);
+        Self { run, inviter }
     }
 
     pub fn this(&self) -> NodeId {

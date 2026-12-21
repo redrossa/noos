@@ -15,6 +15,7 @@ use crate::common::{
     self, Inviter, Noos, NotListed, Running, STRANGER_HEX, assert_usage_error, impatient_node,
     joined_node, node_id, wait_until, web_socket,
 };
+use crate::node_process::NodeWatch;
 use crate::support::serving::Accepted;
 use crate::tcp::{echoes, read_to_close, round_trips_a_megabyte, stop};
 
@@ -42,12 +43,12 @@ impl Server {
     }
 }
 
-fn forwarding_to(inviter: &Inviter, sockets: &TempDir) -> (TempDir, Noos, PathBuf, Running) {
+fn forwarding_to(inviter: &Inviter, sockets: &TempDir) -> (Noos, PathBuf, Running) {
     let home = tempfile::tempdir().expect("temp NOOS_HOME");
-    let mut run = joined_node(&home, inviter);
+    let mut run = joined_node(&home, inviter).owning(home);
     let local = sockets.path().join("local.sock");
     let running = forward(&mut run, inviter.id(), "web", &local);
-    (home, run, local, running)
+    (run, local, running)
 }
 
 fn own_web() -> (TempDir, Server, Noos, NodeId, PathBuf) {
@@ -87,7 +88,6 @@ fn sockets() -> TempDir {
 
 struct TwoNodes {
     run: Noos,
-    _home: TempDir,
     inviter: Inviter,
     _server: Server,
     sockets: TempDir,
@@ -101,15 +101,10 @@ impl TwoNodes {
         inviter
             .node()
             .expose("web", &sockets.path().join("web.sock"));
-        let common::TwoNodes {
-            run,
-            _home: home,
-            inviter,
-        } = common::TwoNodes::joining(inviter, joined_node);
+        let common::TwoNodes { run, inviter } = common::TwoNodes::joining(inviter, joined_node);
 
         Self {
             run,
-            _home: home,
             inviter,
             _server: server,
             sockets,
@@ -130,19 +125,14 @@ fn echoing_forward(greeting: &[u8]) -> (TwoNodes, PathBuf, Running, UnixStream) 
     (nodes, local, running, stream)
 }
 
-fn forwarding_to_a_server() -> (
-    Server,
-    (TempDir, TempDir, Inviter, Noos),
-    Running,
-    UnixStream,
-) {
+fn forwarding_to_a_server() -> (Server, (TempDir, Inviter, Noos), Running, UnixStream) {
     let (sockets, exposed) = web_socket();
     let server = Server::bind(&exposed);
     let inviter = Inviter::spawn();
     inviter.node().expose("web", &exposed);
-    let (home, run, local, running) = forwarding_to(&inviter, &sockets);
+    let (run, local, running) = forwarding_to(&inviter, &sockets);
     let stream = connect(&local);
-    (server, (sockets, home, inviter, run), running, stream)
+    (server, (sockets, inviter, run), running, stream)
 }
 
 #[test]
@@ -179,6 +169,22 @@ fn closing_the_exposed_end_closes_the_local_end_after_its_bytes() {
     assert_eq!(read_to_close(&mut stream), b"goodbye");
 
     stop(running, "TERM");
+}
+
+#[test]
+fn the_node_of_a_forwarding_to_a_server_is_stopped_once_it_is_dropped() {
+    let watch = {
+        let (_server, forwarding, running, _stream) = forwarding_to_a_server();
+        let watch = NodeWatch::of(forwarding.2.config());
+        assert!(watch.running(), "the forwarding node runs during the test");
+        stop(running, "TERM");
+        watch
+    };
+
+    assert!(
+        !watch.running(),
+        "the forwarding node still runs after its test"
+    );
 }
 
 #[test]
@@ -446,7 +452,7 @@ fn a_member_on_an_older_release_does_not_expose_anything() {
     let _server = Server::echo(&exposed);
     let inviter = Inviter::spawn_with(|config| config.withhold(noos_node::Shared::Sockets));
     inviter.node().expose("web", &exposed);
-    let (_home, _run, local, mut running) = forwarding_to(&inviter, &sockets);
+    let (_run, local, mut running) = forwarding_to(&inviter, &sockets);
 
     refused(
         &mut running,
@@ -463,7 +469,7 @@ fn nothing_at_the_exposed_path_is_reported() {
     inviter
         .node()
         .expose("web", &sockets.path().join("nothing.sock"));
-    let (_home, _run, local, mut running) = forwarding_to(&inviter, &sockets);
+    let (_run, local, mut running) = forwarding_to(&inviter, &sockets);
 
     refused(
         &mut running,
@@ -509,7 +515,7 @@ fn a_path_that_leads_into_the_members_data_folder_is_not_connected() {
     let inviter = Inviter::spawn();
     std::os::unix::fs::symlink(&inviter.config().socket_path, &link).expect("link");
     inviter.node().expose("web", &link);
-    let (_home, _run, local, mut running) = forwarding_to(&inviter, &sockets);
+    let (_run, local, mut running) = forwarding_to(&inviter, &sockets);
 
     assert_could_not_connect(&local, &mut running, inviter.id());
     assert!(
