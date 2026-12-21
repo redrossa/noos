@@ -63,3 +63,83 @@ impl TestHold {
         let _ = stages.wait_for(|stage| reached(*stage)).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{future::Future, time::Duration};
+
+    use super::*;
+
+    const BRIEF: Duration = Duration::from_millis(100);
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    async fn still_waiting(wait: impl Future<Output = ()>) -> bool {
+        tokio::time::timeout(BRIEF, wait).await.is_err()
+    }
+
+    async fn done(wait: impl Future<Output = ()>, what: &str) {
+        assert!(
+            tokio::time::timeout(LONG, wait).await.is_ok(),
+            "{what} after {LONG:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hold_waits_until_something_is_held_and_then_until_it_is_taken() {
+        let hold = TestHold::default();
+        hold.arm();
+        assert!(
+            still_waiting(hold.until_held()).await,
+            "nothing is held yet"
+        );
+        assert!(
+            still_waiting(hold.until_passed()).await,
+            "nothing passed yet"
+        );
+
+        let passing = tokio::spawn({
+            let hold = hold.clone();
+            async move { TestHold::pass(Some(&hold), || 7).await }
+        });
+        done(hold.until_held(), "something is held").await;
+        assert!(
+            still_waiting(hold.until_passed()).await,
+            "what is held is not taken until it is let go"
+        );
+
+        hold.release();
+        done(hold.until_passed(), "what was held is taken").await;
+        assert_eq!(taken(passing).await, 7);
+    }
+
+    async fn taken(passing: tokio::task::JoinHandle<u32>) -> u32 {
+        tokio::time::timeout(LONG, passing)
+            .await
+            .expect("what was let go is taken")
+            .expect("the pass ends")
+    }
+
+    async fn passes_at_once(hold: Option<&TestHold>, what: &str) {
+        let passed = tokio::time::timeout(BRIEF, TestHold::pass(hold, || 1)).await;
+        assert_eq!(passed.ok(), Some(1), "{what}");
+    }
+
+    #[tokio::test]
+    async fn without_an_armed_hold_everything_passes_at_once() {
+        passes_at_once(None, "no hold").await;
+        let hold = TestHold::default();
+        passes_at_once(Some(&hold), "a hold never armed").await;
+
+        hold.arm();
+        let passing = tokio::spawn({
+            let hold = hold.clone();
+            async move { TestHold::pass(Some(&hold), || 2).await }
+        });
+        done(hold.until_held(), "something is held").await;
+        passes_at_once(Some(&hold), "a hold already holding one").await;
+        hold.release();
+        assert_eq!(taken(passing).await, 2);
+        passes_at_once(Some(&hold), "a hold that let its one go").await;
+    }
+}
