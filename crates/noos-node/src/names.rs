@@ -300,51 +300,70 @@ mod tests {
 
     use super::*;
 
+    struct Receiving {
+        _dir: TempDir,
+        names: NamesStore,
+        node: NodeId,
+        join: Change,
+    }
+
+    impl Receiving {
+        fn new() -> Receiving {
+            let dir = TempDir::new().expect("a temp dir");
+            let names = store(&dir);
+            Receiving {
+                _dir: dir,
+                names,
+                node: NodeId::seeded(1),
+                join: Change::joined_by(NodeId::seeded(2)),
+            }
+        }
+
+        fn receive(&self, name: &str, stamp: Option<NameStamp>) -> &Self {
+            self.names.receive(self.node, self.join, Some(name), stamp);
+            self
+        }
+
+        fn holds(&self, expected: &str, what: &str) {
+            let held = self
+                .names
+                .lock()
+                .received
+                .get(&self.node)
+                .and_then(|received| received.name.as_ref().map(ToString::to_string));
+            assert_eq!(held.as_deref(), Some(expected), "{what}");
+        }
+    }
+
     fn store(dir: &TempDir) -> NamesStore {
         NamesStore::open(dir.path().join("name.json"), None)
     }
 
-    fn held_name(store: &NamesStore, node: NodeId) -> Option<String> {
-        store
-            .lock()
-            .received
-            .get(&node)
-            .and_then(|received| received.name.as_ref().map(ToString::to_string))
-    }
-
     #[test]
     fn a_member_keeps_the_newest_name_a_node_sent() {
-        let dir = TempDir::new().expect("a temp dir");
-        let names = store(&dir);
-        let (node, join) = (NodeId::seeded(1), Change::joined_by(NodeId::seeded(2)));
-
-        names.receive(node, join, Some("new"), Some((5, 2)));
-        names.receive(node, join, Some("old"), Some((5, 1)));
-        assert_eq!(held_name(&names, node).as_deref(), Some("new"));
-
-        names.receive(node, join, Some("same"), Some((5, 2)));
-        assert_eq!(
-            held_name(&names, node).as_deref(),
-            Some("same"),
-            "of two with the same stamp, the last read"
-        );
-
-        names.receive(node, join, Some("restarted"), Some((6, 0)));
-        assert_eq!(held_name(&names, node).as_deref(), Some("restarted"));
+        let receiving = Receiving::new();
+        receiving
+            .receive("new", Some((5, 2)))
+            .receive("old", Some((5, 1)))
+            .holds("new", "an older stamp is dropped");
+        receiving
+            .receive("same", Some((5, 2)))
+            .holds("same", "of two with the same stamp, the last read");
+        receiving
+            .receive("restarted", Some((6, 0)))
+            .holds("restarted", "a later opening");
     }
 
     #[test]
     fn a_name_with_no_stamp_is_always_taken() {
-        let dir = TempDir::new().expect("a temp dir");
-        let names = store(&dir);
-        let (node, join) = (NodeId::seeded(1), Change::joined_by(NodeId::seeded(2)));
-
-        names.receive(node, join, Some("stamped"), Some((5, 2)));
-        names.receive(node, join, Some("unstamped"), None);
-        assert_eq!(held_name(&names, node).as_deref(), Some("unstamped"));
-
-        names.receive(node, join, Some("stamped-again"), Some((5, 1)));
-        assert_eq!(held_name(&names, node).as_deref(), Some("stamped-again"));
+        let receiving = Receiving::new();
+        receiving
+            .receive("stamped", Some((5, 2)))
+            .receive("unstamped", None)
+            .holds("unstamped", "a name from the previous release");
+        receiving
+            .receive("stamped-again", Some((5, 1)))
+            .holds("stamped-again", "a stamp after none");
     }
 
     #[test]
@@ -353,15 +372,13 @@ mod tests {
         let names = store(&dir);
         let before = names.stamp(names.current().0);
 
-        names.set(Some(name("next"))).expect("the name is set");
+        names
+            .set(Some("next".parse().expect("a valid name")))
+            .expect("the name is set");
         let after = names.stamp(names.current().0);
 
         assert_eq!(before.0, after.0);
         assert!(after > before);
         assert!(store(&dir).stamp(0).0 >= after.0, "a later opening");
-    }
-
-    fn name(text: &str) -> NodeName {
-        text.parse().expect("a valid name")
     }
 }
