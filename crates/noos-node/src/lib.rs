@@ -53,8 +53,8 @@ pub use config::{
     Config, DEFAULT_ANNOUNCE_TIMEOUT, DEFAULT_DNS_ADDRESSES, DEFAULT_IDLE_LIMIT,
     DEFAULT_INVITE_TTL, DEFAULT_JOIN_LIMIT, DEFAULT_PING_LIMIT, DEFAULT_RUN_KEEP, DnsAddress,
     ENV_9P_ADDRESS, ENV_DNS_ADDRESS, ENV_HOME, ENV_NETWORK, ENV_TEST_DNS_ADDRESSES,
-    ENV_TEST_HOSTNAME, ENV_TEST_KEY_EXCHANGES, ENV_TEST_ROOT, ENV_TEST_RUN_KEEP, NETWORK_LOCAL,
-    NetworkMode, Platform, Shared, TreeAddress,
+    ENV_TEST_HOSTNAME, ENV_TEST_KEY_EXCHANGES, ENV_TEST_NETWORK_NAME_HOLD, ENV_TEST_ROOT,
+    ENV_TEST_RUN_KEEP, NETWORK_LOCAL, NetworkMode, Platform, Shared, TreeAddress,
 };
 pub use dns::{
     DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS,
@@ -77,7 +77,7 @@ pub use placement::{
 pub use run::{RunEvent, RunInput, RunOutput, RunStop, arg_bytes, exit_code_or};
 pub use services::Service;
 pub use sockets::{Address, Exposed, SocketName, TcpAddress, absolute_path};
-pub use test_hold::{TestBlock, TestHold, TestIdle};
+pub use test_hold::{TestHold, TestIdle};
 pub use text::{
     exposed_text, format_rtt, format_size, hardware_lines, ping_line, resources_text, route_word,
 };

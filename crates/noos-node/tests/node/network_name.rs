@@ -1,11 +1,13 @@
-use std::time::{Duration, Instant};
+use std::{
+    process::Command,
+    time::{Duration, Instant},
+};
 
-use noos_node::{Client, Config, Error, NetworkName, TestBlock};
+use noos_node::{Client, ENV_TEST_NETWORK_NAME_HOLD, Error, NetworkName};
 
 use crate::common::{
-    SETTLE_TIMEOUT, TRIO_ANNOUNCE_LIMIT, TestNode, a_reaches_the_old_member, bounded, join,
-    network_name_of, set_network_name, spawn_changing_config, until_network,
-    until_network_named_by,
+    SETTLE_TIMEOUT, TestNode, a_reaches_the_old_member, bounded, join, network_name_of,
+    set_network_name, until_network, until_network_named_by,
 };
 use crate::kinds::{FIXED, Kind, NEW, OLD, spawn_kind, spawn_kinds, three};
 
@@ -35,10 +37,7 @@ async fn reno_pair() -> (TestNode, TestNode) {
 }
 
 async fn reno_network() -> Vec<TestNode> {
-    named_reno(network_of(&[NEW, NEW]).await).await
-}
-
-async fn named_reno(nodes: Vec<TestNode>) -> Vec<TestNode> {
+    let nodes = network_of(&[NEW, NEW]).await;
     set(&nodes[0], Some("reno")).await;
     until_named(&nodes[1], "B learns the name", Some("reno")).await;
     nodes
@@ -56,10 +55,7 @@ async fn set_apart(early: TestNode, late: TestNode, last: Option<&str>) -> (Test
 }
 
 async fn network_of(kinds: &[Kind]) -> Vec<TestNode> {
-    joined(spawn_kinds(kinds, noos_node::Shared::NetworkName).await).await
-}
-
-async fn joined(nodes: Vec<TestNode>) -> Vec<TestNode> {
+    let nodes = spawn_kinds(kinds, noos_node::Shared::NetworkName).await;
     for (at, joiner) in nodes.iter().enumerate().skip(1) {
         join(joiner, &nodes[0]).await;
         let mut on_joiner = joiner.client().await;
@@ -357,7 +353,7 @@ async fn leaving_forgets_the_name() {
     .await;
 }
 
-async fn b_joins_another_network_and_takes_its_name(nodes: &[TestNode], block: Option<&TestBlock>) {
+async fn b_joins_another_network_and_takes_its_name(nodes: &[TestNode]) {
     let [a, b] = nodes else {
         unreachable!("two nodes")
     };
@@ -367,9 +363,6 @@ async fn b_joins_another_network_and_takes_its_name(nodes: &[TestNode], block: O
     until_named(&others[1], "the other network is named", Some("home")).await;
 
     b.client().await.leave().await.expect("B leaves");
-    if let Some(block) = block {
-        block.block();
-    }
     join(b, &others[1]).await;
 
     until_named(b, "B takes the other network's name", Some("home")).await;
@@ -383,25 +376,42 @@ async fn b_joins_another_network_and_takes_its_name(nodes: &[TestNode], block: O
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_joins_another_network_takes_its_name() {
     bounded(async {
-        b_joins_another_network_and_takes_its_name(&reno_network().await, None).await;
+        b_joins_another_network_and_takes_its_name(&reno_network().await).await;
     })
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_that_joins_another_network_takes_its_name_when_no_exchange_brings_it() {
-    bounded(async {
-        let block = TestBlock::default();
-        let b = spawn_changing_config(|config: &mut Config| {
-            config.announce_timeout = TRIO_ANNOUNCE_LIMIT;
-            config.test_network_name_block = Some(block.clone());
-        })
-        .await;
-        let nodes = named_reno(joined(vec![spawn(NEW).await, b]).await).await;
+const HELD: &str =
+    "network_name::a_node_that_joins_another_network_takes_its_name_when_no_exchange_brings_it";
 
-        b_joins_another_network_and_takes_its_name(&nodes, Some(&block)).await;
-    })
-    .await;
+#[test]
+fn a_node_that_joins_another_network_takes_its_name_when_no_exchange_brings_it() {
+    if std::env::var_os(ENV_TEST_NETWORK_NAME_HOLD).is_some() {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(bounded(async {
+                b_joins_another_network_and_takes_its_name(&reno_network().await).await;
+            }));
+        return;
+    }
+
+    let output = Command::new(std::env::current_exe().expect("this test binary"))
+        .args(["--exact", HELD, "--nocapture", "--color=never"])
+        .env(ENV_TEST_NETWORK_NAME_HOLD, "2")
+        .output()
+        .expect("run this test again with B's second network's exchanges held");
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    print!("{printed}");
+    assert!(
+        output.status.success(),
+        "with every network-name exchange of B's second network held, it failed:\n{printed}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

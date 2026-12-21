@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{Error, Result, TcpAddress, TestBlock, TestHold, TestIdle};
+use crate::{Error, Result, TcpAddress, TestHold, TestIdle};
 
 pub const ENV_HOME: &str = "NOOS_HOME";
 
@@ -28,6 +28,8 @@ pub const ENV_TEST_RUN_KEEP: &str = "NOOS_TEST_RUN_KEEP";
 pub const ENV_TEST_HOSTNAME: &str = "NOOS_TEST_HOSTNAME";
 
 pub const ENV_TEST_DNS_ADDRESSES: &str = "NOOS_TEST_DNS_ADDRESSES";
+
+pub const ENV_TEST_NETWORK_NAME_HOLD: &str = "NOOS_TEST_NETWORK_NAME_HOLD";
 
 pub const DEFAULT_DNS_ADDRESSES: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 1);
 
@@ -198,7 +200,6 @@ pub struct Config {
     pub test_names_answer_hold: Option<TestHold>,
     pub test_names_message_hold: Option<TestHold>,
     pub test_names_idle: Option<TestIdle>,
-    pub test_network_name_block: Option<TestBlock>,
     pub dns_addresses: Ipv4Addr,
     pub dns_address: DnsAddress,
 }
@@ -343,7 +344,6 @@ impl Config {
             test_names_answer_hold: None,
             test_names_message_hold: None,
             test_names_idle: None,
-            test_network_name_block: None,
             dns_addresses: DEFAULT_DNS_ADDRESSES,
             dns_address: DnsAddress::default_on(platform),
         }
@@ -515,6 +515,18 @@ fn default_data_dir(platform: Platform, var: &impl Fn(&str) -> Option<String>) -
     Ok(PathBuf::from(home).join(rel))
 }
 
+pub(crate) fn network_name_hold(var: impl Fn(&str) -> Option<String>) -> Result<Option<usize>> {
+    let Some(value) = value(&var, ENV_TEST_NETWORK_NAME_HOLD) else {
+        return Ok(None);
+    };
+    match value.parse::<usize>() {
+        Ok(network) if network > 0 && value.bytes().all(|b| b.is_ascii_digit()) => {
+            Ok(Some(network))
+        }
+        _ => Err(Error::InvalidNetworkNameHold { value }),
+    }
+}
+
 fn value(var: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
     var(name).filter(|v| !v.is_empty())
 }
@@ -540,4 +552,34 @@ fn create_data_dir(path: &Path) -> Result<()> {
 #[cfg(windows)]
 fn create_data_dir(path: &Path) -> Result<()> {
     noos_sys::windows::create_dir(path).map_err(Error::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hold_of(value: Option<&str>) -> Result<Option<usize>> {
+        network_name_hold(|name| {
+            assert_eq!(name, ENV_TEST_NETWORK_NAME_HOLD);
+            value.map(str::to_owned)
+        })
+    }
+
+    #[test]
+    fn the_network_name_hold_is_the_number_of_a_network_from_1() {
+        assert_eq!(hold_of(None).expect("unset"), None);
+        assert_eq!(hold_of(Some("")).expect("empty"), None);
+        assert_eq!(hold_of(Some("1")).expect("one"), Some(1));
+        assert_eq!(hold_of(Some("2")).expect("two"), Some(2));
+        for value in ["0", "-1", "+2", " 2", "two", "1.5"] {
+            let err = hold_of(Some(value)).expect_err(value);
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "NOOS_TEST_NETWORK_NAME_HOLD is '{value}'; it takes the number of a network \
+                     this node has been in since it started, counted from 1"
+                )
+            );
+        }
+    }
 }

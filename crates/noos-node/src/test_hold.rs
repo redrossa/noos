@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 use tokio::sync::watch;
 
@@ -64,19 +61,6 @@ impl TestHold {
     async fn until(&self, reached: impl Fn(Stage) -> bool) {
         let mut stages = self.0.subscribe();
         let _ = stages.wait_for(|stage| reached(*stage)).await;
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct TestBlock(Arc<AtomicBool>);
-
-impl TestBlock {
-    pub fn block(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-
-    pub(crate) fn blocks(block: Option<&TestBlock>) -> bool {
-        block.is_some_and(|block| block.0.load(Ordering::SeqCst))
     }
 }
 
@@ -180,19 +164,6 @@ mod tests {
         hold.release();
         assert_eq!(taken(passing).await, 2);
         passes_at_once(Some(&hold), "a hold that let its one go").await;
-    }
-
-    #[test]
-    fn a_block_blocks_once_it_is_set_and_from_then_on() {
-        assert!(!TestBlock::blocks(None), "no block");
-        let block = TestBlock::default();
-        assert!(!TestBlock::blocks(Some(&block)), "a block never set");
-        block.block();
-        assert!(TestBlock::blocks(Some(&block)));
-        assert!(
-            TestBlock::blocks(Some(&block.clone())),
-            "and every copy of it"
-        );
     }
 
     fn reported(members: usize, dialling: usize, ungiven: usize) -> TestIdle {

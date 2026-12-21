@@ -15,7 +15,6 @@ use crate::{
     frame,
     membership::Change,
     network_store::NetworkStore,
-    test_hold::TestBlock,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -155,12 +154,13 @@ pub(crate) struct NetworkNameStore {
     network: Arc<NetworkStore>,
     kept: Mutex<Kept>,
     changed: Notify,
-    block: Option<TestBlock>,
+    hold: Option<usize>,
 }
 
 #[derive(Debug, Default)]
 struct Kept {
     gens: Gens,
+    networks: Vec<NetworkId>,
 }
 
 impl NetworkNameStore {
@@ -169,12 +169,30 @@ impl NetworkNameStore {
             network,
             kept: Mutex::new(Kept::default()),
             changed: Notify::new(),
-            block: None,
+            hold: None,
         }
     }
 
-    pub(crate) fn blocked(self, block: Option<TestBlock>) -> Self {
-        Self { block, ..self }
+    pub(crate) fn holding(self, hold: Option<usize>) -> Self {
+        Self { hold, ..self }
+    }
+
+    fn holds(&self, network: NetworkId) -> bool {
+        let mut kept = self.lock();
+        let at = match kept.networks.iter().position(|seen| *seen == network) {
+            Some(at) => at,
+            None => {
+                kept.networks.push(network);
+                kept.networks.len() - 1
+            }
+        };
+        self.hold == Some(at + 1)
+    }
+
+    async fn hold(&self, network: NetworkId) {
+        if self.holds(network) {
+            std::future::pending::<()>().await;
+        }
     }
 
     pub(crate) fn current(&self) -> Result<Option<NetworkName>> {
@@ -197,7 +215,7 @@ impl NetworkNameStore {
         join: Change,
         change: Option<NameChange>,
     ) -> bool {
-        let Some(change) = change.filter(|_| !TestBlock::blocks(self.block.as_ref())) else {
+        let Some(change) = change else {
             return false;
         };
         let kept = self
@@ -250,6 +268,7 @@ impl Exchanged for NetworkNameStore {
         join: Change,
     ) -> Option<()> {
         let names = &handler.store;
+        names.hold(network).await;
         let held = names.held_for(network);
         let (mut send, mut recv) = connection.open_bi().await.ok()?;
         let message = NetworkNameMessage::NetworkName {
@@ -288,6 +307,7 @@ impl Exchanged for NetworkNameStore {
         let remote = accepted.remote;
         let names = &handler.store;
         let network = NetworkId::from_bytes(network);
+        names.hold(network).await;
         let theirs = change.and_then(WireChange::read);
         names.take(network, remote, join, theirs.clone());
 
@@ -371,40 +391,24 @@ mod tests {
         assert_eq!(bad.read(), None);
     }
 
-    #[test]
-    fn a_blocked_store_takes_no_change_from_an_exchange() {
+    fn names_holding(hold: Option<usize>) -> (tempfile::TempDir, NetworkNameStore) {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let member = node(2);
-        let network = NetworkId::generate();
-        let store = Arc::new(
-            NetworkStore::open(dir.path().join("network.json"), node(1)).expect("a record"),
-        );
-        let joined =
-            crate::membership::Entry::joined(iroh::EndpointAddr::new(member.into()), 1, member);
-        store
-            .record_join(network, 1, &[joined], None)
-            .expect("join a network");
-        let join = store.membership(member).expect("a member");
-        let block = TestBlock::default();
-        let names = NetworkNameStore::new(store).blocked(Some(block.clone()));
+        let store = NetworkStore::open(dir.path().join("network.json"), node(1)).expect("a record");
+        (dir, NetworkNameStore::new(Arc::new(store)).holding(hold))
+    }
 
-        assert!(names.take(
-            network,
-            member,
-            join,
-            Some(change(Some("home"), 1000, member))
-        ));
-        block.block();
-        assert!(!names.take(
-            network,
-            member,
-            join,
-            Some(change(Some("later"), 2000, member))
-        ));
-        assert_eq!(
-            names.current().expect("in a network"),
-            Some("home".parse().expect("a name"))
-        );
+    #[test]
+    fn a_hold_holds_only_the_network_it_counts_to() {
+        let (first, second) = (NetworkId::generate(), NetworkId::generate());
+        let (_dir, names) = names_holding(Some(2));
+        assert!(!names.holds(first), "the first network");
+        assert!(names.holds(second), "the second network");
+        assert!(!names.holds(first), "the first network, seen again");
+        assert!(names.holds(second), "the second network, seen again");
+        assert!(!names.holds(NetworkId::generate()), "a third network");
+
+        let (_dir, names) = names_holding(None);
+        assert!(!names.holds(first) && !names.holds(second), "no hold");
     }
 
     #[test]
