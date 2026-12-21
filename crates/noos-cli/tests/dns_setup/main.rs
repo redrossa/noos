@@ -4,15 +4,17 @@
 mod shared;
 
 use shared::{
-    ATTEMPT, Background, Device, FIRST, Http, Machine, Network, Node, Refusal, SudoStub, WAIT, at,
-    free_port, get, listing, machine_lock, needs_rights, on_ci, run, sudo, unreachable,
-    until_answered, until_curl,
+    ATTEMPT, Background, Device, FIRST, Http, Machine, Network, Node, Refusal, Serving, SudoStub,
+    WAIT, answer_http, at, free_port, get, listing, machine_lock, needs_rights, on_ci, run, sudo,
+    unreachable, until_answered, until_curl,
 };
+
+use shared::support::outputs::quiet_success;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Write,
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    io::{ErrorKind, Write},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -40,6 +42,10 @@ const ANCHOR: &str = "com.apple/noos";
 
 const LAST: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 254);
 
+const SECOND: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 2);
+
+const COUNTED: &str = "ifconfig lo0 | grep -c 'inet 127.77.0.'";
+
 fn added() -> BTreeSet<Ipv4Addr> {
     (u32::from(FIRST)..=u32::from(LAST))
         .map(Ipv4Addr::from)
@@ -57,6 +63,67 @@ fn loopback() -> BTreeSet<Ipv4Addr> {
         .filter_map(|line| line.trim().strip_prefix("inet "))
         .filter_map(|rest| rest.split_whitespace().next()?.parse().ok())
         .collect()
+}
+
+fn setup_lines() -> Vec<String> {
+    run("ifconfig", &["lo0"])
+        .1
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("inet 127.77.0."))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[track_caller]
+fn no_setup_addresses_on_lo0(when: &str) {
+    let counted = run("/bin/sh", &["-c", COUNTED]).1;
+    assert_eq!(
+        counted,
+        "0\n",
+        "{when}, `{COUNTED}` printed {counted:?}; lo0 has {:?}",
+        setup_lines()
+    );
+}
+
+#[track_caller]
+fn refused(addr: SocketAddr) {
+    match TcpStream::connect_timeout(&addr, WAIT) {
+        Err(err) if err.kind() == ErrorKind::ConnectionRefused => {}
+        other => panic!("a connection to {addr} is refused at once, not {other:?}"),
+    }
+}
+
+#[track_caller]
+fn set_up_then(node: &Node, check: impl FnOnce()) {
+    let args = ["dns", "setup"];
+    let output = node.output(&args);
+    check();
+    assert_eq!(quiet_success(output, &args), "", "`noos dns setup` printed");
+}
+
+#[track_caller]
+fn set_up_adding_no_addresses(node: &Node) {
+    set_up_then(node, || no_setup_addresses_on_lo0("after `noos dns setup`"));
+}
+
+#[track_caller]
+fn set_up_keeping(node: &Node, theirs: &[String]) {
+    set_up_then(node, || {
+        assert_eq!(setup_lines(), theirs, "after `noos dns setup`");
+    });
+}
+
+fn add_to_lo0(addresses: &[Ipv4Addr]) {
+    let added: Vec<String> = addresses
+        .iter()
+        .map(|address| format!("ifconfig lo0 alias {address}"))
+        .collect();
+    assert!(
+        sudo(&["/bin/sh", "-c", &added.join(" && ")]).0,
+        "add {} addresses to lo0",
+        addresses.len()
+    );
 }
 
 fn job_settled(shown: &str) -> bool {
@@ -254,9 +321,10 @@ impl Snapshot {
         let mut resolvers = before.resolvers.clone();
         resolvers.insert("noos".to_owned());
         assert_eq!(self.resolvers, resolvers, "the files in /etc/resolver");
-        let mut addresses = before.loopback.clone();
-        addresses.extend(added());
-        assert_eq!(self.loopback, addresses, "the addresses of lo0");
+        assert_eq!(
+            self.loopback, before.loopback,
+            "the addresses of lo0 are as they were"
+        );
         assert!(self.job.is_some(), "launchd has the job {LABEL}");
         assert_eq!(
             self.localhost, before.localhost,
@@ -437,8 +505,12 @@ fn setup_is_kept_by_macos() {
         "the resolver for .noos: {resolver:?}"
     );
 
-    let addresses: BTreeSet<Ipv4Addr> = loopback().into_iter().filter(|a| is_noos(*a)).collect();
-    assert_eq!(addresses, added(), "the 127.77.x.x addresses of lo0");
+    no_setup_addresses_on_lo0("after the setup");
+    let rules = pf_rules(ANCHOR);
+    assert!(
+        !rules.is_empty(),
+        "the setup loaded the rules for the ports"
+    );
 
     assert!(job().is_some(), "`launchctl print system/{LABEL}` shows it");
     let plist = job_path().expect("launchd says where the job's plist is");
@@ -470,15 +542,7 @@ fn setup_is_kept_by_macos() {
         "only root can write to {HELPER}"
     );
 
-    for address in added() {
-        sudo(&["ifconfig", "lo0", "-alias", &address.to_string()]);
-    }
     sudo(&["pfctl", "-a", ANCHOR, "-F", "nat"]);
-    let left: Vec<Ipv4Addr> = loopback().into_iter().filter(|a| is_noos(*a)).collect();
-    assert!(
-        left.is_empty(),
-        "the test took the addresses away: {left:?}"
-    );
     assert!(
         pf_rules(ANCHOR).is_empty(),
         "the test took the rules for the ports away"
@@ -489,18 +553,19 @@ fn setup_is_kept_by_macos() {
     );
     let deadline = Instant::now() + WAIT;
     loop {
-        let addresses: BTreeSet<Ipv4Addr> =
-            loopback().into_iter().filter(|a| is_noos(*a)).collect();
-        if addresses == added() {
+        let now = pf_rules(ANCHOR);
+        if now == rules {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "the job set up {} of the 254 addresses",
-            addresses.len()
+            "the job loaded the rules for the ports again; they were:\n{}\nand are:\n{}",
+            rules.join("\n"),
+            now.join("\n")
         );
         thread::sleep(Duration::from_millis(100));
     }
+    no_setup_addresses_on_lo0("after the job ran");
     net.this.until_dns(&listing(
         &net.this.server(),
         &[("kept", FIRST, server.port, true)],
@@ -1581,11 +1646,253 @@ fn setup_with_a_broken_redirect_fails_whatever_other_programs_send() {
     );
     assert!(
         stderr.starts_with(&format!(
-            "noos: a connection to {LAST}:9 doesn't reach {LAST}:"
+            "noos: a connection to {LAST}:9 doesn't reach 127.0.0.1:"
         )) && stderr
             .ends_with("; this Mac is left partly set up; run `noos dns remove` to undo it\n"),
         "`noos dns setup` said: {stderr}"
     );
     net.this.env("NOOS_TEST_DNS_SETUP_FAIL", "");
     net.this.quiet(&["dns", "remove"]);
+}
+
+fn two_names_set_up(a: &str, a_port: u16, b: &str, b_port: u16) -> Network {
+    let net = Network::start();
+    net.this.quiet(&["expose", "a", a]);
+    net.this.quiet(&["dns", "on"]);
+    net.this
+        .until_dns(&listing(&net.this.server(), &[("a", FIRST, a_port, false)]));
+    net.member.quiet(&["expose", "b", b]);
+
+    set_up_adding_no_addresses(&net.this);
+
+    net.this.until_dns(&listing(
+        &net.this.server(),
+        &[("a", FIRST, a_port, true), ("b", SECOND, b_port, true)],
+    ));
+    net
+}
+
+#[track_caller]
+fn a_and_b_at(ports: impl IntoIterator<Item = u16>, a: &str, b: &str) {
+    for port in ports.into_iter().chain(other_ports()) {
+        until_curl(&format!("http://a.reno.noos:{port}/"), a);
+        until_curl(&format!("http://b.reno.noos:{port}/"), b);
+    }
+}
+
+#[test]
+fn setup_adds_no_addresses_to_lo0_while_names_are_served() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    no_setup_addresses_on_lo0("before the setup");
+    let (a, b) = (Http::serve("a on this node"), Http::serve("b on a member"));
+
+    let net = two_names_set_up(&a.tcp(), a.port, &b.tcp(), b.port);
+
+    a_and_b_at([a.port, b.port], "a on this node", "b on a member");
+    no_setup_addresses_on_lo0("while a and b are served");
+
+    set_up_adding_no_addresses(&net.this);
+    a_and_b_at([a.port, b.port], "a on this node", "b on a member");
+    no_setup_addresses_on_lo0("while a and b are still served");
+}
+
+#[test]
+fn two_names_on_the_same_port_reach_their_own_services() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let a = Http::serve("a on this node");
+    let b = TcpListener::bind((Ipv6Addr::LOCALHOST, a.port))
+        .unwrap_or_else(|err| panic!("bind [::1]:{}: {err}", a.port));
+    let _b = Serving::start(b, |stream| {
+        thread::spawn(move || answer_http(stream, "b on a member"));
+        true
+    });
+
+    let _net = two_names_set_up(&a.tcp(), a.port, &format!("tcp:[::1]:{}", a.port), a.port);
+
+    a_and_b_at([a.port], "a on this node", "b on a member");
+    for port in [a.port].into_iter().chain(other_ports()) {
+        until_answered(at(FIRST, port), "a on this node");
+        until_answered(at(SECOND, port), "b on a member");
+    }
+    no_setup_addresses_on_lo0("while a and b are served on the same port");
+}
+
+fn unused_addresses() -> [Ipv4Addr; 4] {
+    [
+        SECOND,
+        Ipv4Addr::new(127, 77, 0, 100),
+        Ipv4Addr::new(127, 77, 0, 200),
+        LAST,
+    ]
+}
+
+#[test]
+fn a_connection_to_a_setup_address_no_name_uses_is_refused_at_once() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let (_net, server, _expected) =
+        shared::next_is_set_up_by("next alone", set_up_adding_no_addresses);
+    shared::next_at_every_port(&server, "next alone");
+
+    for address in unused_addresses() {
+        for port in [server.port].into_iter().chain(other_ports()) {
+            refused(at(address, port));
+        }
+    }
+    no_setup_addresses_on_lo0("while next is served");
+}
+
+#[test]
+fn ports_in_use_on_localhost_get_no_connection_meant_for_an_unused_address() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let held: Vec<TcpListener> = (40_000..=40_099)
+        .filter_map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
+        .collect();
+    for listener in &held {
+        listener
+            .set_nonblocking(true)
+            .expect("a listener that doesn't wait");
+    }
+
+    let (_net, server, _expected) =
+        shared::next_is_set_up_by("next beside the held ports", set_up_adding_no_addresses);
+    shared::next_at_every_port(&server, "next beside the held ports");
+
+    for address in unused_addresses() {
+        for port in [server.port, 40_000, 40_099]
+            .into_iter()
+            .chain(other_ports())
+        {
+            refused(at(address, port));
+        }
+    }
+    for listener in &held {
+        assert!(
+            matches!(listener.accept(), Err(err) if err.kind() == ErrorKind::WouldBlock),
+            "the listener on {:?} took a connection",
+            listener.local_addr()
+        );
+    }
+    no_setup_addresses_on_lo0("while next is served");
+}
+
+fn redirects() -> BTreeMap<Ipv4Addr, u16> {
+    let mut sent = BTreeMap::new();
+    for rule in sudo(&["pfctl", "-a", ANCHOR, "-s", "nat"])
+        .1
+        .lines()
+        .map(str::trim)
+        .filter(|rule| rule.starts_with("rdr "))
+    {
+        let words: Vec<&str> = rule.split_whitespace().collect();
+        let arrow = words
+            .iter()
+            .position(|word| *word == "->")
+            .unwrap_or_else(|| panic!("the rule {rule:?} redirects"));
+        let to = words[..arrow]
+            .iter()
+            .rposition(|word| *word == "to")
+            .unwrap_or_else(|| panic!("the rule {rule:?} names where it is to"));
+        let address: Ipv4Addr = words[to + 1]
+            .parse()
+            .unwrap_or_else(|_| panic!("the rule {rule:?} is to one address"));
+        let port = match words[arrow + 1..] {
+            ["127.0.0.1", "port", port] => port.parse::<u16>().ok(),
+            _ => None,
+        }
+        .unwrap_or_else(|| panic!("the rule {rule:?} sends to one port on 127.0.0.1"));
+        assert!(
+            sent.insert(address, port).is_none(),
+            "{address} has one rule"
+        );
+    }
+    sent
+}
+
+#[test]
+fn the_anchor_sends_each_setup_address_to_its_own_port_on_localhost() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let (_net, server, _expected) =
+        shared::next_is_set_up_by("next at its own port", set_up_adding_no_addresses);
+
+    let sent = redirects();
+
+    assert_eq!(
+        sent.keys().copied().collect::<BTreeSet<_>>(),
+        added(),
+        "the addresses the anchor {ANCHOR} sends on"
+    );
+    let ports: BTreeSet<u16> = sent.values().copied().collect();
+    assert_eq!(ports.len(), sent.len(), "each address has its own port");
+    until_answered(
+        at(Ipv4Addr::LOCALHOST, sent[&FIRST]),
+        "next at its own port",
+    );
+    shared::next_at_every_port(&server, "next at its own port");
+    no_setup_addresses_on_lo0("while next is served");
+}
+
+#[test]
+fn setup_keeps_exactly_the_addresses_lo0_had_in_the_range() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    add_to_lo0(&[Ipv4Addr::new(127, 77, 0, 9), Ipv4Addr::new(127, 77, 0, 200)]);
+    let theirs = setup_lines();
+    assert_eq!(theirs.len(), 2, "lo0 has their addresses: {theirs:?}");
+
+    let (net, server, _expected) =
+        shared::next_is_set_up_by("next beside theirs", |node| set_up_keeping(node, &theirs));
+    shared::next_at_every_port(&server, "next beside theirs");
+    assert_eq!(setup_lines(), theirs, "while next is served");
+
+    set_up_keeping(&net.this, &theirs);
+    net.this.quiet(&["dns", "remove"]);
+    assert_eq!(setup_lines(), theirs, "after `noos dns remove`");
+}
+
+#[test]
+fn setup_over_an_older_setup_takes_away_only_the_addresses_it_added() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let kept = Ipv4Addr::new(127, 77, 0, 9);
+    add_to_lo0(&[kept]);
+    let before = Snapshot::take();
+    let theirs = setup_lines();
+    let older: Vec<Ipv4Addr> = added().into_iter().filter(|a| *a != kept).collect();
+    add_to_lo0(&older);
+    assert!(sudo(&["mkdir", "-p", STATE_DIR]).0, "make {STATE_DIR}");
+    let state = Path::new(STATE_DIR).join("dns-setup.state");
+    assert!(
+        sudo(&[
+            "/bin/sh",
+            "-c",
+            "umask 077 && printf 'address %s\\nboot \\nport 40000\\nanchor owned\\n' \"$2\" > \"$1\"",
+            "sh",
+            &state.to_string_lossy(),
+            &kept.to_string(),
+        ])
+        .0,
+        "write the older setup's {}",
+        state.display()
+    );
+
+    let (net, server, _expected) =
+        shared::next_is_set_up_by("after the upgrade", |node| set_up_keeping(node, &theirs));
+    shared::next_at_every_port(&server, "after the upgrade");
+    assert_eq!(setup_lines(), theirs, "while next is served");
+
+    net.this.quiet(&["dns", "remove"]);
+    assert_eq!(setup_lines(), theirs, "after `noos dns remove`");
+    assert_eq!(Snapshot::take(), before, "the Mac is as it was");
 }

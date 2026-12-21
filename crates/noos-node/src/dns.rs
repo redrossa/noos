@@ -22,6 +22,12 @@ pub const DNS_SETUP_JOB: &str = "com.github.redrossa.noos.loopback";
 
 pub const DNS_SETUP_PLIST: &str = "/Library/LaunchDaemons/com.github.redrossa.noos.loopback.plist";
 
+#[must_use]
+pub fn dns_setup_port(first: u16, address: Ipv4Addr) -> Option<u16> {
+    let _ = (first, address);
+    todo!()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dns {
     pub on: bool,
