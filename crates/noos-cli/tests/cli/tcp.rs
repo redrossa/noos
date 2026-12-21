@@ -1,6 +1,6 @@
 use std::{
     io::{Read, Write},
-    net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicU16, Ordering},
@@ -26,20 +26,26 @@ pub(crate) fn free_port() -> u16 {
     free_port_probing(TcpListener::bind, WAIT)
 }
 
+pub(crate) const PORT_COUNT: u16 = 12_000;
+
+pub(crate) fn next_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    const FIRST: u16 = 20_000;
+
+    let start =
+        u16::try_from(std::process::id() & u32::from(u16::MAX)).expect("16 bits") % PORT_COUNT;
+    FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst) % PORT_COUNT) % PORT_COUNT
+}
+
 pub(crate) fn free_port_probing(
     bind: impl Fn(SocketAddr) -> std::io::Result<TcpListener>,
     wait: Duration,
 ) -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    const FIRST: u16 = 20_000;
-    const COUNT: u16 = 12_000;
-
     let ipv6 = has_ipv6();
-    let start = u16::try_from(std::process::id() & u32::from(u16::MAX)).expect("16 bits") % COUNT;
     let deadline = Instant::now() + wait;
     let mut tried = 0;
     loop {
-        let port = FIRST + (start + NEXT.fetch_add(1, Ordering::SeqCst) % COUNT) % COUNT;
+        let port = next_port();
         tried += 1;
         let mut addrs = vec![v4(port)];
         if ipv6 {
@@ -82,6 +88,14 @@ fn copy_still_listens(_addrs: &[SocketAddr], _deadline: Instant) -> Option<Strin
 
 pub(crate) fn has_ipv6() -> bool {
     TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
+}
+
+pub(crate) fn loopback_ips() -> Vec<IpAddr> {
+    let mut ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    if has_ipv6() {
+        ips.push(IpAddr::V6(Ipv6Addr::LOCALHOST));
+    }
+    ips
 }
 
 pub(crate) fn v4(port: u16) -> SocketAddr {

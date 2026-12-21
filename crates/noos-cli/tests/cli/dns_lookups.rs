@@ -1,10 +1,11 @@
 use std::{
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     sync::atomic::{AtomicU16, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
+use noos_cli::testing::{HeldPort, Transport};
 use noos_node::ENV_DNS_ADDRESS;
 use tempfile::TempDir;
 
@@ -13,7 +14,9 @@ use crate::common::{
     udp_exchange,
 };
 use crate::services::{Member, services};
-use crate::tcp::{free_port, has_ipv6, loopback_hosts, v4, v6};
+use crate::tcp::{
+    PORT_COUNT, free_port, has_ipv6, loopback_hosts, loopback_ips, next_port, v4, v6,
+};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -55,6 +58,14 @@ pub(crate) fn dns_port() -> u16 {
             return port;
         }
     }
+}
+
+pub(crate) fn hold_dns_port() -> HeldPort {
+    HeldPort::hold(
+        std::iter::repeat_with(next_port).take(PORT_COUNT.into()),
+        &loopback_ips(),
+    )
+    .expect("a port free over UDP and TCP on every loopback address")
 }
 
 pub(crate) fn answer_on_a_port_of_its_own(run: &mut Noos) -> String {
@@ -276,12 +287,6 @@ fn decode(bytes: &[u8]) -> Result<Message, String> {
         authorities,
         additionals,
     })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Transport {
-    Udp,
-    Tcp,
 }
 
 const BOTH: [Transport; 2] = [Transport::Udp, Transport::Tcp];
@@ -839,9 +844,13 @@ fn while_off_nothing_answers() {
 #[test]
 fn a_port_in_use_is_not_answering_until_it_is_free() {
     for host in ["127.0.0.1", "localhost"] {
-        let port = dns_port();
-        let held_udp = UdpSocket::bind(v4(port)).expect("hold the UDP port");
-        let held_tcp = TcpListener::bind(v4(port)).expect("hold the TCP port");
+        let mut held = hold_dns_port();
+        let port = held.port();
+        if host == "localhost" {
+            for transport in BOTH {
+                held.release(transport, Ipv6Addr::LOCALHOST.into());
+            }
+        }
         let mut run = Noos::new();
         run.env(ENV_DNS_ADDRESS, format!("{host}:{port}"));
 
@@ -853,8 +862,7 @@ fn a_port_in_use_is_not_answering_until_it_is_free() {
             until_lookup(v6(port), "example.com", A, Outcome::Refused);
         }
 
-        drop(held_udp);
-        drop(held_tcp);
+        drop(held);
         until_first_line(&mut run, &format!("on, answering on {host}:{port}"));
         assert_lookup(v4(port), "example.com", A, Outcome::Refused);
     }
@@ -863,16 +871,14 @@ fn a_port_in_use_is_not_answering_until_it_is_free() {
 #[test]
 fn one_transport_in_use_still_answers_on_the_other() {
     for held in BOTH {
-        let port = dns_port();
-        let held_udp =
-            (held == Transport::Udp).then(|| UdpSocket::bind(v4(port)).expect("hold the UDP port"));
-        let held_tcp = (held == Transport::Tcp)
-            .then(|| TcpListener::bind(v4(port)).expect("hold the TCP port"));
+        let mut holding = hold_dns_port();
+        let port = holding.port();
         let free = if held == Transport::Udp {
             Transport::Tcp
         } else {
             Transport::Udp
         };
+        holding.release(free, Ipv4Addr::LOCALHOST.into());
         let mut run = Noos::new();
         run.env(ENV_DNS_ADDRESS, format!("127.0.0.1:{port}"));
 
@@ -884,8 +890,7 @@ fn one_transport_in_use_still_answers_on_the_other() {
             "with {held:?} held"
         );
 
-        drop(held_udp);
-        drop(held_tcp);
+        drop(holding);
         until_first_line(&mut run, &format!("on, answering on 127.0.0.1:{port}"));
         assert_lookup(v4(port), "example.com", A, Outcome::Refused);
     }

@@ -18,6 +18,9 @@ use tokio::runtime::{Builder, Runtime};
 pub mod node_log;
 pub mod placement;
 
+#[cfg(feature = "testing")]
+pub mod testing;
+
 #[cfg(target_os = "macos")]
 mod dns_setup;
 
