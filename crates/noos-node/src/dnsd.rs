@@ -198,6 +198,7 @@ pub(crate) struct DnsServing {
     this: NodeId,
     ping_limit: Duration,
     dns_address: DnsAddress,
+    test_root: Option<PathBuf>,
     serving: Arc<Mutex<Serving>>,
     queries: Arc<Mutex<Queries>>,
     proxies: Arc<Mutex<Proxies>>,
@@ -230,6 +231,7 @@ impl DnsServing {
             this: NodeId::from(dialler.endpoint.id()),
             ping_limit: config.ping_limit,
             dns_address: config.dns_address.clone(),
+            test_root: config.test_root.clone(),
             serving: Arc::new(Mutex::new(Serving::default())),
             queries: Arc::new(Mutex::new(Queries::default())),
             proxies: Arc::new(Mutex::new(Proxies::default())),
@@ -313,13 +315,13 @@ impl DnsServing {
             .assign(&fresh.into_iter().map(|(_, name)| name).collect::<Vec<_>>());
 
         let mut desired: BTreeMap<SocketName, (Ipv4Addr, u16)> = BTreeMap::new();
-        let setup_port = setup_port();
+        let setup = self.setup();
         if self.store.on() {
             for service in &report {
                 if let Some(port) = service.port
                     && let Some(address) = self.store.address(&service.name)
                     && !above_mac_limit(address)
-                    && serves_directly(setup_port, address, port)
+                    && serves_directly(setup, address, port)
                 {
                     desired.insert(service.name.clone(), (address, port));
                 }
@@ -345,12 +347,12 @@ impl DnsServing {
 
     pub(crate) fn report(&self) -> Dns {
         let on = self.store.on();
-        let setup_port = setup_port();
+        let setup = self.setup();
         let services = if on {
             self.listed()
                 .into_iter()
                 .map(|(name, address, port)| {
-                    let listening = if let Some(at) = proxy_at(setup_port, address, port) {
+                    let listening = if let Some(at) = proxy_at(setup, address, port) {
                         self.proxies
                             .lock()
                             .expect("dns proxies lock")
@@ -383,6 +385,28 @@ impl DnsServing {
             address: self.dns_address.clone(),
             answering,
             services,
+        }
+    }
+
+    fn setup(&self) -> Option<Setup> {
+        let (marked, port_file, setup): (_, _, fn(u16) -> Setup) = if cfg!(target_os = "macos") {
+            (DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, Setup::Mac)
+        } else if cfg!(target_os = "linux") {
+            (DNS_SETUP_UNIT_FILE, DNS_SETUP_LINUX_PORT_FILE, Setup::Linux)
+        } else {
+            return None;
+        };
+        if !self.inside(marked).exists() {
+            return None;
+        }
+        let port = std::fs::read_to_string(self.inside(port_file)).ok()?;
+        Some(setup(port.trim().parse().ok()?))
+    }
+
+    fn inside(&self, path: &str) -> PathBuf {
+        match &self.test_root {
+            Some(root) => root.join(path.trim_start_matches('/')),
+            None => PathBuf::from(path),
         }
     }
 
@@ -718,11 +742,11 @@ impl DnsServing {
     }
 
     async fn refresh_proxies(&self) {
-        let setup_port = setup_port().filter(|_| self.store.on());
+        let setup = self.setup().filter(|_| self.store.on());
         let desired: BTreeMap<SocketName, SocketAddr> = self
             .listed()
             .into_iter()
-            .filter_map(|(name, address, port)| Some((name, proxy_at(setup_port, address, port)?)))
+            .filter_map(|(name, address, port)| Some((name, proxy_at(setup, address, port)?)))
             .collect();
 
         let wanting: Vec<(SocketName, SocketAddr)> = {
@@ -778,46 +802,30 @@ impl DnsServing {
     }
 }
 
-fn setup_port() -> Option<u16> {
-    let (marked, port_file) = if cfg!(target_os = "macos") {
-        (Path::new(DNS_SETUP_PLIST).exists(), DNS_SETUP_PORT_FILE)
-    } else if cfg!(target_os = "linux") {
-        (
-            Path::new(DNS_SETUP_UNIT_FILE).exists(),
-            DNS_SETUP_LINUX_PORT_FILE,
-        )
-    } else {
-        return None;
-    };
-    if !marked {
-        return None;
-    }
-    std::fs::read_to_string(port_file).ok()?.trim().parse().ok()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Setup {
+    Mac(u16),
+    Linux(u16),
 }
 
-fn proxy_at(setup_port: Option<u16>, address: Ipv4Addr, port: u16) -> Option<SocketAddr> {
-    let setup_port = setup_port.filter(|_| in_setup_range(address))?;
-    if cfg!(target_os = "macos") {
-        let port = dns_setup_port(setup_port, address)?;
-        Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
-    } else {
-        (port != setup_port).then(|| SocketAddr::from((address, setup_port)))
+fn proxy_at(setup: Option<Setup>, address: Ipv4Addr, port: u16) -> Option<SocketAddr> {
+    match setup? {
+        Setup::Mac(first) => {
+            let port = dns_setup_port(first, address)?;
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        }
+        Setup::Linux(setup_port) => {
+            let in_range =
+                (DNS_SETUP_FIRST_ADDRESS..=Ipv4Addr::from(LAST_ADDRESS)).contains(&address);
+            (in_range && port != setup_port).then(|| SocketAddr::from((address, setup_port)))
+        }
     }
 }
 
-fn serves_directly(setup_port: Option<u16>, address: Ipv4Addr, port: u16) -> bool {
-    !cfg!(target_os = "macos") || proxy_at(setup_port, address, port).is_none()
-}
-
-fn in_setup_range(address: Ipv4Addr) -> bool {
-    (DNS_SETUP_FIRST_ADDRESS..=setup_last_address()).contains(&address)
-}
-
-fn setup_last_address() -> Ipv4Addr {
-    if cfg!(target_os = "macos") {
-        DNS_SETUP_LAST_ADDRESS
-    } else {
-        Ipv4Addr::from(LAST_ADDRESS)
+fn serves_directly(setup: Option<Setup>, address: Ipv4Addr, port: u16) -> bool {
+    match setup {
+        Some(Setup::Mac(_)) => proxy_at(setup, address, port).is_none(),
+        _ => true,
     }
 }
 
@@ -1126,6 +1134,54 @@ mod tests {
             Some(Ipv4Addr::new(127, 77, 255, 254))
         );
         assert_eq!(store.address(&names[2]), None, "past the end of the range");
+    }
+
+    const NAMED: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 3);
+
+    fn at(address: Ipv4Addr, port: u16) -> SocketAddr {
+        SocketAddr::from((address, port))
+    }
+
+    #[test]
+    fn a_mac_setup_sends_each_setup_address_to_its_own_port_on_localhost_at_every_port() {
+        let setup = Some(Setup::Mac(40_000));
+        for port in [80, 40_000, 40_002] {
+            assert_eq!(
+                proxy_at(setup, NAMED, port),
+                Some(at(Ipv4Addr::LOCALHOST, 40_002))
+            );
+            assert!(!serves_directly(setup, NAMED, port), "port {port}");
+        }
+    }
+
+    #[test]
+    fn a_mac_setup_leaves_addresses_past_127_77_0_254_alone() {
+        let setup = Some(Setup::Mac(40_000));
+        let past = Ipv4Addr::new(127, 77, 1, 1);
+        assert_eq!(proxy_at(setup, past, 80), None);
+        assert!(serves_directly(setup, past, 80));
+    }
+
+    #[test]
+    fn a_linux_setup_sends_other_ports_to_the_setup_port_of_the_same_address() {
+        let setup = Some(Setup::Linux(40_000));
+        let far = Ipv4Addr::new(127, 77, 255, 254);
+        assert_eq!(proxy_at(setup, NAMED, 80), Some(at(NAMED, 40_000)));
+        assert_eq!(proxy_at(setup, far, 80), Some(at(far, 40_000)));
+        assert_eq!(
+            proxy_at(setup, NAMED, 40_000),
+            None,
+            "the setup port itself"
+        );
+        assert_eq!(proxy_at(setup, Ipv4Addr::new(127, 78, 0, 1), 80), None);
+        assert!(serves_directly(setup, NAMED, 80));
+        assert!(serves_directly(setup, NAMED, 40_000));
+    }
+
+    #[test]
+    fn without_a_setup_every_name_is_served_directly() {
+        assert_eq!(proxy_at(None, NAMED, 80), None);
+        assert!(serves_directly(None, NAMED, 80));
     }
 
     #[test]
