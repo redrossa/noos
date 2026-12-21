@@ -372,6 +372,42 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_store_takes_no_change_from_an_exchange() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let member = node(2);
+        let network = NetworkId::generate();
+        let store = Arc::new(
+            NetworkStore::open(dir.path().join("network.json"), node(1)).expect("a record"),
+        );
+        let joined =
+            crate::membership::Entry::joined(iroh::EndpointAddr::new(member.into()), 1, member);
+        store
+            .record_join(network, 1, &[joined], None)
+            .expect("join a network");
+        let join = store.membership(member).expect("a member");
+        let block = TestBlock::default();
+        let names = NetworkNameStore::new(store).blocked(Some(block.clone()));
+
+        assert!(names.take(
+            network,
+            member,
+            join,
+            Some(change(Some("home"), 1000, member))
+        ));
+        block.block();
+        assert!(!names.take(
+            network,
+            member,
+            join,
+            Some(change(Some("later"), 2000, member))
+        ));
+        assert_eq!(
+            names.current().expect("in a network"),
+            Some("home".parse().expect("a name"))
+        );
+    }
+
+    #[test]
     fn a_join_carries_a_change_unchanged_or_carries_none() {
         let made = change(Some("home"), 1234, node(4));
         let carried = JoinedName(Some(WireChange::from(&made)));
