@@ -146,6 +146,34 @@ commit, up to 50 times:
 gh workflow run flaky.yml -f sha=<commit> -f runs=20
 ```
 
+A test that fails by chance is fixed in three steps:
+
+1. Find the cause: what happens, in what order, for the test to fail, such as
+   another settings file read after the test's own, or an older message
+   arriving after a newer one. "The machine was busy" isn't a cause.
+2. Write a test that makes that cause happen and runs the flaky test's steps
+   under it. On `main`, it fails every run, with the failure the flaky test
+   showed. If it passes even once, the cause isn't found yet.
+3. Fix the cause. The same test then passes every run, and stays in the suite.
+
+A test that makes a failure more likely, by loading the machine or waiting
+longer, isn't a reproduction: the cause has to be made to happen. When only
+noos itself can make it happen, such as by holding back one message, a
+test-only hook may do it: an environment variable named `NOOS_TEST_*`, which
+only tests set.
+
+To check a reproduction, run only it, by its exact name, on the platforms it's
+for, and see it fail every run; then pass every run with the fix:
+
+```sh
+gh workflow run flaky.yml -f sha=<commit> -f runs=10 -f platforms=macos \
+  -f tests="dns_lookups::a_port_in_use_is_not_answering_until_it_is_free"
+```
+
+`tests` takes test names separated by spaces, and `platforms` a
+comma-separated list of `linux`, `macos` and `windows`. With `tests`, every job
+keeps its runs' output as an artifact, so each failure's message can be read.
+
 ## Unsafe code
 
 noos's crates forbid `unsafe` code, all but `noos-sys`: `unsafe` in them fails

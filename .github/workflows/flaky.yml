@@ -3,6 +3,10 @@
 #
 #   gh workflow run flaky.yml -f sha=<full commit hash> -f runs=<1 to 50> -f runners=self-hosted
 #
+# With `tests`, test names separated by spaces, each run runs only those tests, by exact name,
+# as when a reproduction of a flaky test's cause is checked to fail, or pass, every run (see
+# docs/checks.md). With `platforms`, such as `macos` or `linux,windows`, only those platforms run.
+#
 # With `runners=self-hosted`, the macOS job runs on the owner's own runner, as the Gate
 # workflow's can (see docs/checks.md); Linux and Windows stay on GitHub's. The nightly run uses
 # GitHub's.
@@ -11,10 +15,11 @@
 # `cargo test --workspace --locked` `runs` times, every time even after a run fails, and lists
 # the tests that failed in its summary, `<test> failed in <K> of <N> runs`, through
 # scripts/flaky-summary.sh. A job in which any test failed fails, and keeps its runs' output
-# as an artifact. The inputs are checked first, by scripts/flaky-inputs.sh.
+# as an artifact; with `tests`, every job keeps it. The inputs are checked first, by
+# scripts/flaky-inputs.sh.
 
 name: Flaky
-run-name: flaky ${{ inputs.sha || github.sha }} x${{ inputs.runs || '10' }}${{ inputs.runners == 'self-hosted' && ' self-hosted' || '' }}
+run-name: flaky ${{ inputs.sha || github.sha }} x${{ inputs.runs || '10' }}${{ inputs.runners == 'self-hosted' && ' self-hosted' || '' }}${{ inputs.platforms != '' && inputs.platforms != 'linux,macos,windows' && format(' platforms={0}', inputs.platforms) || '' }}${{ inputs.tests != '' && format(' tests={0}', inputs.tests) || '' }}
 
 on:
   schedule:
@@ -36,6 +41,16 @@ on:
         required: false
         default: github
         type: string
+      platforms:
+        description: The platforms to run, a comma-separated list of linux, macos and windows; all three if empty
+        required: false
+        default: ""
+        type: string
+      tests:
+        description: Test names separated by spaces, run by exact name; the whole suite if empty
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -50,21 +65,25 @@ jobs:
     outputs:
       sha: ${{ steps.check.outputs.sha }}
       runs: ${{ steps.check.outputs.runs }}
-      mac: ${{ steps.check.outputs.mac }}
+      tests: ${{ steps.check.outputs.tests }}
+      matrix: ${{ steps.check.outputs.matrix }}
     steps:
       # With history, so the commit can be checked to be this repository's.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       # Inputs go through the environment, never into the script's text. The nightly run has
-      # none: it tests the commit it started on, main's head, 10 times, on GitHub's runners.
+      # none: it tests the commit it started on, main's head, 10 times, on GitHub's runners, on
+      # every platform, and runs the whole suite.
       - id: check
         name: Check the inputs
         env:
           SHA: ${{ inputs.sha || github.sha }}
           RUNS: ${{ inputs.runs || '10' }}
           RUNNERS: ${{ inputs.runners || 'github' }}
-        run: sh scripts/flaky-inputs.sh "$SHA" "$RUNS" "$RUNNERS" >> "$GITHUB_OUTPUT"
+          PLATFORMS: ${{ inputs.platforms || '' }}
+          TESTS: ${{ inputs.tests || '' }}
+        run: sh scripts/flaky-inputs.sh "$SHA" "$RUNS" "$RUNNERS" "$PLATFORMS" "$TESTS" >> "$GITHUB_OUTPUT"
 
   flaky:
     name: flaky (${{ matrix.platform }})
@@ -72,13 +91,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: linux
-            os: ubuntu-latest
-          - platform: macos
-            os: ${{ fromJSON(needs.inputs.outputs.mac) }}
-          - platform: windows
-            os: windows-latest
+        include: ${{ fromJSON(needs.inputs.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -97,17 +110,21 @@ jobs:
 
       # Every run, even after one fails: a run's output and exit status are kept for the
       # summary. In the shell CI runs the tests in, so they see the same environment: bash on
-      # Linux and macOS, PowerShell on Windows.
+      # Linux and macOS, PowerShell on Windows. The tests input, checked to be names separated
+      # by single spaces, is split into one argument per name.
       - name: Run the suite ${{ needs.inputs.outputs.runs }} times
         if: runner.os != 'Windows'
         shell: bash
         env:
           RUNS: ${{ needs.inputs.outputs.runs }}
+          TESTS: ${{ needs.inputs.outputs.tests }}
         run: |
           mkdir -p "$RUNNER_TEMP/flaky"
+          only=()
+          if [ -n "$TESTS" ]; then read -r -a names <<<"$TESTS"; only=(-- --exact "${names[@]}"); fi
           for i in $(seq 1 "$RUNS"); do
             status=0
-            cargo test --workspace --locked >"$RUNNER_TEMP/flaky/run-$i.log" 2>&1 || status=$?
+            cargo test --workspace --locked "${only[@]}" >"$RUNNER_TEMP/flaky/run-$i.log" 2>&1 || status=$?
             echo "$status" >"$RUNNER_TEMP/flaky/run-$i.status"
             echo "run $i of $RUNS: exit $status"
           done
@@ -117,12 +134,14 @@ jobs:
         shell: pwsh
         env:
           RUNS: ${{ needs.inputs.outputs.runs }}
+          TESTS: ${{ needs.inputs.outputs.tests }}
         run: |
           $dir = Join-Path $env:RUNNER_TEMP flaky
           New-Item -ItemType Directory -Force $dir | Out-Null
+          $only = if ($env:TESTS) { " -- --exact $env:TESTS" } else { "" }
           foreach ($i in 1..[int]$env:RUNS) {
             # cmd's redirection keeps cargo's bytes as they are.
-            cmd /c "cargo test --workspace --locked > ""$dir\run-$i.log"" 2>&1"
+            cmd /c "cargo test --workspace --locked$only > ""$dir\run-$i.log"" 2>&1"
             $status = $LASTEXITCODE
             [IO.File]::WriteAllText((Join-Path $dir "run-$i.status"), "$status`n")
             "run $i of $($env:RUNS): exit $status"
@@ -135,7 +154,7 @@ jobs:
         run: sh scripts/flaky-summary.sh "$RUNNER_TEMP/flaky" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the runs' output
-        if: failure()
+        if: failure() || needs.inputs.outputs.tests != ''
         uses: actions/upload-artifact@v7
         with:
           name: flaky-${{ matrix.platform }}

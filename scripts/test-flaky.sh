@@ -28,30 +28,41 @@ git -C "$repo" -c user.name=t -c user.email=t@t commit --quiet --allow-empty -m 
 sha=$(git -C "$repo" rev-parse HEAD)
 missing=0123456789abcdef0123456789abcdef01234567
 
-# inputs NAME EXPECTED_STATUS EXPECTED_STDOUT EXPECTED_STDERR SHA RUNS [RUNNERS]
+# inputs NAME EXPECTED_STATUS EXPECTED_STDOUT EXPECTED_STDERR SHA RUNS [RUNNERS [PLATFORMS [TESTS]]]
 #
-# RUNNERS is github when left out.
+# RUNNERS is github, and PLATFORMS and TESTS empty, when left out.
 inputs() {
-    out=$(cd "$repo" && sh "$root/scripts/flaky-inputs.sh" "$5" "$6" "${7-github}" 2>"$work/err")
+    out=$(cd "$repo" && sh "$root/scripts/flaky-inputs.sh" "$5" "$6" "${7-github}" "${8-}" "${9-}" 2>"$work/err")
     status=$?
     expect "$1" "$2" "$3" "$4" "$status" "$out" "$(cat "$work/err")"
 }
 
+linux='{"platform":"linux","os":"ubuntu-latest"}'
+macos='{"platform":"macos","os":"macos-latest"}'
+windows='{"platform":"windows","os":"windows-latest"}'
+own='{"platform":"macos","os":["self-hosted","noos-gate","macOS","ARM64"]}'
+all="matrix=[$linux,$macos,$windows]"
+
 inputs "a commit and a number of runs" 0 "sha=$sha
 runs=20
-mac=\"macos-latest\"" "" "$sha" 20
+tests=
+$all" "" "$sha" 20
 inputs "the fewest runs" 0 "sha=$sha
 runs=1
-mac=\"macos-latest\"" "" "$sha" 1
+tests=
+$all" "" "$sha" 1
 inputs "the most runs" 0 "sha=$sha
 runs=50
-mac=\"macos-latest\"" "" "$sha" 50
+tests=
+$all" "" "$sha" 50
 inputs "github, as on main" 0 "sha=$sha
 runs=20
-mac=\"macos-latest\"" "" "$sha" 20 github
+tests=
+$all" "" "$sha" 20 github
 inputs "self-hosted: macos on the owner's runner" 0 "sha=$sha
 runs=20
-mac=[\"self-hosted\",\"noos-gate\",\"macOS\",\"ARM64\"]" "" "$sha" 20 self-hosted
+tests=
+matrix=[$linux,$own,$windows]" "" "$sha" 20 self-hosted
 runners_err="it takes github or self-hosted"
 inputs "an unknown runners value" 1 "" "runners is 'mine'; $runners_err" "$sha" 20 mine
 inputs "no runners value" 1 "" "runners is ''; $runners_err" "$sha" 20 ""
@@ -68,6 +79,55 @@ inputs "too many runs" 1 "" "runs is '51'; $runs_err" "$sha" 51
 inputs "runs that aren't a number" 1 "" "runs is 'ten'; $runs_err" "$sha" ten
 inputs "runs with a leading zero" 1 "" "runs is '010'; $runs_err" "$sha" 010
 inputs "empty runs" 1 "" "runs is ''; $runs_err" "$sha" ""
+
+inputs "one platform" 0 "sha=$sha
+runs=5
+tests=
+matrix=[$macos]" "" "$sha" 5 github macos
+inputs "platforms in any order, as linux, macos, windows" 0 "sha=$sha
+runs=5
+tests=
+matrix=[$linux,$windows]" "" "$sha" 5 github windows,linux
+inputs "all three platforms, named" 0 "sha=$sha
+runs=5
+tests=
+$all" "" "$sha" 5 github linux,macos,windows
+inputs "self-hosted with macos alone" 0 "sha=$sha
+runs=5
+tests=
+matrix=[$own]" "" "$sha" 5 self-hosted macos
+platforms_err="it takes a comma-separated list of linux, macos and windows, each at most once"
+inputs "an unknown platform" 1 "" "platforms is 'linux,bsd'; $platforms_err" "$sha" 5 github linux,bsd
+inputs "a repeated platform" 1 "" "platforms is 'linux,linux'; $platforms_err" "$sha" 5 github linux,linux
+inputs "a trailing comma" 1 "" "platforms is 'linux,'; $platforms_err" "$sha" 5 github linux,
+inputs "an empty name" 1 "" "platforms is 'linux,,macos'; $platforms_err" "$sha" 5 github linux,,macos
+inputs "a platform with a space" 1 "" "platforms is 'linux, macos'; $platforms_err" "$sha" 5 github "linux, macos"
+inputs "the runners are checked before the platforms" 1 "" "runners is 'mine'; $runners_err" "$sha" 5 mine bsd
+
+inputs "one test" 0 "sha=$sha
+runs=10
+tests=dns_lookups::a_port_in_use_is_not_answering_until_it_is_free
+$all" "" "$sha" 10 github "" dns_lookups::a_port_in_use_is_not_answering_until_it_is_free
+inputs "tests with and without a module, on some platforms" 0 "sha=$sha
+runs=10
+tests=name::net_shows_a_dash setup_is_kept_by_macos a::b::C_9
+matrix=[$linux,$macos]" "" "$sha" 10 github linux,macos "name::net_shows_a_dash setup_is_kept_by_macos a::b::C_9"
+tests_err="it takes test names of letters, digits, _ and ::, separated by single spaces"
+inputs "a test name with a semicolon" 1 "" "tests is 'a;b'; $tests_err" "$sha" 10 github "" "a;b"
+inputs "a test name with a dollar sign" 1 "" "tests is 'a\$(x)'; $tests_err" "$sha" 10 github "" "a\$(x)"
+inputs "two spaces between names" 1 "" "tests is 'a  b'; $tests_err" "$sha" 10 github "" "a  b"
+inputs "a leading space" 1 "" "tests is ' a'; $tests_err" "$sha" 10 github "" " a"
+inputs "a trailing space" 1 "" "tests is 'a '; $tests_err" "$sha" 10 github "" "a "
+inputs "a name ending in ::" 1 "" "tests is 'a::'; $tests_err" "$sha" 10 github "" "a::"
+inputs "a name starting with ::" 1 "" "tests is '::a'; $tests_err" "$sha" 10 github "" "::a"
+inputs "a single colon" 1 "" "tests is 'a:b'; $tests_err" "$sha" 10 github "" "a:b"
+inputs "three colons" 1 "" "tests is 'a:::b'; $tests_err" "$sha" 10 github "" "a:::b"
+inputs "a tab between names" 1 "" "tests is 'a	b'; $tests_err" "$sha" 10 github "" "a	b"
+inputs "a newline between names, which could add an output" 1 "" "tests is 'a
+matrix=x'; $tests_err" "$sha" 10 github "" "a
+matrix=x"
+inputs "a cargo option" 1 "" "tests is '--ignored'; $tests_err" "$sha" 10 github "" "--ignored"
+inputs "the platforms are checked before the tests" 1 "" "platforms is 'bsd'; $platforms_err" "$sha" 10 github bsd ";"
 
 # run DIR N STATUS LOG: one run of the suite, as the workflow saves it.
 run() {

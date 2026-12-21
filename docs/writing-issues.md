@@ -33,6 +33,13 @@ Use the bug report issue template. It has four parts:
 A bug is fixed when a test that reproduces it fails without the fix and passes
 with it.
 
+For a test that fails by chance, the steps link the runs in which it failed and
+quote each failure's message word for word, as the test printed it. Its
+expected behavior asks for a test that makes the failure's cause happen, which
+fails every run on `main` with that message and passes every run with the fix,
+as "Flaky tests" in [checks](checks.md) describes, besides the Flaky
+workflow's runs of the test itself.
+
 Record the video like a PR's demo (see [Demos](demos.md)), from a tape that runs
 the steps, and publish its GIF on the `demos` branch at
 `issue-<number>/<name>.gif`:
