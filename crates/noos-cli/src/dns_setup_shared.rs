@@ -103,21 +103,46 @@ pub(crate) fn fails(step: &str) -> bool {
     std::env::var(ENV_TEST_DNS_SETUP_FAIL).is_ok_and(|named| named == step)
 }
 
-pub(crate) fn pick_port() -> io::Result<(u16, tokio::net::TcpSocket)> {
-    for port in DNS_SETUP_FIRST_PORT..=DNS_SETUP_LAST_PORT {
-        let socket = tokio::net::TcpSocket::new_v4()?;
-        socket.set_reuseaddr(false)?;
-        if socket
-            .bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
-            .is_ok()
-        {
-            return Ok((port, socket));
+pub(crate) fn pick_ports(count: u16) -> io::Result<(u16, tokio::net::TcpSocket)> {
+    let mut first = DNS_SETUP_FIRST_PORT;
+    let mut port = first;
+    loop {
+        if port > DNS_SETUP_LAST_PORT {
+            return Err(no_free_ports(count));
+        }
+        match reserve(port)? {
+            Some(socket) if port - first + 1 == count => return Ok((first, socket)),
+            Some(_) => port += 1,
+            None => {
+                port += 1;
+                first = port;
+            }
         }
     }
-    Err(io::Error::other(format!(
-        "every port from {DNS_SETUP_FIRST_PORT} to {DNS_SETUP_LAST_PORT} has a program listening \
-         on it, and the connections to the setup addresses need one that doesn't"
-    )))
+}
+
+fn reserve(port: u16) -> io::Result<Option<tokio::net::TcpSocket>> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_reuseaddr(false)?;
+    Ok(socket
+        .bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+        .is_ok()
+        .then_some(socket))
+}
+
+fn no_free_ports(count: u16) -> io::Error {
+    io::Error::other(if count == 1 {
+        format!(
+            "every port from {DNS_SETUP_FIRST_PORT} to {DNS_SETUP_LAST_PORT} has a program \
+             listening on it, and the connections to the setup addresses need one that doesn't"
+        )
+    } else {
+        format!(
+            "the ports from {DNS_SETUP_FIRST_PORT} to {DNS_SETUP_LAST_PORT} have no {count} in a \
+             row without a program listening on them, which the connections to the setup \
+             addresses need"
+        )
+    })
 }
 
 pub(crate) fn checked(program: &str, args: &[&str]) -> io::Result<String> {
