@@ -199,11 +199,33 @@ pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn setup(
     runtime: &Runtime,
     address: &DnsAddress,
     port_file: &str,
     left: &str,
+) -> io::Result<()> {
+    setup_inner(runtime, address, port_file, left, None)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn setup_with_home(
+    runtime: &Runtime,
+    address: &DnsAddress,
+    port_file: &str,
+    left: &str,
+    home: &Path,
+) -> io::Result<()> {
+    setup_inner(runtime, address, port_file, left, Some(home))
+}
+
+fn setup_inner(
+    runtime: &Runtime,
+    address: &DnsAddress,
+    port_file: &str,
+    left: &str,
+    home: Option<&Path>,
 ) -> io::Result<()> {
     let at = address
         .socket_addrs()
@@ -212,11 +234,13 @@ pub(crate) fn setup(
         .expect("a DnsAddress stands for an address");
     let nameserver = at.ip().to_string();
     let port = at.port().to_string();
-    run(
-        runtime,
-        sudo(&["dns", "setup", "--apply", &nameserver, &port])?,
-        "setup",
-    )?;
+    let mut args = vec!["dns", "setup", "--apply", &nameserver, &port];
+    let home = home.map(|home| home.to_string_lossy());
+    if let Some(home) = home.as_deref() {
+        args.push("--home");
+        args.push(home);
+    }
+    run(runtime, sudo(&args)?, "setup")?;
     match std::fs::read_to_string(port_file) {
         Ok(text) if text.trim().parse::<u16>().is_ok() => Ok(()),
         Ok(text) => Err(io::Error::other(format!(
