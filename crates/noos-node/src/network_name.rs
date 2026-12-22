@@ -116,6 +116,27 @@ impl From<&NameChange> for WireChange {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct JoinedName(Option<WireChange>);
+
+impl JoinedName {
+    pub(crate) fn held(store: &NetworkStore, accepted: NetworkId) -> Self {
+        let held = store
+            .network_name()
+            .filter(|(network, _)| *network == accepted)
+            .and_then(|(_, change)| change);
+        Self(held.as_ref().map(WireChange::from))
+    }
+
+    pub(crate) fn none() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn read(self) -> Option<NameChange> {
+        self.0.and_then(WireChange::read)
+    }
+}
+
 impl WireChange {
     fn read(self) -> Option<NameChange> {
         let name = match self.name {
@@ -136,11 +157,13 @@ pub(crate) struct NetworkNameStore {
     network: Arc<NetworkStore>,
     kept: Mutex<Kept>,
     changed: Notify,
+    hold: Option<usize>,
 }
 
 #[derive(Debug, Default)]
 struct Kept {
     gens: Gens,
+    networks: Vec<NetworkId>,
 }
 
 impl NetworkNameStore {
@@ -149,6 +172,30 @@ impl NetworkNameStore {
             network,
             kept: Mutex::new(Kept::default()),
             changed: Notify::new(),
+            hold: None,
+        }
+    }
+
+    pub(crate) fn holding(self, hold: Option<usize>) -> Self {
+        Self { hold, ..self }
+    }
+
+    fn holds(&self, network: NetworkId) -> bool {
+        let Some(hold) = self.hold else {
+            return false;
+        };
+        let mut kept = self.lock();
+        if !kept.networks.contains(&network) {
+            kept.networks.push(network);
+        }
+        hold.checked_sub(1)
+            .and_then(|index| kept.networks.get(index))
+            .is_some_and(|held| *held == network)
+    }
+
+    async fn hold(&self, network: NetworkId) {
+        if self.holds(network) {
+            std::future::pending::<()>().await;
         }
     }
 
@@ -225,6 +272,7 @@ impl Exchanged for NetworkNameStore {
         join: Change,
     ) -> Option<()> {
         let names = &handler.store;
+        names.hold(network).await;
         let held = names.held_for(network);
         let (mut send, mut recv) = connection.open_bi().await.ok()?;
         let message = NetworkNameMessage::NetworkName {
@@ -263,6 +311,7 @@ impl Exchanged for NetworkNameStore {
         let remote = accepted.remote;
         let names = &handler.store;
         let network = NetworkId::from_bytes(network);
+        names.hold(network).await;
         let theirs = change.and_then(WireChange::read);
         names.take(network, remote, join, theirs.clone());
 
@@ -344,5 +393,47 @@ mod tests {
         let mut bad = WireChange::from(&made);
         bad.name = Some("Not A Name".to_owned());
         assert_eq!(bad.read(), None);
+    }
+
+    fn names_holding(hold: Option<usize>) -> (tempfile::TempDir, NetworkNameStore) {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = NetworkStore::open(dir.path().join("network.json"), node(1)).expect("a record");
+        (dir, NetworkNameStore::new(Arc::new(store)).holding(hold))
+    }
+
+    #[test]
+    fn a_hold_holds_only_the_network_it_counts_to() {
+        let (first, second) = (NetworkId::generate(), NetworkId::generate());
+        let (_dir, names) = names_holding(Some(2));
+        assert!(!names.holds(first), "the first network");
+        assert!(names.holds(second), "the second network");
+        assert!(!names.holds(first), "the first network, seen again");
+        assert!(names.holds(second), "the second network, seen again");
+        assert!(!names.holds(NetworkId::generate()), "a third network");
+
+        let (_dir, names) = names_holding(None);
+        assert!(!names.holds(first) && !names.holds(second), "no hold");
+    }
+
+    #[tokio::test]
+    async fn an_exchange_in_a_held_network_waits_and_any_other_goes_on() {
+        let brief = std::time::Duration::from_millis(100);
+        let (first, second) = (NetworkId::generate(), NetworkId::generate());
+        let (_dir, names) = names_holding(Some(2));
+        assert!(tokio::time::timeout(brief, names.hold(first)).await.is_ok());
+        assert!(
+            tokio::time::timeout(brief, names.hold(second))
+                .await
+                .is_err(),
+            "the second network's exchange waits"
+        );
+    }
+
+    #[test]
+    fn a_join_carries_a_change_unchanged_or_carries_none() {
+        let made = change(Some("home"), 1234, node(4));
+        let carried = JoinedName(Some(WireChange::from(&made)));
+        assert_eq!(carried.read(), Some(made));
+        assert_eq!(JoinedName::none().read(), None);
     }
 }

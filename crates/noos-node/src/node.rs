@@ -225,7 +225,9 @@ impl Stores {
             ),
         );
 
-        let network_name = Arc::new(NetworkNameStore::new(Arc::clone(&network)));
+        let network_name = Arc::new(NetworkNameStore::new(Arc::clone(&network)).holding(
+            crate::config::network_name_hold(|name| std::env::var(name).ok())?,
+        ));
 
         let accept_runs = AcceptRuns::open(config.accept_runs_path(), &network)?;
 
@@ -598,6 +600,7 @@ impl Node {
             dns_serving: dns_serving.clone(),
             network_name: stores.network_name,
             network: config.network,
+            takes_network_name: config.shares(Shared::NetworkName),
             join_limit: config.join_limit,
             ping_limit: config.ping_limit,
             announce_timeout: config.announce_timeout,
@@ -742,6 +745,7 @@ struct LocalRequests {
     network_name: Arc<NetworkNameStore>,
     dns_serving: DnsServing,
     network: NetworkMode,
+    takes_network_name: bool,
     join_limit: Duration,
     ping_limit: Duration,
     announce_timeout: Duration,
@@ -940,6 +944,7 @@ async fn join(
             inviter,
             &secret,
             &budget,
+            requests.takes_network_name,
         )
         .await
     };
