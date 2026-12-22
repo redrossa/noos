@@ -1033,6 +1033,16 @@ mod tests {
             Some("home"),
             "a join with no name clears nothing"
         );
+
+        let older = name_change("old", 1000, node(1));
+        store
+            .record_join(network_id(7), 6, &[], Some(older))
+            .expect("hear the inviter once more");
+        assert_eq!(
+            held_name(&store).as_deref(),
+            Some("home"),
+            "an older name loses to the one held"
+        );
     }
 
     #[test]
