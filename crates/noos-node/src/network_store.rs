@@ -312,8 +312,10 @@ impl NetworkStore {
             }
 
             state.learn(this_node, counter, entries);
-            if name.is_some() {
-                state.name = name;
+            if let Some(name) = name
+                && state.name.as_ref().is_none_or(|held| name.beats(held))
+            {
+                state.name = Some(name);
             }
 
             Ok(())
