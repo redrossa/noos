@@ -154,3 +154,58 @@ fn assert_deny_toml_denies_yanked_crates_and_ignores_nothing() {
         }
     }
 }
+
+fn allowed_licenses() -> Vec<String> {
+    let deny = repo_file("deny.toml");
+    code_lines(&deny)
+        .into_iter()
+        .skip_while(|line| *line != "[licenses]")
+        .skip_while(|line| *line != "allow = [")
+        .skip(1)
+        .take_while(|line| *line != "]")
+        .map(|line| line.trim_end_matches(',').trim_matches('"').to_owned())
+        .collect()
+}
+
+#[test]
+fn deny_toml_allows_crates_licensed_only_under_0bsd() {
+    let allowed = allowed_licenses();
+    assert!(
+        allowed.iter().any(|license| license == "0BSD"),
+        "deny.toml's [licenses] allows 0BSD: {allowed:?}"
+    );
+}
+
+#[test]
+fn deny_toml_allows_no_license_that_is_not_permissive() {
+    let allowed = allowed_licenses();
+    assert!(
+        allowed.iter().any(|license| license == "MIT"),
+        "{allowed:?}"
+    );
+    for license in &allowed {
+        assert!(
+            !["GPL", "LGPL", "AGPL", "MPL", "EPL", "CDDL", "SSPL"]
+                .iter()
+                .any(|copyleft| license.starts_with(copyleft)),
+            "deny.toml's [licenses] allows {license}, which isn't permissive"
+        );
+    }
+}
+
+#[test]
+fn deny_toml_says_why_it_allows_0bsd() {
+    let deny = repo_file("deny.toml");
+    let comments: Vec<&str> = deny
+        .lines()
+        .skip_while(|line| line.trim() != "[licenses]")
+        .take_while(|line| line.trim() != "]")
+        .filter(|line| line.trim_start().starts_with('#'))
+        .collect();
+    assert!(
+        comments
+            .iter()
+            .any(|line| line.contains("0BSD") && line.contains("MIT")),
+        "deny.toml's [licenses] says why 0BSD is allowed, next to MIT: {comments:?}"
+    );
+}

@@ -18,8 +18,10 @@ ignore = []
 
 [licenses]
 # Permissive licenses only, so the MIT binaries noos ships can include every crate. A crate
-# offering a choice passes when one of its licenses is here.
+# offering a choice passes when one of its licenses is here. 0BSD is MIT without even the
+# notice requirement, so it is at least as permissive as MIT; smoltcp uses it.
 allow = [
+    "0BSD",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-1-Clause",
