@@ -13,7 +13,7 @@ use tokio::runtime::Runtime;
 use noos_node::{
     Client, Config, DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_FIRST_PORT_FILE,
     DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DnsAddress,
-    dns_setup_port, lo0_changes, pf_skips_lo0,
+    absolute_path, dns_setup_port, lo0_changes, pf_skips_lo0,
 };
 
 use crate::dns_setup_shared::{
@@ -64,12 +64,13 @@ pub fn is_set_up() -> bool {
 }
 
 pub fn setup(runtime: &Runtime, address: &DnsAddress, home: &Path) -> io::Result<()> {
+    let home = absolute_path(home)?;
     crate::dns_setup_shared::setup_with_home(
         runtime,
         address,
         DNS_SETUP_FIRST_PORT_FILE,
         SETUP_LEFT,
-        home,
+        &home,
     )
 }
 
