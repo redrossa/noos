@@ -4,6 +4,7 @@
 mod shared;
 
 mod after_setup;
+mod lo0_skipped;
 
 use shared::{
     ATTEMPT, Background, Device, FIRST, Http, Machine, Network, Node, Refusal, Serving, SudoStub,
@@ -35,6 +36,8 @@ const LABEL: &str = "com.github.redrossa.noos.loopback";
 const RESOLVER: &str = "/etc/resolver/noos";
 
 const LAUNCH_DAEMONS: &str = "/Library/LaunchDaemons/";
+
+const NOOS_JOBS: &str = "com.github.redrossa.noos";
 
 const HELPER: &str = "/Library/PrivilegedHelperTools/com.github.redrossa.noos.loopback";
 
@@ -210,6 +213,23 @@ fn noos_files() -> BTreeSet<PathBuf> {
     .collect()
 }
 
+fn noos_jobs() -> BTreeSet<String> {
+    let loaded = sudo(&["launchctl", "list"]).1;
+    let labels = loaded
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(2))
+        .filter(|label| label.starts_with(NOOS_JOBS))
+        .map(|label| format!("job {label}"));
+    let plists = std::fs::read_dir(LAUNCH_DAEMONS)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|file| file.starts_with(NOOS_JOBS))
+        .map(|file| format!("plist {LAUNCH_DAEMONS}{file}"));
+    labels.chain(plists).collect()
+}
+
 fn pf_status() -> String {
     sudo(&["pfctl", "-s", "info"])
         .1
@@ -230,6 +250,16 @@ fn clean(before: &Snapshot) {
         sudo(&["launchctl", "bootout", &format!("system/{LABEL}")]);
         if let Some(plist) = plist {
             sudo(&["rm", "-f", &plist.to_string_lossy()]);
+        }
+    }
+    for left in noos_jobs().difference(&before.jobs) {
+        if let Some(label) = left.strip_prefix("job ") {
+            sudo(&["launchctl", "bootout", &format!("system/{label}")]);
+        }
+    }
+    for left in noos_jobs().difference(&before.jobs) {
+        if let Some(plist) = left.strip_prefix("plist ") {
+            sudo(&["rm", "-f", plist]);
         }
     }
     for file in noos_files() {
@@ -299,7 +329,9 @@ struct Snapshot {
     resolvers: BTreeSet<String>,
     loopback: BTreeSet<Ipv4Addr>,
     job: Option<PathBuf>,
+    jobs: BTreeSet<String>,
     noos_files: BTreeSet<PathBuf>,
+    pf_skip: Vec<String>,
     localhost: String,
 }
 
@@ -366,7 +398,9 @@ impl Device for Snapshot {
             ),
             loopback: loopback(),
             job: job().map(|_| job_path().unwrap_or_default()),
+            jobs: noos_jobs(),
             noos_files: noos_files(),
+            pf_skip: lo0_skipped::skipped_interfaces(),
             localhost: run("dscacheutil", &["-q", "host", "-a", "name", "localhost"]).1,
         }
     }
