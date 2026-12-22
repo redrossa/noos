@@ -386,7 +386,7 @@ const HELD: &str =
 
 #[test]
 fn a_node_that_joins_another_network_takes_its_name_when_no_exchange_brings_it() {
-    if std::env::var_os(ENV_TEST_NETWORK_NAME_HOLD).is_some() {
+    if std::env::var_os(ENV_TEST_NETWORK_NAME_HOLD).is_some_and(|value| value == "2") {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
