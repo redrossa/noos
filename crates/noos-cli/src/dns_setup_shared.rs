@@ -18,6 +18,8 @@ pub const ENV_TEST_DNS_SETUP_FAIL: &str = "NOOS_TEST_DNS_SETUP_FAIL";
 
 pub const ENV_TEST_DNS_SETUP_BOOT: &str = "NOOS_TEST_DNS_SETUP_BOOT";
 
+pub const ENV_TEST_DNS_SETUP_WAIT: &str = "NOOS_TEST_DNS_SETUP_WAIT";
+
 pub(crate) const SETTLE_LIMIT: Duration = Duration::from_secs(10);
 
 pub(crate) const REPORT: &str = "noos-dns-machine-work: ";
@@ -25,7 +27,11 @@ pub(crate) const REPORT: &str = "noos-dns-machine-work: ";
 pub(crate) fn sudo(args: &[&str]) -> io::Result<Command> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new("sudo");
-    for key in [ENV_TEST_DNS_SETUP_FAIL, ENV_TEST_DNS_SETUP_BOOT] {
+    for key in [
+        ENV_TEST_DNS_SETUP_FAIL,
+        ENV_TEST_DNS_SETUP_BOOT,
+        ENV_TEST_DNS_SETUP_WAIT,
+    ] {
         if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
             command.arg(format!("{key}={}", value.to_string_lossy()));
         }
