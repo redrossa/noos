@@ -110,9 +110,6 @@ fn setup_over_an_older_setup_returns_once_names_are_answered_though_macos_takes_
         .expect("run noos dns setup");
     let output = setup_until_it_ends(child, &mut late, &theirs);
 
-    if output.status.success() {
-        net.this.until_dns(&expected);
-    }
     let url = format!("http://next.reno.noos:{}/", server.port);
     let first = curl(&url);
     assert_eq!(
@@ -129,6 +126,7 @@ fn setup_over_an_older_setup_returns_once_names_are_answered_though_macos_takes_
         "",
         "`noos dns setup` printed"
     );
+    net.this.until_dns(&expected);
     assert_eq!(setup_lines(), theirs, "after `noos dns setup`");
     upgraded(&net, &server, &theirs, &before);
 }
