@@ -321,7 +321,8 @@ impl DnsServing {
                 if let Some(port) = service.port
                     && let Some(address) = self.store.address(&service.name)
                     && !above_mac_limit(address)
-                    && serves_directly(setup, address, port)
+                    && (serves_directly(setup, address, port)
+                        || matches!(setup, Some(Setup::Localhost(_))))
                 {
                     desired.insert(service.name.clone(), (address, port));
                 }
