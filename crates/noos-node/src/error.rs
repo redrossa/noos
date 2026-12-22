@@ -31,6 +31,11 @@ pub enum Error {
     #[error("NOOS_TEST_RUN_KEEP is '{value}'; it takes a whole number of seconds")]
     InvalidRunKeep { value: String },
     #[error(
+        "NOOS_TEST_NETWORK_NAME_HOLD is '{value}'; it takes the number of a network this node \
+         has been in since it started, counted from 1"
+    )]
+    InvalidNetworkNameHold { value: String },
+    #[error(
         "NOOS_TEST_DNS_ADDRESSES is '{value}'; it takes an IPv4 loopback address such as 127.77.0.1"
     )]
     InvalidDnsAddresses { value: String },

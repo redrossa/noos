@@ -20,6 +20,7 @@ use crate::{
     invite::InviteSlot,
     key_exchange,
     membership::{Addr, Change, Entry, Stamp, Status},
+    network_name::JoinedName,
     network_store::{Greeting, NetworkStore},
     protocol::Failure,
 };
@@ -360,8 +361,14 @@ impl ProtocolHandler for JoinHandler {
         };
 
         let answer = self.admit(dialler, secret, joiner, counter).await;
+        let name = match answer {
+            JoinMessage::Accepted { network, .. } => {
+                JoinedName::held(&self.store, NetworkId::from_bytes(network))
+            }
+            _ => JoinedName::none(),
+        };
 
-        frame::send(&mut send, &answer)
+        frame::send_with_tail(&mut send, &answer, &name)
             .await
             .map_err(AcceptError::from_err)?;
         send.finish()?;
@@ -379,6 +386,7 @@ pub(crate) async fn offer_join(
     inviter: &EndpointAddr,
     secret: &[u8],
     budget: &JoinBudget,
+    takes_name: bool,
 ) -> Result<(), Failure> {
     let inviter_id = *inviter.id.as_bytes();
 
@@ -428,7 +436,15 @@ pub(crate) async fn offer_join(
 
     let answered = timeout_at(
         budget.deadline(),
-        offer_on(connection, joiner, secret, join.counter, store, inviter_id),
+        offer_on(
+            connection,
+            joiner,
+            secret,
+            join.counter,
+            store,
+            inviter_id,
+            takes_name,
+        ),
     )
     .await;
 
@@ -447,6 +463,7 @@ async fn offer_on(
     counter: Stamp,
     store: &NetworkStore,
     inviter_id: [u8; 32],
+    takes_name: bool,
 ) -> Result<(), Failure> {
     let (mut send, mut recv) = connection
         .open_bi()
@@ -464,17 +481,24 @@ async fn offer_on(
     send.finish()
         .map_err(|err| io_failure_str(&format!("finishing the join stream: {err}")))?;
 
-    match frame::recv(&mut recv)
+    let Some((answer, name)) = frame::recv_with_tail::<_, JoinMessage, JoinedName>(&mut recv)
         .await
         .map_err(|err| io_failure_from(&err))?
-    {
-        Some(JoinMessage::Accepted {
+    else {
+        return Err(Failure::Unreachable {
+            node: inviter_id,
+            reason: "the node closed the connection without answering".to_string(),
+        });
+    };
+    let name = name.filter(|_| takes_name).and_then(JoinedName::read);
+    match answer {
+        JoinMessage::Accepted {
             network,
             counter,
             entries,
-        }) => {
+        } => {
             let entries: Vec<Entry> = entries.into_iter().map(Entry::from).collect();
-            match store.record_join(NetworkId::from_bytes(network), counter, &entries) {
+            match store.record_join(NetworkId::from_bytes(network), counter, &entries, name) {
                 Ok(()) => Ok(()),
                 Err(Error::AlreadyInNetwork { network }) => Err(Failure::AlreadyInNetwork {
                     network: *network.as_bytes(),
@@ -482,20 +506,16 @@ async fn offer_on(
                 Err(err) => Err(io_failure_from(&err)),
             }
         }
-        Some(JoinMessage::Rejected { reason }) if reason == REMOVED_REASON => {
+        JoinMessage::Rejected { reason } if reason == REMOVED_REASON => {
             Err(Failure::Removed { node: inviter_id })
         }
-        Some(JoinMessage::Rejected { reason }) => Err(Failure::Rejected {
+        JoinMessage::Rejected { reason } => Err(Failure::Rejected {
             node: inviter_id,
             reason,
         }),
-        Some(JoinMessage::Offer { .. }) => Err(Failure::Unreachable {
+        JoinMessage::Offer { .. } => Err(Failure::Unreachable {
             node: inviter_id,
             reason: "the node answered a join with another join".to_string(),
-        }),
-        None => Err(Failure::Unreachable {
-            node: inviter_id,
-            reason: "the node closed the connection without answering".to_string(),
         }),
     }
 }

@@ -299,6 +299,7 @@ impl NetworkStore {
         network: NetworkId,
         counter: Stamp,
         entries: &[Entry],
+        name: Option<NameChange>,
     ) -> Result<()> {
         let this_node = self.this_node;
 
@@ -311,6 +312,11 @@ impl NetworkStore {
             }
 
             state.learn(this_node, counter, entries);
+            if let Some(name) = name
+                && state.name.as_ref().is_none_or(|held| name.beats(held))
+            {
+                state.name = Some(name);
+            }
 
             Ok(())
         })
@@ -1007,6 +1013,41 @@ mod tests {
     }
 
     #[test]
+    fn recording_a_join_takes_the_name_the_inviter_sent() {
+        let dir = Dir::new();
+        let store = dir.open();
+        let home = name_change("home", 2000, node(1));
+        store
+            .record_join(network_id(7), 4, &[joined(node(1), 44300, 3)], Some(home))
+            .expect("record the join");
+        assert_eq!(held_name(&store).as_deref(), Some("home"));
+        assert_eq!(
+            held_name(&dir.open()).as_deref(),
+            Some("home"),
+            "and keeps it"
+        );
+
+        store
+            .record_join(network_id(7), 5, &[], None)
+            .expect("hear the inviter again");
+        assert_eq!(
+            held_name(&store).as_deref(),
+            Some("home"),
+            "a join with no name clears nothing"
+        );
+
+        let older = name_change("old", 1000, node(1));
+        store
+            .record_join(network_id(7), 6, &[], Some(older))
+            .expect("hear the inviter once more");
+        assert_eq!(
+            held_name(&store).as_deref(),
+            Some("home"),
+            "an older name loses to the one held"
+        );
+    }
+
+    #[test]
     fn forgetting_the_network_forgets_its_name() {
         let (dir, store) = filled();
         store
@@ -1017,7 +1058,7 @@ mod tests {
         assert!(!dir.text().contains("network_name"), "{}", dir.text());
 
         store
-            .record_join(network_id(8), 0, &[])
+            .record_join(network_id(8), 0, &[], None)
             .expect("join another network");
         assert_eq!(store.network_name(), Some((network_id(8), None)));
     }
@@ -1703,7 +1744,7 @@ mod tests {
 
         let told = [joined(node(1), 44300, 3), joined(node(2), 44301, 4)];
         store
-            .record_join(network_id(7), 4, &told)
+            .record_join(network_id(7), 4, &told, None)
             .expect("record the join");
 
         let network = store.network();
@@ -1736,7 +1777,7 @@ mod tests {
             joined(me(), 44399, 41),
         ];
         store
-            .record_join(network_id(7), 41, &told)
+            .record_join(network_id(7), 41, &told, None)
             .expect("record the join");
 
         let mut kept = told[..2].to_vec();
@@ -1747,7 +1788,7 @@ mod tests {
         drop(state);
 
         store
-            .record_join(network_id(7), 60, &[])
+            .record_join(network_id(7), 60, &[], None)
             .expect("hear an inviter's counter");
         assert_eq!(
             store.lock().counter,
@@ -1762,7 +1803,7 @@ mod tests {
         let before = store.lock().clone();
 
         let err = store
-            .record_join(network_id(9), 9, &[joined(node(4), 44303, 9)])
+            .record_join(network_id(9), 9, &[joined(node(4), 44303, 9)], None)
             .expect_err("this node is already in a network");
 
         assert!(
