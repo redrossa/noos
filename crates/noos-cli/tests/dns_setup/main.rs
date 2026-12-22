@@ -5,6 +5,8 @@ mod shared;
 
 mod after_setup;
 
+mod late_macos;
+
 use shared::{
     ATTEMPT, Background, Device, FIRST, Http, Machine, Network, Node, Refusal, Serving, SudoStub,
     WAIT, answer_http, at, free_port, get, listing, machine_lock, needs_rights, on_ci, run, sudo,
@@ -1877,11 +1879,9 @@ fn setup_keeps_exactly_the_addresses_lo0_had_in_the_range() {
     assert_eq!(setup_lines(), theirs, "after `noos dns remove`");
 }
 
-#[test]
-fn setup_over_an_older_setup_takes_away_only_the_addresses_it_added() {
-    let Some(_machine) = Snapshot::machine() else {
-        return;
-    };
+pub(crate) const UPGRADED: &str = "after the upgrade";
+
+pub(crate) fn older_setup() -> (Snapshot, Vec<String>) {
     let kept = Ipv4Addr::new(127, 77, 0, 9);
     add_to_lo0(&[kept]);
     let before = Snapshot::take();
@@ -1903,13 +1903,26 @@ fn setup_over_an_older_setup_takes_away_only_the_addresses_it_added() {
         "write the older setup's {}",
         state.display()
     );
+    (before, theirs)
+}
 
-    let (net, server, _expected) =
-        shared::next_is_set_up_by("after the upgrade", |node| set_up_keeping(node, &theirs));
-    shared::next_at_every_port(&server, "after the upgrade");
+pub(crate) fn upgraded(net: &Network, server: &Http, theirs: &[String], before: &Snapshot) {
+    shared::next_at_every_port(server, UPGRADED);
     assert_eq!(setup_lines(), theirs, "while next is served");
 
     net.this.quiet(&["dns", "remove"]);
     assert_eq!(setup_lines(), theirs, "after `noos dns remove`");
-    assert_eq!(Snapshot::take(), before, "the Mac is as it was");
+    assert_eq!(Snapshot::take(), *before, "the Mac is as it was");
+}
+
+#[test]
+fn setup_over_an_older_setup_takes_away_only_the_addresses_it_added() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let (before, theirs) = older_setup();
+
+    let (net, server, _expected) =
+        shared::next_is_set_up_by(UPGRADED, |node| set_up_keeping(node, &theirs));
+    upgraded(&net, &server, &theirs, &before);
 }

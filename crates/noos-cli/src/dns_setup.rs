@@ -1,9 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -45,6 +46,115 @@ const SYSCTL: &str = "/usr/sbin/sysctl";
 
 const BOOT_LIMIT: Duration = Duration::from_secs(60);
 
+pub use crate::dns_setup_shared::ENV_TEST_DNS_SETUP_WAIT;
+
+const LOOKUP_LIMIT: Duration = Duration::from_secs(180);
+
+fn lookup_wait() -> io::Result<Duration> {
+    let Some(value) = std::env::var_os(ENV_TEST_DNS_SETUP_WAIT).filter(|value| !value.is_empty())
+    else {
+        return Ok(LOOKUP_LIMIT);
+    };
+    let value = value.to_string_lossy();
+    value.parse::<u64>().map(Duration::from_secs).map_err(|_| {
+        io::Error::other(format!(
+            "{ENV_TEST_DNS_SETUP_WAIT} is '{value}'; it takes a whole number of seconds"
+        ))
+    })
+}
+
+fn until_lookups_sent(nameserver: IpAddr, port: u16, wait: Duration) -> io::Result<()> {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let probe_port = socket.local_addr()?.port();
+    let mut domain = String::from("noos-check-");
+    for byte in nonce() {
+        use std::fmt::Write as _;
+        let _ = write!(domain, "{byte:02x}");
+    }
+    let probe = Path::new(RESOLVER)
+        .parent()
+        .expect("a path with a parent")
+        .join(&domain);
+    let result = (|| {
+        write_resolver_at(&probe, IpAddr::V4(Ipv4Addr::LOCALHOST), probe_port)?;
+        flush();
+        answer_lookups(&socket, wait, &format!("check.{domain}"))
+            .map_err(|()| lookups_not_sent(nameserver, port))
+    })();
+    let removed = remove_file(&probe);
+    result.and(removed)
+}
+
+fn answer_lookups(socket: &UdpSocket, wait: Duration, name: &str) -> Result<(), ()> {
+    let started = Instant::now();
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut asking = false;
+    let mut query = vec![0; 65_535];
+    loop {
+        let elapsed = started.elapsed();
+        if elapsed >= wait {
+            return Err(());
+        }
+        if done_rx.try_recv().is_ok() {
+            asking = false;
+        }
+        if !asking {
+            asking = true;
+            let done = done_tx.clone();
+            let host = format!("{name}:80");
+            drop(thread::spawn(move || {
+                let _ = host.to_socket_addrs();
+                let _ = done.send(());
+            }));
+        }
+        let left = wait.saturating_sub(elapsed);
+        socket
+            .set_read_timeout(Some(left.min(Duration::from_millis(200))))
+            .map_err(|_| ())?;
+        match socket.recv_from(&mut query) {
+            Ok((read, peer)) if asks_for(&query[..read], name) => {
+                query[2..4].copy_from_slice(&[0x81, 0x83]);
+                return socket
+                    .send_to(&query[..read], peer)
+                    .map(|_| ())
+                    .map_err(|_| ());
+            }
+            Ok(_) => {}
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut => {}
+            Err(_) => return Err(()),
+        }
+    }
+}
+
+fn asks_for(query: &[u8], name: &str) -> bool {
+    let mut labels = Vec::new();
+    let mut at = 12;
+    loop {
+        let Some(&len) = query.get(at) else {
+            return false;
+        };
+        let len = usize::from(len);
+        if len == 0 {
+            break;
+        }
+        let Some(label) = query.get(at + 1..at + 1 + len) else {
+            return false;
+        };
+        labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
+        at += 1 + len;
+    }
+    query.len() >= 12 && labels.join(".") == name
+}
+
+fn lookups_not_sent(nameserver: IpAddr, port: u16) -> io::Error {
+    io::Error::other(format!(
+        "the system doesn't send lookups of .noos names to {nameserver} port {port}, which \
+         {RESOLVER} says"
+    ))
+}
+
 pub const THIS: &str = "this Mac";
 
 pub(crate) const SETUP_LEFT: &str =
@@ -63,6 +173,7 @@ pub fn setup(runtime: &Runtime, address: &DnsAddress) -> io::Result<()> {
 pub use crate::dns_setup_shared::remove;
 
 pub(crate) fn apply_work(nameserver: IpAddr, port: u16) -> Result<(), Failure> {
+    let wait = lookup_wait().at(false)?;
     let lock = lock().at(false)?;
     let kept = State::read().at(false)?;
     if !kept.as_ref().is_some_and(|state| state.owns_anchor)
@@ -96,18 +207,14 @@ pub(crate) fn apply_work(nameserver: IpAddr, port: u16) -> Result<(), Failure> {
     check_redirect(held, setup_port).at(true)?;
     write_port_file(setup_port).at(true)?;
     flush();
+    until_lookups_sent(nameserver, port, wait).at(true)?;
     until_resolver(|resolver| {
         resolver.is_some_and(|resolver| {
             resolver.get("nameserver[0]").map(String::as_str) == Some(&nameserver.to_string())
                 && resolver.get("port").map(String::as_str) == Some(&port.to_string())
         })
     })
-    .map_err(|()| {
-        io::Error::other(format!(
-            "the system doesn't send lookups of .noos names to {nameserver} port {port}, which \
-             {RESOLVER} says"
-        ))
-    })
+    .map_err(|()| lookups_not_sent(nameserver, port))
     .at(true)?;
     drop(lock);
     until_job_ran().at(true)
@@ -622,13 +729,17 @@ fn close_from_the_client(client: TcpStream, accepted: &TcpStream) {
 }
 
 fn write_resolver(nameserver: IpAddr, port: u16) -> io::Result<()> {
-    let dir = Path::new(RESOLVER).parent().expect("a path with a parent");
+    write_resolver_at(Path::new(RESOLVER), nameserver, port)
+}
+
+fn write_resolver_at(path: &Path, nameserver: IpAddr, port: u16) -> io::Result<()> {
+    let dir = path.parent().expect("a path with a parent");
     if !dir.exists() {
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
     }
-    std::fs::write(RESOLVER, format!("nameserver {nameserver}\nport {port}\n"))?;
-    std::fs::set_permissions(RESOLVER, std::fs::Permissions::from_mode(0o644))
+    std::fs::write(path, format!("nameserver {nameserver}\nport {port}\n"))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
 }
 
 fn restore_resolver() -> io::Result<()> {
