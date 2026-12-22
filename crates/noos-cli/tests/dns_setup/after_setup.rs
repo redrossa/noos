@@ -16,7 +16,7 @@ const LOOKED_UP: &str = "github.com";
 
 const LOOKUP_LIMIT: Duration = Duration::from_secs(1);
 
-const CPU_LIMIT: f64 = 10.0;
+pub(crate) const CPU_LIMIT: f64 = 10.0;
 
 const TRIES: usize = 3;
 
@@ -69,7 +69,7 @@ fn fresh_lookup() -> Result<Duration, String> {
     }
 }
 
-fn mdns_responder_cpu() -> Option<f64> {
+pub(crate) fn mdns_responder_cpu() -> Option<f64> {
     let shown = run(
         "top",
         &[

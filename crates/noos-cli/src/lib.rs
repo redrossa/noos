@@ -412,6 +412,12 @@ pub struct DnsSetupArgs {
     pub apply: bool,
     #[arg(long, hide = true)]
     pub boot: bool,
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true, requires = "apply")]
+    pub home: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true, conflicts_with_all = ["apply", "boot"])]
+    pub watch: bool,
     #[arg(hide = true, value_name = "NAMESERVER")]
     pub nameserver: Option<String>,
     #[arg(hide = true, value_name = "PORT")]
@@ -1751,16 +1757,26 @@ impl Handler for App {
 impl App {
     #[cfg(unix)]
     fn dns_setup(&mut self, setup: &DnsSetupArgs) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if setup.watch {
+            platform_dns::watch(&self.runtime);
+        }
         if setup.boot {
             platform_dns::boot();
             return Ok(());
         }
         if setup.apply {
+            #[cfg(target_os = "macos")]
+            let work = |nameserver, port| {
+                platform_dns::apply_work(nameserver, port, setup.home.as_deref())
+            };
+            #[cfg(target_os = "linux")]
+            let work = platform_dns::apply_work;
             dns_setup_shared::apply(
                 setup.nameserver.as_deref(),
                 setup.port,
                 platform_dns::SETUP_LEFT,
-                platform_dns::apply_work,
+                work,
             );
             return Ok(());
         }
@@ -1768,6 +1784,9 @@ impl App {
         platform_dns::check_system()?;
         let config = Self::config()?;
         let address = self.dns_address_to_set_up(&config)?;
+        #[cfg(target_os = "macos")]
+        platform_dns::setup(&self.runtime, &address, &config.data_dir)?;
+        #[cfg(target_os = "linux")]
         platform_dns::setup(&self.runtime, &address)?;
         self.turn_dns_on(platform_dns::THIS)
     }

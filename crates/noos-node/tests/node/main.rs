@@ -13,6 +13,7 @@ mod join;
 mod key_exchange;
 mod kinds;
 mod lifecycle;
+mod lo0_aliases;
 #[cfg(unix)]
 mod machine;
 mod names;

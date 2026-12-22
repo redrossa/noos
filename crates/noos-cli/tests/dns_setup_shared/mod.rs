@@ -246,6 +246,8 @@ impl SudoStub {
 
 pub struct Node {
     pub home: TempDir,
+    #[cfg(target_os = "macos")]
+    cwd: Option<PathBuf>,
     envs: Vec<(String, String)>,
     pub exe: PathBuf,
     pub files: Option<u32>,
@@ -275,6 +277,8 @@ impl Node {
     fn plain() -> Self {
         Self {
             home: tempfile::tempdir().expect("a NOOS_HOME"),
+            #[cfg(target_os = "macos")]
+            cwd: None,
             envs: Vec::new(),
             exe: PathBuf::from(env!("CARGO_BIN_EXE_noos")),
             files: None,
@@ -331,6 +335,10 @@ impl Node {
                 .arg(&self.exe);
             command
         };
+        #[cfg(target_os = "macos")]
+        if let Some(dir) = &self.cwd {
+            command.current_dir(dir);
+        }
         command
             .args(args)
             .env("NOOS_HOME", self.noos_home())
@@ -348,6 +356,12 @@ impl Node {
 
     pub fn noos_home(&self) -> PathBuf {
         self.home.path().join("noos")
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn current_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
+        self.cwd = Some(dir.into());
+        self
     }
 
     #[cfg(windows)]
@@ -1090,4 +1104,93 @@ pub fn a_fresh_remove_starts_no_node<D: Device>(refusal: Refusal, set_up: &D, st
 #[cfg(unix)]
 pub fn next_at_3000_is_listed(this: &Node) {
     this.until_dns(&listing(&this.server(), &[("next", FIRST, 3000, true)]));
+}
+
+#[cfg(target_os = "macos")]
+struct RelativeHomeSkip {
+    before: Vec<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl RelativeHomeSkip {
+    fn new() -> Self {
+        let before = crate::lo0_skipped::skipped_interfaces();
+        let mut names: Vec<String> = before
+            .iter()
+            .filter(|name| *name != "lo0")
+            .cloned()
+            .collect();
+        names.push("lo0".to_owned());
+        Self::load(&names);
+        Self { before }
+    }
+
+    fn load(names: &[String]) {
+        let options = if names.is_empty() {
+            String::new()
+        } else {
+            format!("set skip on {{ {} }}\n", names.join(" "))
+        };
+        let mut child = Command::new("sudo")
+            .args(["-n", "pfctl", "-q", "-O", "-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start pfctl");
+        child
+            .stdin
+            .take()
+            .expect("pfctl stdin")
+            .write_all(options.as_bytes())
+            .expect("write pf options");
+        assert!(child.wait().expect("wait for pfctl").success());
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for RelativeHomeSkip {
+    fn drop(&mut self) {
+        Self::load(&self.before);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn setup_with_a_relative_noos_home_reaches_a_name_where_pf_skips_lo0() {
+    let Some(machine) = <crate::Snapshot as Device>::machine() else {
+        return;
+    };
+    let work = tempfile::tempdir().expect("a working directory");
+    {
+        let _skip = RelativeHomeSkip::new();
+        let net = Network::start_with(|node| {
+            node.current_dir(work.path());
+            node.env("NOOS_HOME", "desktop");
+        });
+        let server = Http::serve("relative NOOS_HOME");
+        net.this.quiet(&["expose", "next", &server.tcp()]);
+        net.this.quiet(&["dns", "setup"]);
+        net.this.until_dns(&listing(
+            &net.this.server(),
+            &[("next", FIRST, server.port, true)],
+        ));
+        until_curl(
+            &format!("http://next.reno.noos:{}/", server.port),
+            "relative NOOS_HOME",
+        );
+        let shown = run("ifconfig", &["lo0"]).1;
+        assert!(
+            shown
+                .lines()
+                .any(|line| line.trim().starts_with(&format!("inet {FIRST} "))),
+            "lo0 has the served setup address: {shown}"
+        );
+        net.this.quiet(&["dns", "remove"]);
+    }
+    assert_eq!(
+        crate::Snapshot::take(),
+        machine.before,
+        "the Mac is as it was"
+    );
 }
