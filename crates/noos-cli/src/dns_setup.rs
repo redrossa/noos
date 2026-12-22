@@ -45,6 +45,26 @@ const SYSCTL: &str = "/usr/sbin/sysctl";
 
 const BOOT_LIMIT: Duration = Duration::from_secs(60);
 
+pub const ENV_TEST_DNS_SETUP_WAIT: &str = "NOOS_TEST_DNS_SETUP_WAIT";
+
+/// How long `noos dns setup --apply` waits for macOS to send lookups of `.noos` names to
+/// `nameserver` port `port`: `NOOS_TEST_DNS_SETUP_WAIT` whole seconds when it is set and not
+/// empty, else a limit long enough for mDNSResponder to work through the removals of an older
+/// setup's 253 lo0 addresses (it takes up to a minute after them). Any other value is the error
+/// `NOOS_TEST_DNS_SETUP_WAIT is '<value>'; it takes a whole number of seconds`.
+fn lookup_wait() -> io::Result<Duration> {
+    todo!()
+}
+
+/// Returns once mDNSResponder itself sends lookups by the system's current resolver
+/// configuration, which then has `/etc/resolver/noos`, and answers them, whether or not the node
+/// answers on `nameserver` port `port`; fails with the error `the system doesn't send lookups of
+/// .noos names to {nameserver} port {port}, which /etc/resolver/noos says` once `wait` has
+/// passed. Never blocks past `wait`, even while mDNSResponder doesn't answer at all.
+fn until_lookups_sent(nameserver: IpAddr, port: u16, wait: Duration) -> io::Result<()> {
+    todo!()
+}
+
 pub const THIS: &str = "this Mac";
 
 pub(crate) const SETUP_LEFT: &str =
