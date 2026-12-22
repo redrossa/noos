@@ -11,8 +11,9 @@ use std::{
 use tokio::runtime::Runtime;
 
 use noos_node::{
-    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_FIRST_PORT_FILE, DNS_SETUP_JOB,
-    DNS_SETUP_LAST_ADDRESS, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DnsAddress, dns_setup_port,
+    Client, Config, DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_FIRST_PORT_FILE,
+    DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DnsAddress,
+    dns_setup_port, lo0_changes, pf_skips_lo0,
 };
 
 use crate::dns_setup_shared::{
@@ -24,6 +25,12 @@ use crate::dns_setup_shared::{
 const RESOLVER: &str = "/etc/resolver/noos";
 
 const HELPER: &str = "/Library/PrivilegedHelperTools/com.github.redrossa.noos.loopback";
+
+const WATCH_JOB: &str = "com.github.redrossa.noos.loopback-watch";
+
+const WATCH_PLIST: &str = "/Library/LaunchDaemons/com.github.redrossa.noos.loopback-watch.plist";
+
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 const PF_CONF: &str = "/etc/pf.conf";
 
@@ -53,16 +60,26 @@ pub(crate) const SETUP_LEFT: &str =
 const REMOVE_LEFT: &str = "this Mac is left partly set up; run `noos dns remove` again to finish";
 
 pub fn is_set_up() -> bool {
-    state_path().exists() || Path::new(DNS_SETUP_PLIST).exists()
+    state_path().exists() || Path::new(DNS_SETUP_PLIST).exists() || Path::new(WATCH_PLIST).exists()
 }
 
-pub fn setup(runtime: &Runtime, address: &DnsAddress) -> io::Result<()> {
-    crate::dns_setup_shared::setup(runtime, address, DNS_SETUP_FIRST_PORT_FILE, SETUP_LEFT)
+pub fn setup(runtime: &Runtime, address: &DnsAddress, home: &Path) -> io::Result<()> {
+    crate::dns_setup_shared::setup_with_home(
+        runtime,
+        address,
+        DNS_SETUP_FIRST_PORT_FILE,
+        SETUP_LEFT,
+        home,
+    )
 }
 
 pub use crate::dns_setup_shared::remove;
 
-pub(crate) fn apply_work(nameserver: IpAddr, port: u16) -> Result<(), Failure> {
+pub(crate) fn apply_work(
+    nameserver: IpAddr,
+    port: u16,
+    home: Option<&Path>,
+) -> Result<(), Failure> {
     let lock = lock().at(false)?;
     let kept = State::read().at(false)?;
     if !kept.as_ref().is_some_and(|state| state.owns_anchor)
@@ -82,6 +99,11 @@ pub(crate) fn apply_work(nameserver: IpAddr, port: u16) -> Result<(), Failure> {
         state
     };
 
+    if let Some(home) = home {
+        state.home = Some(home.to_string_lossy().into_owned());
+        state.write().at(true)?;
+    }
+
     let (setup_port, held) = pick_ports(setup_port_count()).at(true)?;
     state.port = Some(setup_port);
     state.write().at(true)?;
@@ -92,8 +114,11 @@ pub(crate) fn apply_work(nameserver: IpAddr, port: u16) -> Result<(), Failure> {
     fail_point("job").at(true)?;
     install_helper().at(true)?;
     install_job().at(true)?;
+    install_watch_job().at(true)?;
     fail_point("check").at(true)?;
-    check_redirect(held, setup_port).at(true)?;
+    if !lo0_skipped().at(true)? {
+        check_redirect(held, setup_port).at(true)?;
+    }
     write_port_file(setup_port).at(true)?;
     flush();
     until_resolver(|resolver| {
@@ -132,11 +157,18 @@ pub fn undo() {
 }
 
 fn undo_work() -> Result<(), Failure> {
-    if !state_path().exists() && !Path::new(DNS_SETUP_PLIST).exists() && !job_loaded() {
+    if !state_path().exists()
+        && !Path::new(DNS_SETUP_PLIST).exists()
+        && !Path::new(WATCH_PLIST).exists()
+        && !job_loaded()
+        && !daemon_loaded(WATCH_JOB)
+    {
         return Ok(());
     }
     let lock = lock().at(false)?;
     let state = State::read().at(false)?;
+    bootout_watch_job().at(true)?;
+    remove_file(Path::new(WATCH_PLIST)).at(true)?;
     bootout_job().at(true)?;
     remove_file(Path::new(DNS_SETUP_PLIST)).at(true)?;
     remove_file(Path::new(DNS_SETUP_FIRST_PORT_FILE)).at(true)?;
@@ -171,7 +203,12 @@ fn remove_lock(lock: std::fs::File) {
 
 fn loopback(state: &mut State, at_boot: bool) -> io::Result<()> {
     fail_point("addresses")?;
-    remove_addresses(&state.had_addresses)?;
+    let added = if lo0_skipped()? {
+        state.added.clone()
+    } else {
+        BTreeSet::new()
+    };
+    remove_addresses_keeping(&state.had_addresses, &added)?;
     fail_point("firewall")?;
     load_rules(state, at_boot)
 }
@@ -179,6 +216,8 @@ fn loopback(state: &mut State, at_boot: bool) -> io::Result<()> {
 #[derive(Debug, Default)]
 struct State {
     had_addresses: BTreeSet<Ipv4Addr>,
+    added: BTreeSet<Ipv4Addr>,
+    home: Option<String>,
     boot: String,
     token: Option<String>,
     loaded_main: Option<String>,
@@ -242,6 +281,12 @@ impl State {
         for address in &self.had_addresses {
             let _ = writeln!(text, "address {address}");
         }
+        for address in &self.added {
+            let _ = writeln!(text, "added {address}");
+        }
+        if let Some(home) = &self.home {
+            let _ = writeln!(text, "home {}", home.replace('\n', "\\n"));
+        }
         let _ = writeln!(text, "boot {}", self.boot);
         if let Some(token) = &self.token {
             let _ = writeln!(text, "token {token}");
@@ -268,6 +313,12 @@ impl StateLines for State {
                     self.had_addresses.insert(address);
                 }
             }
+            "added" => {
+                if let Ok(address) = value.parse() {
+                    self.added.insert(address);
+                }
+            }
+            "home" => self.home = Some(value.replace("\\n", "\n")),
             "boot" => value.clone_into(&mut self.boot),
             "token" => self.token = Some(value.to_owned()),
             "port" => self.port = value.parse().ok(),
@@ -301,11 +352,18 @@ fn backup_path() -> PathBuf {
 }
 
 fn remove_addresses(had: &BTreeSet<Ipv4Addr>) -> io::Result<()> {
+    remove_addresses_keeping(had, &BTreeSet::new())
+}
+
+fn remove_addresses_keeping(
+    had: &BTreeSet<Ipv4Addr>,
+    added: &BTreeSet<Ipv4Addr>,
+) -> io::Result<()> {
     for address in lo0_addresses()?
         .into_iter()
         .filter(|address| in_setup_range(*address))
     {
-        if !had.contains(&address) {
+        if !had.contains(&address) && !added.contains(&address) {
             checked(IFCONFIG, &["lo0", "-alias", &address.to_string()])?;
         }
     }
@@ -331,6 +389,75 @@ fn lo0_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
         .filter_map(|line| line.trim().strip_prefix("inet "))
         .filter_map(|rest| rest.split_whitespace().next()?.parse().ok())
         .collect())
+}
+
+fn lo0_skipped() -> io::Result<bool> {
+    Ok(pf_skips_lo0(&pf_show(&[
+        "-s",
+        "Interfaces",
+        "-i",
+        "lo0",
+        "-v",
+    ])?))
+}
+
+pub fn watch(runtime: &Runtime) -> ! {
+    loop {
+        if let Err(err) = watch_once(runtime) {
+            eprintln!("noos: noos dns setup --watch: {err}");
+        }
+        thread::sleep(WATCH_INTERVAL);
+    }
+}
+
+fn watch_once(runtime: &Runtime) -> io::Result<()> {
+    let _lock = lock()?;
+    let Some(mut state) = State::read()? else {
+        return Ok(());
+    };
+    let skipped = lo0_skipped()?;
+    let on_lo0 = lo0_addresses()?;
+    let served = served_addresses(runtime, &state);
+    let changes = lo0_changes(skipped, &on_lo0, &served, &state.added);
+    let before = state.added.clone();
+    let applied = apply_lo0_changes(&mut state, changes);
+    let written = if state.added == before {
+        Ok(())
+    } else {
+        state.write()
+    };
+    applied.and(written)
+}
+
+fn served_addresses(runtime: &Runtime, state: &State) -> BTreeSet<Ipv4Addr> {
+    let Some(home) = state.home.as_deref() else {
+        return BTreeSet::new();
+    };
+    let config = Config::new(PathBuf::from(home));
+    let dns = runtime.block_on(async {
+        let mut client = Client::connect(&config).await?;
+        client.dns().await
+    });
+    match dns {
+        Ok(dns) if dns.on => dns
+            .services
+            .into_iter()
+            .map(|service| service.address)
+            .collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+fn apply_lo0_changes(state: &mut State, changes: noos_node::Lo0Changes) -> io::Result<()> {
+    for address in changes.remove {
+        checked(IFCONFIG, &["lo0", "-alias", &address.to_string()])?;
+        state.added.remove(&address);
+    }
+    for address in changes.add {
+        checked(IFCONFIG, &["lo0", "alias", &address.to_string()])?;
+        state.added.insert(address);
+    }
+    Ok(())
 }
 
 fn load_rules(state: &mut State, at_boot: bool) -> io::Result<()> {
@@ -686,13 +813,21 @@ fn install_helper() -> io::Result<()> {
 }
 
 fn install_job() -> io::Result<()> {
-    let plist = Path::new(DNS_SETUP_PLIST);
-    std::fs::create_dir_all(plist.parent().expect("a path with a parent"))?;
-    std::fs::write(plist, plist_text())?;
-    std::os::unix::fs::chown(plist, Some(0), Some(0))?;
-    std::fs::set_permissions(plist, std::fs::Permissions::from_mode(0o644))?;
-    bootout_job()?;
-    let path = plist.to_string_lossy();
+    install_daemon(DNS_SETUP_JOB, DNS_SETUP_PLIST, "--boot", false)
+}
+
+fn install_watch_job() -> io::Result<()> {
+    install_daemon(WATCH_JOB, WATCH_PLIST, "--watch", true)
+}
+
+fn install_daemon(label: &str, plist: &str, action: &str, keep_alive: bool) -> io::Result<()> {
+    let path = Path::new(plist);
+    std::fs::create_dir_all(path.parent().expect("a path with a parent"))?;
+    std::fs::write(path, daemon_plist_text(label, action, keep_alive))?;
+    std::os::unix::fs::chown(path, Some(0), Some(0))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
+    bootout_daemon(label)?;
+    let path = path.to_string_lossy();
     if checked(LAUNCHCTL, &["bootstrap", "system", &path]).is_ok() {
         return Ok(());
     }
@@ -700,14 +835,22 @@ fn install_job() -> io::Result<()> {
 }
 
 fn bootout_job() -> io::Result<()> {
-    if !job_loaded() {
+    bootout_daemon(DNS_SETUP_JOB)
+}
+
+fn bootout_watch_job() -> io::Result<()> {
+    bootout_daemon(WATCH_JOB)
+}
+
+fn bootout_daemon(label: &str) -> io::Result<()> {
+    if !daemon_loaded(label) {
         return Ok(());
     }
-    let result = checked(LAUNCHCTL, &["bootout", &format!("system/{DNS_SETUP_JOB}")]);
-    if job_loaded() {
+    let result = checked(LAUNCHCTL, &["bootout", &format!("system/{label}")]);
+    if daemon_loaded(label) {
         result.map(|_| ())?;
         return Err(io::Error::other(format!(
-            "launchd still has the job {DNS_SETUP_JOB}"
+            "launchd still has the job {label}"
         )));
     }
     Ok(())
@@ -742,27 +885,36 @@ pub fn job_ran(shown: &str) -> bool {
 }
 
 fn job_loaded() -> bool {
-    checked(LAUNCHCTL, &["print", &format!("system/{DNS_SETUP_JOB}")]).is_ok()
+    daemon_loaded(DNS_SETUP_JOB)
 }
 
-fn plist_text() -> String {
+fn daemon_loaded(label: &str) -> bool {
+    checked(LAUNCHCTL, &["print", &format!("system/{label}")]).is_ok()
+}
+
+fn daemon_plist_text(label: &str, action: &str, keep_alive: bool) -> String {
+    let keep_alive = if keep_alive {
+        "\t<key>KeepAlive</key>\n\t<true/>\n"
+    } else {
+        ""
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>{DNS_SETUP_JOB}</string>
+	<string>{label}</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>{HELPER}</string>
 		<string>dns</string>
 		<string>setup</string>
-		<string>--boot</string>
+		<string>{action}</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
-</dict>
+{keep_alive}</dict>
 </plist>
 "#
     )
