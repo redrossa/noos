@@ -362,7 +362,9 @@ impl ProtocolHandler for JoinHandler {
 
         let answer = self.admit(dialler, secret, joiner, counter).await;
         let name = match answer {
-            JoinMessage::Accepted { .. } => JoinedName::held(&self.store),
+            JoinMessage::Accepted { network, .. } => {
+                JoinedName::held(&self.store, NetworkId::from_bytes(network))
+            }
             _ => JoinedName::none(),
         };
 

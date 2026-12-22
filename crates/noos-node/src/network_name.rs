@@ -120,8 +120,11 @@ impl From<&NameChange> for WireChange {
 pub(crate) struct JoinedName(Option<WireChange>);
 
 impl JoinedName {
-    pub(crate) fn held(network: &NetworkStore) -> Self {
-        let held = network.network_name().and_then(|(_, change)| change);
+    pub(crate) fn held(store: &NetworkStore, accepted: NetworkId) -> Self {
+        let held = store
+            .network_name()
+            .filter(|(network, _)| *network == accepted)
+            .and_then(|(_, change)| change);
         Self(held.as_ref().map(WireChange::from))
     }
 
@@ -178,12 +181,15 @@ impl NetworkNameStore {
     }
 
     fn holds(&self, network: NetworkId) -> bool {
+        let Some(hold) = self.hold else {
+            return false;
+        };
         let mut kept = self.lock();
         if !kept.networks.contains(&network) {
             kept.networks.push(network);
         }
-        self.hold
-            .and_then(|hold| kept.networks.get(hold.checked_sub(1)?))
+        hold.checked_sub(1)
+            .and_then(|index| kept.networks.get(index))
             .is_some_and(|held| *held == network)
     }
 
