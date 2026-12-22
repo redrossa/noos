@@ -78,7 +78,7 @@ fn until_lookups_sent(nameserver: IpAddr, port: u16, wait: Duration) -> io::Resu
     let result = (|| {
         write_resolver_at(&probe, IpAddr::V4(Ipv4Addr::LOCALHOST), probe_port)?;
         flush();
-        answer_lookups(&socket, wait, &format!("check.{domain}:80"))
+        answer_lookups(&socket, wait, &format!("check.{domain}"))
             .map_err(|()| lookups_not_sent(nameserver, port))
     })();
     let removed = remove_file(&probe);
@@ -101,9 +101,9 @@ fn answer_lookups(socket: &UdpSocket, wait: Duration, name: &str) -> Result<(), 
         if !asking {
             asking = true;
             let done = done_tx.clone();
-            let name = name.to_owned();
+            let host = format!("{name}:80");
             drop(thread::spawn(move || {
-                let _ = name.to_socket_addrs();
+                let _ = host.to_socket_addrs();
                 let _ = done.send(());
             }));
         }
@@ -112,7 +112,7 @@ fn answer_lookups(socket: &UdpSocket, wait: Duration, name: &str) -> Result<(), 
             .set_read_timeout(Some(left.min(Duration::from_millis(200))))
             .map_err(|_| ())?;
         match socket.recv_from(&mut query) {
-            Ok((read, peer)) if read >= 4 => {
+            Ok((read, peer)) if asks_for(&query[..read], name) => {
                 query[2..4].copy_from_slice(&[0x81, 0x83]);
                 return socket
                     .send_to(&query[..read], peer)
@@ -126,6 +126,26 @@ fn answer_lookups(socket: &UdpSocket, wait: Duration, name: &str) -> Result<(), 
             Err(_) => return Err(()),
         }
     }
+}
+
+fn asks_for(query: &[u8], name: &str) -> bool {
+    let mut labels = Vec::new();
+    let mut at = 12;
+    loop {
+        let Some(&len) = query.get(at) else {
+            return false;
+        };
+        let len = usize::from(len);
+        if len == 0 {
+            break;
+        }
+        let Some(label) = query.get(at + 1..at + 1 + len) else {
+            return false;
+        };
+        labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
+        at += 1 + len;
+    }
+    query.len() >= 12 && labels.join(".") == name
 }
 
 fn lookups_not_sent(nameserver: IpAddr, port: u16) -> io::Error {
