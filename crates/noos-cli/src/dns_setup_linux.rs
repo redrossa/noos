@@ -26,6 +26,7 @@ pub const ENV_TEST_DNS_SETUP_SYSTEM: &str = "NOOS_TEST_DNS_SETUP_SYSTEM";
 const LINK: &str = DNS_INTERFACE;
 const OLD_LINK: &str = "noos-dns";
 const MTU: &str = "65535";
+const RESOLVER_ADDRESS: &str = "127.77.255.255/32";
 const INTERFACE_FILE: &str = DNS_SETUP_LINUX_INTERFACE_FILE;
 
 const STATE_DIR: &str = "/var/lib/noos";
@@ -487,15 +488,59 @@ fn set_up_interface(server: &str, owner: u32, ipv6: bool) -> io::Result<()> {
             .map_err(|err| io::Error::other(format!("{disable}: {err}")))?;
     }
     checked(ip(), &["link", "set", LINK, "mtu", MTU, "up"])?;
-    let source = format!("{DNS_INTERFACE_NET}/32");
-    checked(ip(), &["address", "replace", &source, "dev", LINK])?;
+    checked(
+        ip(),
+        &[
+            "address",
+            "replace",
+            RESOLVER_ADDRESS,
+            "dev",
+            LINK,
+            "scope",
+            "site",
+        ],
+    )?;
+    let source = DNS_INTERFACE_NET.to_string();
+    checked(
+        ip(),
+        &[
+            "address",
+            "replace",
+            &format!("{source}/32"),
+            "dev",
+            LINK,
+            "scope",
+            "host",
+        ],
+    )?;
     let net = format!("{DNS_INTERFACE_NET}/{DNS_INTERFACE_NET_PREFIX}");
-    checked(ip(), &["route", "replace", &net, "dev", LINK])?;
+    checked(
+        ip(),
+        &["route", "replace", &net, "dev", LINK, "src", &source],
+    )?;
     if ipv6 {
-        let source6 = format!("{DNS_INTERFACE_NET6}/128");
-        checked(ip(), &["-6", "address", "replace", &source6, "dev", LINK])?;
+        let source6 = DNS_INTERFACE_NET6.to_string();
+        checked(
+            ip(),
+            &[
+                "-6",
+                "address",
+                "replace",
+                &format!("{source6}/128"),
+                "dev",
+                LINK,
+                "nodad",
+                "preferred_lft",
+                "0",
+            ],
+        )?;
         let net6 = format!("{DNS_INTERFACE_NET6}/{DNS_INTERFACE_NET6_PREFIX}");
-        checked(ip(), &["-6", "route", "replace", &net6, "dev", LINK])?;
+        checked(
+            ip(),
+            &[
+                "-6", "route", "replace", &net6, "dev", LINK, "src", &source6,
+            ],
+        )?;
     }
     for args in [
         ["dns", LINK, server],
