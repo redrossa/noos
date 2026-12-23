@@ -795,9 +795,10 @@ fn a_connection_from_an_address_that_is_not_this_devices_reaches_nothing() {
             "no connection reached the node: {address}"
         );
         assert!(!test.ever_established, "the client was never connected");
-        assert!(
-            !test.client().is_open(),
-            "the client's connection was refused: {address}"
+        assert_eq!(
+            test.client().state(),
+            State::SynSent,
+            "nothing answered the client: {address}"
         );
         assert_eq!(sockets(&test), 0, "{address}");
     }
