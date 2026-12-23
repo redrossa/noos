@@ -1,4 +1,7 @@
-use std::process::Output;
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    process::Output,
+};
 
 #[track_caller]
 pub fn quiet_success(output: Output, args: &[&str]) -> String {
@@ -39,17 +42,53 @@ pub fn assert_failed_with(output: &Output, args: &[&str], code: i32, stderr: &st
     );
 }
 
-pub fn dns_listing(server: &str, lines: &[(&str, std::net::Ipv4Addr, u16, bool)]) -> String {
-    use std::fmt::Write as _;
-    let width = lines.iter().map(|(name, ..)| name.len()).max().unwrap_or(0) + 2;
-    let addresses: Vec<String> = lines
+pub fn dns_listing(server: &str, lines: &[(&str, Ipv4Addr, u16, bool)]) -> String {
+    let entries: Vec<(&str, String, bool)> = lines
         .iter()
-        .map(|(_, address, port, _)| format!("{address}:{port}"))
+        .map(|(name, address, port, listening)| (*name, format!("{address}:{port}"), *listening))
         .collect();
-    let address_width = addresses.iter().map(String::len).max().unwrap_or(0) + 2;
+    listing_of(server, &entries)
+}
+
+pub fn interface_address6(address: Ipv4Addr) -> Ipv6Addr {
+    let [a, b, c, n] = address.octets();
+    assert_eq!([a, b, c], [100, 77, 0], "{address} is on the interface");
+    Ipv6Addr::new(0xfd6e, 0x6f6f, 0x7300, 0x77, 0, 0, 0, n.into())
+}
+
+pub fn dns_interface_listing(
+    server: &str,
+    lines: &[(&str, Ipv4Addr, u16, bool)],
+    ipv6: bool,
+) -> String {
+    let mut entries = Vec::new();
+    for (name, address, port, listening) in lines {
+        entries.push((*name, format!("{address}:{port}"), *listening));
+        if ipv6 {
+            let address6 = interface_address6(*address);
+            entries.push((*name, format!("[{address6}]:{port}"), *listening));
+        }
+    }
+    listing_of(server, &entries)
+}
+
+fn listing_of(server: &str, entries: &[(&str, String, bool)]) -> String {
+    use std::fmt::Write as _;
+    let width = entries
+        .iter()
+        .map(|(name, ..)| name.len())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let address_width = entries
+        .iter()
+        .map(|(_, address, _)| address.len())
+        .max()
+        .unwrap_or(0)
+        + 2;
 
     let mut text = format!("on, answering on {server}\n");
-    for ((name, _, _, listening), address) in lines.iter().zip(&addresses) {
+    for (name, address, listening) in entries {
         let state = if *listening {
             "listening"
         } else {

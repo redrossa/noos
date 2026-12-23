@@ -2,6 +2,7 @@ mod common;
 mod config;
 mod connect;
 mod connections;
+mod dns_interface;
 mod dnsd;
 #[cfg(unix)]
 #[path = "../support/fake_machine.rs"]

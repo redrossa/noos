@@ -18,6 +18,9 @@ use crate::tcp::{
     PORT_COUNT, free_port, has_ipv6, loopback_hosts, loopback_ips, next_port, v4, v6,
 };
 
+#[cfg(target_os = "linux")]
+mod interface;
+
 const WAIT: Duration = Duration::from_secs(10);
 
 const PROBE: Duration = Duration::from_secs(1);
@@ -308,6 +311,8 @@ fn exchange(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     A(Ipv4Addr),
+    #[cfg(target_os = "linux")]
+    Aaaa(Ipv6Addr),
     NoRecords,
     NxDomain,
     Refused,
@@ -317,17 +322,22 @@ fn expected(query: &Message, outcome: Outcome) -> Message {
     let question = query.questions[0].clone();
     let (authoritative, rcode) = match outcome {
         Outcome::A(_) | Outcome::NoRecords => (AA, NOERROR),
+        #[cfg(target_os = "linux")]
+        Outcome::Aaaa(_) => (AA, NOERROR),
         Outcome::NxDomain => (AA, NXDOMAIN),
         Outcome::Refused => (0, REFUSED),
     };
+    let record = |rtype: u16, data: Vec<u8>| Record {
+        name: question.name.clone(),
+        rtype,
+        class: IN,
+        ttl: 10,
+        data,
+    };
     let answers = match outcome {
-        Outcome::A(address) => vec![Record {
-            name: question.name.clone(),
-            rtype: A,
-            class: IN,
-            ttl: 10,
-            data: address.octets().to_vec(),
-        }],
+        Outcome::A(address) => vec![record(A, address.octets().to_vec())],
+        #[cfg(target_os = "linux")]
+        Outcome::Aaaa(address) => vec![record(AAAA, address.octets().to_vec())],
         _ => Vec::new(),
     };
     Message {
@@ -528,9 +538,14 @@ struct Joined {
 
 impl Joined {
     fn start() -> Self {
+        Self::start_with(|_| ())
+    }
+
+    fn start_with(change: impl FnOnce(&mut Noos)) -> Self {
         let inviter = Inviter::spawn();
         let home = tempfile::tempdir().expect("temp NOOS_HOME");
         let mut run = Noos::in_dir(&home);
+        change(&mut run);
         let shown = answer_on_a_port_of_its_own(&mut run);
         quiet(&mut run, &["join", &inviter.invite().to_string()]);
         quiet(&mut run, &["dns", "on"]);
@@ -552,7 +567,11 @@ impl Joined {
     }
 
     fn named() -> Self {
-        let mut joined = Self::start();
+        Self::named_with(|_| ())
+    }
+
+    fn named_with(change: impl FnOnce(&mut Noos)) -> Self {
+        let mut joined = Self::start_with(change);
         quiet(&mut joined.run, &["net", "name", "reno"]);
         joined
     }

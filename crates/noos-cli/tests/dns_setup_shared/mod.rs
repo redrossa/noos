@@ -29,7 +29,23 @@ pub const WAIT: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 pub const ATTEMPT: Duration = Duration::from_secs(2);
 
+#[cfg(unix)]
+pub const BEFORE_SETUP: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 1);
+
+#[cfg(target_os = "linux")]
+pub const FIRST: Ipv4Addr = Ipv4Addr::new(100, 77, 0, 1);
+#[cfg(not(target_os = "linux"))]
 pub const FIRST: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 1);
+
+#[cfg(target_os = "linux")]
+pub const SECOND: Ipv4Addr = Ipv4Addr::new(100, 77, 0, 2);
+#[cfg(target_os = "macos")]
+pub const SECOND: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 2);
+
+#[cfg(target_os = "linux")]
+pub const UNASSIGNED: Ipv4Addr = Ipv4Addr::new(100, 77, 0, 200);
+#[cfg(target_os = "macos")]
+pub const UNASSIGNED: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 200);
 
 pub fn needs_rights(action: &str) -> String {
     format!("noos: noos dns {action} needs administrator rights\n")
@@ -81,8 +97,15 @@ pub fn sudo(args: &[&str]) -> (bool, String) {
 
 #[cfg(unix)]
 pub fn curl(url: &str) -> Option<String> {
+    curl_with(&[], url)
+}
+
+#[cfg(unix)]
+pub fn curl_with(options: &[&str], url: &str) -> Option<String> {
     let output = Command::new("curl")
-        .args(["-sS", "--max-time", "2", url])
+        .args(["-sS", "--max-time", "2"])
+        .args(options)
+        .arg(url)
         .stdin(Stdio::null())
         .output()
         .expect("run curl");
@@ -95,15 +118,22 @@ pub fn curl(url: &str) -> Option<String> {
 #[cfg(unix)]
 #[track_caller]
 pub fn until_curl(url: &str, label: &str) {
+    until_curl_with(&[], url, label);
+}
+
+#[cfg(unix)]
+#[track_caller]
+pub fn until_curl_with(options: &[&str], url: &str, label: &str) {
     let deadline = Instant::now() + WAIT;
     loop {
-        let got = curl(url);
+        let got = curl_with(options, url);
         if got.as_deref() == Some(label) {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "`curl {url}` printed {got:?}, not {label:?}"
+            "`curl {} {url}` printed {got:?}, not {label:?}",
+            options.join(" ")
         );
         thread::sleep(Duration::from_millis(100));
     }
@@ -486,6 +516,15 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
+#[cfg(unix)]
+pub use support::outputs::dns_listing as loopback_listing;
+
+#[cfg(target_os = "linux")]
+pub fn listing(server: &str, lines: &[(&str, Ipv4Addr, u16, bool)]) -> String {
+    support::outputs::dns_interface_listing(server, lines, true)
+}
+
+#[cfg(not(target_os = "linux"))]
 pub use support::outputs::dns_listing as listing;
 
 pub struct Network {
@@ -641,13 +680,13 @@ pub fn each_address_goes_to_its_own_service<D: Device>(a_listening: bool) {
     let (a, b) = (Http::serve("a on this node"), Http::serve("b on a member"));
     net.this.quiet(&["expose", "a", &a.tcp()]);
     net.this.quiet(&["dns", "on"]);
-    net.this.until_dns(&listing(
+    net.this.until_dns(&loopback_listing(
         &net.this.server(),
-        &[("a", FIRST, a.port, a_listening)],
+        &[("a", BEFORE_SETUP, a.port, a_listening)],
     ));
     net.member.quiet(&["expose", "b", &b.tcp()]);
     net.this.setup();
-    let second = Ipv4Addr::new(127, 77, 0, 2);
+    let second = SECOND;
     net.this.until_dns(&listing(
         &net.this.server(),
         &[("a", FIRST, a.port, true), ("b", second, b.port, true)],
@@ -674,7 +713,7 @@ pub fn a_connection_no_node_accepts_is_closed_without_any_bytes<D: Device>(extra
 
     for other in [port].into_iter().chain(crate::other_ports()) {
         closed_without_any_bytes(at(FIRST, other));
-        unreachable(at(Ipv4Addr::new(127, 77, 0, 200), other));
+        unreachable(at(UNASSIGNED, other));
         extra(other);
     }
 }

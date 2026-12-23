@@ -57,10 +57,12 @@ pub use config::{
     ENV_TEST_RUN_KEEP, NETWORK_LOCAL, NetworkMode, Platform, Shared, TreeAddress,
 };
 pub use dns::{
-    DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT, DNS_SETUP_FIRST_PORT_FILE, DNS_SETUP_JOB,
-    DNS_SETUP_LAST_ADDRESS, DNS_SETUP_LAST_PORT, DNS_SETUP_LINUX_PORT_FILE, DNS_SETUP_PLIST,
+    DNS_INTERFACE, DNS_INTERFACE_NET, DNS_INTERFACE_NET_PREFIX, DNS_INTERFACE_NET6,
+    DNS_INTERFACE_NET6_PREFIX, DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT,
+    DNS_SETUP_FIRST_PORT_FILE, DNS_SETUP_JOB, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_LAST_PORT,
+    DNS_SETUP_LINUX_INTERFACE_FILE, DNS_SETUP_LINUX_PORT_FILE, DNS_SETUP_PLIST,
     DNS_SETUP_PORT_FILE, DNS_SETUP_UNIT, DNS_SETUP_UNIT_FILE, Dns, DnsService, Lo0Changes,
-    dns_setup_port, lo0_changes, pf_skips_lo0,
+    dns_interface_address, dns_interface_address6, dns_setup_port, lo0_changes, pf_skips_lo0,
 };
 pub use error::{Error, Result};
 pub use forward::join_streams;

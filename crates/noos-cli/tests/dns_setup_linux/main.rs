@@ -4,19 +4,26 @@
 mod shared;
 
 use shared::{
-    ATTEMPT, Background, Device, FIRST, Http, Machine, Network, WAIT, answer_ssh, at,
-    closed_without_any_bytes, free_port, get, listing, machine_lock, on_ci, run, sudo, unreachable,
-    until_answered, until_curl,
+    ATTEMPT, Background, Device, FIRST, Http, Machine, Network, SECOND, Serving, UNASSIGNED, WAIT,
+    answer_ssh, at, closed_without_any_bytes, curl, free_port, get, listing, loopback_listing,
+    machine_lock, on_ci, run, sudo, unreachable, until_answered, until_curl, until_curl_with,
 };
+
+use shared::support::outputs::{dns_interface_listing, interface_address6};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{
+        IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
+    },
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Barrier, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -24,6 +31,69 @@ use std::{
 const UNIT: &str = "noos-dns.service";
 
 const TABLE: &str = "table ip noos";
+
+const INTERFACE: &str = "noos0";
+
+const NET: &str = "100.77.0.0/24";
+
+const NET6: &str = "fd6e:6f6f:7300:77::/64";
+
+fn has_interface() -> bool {
+    Path::new("/sys/class/net").join(INTERFACE).exists()
+}
+
+fn uid() -> String {
+    run("id", &["-u"]).1.trim().to_owned()
+}
+
+fn interface_owner() -> String {
+    std::fs::read_to_string(Path::new("/sys/class/net").join(INTERFACE).join("owner"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+fn routed_to_interface(family: &str, net: &str) -> bool {
+    run("ip", &[family, "route", "show"])
+        .1
+        .lines()
+        .any(|line| line.starts_with(&format!("{net} dev {INTERFACE} ")))
+}
+
+fn route_get(address: IpAddr) -> String {
+    run("ip", &["route", "get", &address.to_string()]).1
+}
+
+fn v6(address: Ipv4Addr) -> IpAddr {
+    IpAddr::V6(interface_address6(address))
+}
+
+fn both(address: Ipv4Addr) -> [IpAddr; 2] {
+    [IpAddr::V4(address), v6(address)]
+}
+
+#[track_caller]
+fn interface_is_made_for_this_user() {
+    assert!(
+        run("ip", &["link", "show", INTERFACE]).0,
+        "`ip link show {INTERFACE}` shows it"
+    );
+    assert_eq!(
+        interface_owner(),
+        uid(),
+        "{INTERFACE} belongs to the user who ran `noos dns setup`"
+    );
+    assert!(
+        routed_to_interface("-4", NET),
+        "`ip route` shows {NET} going to {INTERFACE}:\n{}",
+        run("ip", &["-4", "route", "show"]).1
+    );
+    assert!(
+        routed_to_interface("-6", NET6),
+        "`ip -6 route` shows {NET6} going to {INTERFACE}:\n{}",
+        run("ip", &["-6", "route", "show"]).1
+    );
+}
 
 fn restart_resolved() -> bool {
     sudo(&["systemctl", "reset-failed", "systemd-resolved.service"]);
@@ -142,30 +212,43 @@ pub(crate) fn until_looked_up(name: &str, address: Ipv4Addr) {
     }
 }
 
+fn resolvectl_addresses(shown: &str, name: &str) -> BTreeSet<IpAddr> {
+    let mut found = BTreeSet::new();
+    for line in shown.lines() {
+        let line = line.split(" --").next().unwrap_or_default().trim();
+        let line = line.strip_prefix(&format!("{name}:")).unwrap_or(line);
+        found.extend(
+            line.split_whitespace()
+                .filter_map(|word| word.parse::<IpAddr>().ok()),
+        );
+    }
+    found
+}
+
 #[track_caller]
-fn until_resolvectl_shows(name: &str, address: Ipv4Addr) {
-    let expected = format!("{name}: {address}");
+fn until_resolvectl_shows_all(name: &str, addresses: &[IpAddr]) {
+    let expected: BTreeSet<IpAddr> = addresses.iter().copied().collect();
     let deadline = Instant::now() + WAIT;
     loop {
         let (ok, shown) = run("resolvectl", &["query", name]);
-        let first = shown
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .split(" --")
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        if ok && first == expected {
+        let first = shown.lines().next().unwrap_or_default().trim();
+        if ok
+            && first.starts_with(&format!("{name}: "))
+            && resolvectl_addresses(&shown, name) == expected
+        {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "`resolvectl query {name}` printed:\n{shown}\nexpected its first line to be {expected:?}"
+            "`resolvectl query {name}` printed:\n{shown}\nexpected it to show {expected:?}"
         );
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[track_caller]
+fn until_resolvectl_shows(name: &str, address: Ipv4Addr) {
+    until_resolvectl_shows_all(name, &both(address));
 }
 
 fn getent(name: &str) -> Vec<String> {
@@ -187,16 +270,24 @@ fn reaches(addr: SocketAddr) -> bool {
 fn is_set_up() -> bool {
     unit_known()
         || has_table()
+        || has_interface()
         || run("resolvectl", &["domain"])
             .1
             .split_whitespace()
             .any(|domain| domain == "~noos")
 }
 
-const SYSCTLS: [&str; 3] = [
+const IPV6_OFF: [&str; 2] = [
+    "/proc/sys/net/ipv6/conf/all/disable_ipv6",
+    "/proc/sys/net/ipv6/conf/default/disable_ipv6",
+];
+
+const SYSCTLS: [&str; 5] = [
     "/proc/sys/net/ipv4/conf/all/route_localnet",
     "/proc/sys/net/ipv4/conf/lo/route_localnet",
     "/proc/sys/net/ipv4/ip_forward",
+    IPV6_OFF[0],
+    IPV6_OFF[1],
 ];
 
 const TREES: [&str; 5] = [
@@ -284,11 +375,30 @@ fn links() -> BTreeSet<String> {
         .collect()
 }
 
+fn routes() -> Vec<String> {
+    let mut found = Vec::new();
+    for family in ["-4", "-6"] {
+        found.extend(
+            run("ip", &[family, "route", "show", "table", "all"])
+                .1
+                .lines()
+                .filter(|line| {
+                    line.contains("noos")
+                        || line.contains("100.77.0.")
+                        || line.contains("fd6e:6f6f:7300:77:")
+                })
+                .map(str::to_owned),
+        );
+    }
+    found
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Snapshot {
     ruleset: String,
     resolved: (String, String),
     links: BTreeSet<String>,
+    routes: Vec<String>,
     files: BTreeMap<PathBuf, Entry>,
     folders: BTreeMap<String, BTreeSet<String>>,
     sysctls: BTreeMap<String, String>,
@@ -311,15 +421,19 @@ impl Snapshot {
 
     #[track_caller]
     fn kept(&self, before: &Snapshot) {
-        let mut now = tables(&self.ruleset);
+        let now = tables(&self.ruleset);
         assert!(
-            now.remove(TABLE).is_some(),
-            "the setup added the nftables table `ip noos`"
+            !now.contains_key(TABLE),
+            "the setup added no nftables table `ip noos`"
         );
         assert_eq!(
             now,
             tables(&before.ruleset),
-            "every other nftables table is as it was"
+            "every nftables table is as it was"
+        );
+        assert!(
+            self.links.contains(INTERFACE),
+            "the setup made the link {INTERFACE}"
         );
         assert_eq!(
             self.sysctls, before.sysctls,
@@ -351,6 +465,7 @@ impl Device for Snapshot {
                 run("resolvectl", &["domain"]).1,
             ),
             links: links(),
+            routes: routes(),
             files,
             folders: FOLDERS
                 .into_iter()
@@ -383,6 +498,8 @@ impl Device for Snapshot {
             Some("systemd-resolved running")
         } else if !has_nft() {
             Some("nft installed")
+        } else if !Path::new("/dev/net/tun").exists() {
+            Some("/dev/net/tun")
         } else {
             None
         };
@@ -412,7 +529,7 @@ impl Device for Snapshot {
 }
 
 fn clean(before: &Snapshot) {
-    if unit_known() || has_table() {
+    if unit_known() || has_table() || has_interface() {
         sudo(&[env!("CARGO_BIN_EXE_noos"), "dns", "remove", "--apply"]);
     }
     if before.unit == "not-found" && unit_known() {
@@ -493,7 +610,52 @@ pub(crate) fn other_ports() -> Vec<u16> {
 fn setup_reaches_a_service_on_this_node_by_name_at_any_port() {
     shared::reaches_a_service_on_this_node::<Snapshot>(|| {
         assert_eq!(getent("next.reno.noos"), [FIRST.to_string()]);
+        interface_is_made_for_this_user();
     });
+}
+
+#[test]
+fn setup_makes_noos0_for_the_user_with_the_routes_of_every_address_a_name_resolves_to() {
+    let Some(machine) = Snapshot::machine() else {
+        return;
+    };
+    let (_net, _server, _expected) = shared::next_is_set_up("next on noos0");
+    interface_is_made_for_this_user();
+    Snapshot::take().kept(&machine.before);
+    until_resolvectl_shows("next.reno.noos", FIRST);
+    for address in [FIRST, Ipv4Addr::new(100, 77, 0, 254)]
+        .into_iter()
+        .flat_map(both)
+    {
+        let shown = route_get(address);
+        assert!(
+            shown.contains(&format!(" dev {INTERFACE} ")),
+            "`ip route get {address}` shows it going to {INTERFACE}: {shown}"
+        );
+    }
+    until_curl("http://next.reno.noos/", "next on noos0");
+}
+
+#[test]
+fn programs_that_use_only_ipv4_or_only_ipv6_reach_a_service_by_name_at_any_port() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let (_net, server, _expected) = shared::next_is_set_up("next over either");
+    until_resolvectl_shows("next.reno.noos", FIRST);
+    for family in ["-4", "-6"] {
+        until_curl_with(&[family], "http://next.reno.noos/", "next over either");
+        for port in [server.port].into_iter().chain(other_ports()) {
+            until_curl_with(
+                &[family],
+                &format!("http://next.reno.noos:{port}/"),
+                "next over either",
+            );
+        }
+    }
+    for port in [server.port, 22, 443] {
+        until_answered(SocketAddr::new(v6(FIRST), port), "next over either");
+    }
 }
 
 #[test]
@@ -560,14 +722,16 @@ fn ssh_reaches_the_ssh_server_of_a_service_by_name() {
             .output()
             .expect("run ssh");
         let said = String::from_utf8_lossy(&output.stderr);
-        if said.contains(&format!("Connecting to ssh.reno.noos [{FIRST}] port 22."))
-            && said.contains("remote software version noos_test_sshd")
-        {
+        let connecting = both(FIRST).into_iter().any(|address| {
+            said.contains(&format!("Connecting to ssh.reno.noos [{address}] port 22."))
+        });
+        if connecting && said.contains("remote software version noos_test_sshd") {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "`ssh ssh.reno.noos` didn't reach the server at {FIRST} port 22:\n{said}"
+            "`ssh ssh.reno.noos` didn't reach the server at {FIRST} or {} port 22:\n{said}",
+            v6(FIRST)
         );
         thread::sleep(Duration::from_millis(100));
     }
@@ -589,6 +753,7 @@ fn a_service_at_a_port_below_1024_is_listening_after_setup() {
         .until_dns(&listing(&net.this.server(), &[("low", FIRST, low, true)]));
     for port in [low].into_iter().chain(other_ports()) {
         closed_without_any_bytes(at(FIRST, port));
+        closed_without_any_bytes(SocketAddr::new(v6(FIRST), port));
     }
 }
 
@@ -610,51 +775,45 @@ fn addresses_above_127_77_0_254_are_reached_at_any_port() {
     let (at_last, at_above) = (Http::serve("at .254"), Http::serve("at .255"));
     net.this.quiet(&["expose", "last", &at_last.tcp()]);
     net.this.quiet(&["dns", "on"]);
-    net.this.until_dns(&listing(
+    net.this.until_dns(&loopback_listing(
         &net.this.server(),
         &[("last", last, at_last.port, true)],
     ));
     net.this.quiet(&["expose", "above", &at_above.tcp()]);
-
-    net.this.setup();
-
-    net.this.until_dns(&listing(
+    net.this.until_dns(&loopback_listing(
         &net.this.server(),
         &[
             ("above", above, at_above.port, true),
             ("last", last, at_last.port, true),
         ],
     ));
-    until_looked_up("above.reno.noos", above);
+
+    net.this.setup();
+
+    net.this.until_dns(&listing(
+        &net.this.server(),
+        &[
+            ("above", SECOND, at_above.port, true),
+            ("last", FIRST, at_last.port, true),
+        ],
+    ));
+    until_looked_up("above.reno.noos", SECOND);
     until_curl("http://above.reno.noos/", "at .255");
     for port in [at_last.port, at_above.port]
         .into_iter()
         .chain(other_ports())
     {
-        until_answered(at(last, port), "at .254");
-        until_answered(at(above, port), "at .255");
-    }
-    drop(net);
-
-    let end = Ipv4Addr::new(127, 77, 255, 254);
-    let net = Network::start_with(|node| node.env("NOOS_TEST_DNS_ADDRESSES", "127.77.255.254"));
-    let at_end = Http::serve("at the end");
-    net.this.quiet(&["expose", "end", &at_end.tcp()]);
-    net.this.setup();
-    net.this.until_dns(&listing(
-        &net.this.server(),
-        &[("end", end, at_end.port, true)],
-    ));
-    until_curl("http://end.reno.noos/", "at the end");
-    for port in [at_end.port].into_iter().chain(other_ports()) {
-        until_answered(at(end, port), "at the end");
+        until_answered(at(FIRST, port), "at .254");
+        until_answered(at(SECOND, port), "at .255");
+        until_answered(SocketAddr::new(v6(SECOND), port), "at .255");
     }
 }
 
 #[test]
 fn a_connection_no_node_accepts_is_closed_without_any_bytes_at_any_port() {
     shared::a_connection_no_node_accepts_is_closed_without_any_bytes::<Snapshot>(|other| {
-        unreachable(at(Ipv4Addr::new(127, 77, 3, 7), other));
+        closed_without_any_bytes(SocketAddr::new(v6(FIRST), other));
+        unreachable(SocketAddr::new(v6(UNASSIGNED), other));
     });
 }
 
@@ -683,10 +842,12 @@ fn setup_is_kept_by_the_system() {
     until_looked_up("kept.reno.noos", FIRST);
     let gone = free_port();
     sudo(&["systemctl", "stop", UNIT]);
-    sudo(&["nft", "delete", "table", "ip", "noos"]);
-    assert!(!has_table(), "the test took the ports' rules away");
+    sudo(&["ip", "link", "delete", INTERFACE]);
+    assert!(!has_interface(), "the test took {INTERFACE} away");
+    assert!(!routed_to_interface("-4", NET), "its route went with it");
     unreachable(at(FIRST, gone));
     assert!(sudo(&["systemctl", "start", UNIT]).0, "the unit runs");
+    interface_is_made_for_this_user();
 
     net.this.until_dns(&listing(
         &net.this.server(),
@@ -1214,7 +1375,7 @@ fn setup_again_points_lookups_where_the_node_answers_now() {
 
     let second = Http::serve("after the restart");
     net.this.quiet(&["expose", "second", &second.tcp()]);
-    let address = Ipv4Addr::new(127, 77, 0, 2);
+    let address = SECOND;
     net.this.until_dns(&listing(
         &net.this.server(),
         &[
@@ -1271,6 +1432,7 @@ fn setup_with_a_restrictive_umask_reaches_a_service_at_any_port() {
 struct Sink {
     port: u16,
     got: Arc<Mutex<Vec<u8>>>,
+    taken: Arc<AtomicUsize>,
     _background: Background,
 }
 
@@ -1288,10 +1450,13 @@ impl Sink {
             .expect("a listener that can be stopped");
         let got = Arc::new(Mutex::new(Vec::new()));
         let keeping = Arc::clone(&got);
+        let taken = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&taken);
         let background = Background::spawn(move |stopping| {
             while !Background::stopped(&stopping) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        counting.fetch_add(1, Ordering::SeqCst);
                         let keeping = Arc::clone(&keeping);
                         thread::spawn(move || {
                             let _ = stream.set_nonblocking(false);
@@ -1311,8 +1476,13 @@ impl Sink {
         Ok(Self {
             port: addr.port(),
             got,
+            taken,
             _background: background,
         })
+    }
+
+    fn taken(&self) -> usize {
+        self.taken.load(Ordering::SeqCst)
     }
 
     fn got(&self) -> Vec<u8> {
@@ -1369,7 +1539,17 @@ fn remove_undoes_everything_setup_did() {
     net.this.quiet(&["dns", "remove"]);
 
     assert_eq!(net.this.dns(), "off\n");
-    assert!(!has_table(), "the nftables table `ip noos` is gone");
+    assert!(!has_table(), "there is no nftables table `ip noos`");
+    assert!(
+        !run("ip", &["link", "show", INTERFACE]).0,
+        "`ip link show {INTERFACE}` fails"
+    );
+    assert!(!routed_to_interface("-4", NET), "`ip route` has no {NET}");
+    assert!(
+        !routed_to_interface("-6", NET6),
+        "`ip -6 route` has no {NET6}"
+    );
+    assert_eq!(routes(), machine.before.routes, "no route of noos is left");
     assert_eq!(
         unit_property("LoadState"),
         "not-found",
@@ -1482,4 +1662,467 @@ fn remove_whose_node_cannot_start_says_so_and_runs_again() {
     shared::remove_whose_node_cannot_start::<Snapshot>("device", || {
         assert!(!unit_known(), "the device's setup is undone");
     });
+}
+
+const PEER: &str = "noos-peer0";
+
+const PEER_TABLE: &str = "5277";
+
+struct Peer;
+
+impl Peer {
+    fn add() -> Self {
+        let peer = Peer;
+        for args in [
+            &["ip", "link", "add", PEER, "type", "dummy"][..],
+            &["ip", "link", "set", PEER, "up"],
+            &["ip", "address", "add", "100.77.0.1/32", "dev", PEER],
+            &["ip", "route", "add", "100.77.0.2/32", "dev", PEER],
+            &[
+                "ip",
+                "route",
+                "add",
+                "100.77.0.3/32",
+                "dev",
+                PEER,
+                "table",
+                PEER_TABLE,
+            ],
+            &["ip", "rule", "add", "pref", PEER_TABLE, "table", PEER_TABLE],
+        ] {
+            assert!(sudo(args).0, "`sudo {}`", args.join(" "));
+        }
+        peer
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        sudo(&["ip", "rule", "delete", "pref", PEER_TABLE]);
+        sudo(&["ip", "link", "delete", PEER]);
+    }
+}
+
+#[test]
+fn no_name_takes_an_address_another_interface_has_a_more_specific_route_for() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let peer = Peer::add();
+    let theirs: Vec<IpAddr> = (1..=3)
+        .map(|n| IpAddr::V4(Ipv4Addr::new(100, 77, 0, n)))
+        .collect();
+    let routed: Vec<String> = theirs.iter().map(|address| route_get(*address)).collect();
+    let their_listener =
+        TcpListener::bind((Ipv4Addr::new(100, 77, 0, 1), 0)).expect("listen on the peer's address");
+    let net = Network::start();
+    let (a, b) = (
+        Http::serve("a past the peer"),
+        Http::serve("b past the peer"),
+    );
+    net.this.quiet(&["expose", "a", &a.tcp()]);
+
+    net.this.setup();
+
+    let (fourth, fifth) = (Ipv4Addr::new(100, 77, 0, 4), Ipv4Addr::new(100, 77, 0, 5));
+    net.this
+        .until_dns(&listing(&net.this.server(), &[("a", fourth, a.port, true)]));
+    net.this.quiet(&["expose", "b", &b.tcp()]);
+    net.this.until_dns(&listing(
+        &net.this.server(),
+        &[("a", fourth, a.port, true), ("b", fifth, b.port, true)],
+    ));
+    until_resolvectl_shows("a.reno.noos", fourth);
+    until_resolvectl_shows("b.reno.noos", fifth);
+    for port in [a.port].into_iter().chain(other_ports()) {
+        until_curl(&format!("http://a.reno.noos:{port}/"), "a past the peer");
+    }
+    until_curl("http://b.reno.noos/", "b past the peer");
+    for (address, shown) in theirs.into_iter().zip(routed) {
+        assert_eq!(
+            route_get(address),
+            shown,
+            "connections to {address} still go where they did"
+        );
+    }
+    let theirs = their_listener.local_addr().expect("its address");
+    let _client = TcpStream::connect_timeout(&theirs, WAIT)
+        .unwrap_or_else(|err| panic!("a connection to {theirs} is made: {err}"));
+    their_listener
+        .accept()
+        .expect("the program on the peer's address takes the connection");
+    drop(peer);
+}
+
+const DOWNLOAD: u64 = 100 * 1024 * 1024;
+
+const BLOCK: u64 = 65_521;
+
+fn block() -> Vec<u8> {
+    (0..BLOCK)
+        .map(|at| at.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_be_bytes()[0])
+        .collect()
+}
+
+struct Download {
+    port: u16,
+    _serving: Serving,
+}
+
+impl Download {
+    fn serve() -> Self {
+        let listener =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, free_port())).expect("listen for the download");
+        let port = listener.local_addr().expect("its address").port();
+        let block = Arc::new(block());
+        let serving = Serving::start(listener, move |mut stream| {
+            let block = Arc::clone(&block);
+            thread::spawn(move || {
+                let mut left = DOWNLOAD;
+                while left > 0 {
+                    let len = left.min(BLOCK);
+                    let bytes = &block[..usize::try_from(len).expect("a block's length")];
+                    if stream.write_all(bytes).is_err() {
+                        return;
+                    }
+                    left -= len;
+                }
+            });
+            true
+        });
+        Self {
+            port,
+            _serving: serving,
+        }
+    }
+
+    fn tcp(&self) -> String {
+        format!("tcp:127.0.0.1:{}", self.port)
+    }
+}
+
+fn downloaded(addr: SocketAddr, block: &[u8]) -> Result<u64, String> {
+    let mut stream =
+        TcpStream::connect_timeout(&addr, WAIT).map_err(|err| format!("connect: {err}"))?;
+    stream
+        .set_read_timeout(Some(WAIT))
+        .map_err(|err| err.to_string())?;
+    let mut buffer = vec![0; 1 << 16];
+    let mut at: u64 = 0;
+    loop {
+        let read = match stream.read(&mut buffer) {
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("after {at} bytes: {err}")),
+        };
+        if read == 0 {
+            return Ok(at);
+        }
+        for byte in &buffer[..read] {
+            let expected = block[usize::try_from(at % BLOCK).expect("an offset in the block")];
+            if *byte != expected {
+                return Err(format!("byte {at} is {byte}, not {expected}"));
+            }
+            at += 1;
+        }
+    }
+}
+
+#[track_caller]
+fn by_name(name: &str, port: u16, address: Ipv4Addr) -> Vec<SocketAddr> {
+    let expected: BTreeSet<SocketAddr> = both(address)
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let found: BTreeSet<SocketAddr> = (name, port)
+            .to_socket_addrs()
+            .map_or_default(Iterator::collect);
+        if found == expected {
+            return found.into_iter().collect();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{name} resolves to {found:?}, not {expected:?}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[track_caller]
+fn fifty_at_once(addr: SocketAddr, label: &str) {
+    const AT_ONCE: usize = 50;
+    let opened = Barrier::new(AT_ONCE);
+    let got: Vec<Result<String, String>> = thread::scope(|scope| {
+        let opened = &opened;
+        let threads: Vec<_> = (0..AT_ONCE)
+            .map(|_| {
+                scope.spawn(move || {
+                    opened.wait();
+                    let stream = TcpStream::connect_timeout(&addr, WAIT);
+                    opened.wait();
+                    let mut stream = stream.map_err(|err| format!("connect: {err}"))?;
+                    stream
+                        .set_read_timeout(Some(WAIT))
+                        .map_err(|err| err.to_string())?;
+                    stream
+                        .write_all(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+                        .map_err(|err| format!("send: {err}"))?;
+                    let mut answer = Vec::new();
+                    stream
+                        .read_to_end(&mut answer)
+                        .map_err(|err| format!("read: {err}"))?;
+                    let answer = String::from_utf8_lossy(&answer).into_owned();
+                    answer
+                        .split_once("\r\n\r\n")
+                        .map(|(_, body)| body.to_owned())
+                        .ok_or_else(|| format!("not an HTTP answer: {answer:?}"))
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().expect("a connection's thread"))
+            .collect()
+    });
+    for (k, got) in got.into_iter().enumerate() {
+        assert_eq!(
+            got.as_deref(),
+            Ok(label),
+            "connection {k} of {AT_ONCE} opened at once to {addr}"
+        );
+    }
+}
+
+#[test]
+fn a_100_mib_download_by_name_arrives_whole_and_50_connections_at_once_all_reach_it() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let net = Network::start();
+    let download = Download::serve();
+    let many = Http::serve("one of fifty");
+    net.this.quiet(&["expose", "big", &download.tcp()]);
+    net.this.quiet(&["expose", "many", &many.tcp()]);
+
+    net.this.setup();
+
+    net.this.until_dns(&listing(
+        &net.this.server(),
+        &[
+            ("big", FIRST, download.port, true),
+            ("many", SECOND, many.port, true),
+        ],
+    ));
+    let block = block();
+    for addr in by_name("big.reno.noos", download.port, FIRST) {
+        assert_eq!(
+            downloaded(addr, &block),
+            Ok(DOWNLOAD),
+            "the download from {addr} arrives whole and unchanged"
+        );
+    }
+    for addr in by_name("many.reno.noos", many.port, SECOND) {
+        fifty_at_once(addr, "one of fifty");
+    }
+}
+
+#[test]
+fn setup_again_changes_nothing_else() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let (net, _server, expected) = shared::next_is_set_up("set up twice");
+    until_curl("http://next.reno.noos/", "set up twice");
+    let once = Snapshot::take();
+
+    net.this.setup();
+
+    net.this.until_dns(&expected);
+    until_curl("http://next.reno.noos/", "set up twice");
+    assert_eq!(Snapshot::take(), once, "the second setup changed nothing");
+    interface_is_made_for_this_user();
+}
+
+#[test]
+fn while_the_node_is_stopped_a_connection_by_name_fails_and_reaches_nothing_else() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let (net, server, _expected) = shared::next_is_set_up("while running");
+    until_curl("http://next.reno.noos/", "while running");
+    let wildcard = Sink::first_free(Ipv4Addr::UNSPECIFIED, 40_000);
+    let wildcard6 = (40_000..=40_999)
+        .find_map(|port| Sink::on(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))).ok())
+        .expect("a port on [::] from 40000 to 40999 that is free");
+
+    net.this.stop();
+
+    assert_eq!(
+        curl("http://next.reno.noos/"),
+        None,
+        "`curl http://next.reno.noos/` fails"
+    );
+    for port in [server.port, wildcard.port, wildcard6.port]
+        .into_iter()
+        .chain(other_ports())
+    {
+        for address in both(FIRST) {
+            unreachable(SocketAddr::new(address, port));
+        }
+    }
+    for sink in [&wildcard, &wildcard6] {
+        assert_eq!(
+            sink.taken(),
+            0,
+            "a listener on port {} took none",
+            sink.port
+        );
+    }
+    assert!(has_interface(), "{INTERFACE} is still there");
+}
+
+#[test]
+fn with_ipv6_off_setup_gives_names_only_their_ipv4_address() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    if !on_ci() {
+        eprintln!(
+            "skipped: it turns IPv6 off on every interface, which takes their IPv6 addresses \
+             away, so it runs only on CI"
+        );
+        return;
+    }
+    let net = Network::start();
+    let server = Http::serve("over IPv4 alone");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
+    for path in IPV6_OFF {
+        assert!(
+            sudo(&["sh", "-c", "printf 1 > \"$1\"", "sh", path]).0,
+            "turn IPv6 off with {path}"
+        );
+    }
+
+    net.this.setup();
+
+    net.this.until_dns(&dns_interface_listing(
+        &net.this.server(),
+        &[("next", FIRST, server.port, true)],
+        false,
+    ));
+    until_looked_up("next.reno.noos", FIRST);
+    until_resolvectl_shows_all("next.reno.noos", &[IpAddr::V4(FIRST)]);
+    assert!(routed_to_interface("-4", NET), "`ip route` shows {NET}");
+    assert!(
+        !routed_to_interface("-6", NET6),
+        "`ip -6 route` has no {NET6}"
+    );
+    for port in [server.port].into_iter().chain(other_ports()) {
+        until_curl(&format!("http://next.reno.noos:{port}/"), "over IPv4 alone");
+    }
+}
+
+struct EarlierSetup;
+
+const EARLIER_SETUP: &str = r#"set -e
+exe=$1 server=$2 port=$3
+state="port $port
+server $server"
+[ -d /var/lib/noos ] || state="$state
+made state-dir"
+[ -d /usr/local/libexec ] || state="$state
+made helper-dir"
+[ -d /etc/systemd/system ] || state="$state
+made unit-dir"
+mkdir -p /var/lib/noos
+chmod 755 /var/lib/noos
+printf '%s\n' "$state" > /var/lib/noos/dns-setup.state
+chmod 600 /var/lib/noos/dns-setup.state
+printf '%s\n' "$port" > /var/lib/noos/dns-setup-port
+chmod 644 /var/lib/noos/dns-setup-port
+ip link add noos-dns type dummy
+if [ -e /proc/sys/net/ipv6/conf/noos-dns/disable_ipv6 ]; then
+    printf 1 > /proc/sys/net/ipv6/conf/noos-dns/disable_ipv6
+fi
+ip address replace 127.77.255.255/32 dev noos-dns scope site
+ip link set noos-dns up
+resolvectl dns noos-dns "$server"
+resolvectl domain noos-dns '~noos'
+resolvectl default-route noos-dns false
+resolvectl llmnr noos-dns no
+resolvectl mdns noos-dns no
+resolvectl dnssec noos-dns no
+resolvectl dnsovertls noos-dns no
+printf 'table ip noos {\n\tchain output {\n\t\ttype nat hook output priority -100;\n\t\tip daddr 127.77.0.0/16 tcp dport != %s dnat to :%s\n\t}\n}\n' "$port" "$port" | nft -f -
+mkdir -p /usr/local/libexec /etc/systemd/system
+cp "$exe" /usr/local/libexec/noos-dns
+chmod 755 /usr/local/libexec/noos-dns
+printf '[Unit]\nDescription=Reach the noos network'"'"'s services by name at any port\nAfter=network.target systemd-resolved.service\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/libexec/noos-dns dns setup --boot\n\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/noos-dns.service
+chmod 644 /etc/systemd/system/noos-dns.service
+systemctl daemon-reload
+systemctl enable noos-dns.service
+"#;
+
+impl EarlierSetup {
+    fn make(server: &str) -> Self {
+        let port = (40_000..=40_999)
+            .find(|port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, *port)).is_ok())
+            .expect("a free port from 40000 to 40999");
+        assert!(
+            sudo(&[
+                "sh",
+                "-c",
+                EARLIER_SETUP,
+                "sh",
+                env!("CARGO_BIN_EXE_noos"),
+                server,
+                &port.to_string(),
+            ])
+            .0,
+            "make the setup an earlier noos made"
+        );
+        assert!(has_table(), "the earlier setup has its table");
+        Self
+    }
+}
+
+#[test]
+fn setup_on_a_device_set_up_by_an_earlier_noos_removes_its_table_and_reaches_names_through_noos0() {
+    let Some(machine) = Snapshot::machine() else {
+        return;
+    };
+    let net = Network::start();
+    let server = Http::serve("set up again");
+    net.this.quiet(&["expose", "next", &server.tcp()]);
+    let _earlier = EarlierSetup::make(&net.this.server());
+    net.this.quiet(&["dns", "on"]);
+
+    net.this.setup();
+
+    assert!(!has_table(), "`sudo nft list ruleset` shows no noos table");
+    assert_eq!(
+        tables(&ruleset()),
+        tables(&machine.before.ruleset),
+        "every other nftables table is as it was"
+    );
+    assert!(
+        !links().contains("noos-dns"),
+        "the earlier setup's link noos-dns is gone"
+    );
+    interface_is_made_for_this_user();
+    net.this.until_dns(&listing(
+        &net.this.server(),
+        &[("next", FIRST, server.port, true)],
+    ));
+    until_resolvectl_shows("next.reno.noos", FIRST);
+    for port in [server.port].into_iter().chain(other_ports()) {
+        until_curl(&format!("http://next.reno.noos:{port}/"), "set up again");
+    }
+
+    net.this.quiet(&["dns", "remove"]);
+
+    assert_eq!(net.this.dns(), "off\n");
+    assert_eq!(Snapshot::take(), machine.before, "the device is as it was");
 }
