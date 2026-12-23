@@ -438,12 +438,7 @@ fn a_connection_to_an_address_without_a_name_reaches_nothing() {
     );
 }
 
-#[test]
-fn while_dns_is_off_a_connection_is_closed() {
-    let mut test = Test::new();
-    test.store.set_on(false).expect("turn dns off");
-    test.connect(v4());
-
+fn closed_before_reaching_the_node(test: &mut Test) {
     assert!(
         test.connection().is_none(),
         "no connection reached the node"
@@ -452,6 +447,15 @@ fn while_dns_is_off_a_connection_is_closed() {
         test.until(|test| !test.client().is_open()),
         "the client's connection was closed"
     );
+}
+
+#[test]
+fn while_dns_is_off_a_connection_is_closed() {
+    let mut test = Test::new();
+    test.store.set_on(false).expect("turn dns off");
+    test.connect(v4());
+
+    closed_before_reaching_the_node(&mut test);
     assert!(!test.ever_established, "the client was never connected");
 }
 
@@ -1011,14 +1015,7 @@ fn a_connection_whose_client_is_no_longer_allowed_when_it_opens_is_not_handed_ov
     );
     test.connect(v4());
 
-    assert!(
-        test.connection().is_none(),
-        "no connection reached the node"
-    );
-    assert!(
-        test.until(|test| !test.client().is_open()),
-        "the client's connection was closed"
-    );
+    closed_before_reaching_the_node(&mut test);
     assert!(
         *calls.lock().unwrap_or_else(PoisonError::into_inner) >= 2,
         "the client was checked again before the node took it"
