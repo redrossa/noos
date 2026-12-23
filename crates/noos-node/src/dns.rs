@@ -128,6 +128,7 @@ pub struct Dns {
 pub struct DnsService {
     pub name: SocketName,
     pub address: Ipv4Addr,
+    pub address6: Option<Ipv6Addr>,
     pub port: u16,
     pub listening: bool,
 }

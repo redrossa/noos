@@ -14,7 +14,7 @@ use crate::{
     sockets::address_from_text,
 };
 use iroh::EndpointId;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::{
     io::{ReadHalf, WriteHalf},
     time::{Duration, timeout},
@@ -565,6 +565,7 @@ impl Client {
                         Ok(DnsService {
                             name: socket_name(&service.name)?,
                             address,
+                            address6: service.address6.map(Ipv6Addr::from),
                             port: service.port,
                             listening: service.listening,
                         })

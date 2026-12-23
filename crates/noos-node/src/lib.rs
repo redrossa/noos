@@ -3,6 +3,8 @@ mod client;
 mod config;
 mod connections;
 mod dns;
+#[cfg(target_os = "linux")]
+mod dns_interface;
 mod dnsd;
 mod error;
 mod exchange;
