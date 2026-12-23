@@ -966,7 +966,7 @@ fn forwarded_reaches_nothing(namespace: &Namespace, url: &str) {
 struct Forwarding {
     namespace: Namespace,
     server: Http,
-    _net: Network,
+    net: Network,
 }
 
 impl Forwarding {
@@ -993,7 +993,7 @@ impl Forwarding {
         Self {
             namespace,
             server,
-            _net: net,
+            net,
         }
     }
 
@@ -1039,6 +1039,39 @@ fn connections_forwarded_from_another_network_reach_no_service() {
 
 const MASQUERADE: &str = "noos_test_masquerade";
 
+struct FullTunnel;
+
+impl FullTunnel {
+    const RULE: [&str; 5] = ["rule", "add", "table", "main", "suppress_prefixlength"];
+
+    fn add() -> Self {
+        for family in ["-4", "-6"] {
+            let mut args = vec!["ip", family];
+            args.extend(Self::RULE);
+            args.push("0");
+            assert!(sudo(&args).0, "`sudo {}`", args.join(" "));
+        }
+        FullTunnel
+    }
+}
+
+impl Drop for FullTunnel {
+    fn drop(&mut self) {
+        for family in ["-4", "-6"] {
+            sudo(&[
+                "ip",
+                family,
+                "rule",
+                "delete",
+                "table",
+                "main",
+                "suppress_prefixlength",
+                "0",
+            ]);
+        }
+    }
+}
+
 #[test]
 fn connections_forwarded_and_masqueraded_from_another_network_reach_no_service() {
     let Some(_machine) = Snapshot::machine() else {
@@ -1081,12 +1114,22 @@ fn connections_forwarded_and_masqueraded_from_another_network_reach_no_service()
     forwarding.reaches_nothing();
     forwarding.local_clients_reach_next();
 
+    let tunnel = FullTunnel::add();
+    forwarding.reaches_nothing();
+    forwarding.local_clients_reach_next();
+    forwarding.net.this.setup();
+    forwarding.reaches_nothing();
+    forwarding.local_clients_reach_next();
+
     sudo(&["systemctl", "stop", UNIT]);
     sudo(&["ip", "link", "delete", INTERFACE]);
     for (family, line) in rules() {
         delete_rule(&family, &line);
     }
+    drop(tunnel);
+    let _before_noos = FullTunnel::add();
     assert!(sudo(&["systemctl", "start", UNIT]).0, "the unit runs");
+    let _after_noos = FullTunnel::add();
     interface_is_made_for_this_user();
     forwarding.local_clients_reach_next();
     forwarding.reaches_nothing();

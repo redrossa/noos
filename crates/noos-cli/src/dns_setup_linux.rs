@@ -574,6 +574,14 @@ fn set_up_interface(server: &str, owner: u32, ipv6: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn guard_rules(_net: &str, _prefix: &str, _shown: &str) -> Vec<String> {
+    Vec::new()
+}
+
+fn noos_rules(_shown: &str, _net: &str) -> Vec<String> {
+    Vec::new()
+}
+
 fn rules<'a>(net: &'a str, prefix: &'a str) -> [Vec<&'a str>; 3] {
     [
         vec![
@@ -736,7 +744,7 @@ WantedBy=multi-user.target
 
 #[cfg(test)]
 mod tests {
-    use super::{State, link_routes, parse_system};
+    use super::{State, guard_rules, link_routes, noos_rules, parse_system};
     use crate::dns_setup_shared::StateLines;
 
     #[test]
@@ -810,5 +818,99 @@ mod tests {
             "127.0.0.1:5353"
         ));
         assert!(!link_routes("", "127.0.0.1:5353"));
+    }
+
+    const SHOWN: &str = "0:\tfrom all lookup local\n\
+        5210:\tfrom all fwmark 0x80000/0xff0000 lookup main\n\
+        5230:\tfrom all fwmark 0x80000/0xff0000 lookup default\n\
+        5250:\tfrom all fwmark 0x80000/0xff0000 unreachable\n\
+        5270:\tfrom all lookup 52\n\
+        32766:\tfrom all lookup main\n\
+        32767:\tfrom all lookup default\n";
+
+    #[test]
+    fn the_guard_comes_first_and_looks_up_every_table_the_rules_use() {
+        assert_eq!(
+            guard_rules("100.77.0.0/24", "24", SHOWN),
+            [
+                "pref 0 to 100.77.0.0/24 iif lo goto 1",
+                "pref 0 to 100.77.0.0/24 lookup main suppress_prefixlength 24",
+                "pref 0 to 100.77.0.0/24 lookup default suppress_prefixlength 24",
+                "pref 0 to 100.77.0.0/24 lookup 52 suppress_prefixlength 24",
+                "pref 0 to 100.77.0.0/24 unreachable",
+                "pref 1 to 100.77.0.0/24 nop",
+            ]
+        );
+        assert_eq!(
+            guard_rules(
+                "fd6e:6f6f:7300:77::/64",
+                "64",
+                "0:\tfrom all lookup local\n"
+            ),
+            [
+                "pref 0 to fd6e:6f6f:7300:77::/64 iif lo goto 1",
+                "pref 0 to fd6e:6f6f:7300:77::/64 lookup main suppress_prefixlength 64",
+                "pref 0 to fd6e:6f6f:7300:77::/64 unreachable",
+                "pref 1 to fd6e:6f6f:7300:77::/64 nop",
+            ],
+            "main is looked up even when no rule names it"
+        );
+    }
+
+    #[test]
+    fn the_guard_does_not_look_up_its_own_tables_twice() {
+        let shown = format!(
+            "0:\tfrom all lookup local\n\
+             0:\tfrom all to 100.77.0.0/24 iif lo goto 1\n\
+             0:\tfrom all to 100.77.0.0/24 lookup main suppress_prefixlength 24\n\
+             0:\tfrom all to 100.77.0.0/24 lookup 52 suppress_prefixlength 24\n\
+             0:\tfrom all to 100.77.0.0/24 unreachable\n\
+             0:\tfrom all lookup main suppress_prefixlength 0\n\
+             0:\tfrom all not fwmark 0xca6c lookup 51820\n\
+             1:\tfrom all to 100.77.0.0/24 nop\n{}",
+            &SHOWN[SHOWN.find("5210").expect("a rule")..]
+        );
+        assert_eq!(
+            guard_rules("100.77.0.0/24", "24", &shown),
+            [
+                "pref 0 to 100.77.0.0/24 iif lo goto 1",
+                "pref 0 to 100.77.0.0/24 lookup main suppress_prefixlength 24",
+                "pref 0 to 100.77.0.0/24 lookup 51820 suppress_prefixlength 24",
+                "pref 0 to 100.77.0.0/24 lookup default suppress_prefixlength 24",
+                "pref 0 to 100.77.0.0/24 lookup 52 suppress_prefixlength 24",
+                "pref 0 to 100.77.0.0/24 unreachable",
+                "pref 1 to 100.77.0.0/24 nop",
+            ]
+        );
+        assert_eq!(
+            noos_rules(&shown, "100.77.0.0/24"),
+            [
+                "pref 0 to 100.77.0.0/24 iif lo goto 1",
+                "pref 0 to 100.77.0.0/24 lookup main suppress_prefixlength 24",
+                "pref 0 to 100.77.0.0/24 lookup 52 suppress_prefixlength 24",
+                "pref 0 to 100.77.0.0/24 unreachable",
+                "pref 1 to 100.77.0.0/24 nop",
+            ]
+        );
+    }
+
+    #[test]
+    fn rules_of_noos_are_told_apart_by_their_range_and_priority() {
+        let shown = "0:\tfrom all lookup local\n\
+            0:\tfrom all to 100.77.0.0/24 unreachable\n\
+            0:\tfrom all to 100.77.1.0/24 unreachable\n\
+            5:\tfrom all to 100.77.0.0/24 lookup 7\n\
+            1:\tfrom all to 100.77.0.0/24 nop\n\
+            32763:\tfrom all to 100.77.0.0/24 iif lo lookup main\n";
+        assert_eq!(
+            noos_rules(shown, "100.77.0.0/24"),
+            [
+                "pref 0 to 100.77.0.0/24 unreachable",
+                "pref 1 to 100.77.0.0/24 nop",
+                "pref 32763 to 100.77.0.0/24 iif lo lookup main",
+            ],
+            "the guard's rules and those an earlier noos put before main"
+        );
+        assert_eq!(noos_rules("", "100.77.0.0/24"), Vec::<String>::new());
     }
 }
