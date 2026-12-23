@@ -247,6 +247,22 @@ fn read_from(stream: &mut TcpStream, test: &mut Test, len: usize) -> Vec<u8> {
     got
 }
 
+fn write_in_background(stream: &TcpStream, bytes: Vec<u8>) -> thread::JoinHandle<()> {
+    let mut stream = stream.try_clone().expect("a second handle");
+    thread::spawn(move || {
+        let mut at = 0;
+        while at < bytes.len() {
+            match stream.write(&bytes[at..]) {
+                Ok(size) => at += size,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_micros(100));
+                }
+                Err(error) => panic!("writing to the client: {error}"),
+            }
+        }
+    })
+}
+
 fn v4() -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(100, 77, 0, 1))
 }
@@ -296,22 +312,7 @@ fn megabytes_cross_both_ways_whole_and_in_order() {
     );
 
     let down = pattern(3 << 20);
-    let writer = {
-        let mut stream = stream.try_clone().expect("a second handle");
-        let down = down.clone();
-        thread::spawn(move || {
-            let mut at = 0;
-            while at < down.len() {
-                match stream.write(&down[at..]) {
-                    Ok(size) => at += size,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_micros(100));
-                    }
-                    Err(error) => panic!("writing to the client: {error}"),
-                }
-            }
-        })
-    };
+    let writer = write_in_background(&stream, down.clone());
     assert!(
         test.received(down.len()) == down,
         "the client got it all in order"
@@ -382,22 +383,32 @@ fn the_client_closing_its_end_ends_the_stream_to_the_node() {
     assert_eq!(test.received(5), b"after");
 }
 
-#[test]
-fn the_node_dropping_its_end_unread_resets_the_connection() {
+fn node_drops_its_end_unread() -> Test {
     let mut test = Test::new();
     let stream = test.connected(v4());
     test.client().send_slice(b"unread").expect("send");
     test.settled();
     drop(stream);
+    test
+}
+
+fn client_sends_more(test: &mut Test) {
     for _ in 0..3 {
         let _ = test.client().send_slice(b"more");
         test.settled();
     }
+}
 
-    assert!(
-        test.until(|test| test.client().state() == State::Closed),
-        "the client's connection is reset"
-    );
+fn reset(test: &mut Test) -> bool {
+    test.until(|test| test.client().state() == State::Closed)
+}
+
+#[test]
+fn the_node_dropping_its_end_unread_resets_the_connection() {
+    let mut test = node_drops_its_end_unread();
+    client_sends_more(&mut test);
+
+    assert!(reset(&mut test), "the client's connection is reset");
 }
 
 #[test]
@@ -618,22 +629,7 @@ fn a_client_that_reads_late_still_gets_everything() {
     let mut test = Test::new();
     let stream = test.connected(v4());
     let down = pattern(4 << 20);
-    let writer = {
-        let mut stream = stream.try_clone().expect("a second handle");
-        let down = down.clone();
-        thread::spawn(move || {
-            let mut at = 0;
-            while at < down.len() {
-                match stream.write(&down[at..]) {
-                    Ok(size) => at += size,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_micros(100));
-                    }
-                    Err(error) => panic!("writing to the client: {error}"),
-                }
-            }
-        })
-    };
+    let writer = write_in_background(&stream, down.clone());
     let waiting = Clock::now() + Duration::from_secs(1);
     test.until(|_| Clock::now() > waiting);
 
@@ -646,16 +642,9 @@ fn a_client_that_reads_late_still_gets_everything() {
 
 #[test]
 fn the_node_resetting_its_end_resets_the_connection() {
-    let mut test = Test::new();
-    let stream = test.connected(v4());
-    test.client().send_slice(b"unread").expect("send");
-    test.settled();
-    drop(stream);
+    let mut test = node_drops_its_end_unread();
 
-    assert!(
-        test.until(|test| test.client().state() == State::Closed),
-        "the client's connection is reset"
-    );
+    assert!(reset(&mut test), "the client's connection is reset");
 }
 
 #[test]
@@ -667,15 +656,9 @@ fn bytes_the_client_sends_after_the_node_closed_its_end_reset_the_connection() {
         test.until(|test| !test.client().may_recv()),
         "the client sees the end of the stream"
     );
-    for _ in 0..3 {
-        let _ = test.client().send_slice(b"more");
-        test.settled();
-    }
+    client_sends_more(&mut test);
 
-    assert!(
-        test.until(|test| test.client().state() == State::Closed),
-        "the client's connection is reset"
-    );
+    assert!(reset(&mut test), "the client's connection is reset");
 }
 
 #[test]
