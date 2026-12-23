@@ -28,9 +28,9 @@ const OLD_LINK: &str = "noos-dns";
 const MTU: &str = "65535";
 const RESOLVER_ADDRESS: &str = "127.77.255.255/32";
 const INTERFACE_FILE: &str = DNS_SETUP_LINUX_INTERFACE_FILE;
-const RULE_THIS_DEVICE: &str = "32763";
-const RULE_MORE_SPECIFIC: &str = "32764";
-const RULE_UNREACHABLE: &str = "32765";
+const RULE_GUARD: &str = "0";
+const RULE_PAST_GUARD: &str = "1";
+const RULES_BEFORE_MAIN: [&str; 3] = ["32763", "32764", "32765"];
 
 const STATE_DIR: &str = "/var/lib/noos";
 const STATE_FILE: &str = "/var/lib/noos/dns-setup.state";
@@ -574,64 +574,78 @@ fn set_up_interface(server: &str, owner: u32, ipv6: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn guard_rules(_net: &str, _prefix: &str, _shown: &str) -> Vec<String> {
-    Vec::new()
+fn shown_rule(line: &str) -> Option<(&str, &str)> {
+    let (pref, rest) = line.split_once(':')?;
+    let rest = rest.trim();
+    Some((pref.trim(), rest.strip_prefix("from all ").unwrap_or(rest)))
 }
 
-fn noos_rules(_shown: &str, _net: &str) -> Vec<String> {
-    Vec::new()
+fn is_noos_rule(pref: &str, rest: &str, net: &str) -> bool {
+    (pref == RULE_GUARD || pref == RULE_PAST_GUARD || RULES_BEFORE_MAIN.contains(&pref))
+        && rest.starts_with(&format!("to {net} "))
 }
 
-fn rules<'a>(net: &'a str, prefix: &'a str) -> [Vec<&'a str>; 3] {
-    [
-        vec![
-            "pref",
-            RULE_THIS_DEVICE,
-            "to",
-            net,
-            "iif",
-            "lo",
-            "lookup",
-            "main",
-        ],
-        vec![
-            "pref",
-            RULE_MORE_SPECIFIC,
-            "to",
-            net,
-            "lookup",
-            "main",
-            "suppress_prefixlength",
-            prefix,
-        ],
-        vec!["pref", RULE_UNREACHABLE, "to", net, "unreachable"],
-    ]
+fn noos_rules(shown: &str, net: &str) -> Vec<String> {
+    shown
+        .lines()
+        .filter_map(shown_rule)
+        .filter(|(pref, rest)| is_noos_rule(pref, rest, net))
+        .map(|(pref, rest)| format!("pref {pref} {rest}"))
+        .collect()
+}
+
+fn guard_rules(net: &str, prefix: &str, shown: &str) -> Vec<String> {
+    let mut tables = vec!["main".to_owned()];
+    for (pref, rest) in shown.lines().filter_map(shown_rule) {
+        if is_noos_rule(pref, rest, net) {
+            continue;
+        }
+        let table = rest
+            .split_whitespace()
+            .skip_while(|word| *word != "lookup")
+            .nth(1);
+        if let Some(table) = table
+            && table != "local"
+            && !tables.iter().any(|known| known == table)
+        {
+            tables.push(table.to_owned());
+        }
+    }
+    let mut rules = vec![format!(
+        "pref {RULE_GUARD} to {net} iif lo goto {RULE_PAST_GUARD}"
+    )];
+    rules.extend(tables.iter().map(|table| {
+        format!("pref {RULE_GUARD} to {net} lookup {table} suppress_prefixlength {prefix}")
+    }));
+    rules.push(format!("pref {RULE_GUARD} to {net} unreachable"));
+    rules.push(format!("pref {RULE_PAST_GUARD} to {net} nop"));
+    rules
 }
 
 fn set_rules(family: &str, net: &str, prefix: &str) -> io::Result<()> {
-    for rule in rules(net, prefix) {
-        delete_rule(family, &rule);
+    let shown = checked(ip(), &[family, "rule", "show"])?;
+    let wanted = guard_rules(net, prefix, &shown);
+    if noos_rules(&shown, net) == wanted {
+        return Ok(());
+    }
+    remove_rules(family, net);
+    let (past_guard, guard) = wanted.split_last().expect("the guard has rules");
+    for rule in std::iter::once(past_guard).chain(guard) {
         let mut args = vec![family, "rule", "add"];
-        args.extend(rule);
+        args.extend(rule.split_whitespace());
         checked(ip(), &args)?;
     }
     Ok(())
 }
 
-fn delete_rule(family: &str, rule: &[&str]) {
-    let mut args = vec![family, "rule", "delete"];
-    args.extend_from_slice(rule);
-    for _ in 0..16 {
-        if !quiet_status(ip(), &args).is_ok_and(|status| status.success()) {
-            break;
-        }
-    }
-}
-
 fn remove_rules(family: &str, net: &str) {
-    let prefix = net.rsplit('/').next().unwrap_or_default();
-    for rule in rules(net, prefix) {
-        delete_rule(family, &rule);
+    let Ok(shown) = checked(ip(), &[family, "rule", "show"]) else {
+        return;
+    };
+    for rule in noos_rules(&shown, net) {
+        let mut args = vec![family, "rule", "delete"];
+        args.extend(rule.split_whitespace());
+        let _ = quiet_status(ip(), &args);
     }
 }
 
