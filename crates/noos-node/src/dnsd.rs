@@ -159,6 +159,11 @@ impl DnsStore {
                 given = true;
             }
         }
+        let before = changed.interface.len();
+        changed
+            .interface
+            .retain(|_, address| !routed_elsewhere(Ipv4Addr::from(*address)));
+        given |= changed.interface.len() != before;
         let mut taken: std::collections::BTreeSet<Ipv4Addr> = changed
             .interface
             .values()

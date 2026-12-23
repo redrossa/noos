@@ -31,6 +31,7 @@ const WINDOW: usize = 1 << 20;
 const MAX_PENDING: usize = 256;
 const IDLE: Duration = Duration::from_millis(10);
 const BUSY: Duration = Duration::from_millis(1);
+const REREAD_LOCAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub(crate) struct Connection {
@@ -286,28 +287,103 @@ impl Pending {
 pub(crate) struct LocalAddresses {
     read: Box<dyn FnMut() -> String>,
     reread_after: Duration,
+    nets: Vec<(IpAddr, u8)>,
+    read_at: Option<std::time::Instant>,
 }
 
 impl LocalAddresses {
     fn system() -> Self {
-        Self::new(String::new, Duration::from_secs(1))
+        Self::new(system_local_routes, REREAD_LOCAL)
     }
 
     pub(crate) fn new(read: impl FnMut() -> String + 'static, reread_after: Duration) -> Self {
         Self {
             read: Box::new(read),
             reread_after,
+            nets: Vec::new(),
+            read_at: None,
         }
     }
 
-    pub(crate) fn has(&mut self, _address: IpAddr) -> bool {
-        let _ = (&mut self.read, self.reread_after);
-        false
+    pub(crate) fn has(&mut self, address: IpAddr) -> bool {
+        if self.covers(address) {
+            return true;
+        }
+        if self
+            .read_at
+            .is_some_and(|read_at| read_at.elapsed() < self.reread_after)
+        {
+            return false;
+        }
+        self.nets = local_nets(&(self.read)());
+        self.read_at = Some(std::time::Instant::now());
+        self.covers(address)
+    }
+
+    fn covers(&self, address: IpAddr) -> bool {
+        self.nets
+            .iter()
+            .any(|(net, prefix)| within(address, *net, *prefix))
     }
 }
 
-pub(crate) fn local_nets(_text: &str) -> Vec<(IpAddr, u8)> {
-    Vec::new()
+fn within(address: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    let (address, net, bits) = match (address, net) {
+        (IpAddr::V4(address), IpAddr::V4(net)) => (
+            u128::from(u32::from(address)),
+            u128::from(u32::from(net)),
+            32,
+        ),
+        (IpAddr::V6(address), IpAddr::V6(net)) => (u128::from(address), u128::from(net), 128),
+        _ => return false,
+    };
+    let shift = bits - u32::from(prefix);
+    address.checked_shr(shift).unwrap_or(0) == net.checked_shr(shift).unwrap_or(0)
+}
+
+pub(crate) fn local_nets(text: &str) -> Vec<(IpAddr, u8)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let first = words.next()?;
+            let net = if first == "local" {
+                words.next()?
+            } else {
+                first
+            };
+            let (address, prefix) = net
+                .split_once('/')
+                .map_or((net, None), |(address, prefix)| (address, Some(prefix)));
+            let address: IpAddr = address.parse().ok()?;
+            let most = if address.is_ipv4() { 32 } else { 128 };
+            let prefix = match prefix {
+                Some(prefix) => prefix.parse().ok().filter(|prefix| *prefix <= most)?,
+                None => most,
+            };
+            Some((address, prefix))
+        })
+        .collect()
+}
+
+fn system_local_routes() -> String {
+    let mut text = String::new();
+    for family in ["-4", "-6"] {
+        if let Some(output) = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"]
+            .into_iter()
+            .find_map(|ip| {
+                std::process::Command::new(ip)
+                    .args([family, "route", "show", "table", "local", "type", "local"])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|output| output.status.success())
+            })
+        {
+            text.push_str(&String::from_utf8_lossy(&output.stdout));
+        }
+    }
+    text
 }
 
 pub(crate) struct Relay<P> {
@@ -357,6 +433,7 @@ impl<P: Packets + 'static> Relay<P> {
         add_listeners(
             store,
             &self.device.incoming,
+            &mut *self.local,
             &mut self.sockets,
             &mut self.pending,
         );
@@ -394,6 +471,7 @@ fn remove_closed(sockets: &mut SocketSet<'_>, pending: &mut BTreeMap<Tuple, Pend
 fn add_listeners(
     store: &DnsStore,
     packets: &VecDeque<Vec<u8>>,
+    local: &mut dyn FnMut(IpAddr) -> bool,
     sockets: &mut SocketSet<'_>,
     pending: &mut BTreeMap<Tuple, Pending>,
 ) {
@@ -402,6 +480,7 @@ fn add_listeners(
             || pending.len() >= MAX_PENDING
             || pending.contains_key(&tuple)
             || store.name_at_interface(tuple.destination).is_none()
+            || !local(tuple.source)
         {
             continue;
         }
@@ -461,7 +540,9 @@ fn attach(
             socket.abort();
             continue;
         }
-        if connection.stream.is_some() || socket.state() != State::Established {
+        if connection.stream.is_some()
+            || !matches!(socket.state(), State::Established | State::CloseWait)
+        {
             continue;
         }
         let handed = store
