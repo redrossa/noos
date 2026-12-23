@@ -108,7 +108,8 @@ fn run<P: Packets + 'static>(
     listening: &AtomicBool,
 ) {
     if let Ok(packets) = open() {
-        let mut relay = Relay::new(packets);
+        let mut local = LocalAddresses::system();
+        let mut relay = Relay::new(packets, move |address| local.has(address));
         listening.store(true, Ordering::SeqCst);
         while !stop.load(Ordering::SeqCst) {
             match relay.step(store, sender) {
@@ -282,8 +283,36 @@ impl Pending {
     }
 }
 
+pub(crate) struct LocalAddresses {
+    read: Box<dyn FnMut() -> String>,
+    reread_after: Duration,
+}
+
+impl LocalAddresses {
+    fn system() -> Self {
+        Self::new(String::new, Duration::from_secs(1))
+    }
+
+    pub(crate) fn new(read: impl FnMut() -> String + 'static, reread_after: Duration) -> Self {
+        Self {
+            read: Box::new(read),
+            reread_after,
+        }
+    }
+
+    pub(crate) fn has(&mut self, _address: IpAddr) -> bool {
+        let _ = (&mut self.read, self.reread_after);
+        false
+    }
+}
+
+pub(crate) fn local_nets(_text: &str) -> Vec<(IpAddr, u8)> {
+    Vec::new()
+}
+
 pub(crate) struct Relay<P> {
     device: TunDevice<P>,
+    local: Box<dyn FnMut(IpAddr) -> bool>,
     interface: Interface,
     sockets: SocketSet<'static>,
     pending: BTreeMap<Tuple, Pending>,
@@ -291,7 +320,7 @@ pub(crate) struct Relay<P> {
 }
 
 impl<P: Packets + 'static> Relay<P> {
-    pub(crate) fn new(packets: P) -> Self {
+    pub(crate) fn new(packets: P, local: impl FnMut(IpAddr) -> bool + 'static) -> Self {
         let mut device = TunDevice::new(packets);
         let mut interface = Interface::new(
             Config::new(HardwareAddress::Ip),
@@ -311,6 +340,7 @@ impl<P: Packets + 'static> Relay<P> {
         });
         Self {
             device,
+            local: Box::new(local),
             interface,
             sockets: SocketSet::new(Vec::new()),
             pending: BTreeMap::new(),

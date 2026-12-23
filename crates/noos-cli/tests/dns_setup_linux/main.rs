@@ -4,8 +4,8 @@
 mod shared;
 
 use shared::{
-    ATTEMPT, Background, Device, FIRST, Http, Machine, Network, SECOND, Serving, UNASSIGNED, WAIT,
-    answer_ssh, at, closed_without_any_bytes, curl, free_port, get, listing, loopback_listing,
+    ATTEMPT, Background, Device, FIRST, Http, Machine, Network, Node, SECOND, Serving, UNASSIGNED,
+    WAIT, at, closed_without_any_bytes, curl, free_port, get, listing, loopback_listing,
     machine_lock, on_ci, run, sudo, unreachable, until_answered, until_curl, until_curl_with,
 };
 
@@ -282,10 +282,11 @@ const IPV6_OFF: [&str; 2] = [
     "/proc/sys/net/ipv6/conf/default/disable_ipv6",
 ];
 
-const SYSCTLS: [&str; 5] = [
+const SYSCTLS: [&str; 6] = [
     "/proc/sys/net/ipv4/conf/all/route_localnet",
     "/proc/sys/net/ipv4/conf/lo/route_localnet",
     "/proc/sys/net/ipv4/ip_forward",
+    "/proc/sys/net/ipv6/conf/all/forwarding",
     IPV6_OFF[0],
     IPV6_OFF[1],
 ];
@@ -683,21 +684,153 @@ fn setup_reaches_next_exposed_at_3000_by_name_and_resolvectl_shows_it() {
     drop(server);
 }
 
-#[test]
-fn ssh_reaches_the_ssh_server_of_a_service_by_name() {
-    let Some(_machine) = Snapshot::machine() else {
-        return;
-    };
-    let net = Network::start();
-    let sshd = Http::serve_with(free_port(), answer_ssh, "noos_test_sshd");
-    net.member.quiet(&["expose", "ssh", &sshd.tcp()]);
+struct Namespace {
+    name: &'static str,
+    host: Ipv4Addr,
+    host6: Ipv6Addr,
+}
 
-    net.this.setup();
+impl Namespace {
+    fn add(name: &'static str, link: &str, subnet: u8) -> Self {
+        let namespace = Self {
+            name,
+            host: Ipv4Addr::new(10, 77, subnet, 1),
+            host6: Ipv6Addr::new(0xfd00, 0x77, u16::from(subnet), 0, 0, 0, 0, 1),
+        };
+        let (inside, inside6) = (
+            Ipv4Addr::new(10, 77, subnet, 2),
+            Ipv6Addr::new(0xfd00, 0x77, u16::from(subnet), 0, 0, 0, 0, 2),
+        );
+        let (host, host6) = (
+            format!("{}/30", namespace.host),
+            format!("{}/64", namespace.host6),
+        );
+        let (inside, inside6) = (format!("{inside}/30"), format!("{inside6}/64"));
+        for args in [
+            &["ip", "netns", "add", name][..],
+            &[
+                "ip", "link", "add", link, "type", "veth", "peer", "name", "eth0", "netns", name,
+            ],
+            &["ip", "address", "add", &host, "dev", link],
+            &["ip", "-6", "address", "add", &host6, "dev", link, "nodad"],
+            &["ip", "link", "set", link, "up"],
+        ] {
+            assert!(sudo(args).0, "`sudo {}`", args.join(" "));
+        }
+        for args in [
+            &["ip", "link", "set", "lo", "up"][..],
+            &["ip", "link", "set", "eth0", "up"],
+            &["ip", "address", "add", &inside, "dev", "eth0"],
+            &[
+                "ip", "-6", "address", "add", &inside6, "dev", "eth0", "nodad",
+            ],
+        ] {
+            assert!(namespace.run(args).0, "`{}` in {name}", args.join(" "));
+        }
+        namespace
+    }
 
-    net.this.until_dns(&listing(
-        &net.this.server(),
-        &[("ssh", FIRST, sshd.port, true)],
-    ));
+    fn inside(&self, args: &[&str]) -> Vec<String> {
+        ["sudo", "-n", "ip", "netns", "exec", self.name]
+            .into_iter()
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let all = self.inside(args);
+        run(
+            &all[0],
+            &all[1..].iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    }
+
+    fn as_this_user(&self) -> Vec<String> {
+        self.inside(&["sudo", "-n", "-u", &format!("#{}", uid()), "env"])
+    }
+}
+
+impl Drop for Namespace {
+    fn drop(&mut self) {
+        let (_, pids) = sudo(&["ip", "netns", "pids", self.name]);
+        for pid in pids.split_whitespace() {
+            sudo(&["kill", "-9", pid]);
+        }
+        sudo(&["ip", "netns", "delete", self.name]);
+    }
+}
+
+const SERVERS_ON_22_AND_3000: &str = r#"
+import socket, threading
+
+def listen(port):
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", port))
+    server.listen(64)
+    return server
+
+def ssh(client):
+    client.sendall(b"SSH-2.0-noos_test_sshd_on_22\r\n")
+    client.recv(256)
+    client.close()
+
+def http(client):
+    head = b""
+    while b"\r\n\r\n" not in head:
+        more = client.recv(4096)
+        if not more:
+            break
+        head += more
+    body = b"next at 3000 in the namespace"
+    client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+    client.close()
+
+def accept(server, answer):
+    while True:
+        client, _ = server.accept()
+        threading.Thread(target=answer, args=(client,), daemon=True).start()
+
+servers = [(listen(22), ssh), (listen(3000), http)]
+print("ready", flush=True)
+threading.Thread(target=accept, args=servers[1], daemon=True).start()
+accept(*servers[0])
+"#;
+
+fn servers_on_22_and_3000(namespace: &Namespace) -> std::process::Child {
+    let all = namespace.inside(&["python3", "-c", SERVERS_ON_22_AND_3000]);
+    let mut child = Command::new(&all[0])
+        .args(&all[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the servers on ports 22 and 3000");
+    let mut ready = [0; 6];
+    child
+        .stdout
+        .take()
+        .expect("their output")
+        .read_exact(&mut ready)
+        .expect("the servers say they are ready");
+    assert_eq!(&ready, b"ready\n");
+    child
+}
+
+fn has_python() -> bool {
+    let found = quietly_succeeds("python3", &["--version"]);
+    assert!(
+        found || !on_ci(),
+        "CI's Linux runners need python3, which this test needs"
+    );
+    if !found {
+        eprintln!("skipped: this test needs python3");
+    }
+    found
+}
+
+#[track_caller]
+fn until_ssh_reaches(name: &str, banner: &str) {
     let deadline = Instant::now() + WAIT;
     loop {
         let output = Command::new("ssh")
@@ -715,26 +848,116 @@ fn ssh_reaches_the_ssh_server_of_a_service_by_name() {
                 "GlobalKnownHostsFile=/dev/null",
                 "-o",
                 "ConnectTimeout=2",
-                "ssh.reno.noos",
+                name,
                 "true",
             ])
             .stdin(Stdio::null())
             .output()
             .expect("run ssh");
         let said = String::from_utf8_lossy(&output.stderr);
-        let connecting = both(FIRST).into_iter().any(|address| {
-            said.contains(&format!("Connecting to ssh.reno.noos [{address}] port 22."))
-        });
-        if connecting && said.contains("remote software version noos_test_sshd") {
-            break;
+        let connecting = both(FIRST)
+            .into_iter()
+            .any(|address| said.contains(&format!("Connecting to {name} [{address}] port 22.")));
+        if connecting && said.contains(&format!("remote software version {banner}")) {
+            return;
         }
         assert!(
             Instant::now() < deadline,
-            "`ssh ssh.reno.noos` didn't reach the server at {FIRST} or {} port 22:\n{said}",
+            "`ssh {name}` didn't reach the server at {FIRST} or {} port 22:\n{said}",
             v6(FIRST)
         );
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn ssh_reaches_the_ssh_server_of_a_service_by_name() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    if !has_python() {
+        return;
+    }
+    let namespace = Namespace::add("noos-test-ssh", "noos-ssh0", 98);
+    let _servers = servers_on_22_and_3000(&namespace);
+    let this = Node::new();
+    let mut member = Node::new();
+    member.wrap = namespace.as_this_user();
+    this.invite(&member);
+    this.quiet(&["net", "name", "reno"]);
+    let net = Network { this, member };
+    net.member.quiet(&["expose", "ssh", "tcp:127.0.0.1:22"]);
+
+    net.this.setup();
+
+    net.this
+        .until_dns(&listing(&net.this.server(), &[("ssh", FIRST, 22, true)]));
+    net.member.quiet(&["expose", "next", "tcp:127.0.0.1:3000"]);
+    net.this.until_dns(&listing(
+        &net.this.server(),
+        &[("next", SECOND, 3000, true), ("ssh", FIRST, 22, true)],
+    ));
+    until_ssh_reaches("ssh.reno.noos", "noos_test_sshd_on_22");
+    let next = "next at 3000 in the namespace";
+    until_curl("http://next.reno.noos/", next);
+    until_curl("http://next.reno.noos:3000/", next);
+    for port in other_ports() {
+        until_curl(&format!("http://next.reno.noos:{port}/"), next);
+    }
+}
+
+#[track_caller]
+fn forwarded_reaches_nothing(namespace: &Namespace, url: &str) {
+    let (reached, said) = namespace.run(&["curl", "-sS", "--max-time", "2", url]);
+    assert!(
+        !reached,
+        "`curl {url}` forwarded from another network reached a service: {said:?}"
+    );
+}
+
+#[test]
+fn connections_forwarded_from_another_network_reach_no_service() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let namespace = Namespace::add("noos-test-fwd", "noos-fwd0", 97);
+    let (_net, server, _expected) = shared::next_is_set_up("next for this device alone");
+    for args in [
+        &["sysctl", "-qw", "net.ipv4.ip_forward=1"][..],
+        &["sysctl", "-qw", "net.ipv6.conf.all.forwarding=1"],
+    ] {
+        assert!(sudo(args).0, "`sudo {}`", args.join(" "));
+    }
+    let (host, host6) = (namespace.host.to_string(), namespace.host6.to_string());
+    for args in [
+        &["ip", "route", "add", NET, "via", &host][..],
+        &["ip", "-6", "route", "add", NET6, "via", &host6],
+    ] {
+        assert!(
+            namespace.run(args).0,
+            "`{}` in the other network",
+            args.join(" ")
+        );
+    }
+    until_curl("http://next.reno.noos/", "next for this device alone");
+
+    for address in [FIRST.to_string(), format!("[{}]", v6(FIRST))] {
+        for port in [80, server.port, 22] {
+            forwarded_reaches_nothing(&namespace, &format!("http://{address}:{port}/"));
+        }
+    }
+
+    until_curl("http://next.reno.noos/", "next for this device alone");
+    until_curl_with(
+        &["--interface", &host],
+        "http://next.reno.noos/",
+        "next for this device alone",
+    );
+    until_curl_with(
+        &["-6", "--interface", &host6],
+        "http://next.reno.noos/",
+        "next for this device alone",
+    );
 }
 
 #[test]
@@ -1752,6 +1975,81 @@ fn no_name_takes_an_address_another_interface_has_a_more_specific_route_for() {
         .accept()
         .expect("the program on the peer's address takes the connection");
     drop(peer);
+}
+
+const LATER_PEER: &str = "noos-peer1";
+
+struct LaterPeer;
+
+impl LaterPeer {
+    fn add() -> Self {
+        for args in [
+            &["ip", "link", "add", LATER_PEER, "type", "dummy"][..],
+            &["ip", "link", "set", LATER_PEER, "up"],
+        ] {
+            assert!(sudo(args).0, "`sudo {}`", args.join(" "));
+        }
+        LaterPeer
+    }
+
+    fn route(&self, address: Ipv4Addr) {
+        let net = format!("{address}/32");
+        let args = ["ip", "route", "add", &net, "dev", LATER_PEER];
+        assert!(sudo(&args).0, "`sudo {}`", args.join(" "));
+    }
+}
+
+impl Drop for LaterPeer {
+    fn drop(&mut self) {
+        sudo(&["ip", "link", "delete", LATER_PEER]);
+    }
+}
+
+#[track_caller]
+fn moved_to(net: &Network, server: &Http, address: Ipv4Addr) {
+    net.this.until_dns(&listing(
+        &net.this.server(),
+        &[("a", address, server.port, true)],
+    ));
+    sudo(&["resolvectl", "flush-caches"]);
+    until_looked_up("a.reno.noos", address);
+    until_resolvectl_shows("a.reno.noos", address);
+    until_curl("http://a.reno.noos/", "a moves");
+    until_curl_with(&["-6"], "http://a.reno.noos/", "a moves");
+}
+
+#[test]
+fn a_name_leaves_an_address_another_interface_takes_a_route_for_later() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let net = Network::start();
+    let a = Http::serve("a moves");
+    net.this.quiet(&["expose", "a", &a.tcp()]);
+    net.this.setup();
+    moved_to(&net, &a, FIRST);
+    let peer = LaterPeer::add();
+
+    peer.route(FIRST);
+
+    moved_to(&net, &a, SECOND);
+    assert!(
+        route_get(IpAddr::V4(FIRST)).contains(&format!(" dev {LATER_PEER} ")),
+        "connections to {FIRST} still go to {LATER_PEER}"
+    );
+
+    net.this.stop();
+    let third = Ipv4Addr::new(100, 77, 0, 3);
+    peer.route(SECOND);
+    net.this.quiet(&["start"]);
+
+    moved_to(&net, &a, third);
+    for address in [FIRST, SECOND] {
+        assert!(
+            route_get(IpAddr::V4(address)).contains(&format!(" dev {LATER_PEER} ")),
+            "connections to {address} still go to {LATER_PEER}"
+        );
+    }
 }
 
 const DOWNLOAD: u64 = 100 * 1024 * 1024;

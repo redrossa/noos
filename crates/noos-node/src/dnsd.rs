@@ -1867,4 +1867,82 @@ mod tests {
         assert!(routed_elsewhere(routes, PEER));
         assert!(!routed_elsewhere(routes, Ipv4Addr::new(100, 77, 0, 6)));
     }
+
+    fn on_interface(n: u8) -> Ipv4Addr {
+        Ipv4Addr::new(100, 77, 0, n)
+    }
+
+    #[test]
+    fn a_name_whose_address_another_interface_takes_a_route_for_moves_to_a_free_one() {
+        let dir = TempDir::new().expect("a temp dir");
+        let store = store(&dir, Ipv4Addr::new(127, 77, 0, 1));
+        let names = names(&["web", "db"]);
+        store
+            .assign_interface(&names, |_| false)
+            .expect("give the names addresses");
+        assert_eq!(store.interface_address(&names[0]), Some(on_interface(1)));
+        assert_eq!(store.interface_address(&names[1]), Some(on_interface(2)));
+
+        store
+            .assign_interface(&names, |address| address == on_interface(1))
+            .expect("look at the routes again");
+
+        assert_eq!(
+            store.interface_address(&names[0]),
+            Some(on_interface(3)),
+            "web leaves the address the peer has a route for"
+        );
+        assert_eq!(
+            store.interface_address(&names[1]),
+            Some(on_interface(2)),
+            "db keeps its address"
+        );
+    }
+
+    #[test]
+    fn a_name_moves_off_a_routed_address_after_the_node_restarts() {
+        let dir = TempDir::new().expect("a temp dir");
+        let names = names(&["web", "db"]);
+        {
+            let store = store(&dir, Ipv4Addr::new(127, 77, 0, 1));
+            store
+                .assign_interface(&names, |_| false)
+                .expect("give the names addresses");
+        }
+
+        let store = store(&dir, Ipv4Addr::new(127, 77, 0, 1));
+        assert_eq!(store.interface_address(&names[1]), Some(on_interface(2)));
+        store
+            .assign_interface(&names, |address| address == on_interface(2))
+            .expect("look at the routes after the restart");
+
+        assert_eq!(store.interface_address(&names[0]), Some(on_interface(1)));
+        assert_eq!(store.interface_address(&names[1]), Some(on_interface(3)));
+        let again = self::store(&dir, Ipv4Addr::new(127, 77, 0, 1));
+        assert_eq!(
+            again.interface_address(&names[1]),
+            Some(on_interface(3)),
+            "the move is kept"
+        );
+    }
+
+    #[test]
+    fn a_name_not_served_now_leaves_a_routed_address_too() {
+        let dir = TempDir::new().expect("a temp dir");
+        let store = store(&dir, Ipv4Addr::new(127, 77, 0, 1));
+        let both = names(&["web", "db"]);
+        store
+            .assign_interface(&both, |_| false)
+            .expect("give the names addresses");
+
+        store
+            .assign_interface(&both[1..], |address| address == on_interface(1))
+            .expect("look at the routes with web gone");
+
+        assert_eq!(store.interface_address(&both[0]), None);
+        store
+            .assign_interface(&both, |address| address == on_interface(1))
+            .expect("web comes back");
+        assert_eq!(store.interface_address(&both[0]), Some(on_interface(3)));
+    }
 }

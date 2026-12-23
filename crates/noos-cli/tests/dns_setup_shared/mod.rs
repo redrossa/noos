@@ -249,21 +249,6 @@ pub fn answer_http(mut stream: TcpStream, label: &str) {
     );
 }
 
-#[cfg(target_os = "linux")]
-pub fn answer_ssh(mut stream: TcpStream, label: &str) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(WAIT));
-    let _ = writeln!(stream, "SSH-2.0-{label}\r");
-    let mut line = Vec::new();
-    let mut byte = [0];
-    while !line.ends_with(b"\n") {
-        match stream.read(&mut byte) {
-            Ok(1) => line.push(byte[0]),
-            _ => return,
-        }
-    }
-}
-
 #[cfg(unix)]
 pub use support::sudo::{Refusal, SudoStub};
 
@@ -282,6 +267,7 @@ pub struct Node {
     pub exe: PathBuf,
     pub files: Option<u32>,
     pub umask: Option<u32>,
+    pub wrap: Vec<String>,
 }
 
 impl Node {
@@ -313,6 +299,7 @@ impl Node {
             exe: PathBuf::from(env!("CARGO_BIN_EXE_noos")),
             files: None,
             umask: None,
+            wrap: Vec::new(),
         }
     }
 
@@ -348,6 +335,19 @@ impl Node {
     }
 
     pub fn command(&self, args: &[&str]) -> Command {
+        if let Some((program, rest)) = self.wrap.split_first() {
+            let mut command = Command::new(program);
+            command
+                .args(rest)
+                .arg(format!("HOME={}", self.home.path().display()))
+                .arg(format!("NOOS_HOME={}", self.noos_home().display()))
+                .arg("NOOS_NETWORK=local");
+            for (key, value) in &self.envs {
+                command.arg(format!("{key}={value}"));
+            }
+            command.arg(&self.exe).args(args).stdin(Stdio::null());
+            return command;
+        }
         let mut limits = Vec::new();
         if let Some(files) = self.files {
             limits.push(format!("ulimit -n {files}"));

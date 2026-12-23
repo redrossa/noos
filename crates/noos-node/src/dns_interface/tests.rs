@@ -87,6 +87,10 @@ fn named_store(dir: &TempDir) -> DnsStore {
     store
 }
 
+fn this_device(address: IpAddr) -> bool {
+    address == IpAddr::V4(DNS_INTERFACE_NET) || address == IpAddr::V6(DNS_INTERFACE_NET6)
+}
+
 struct Test {
     _dir: TempDir,
     store: DnsStore,
@@ -108,12 +112,19 @@ impl Test {
     }
 
     fn with(change: impl FnOnce(&mut Pipe)) -> Self {
+        Self::with_local(change, this_device)
+    }
+
+    fn with_local(
+        change: impl FnOnce(&mut Pipe),
+        local: impl FnMut(IpAddr) -> bool + 'static,
+    ) -> Self {
         let dir = TempDir::new().expect("a temp dir");
         let store = named_store(&dir);
         let (to_relay, to_client) = (queue(), queue());
         let mut relay_pipe = Pipe::new(&to_relay, &to_client);
         change(&mut relay_pipe);
-        let relay = Relay::new(relay_pipe);
+        let relay = Relay::new(relay_pipe, local);
         let mut device = TunDevice::new(Pipe::new(&to_client, &to_relay));
         let sent = to_relay.clone();
         let mut interface = Interface::new(
@@ -491,7 +502,7 @@ fn a_packet_that_is_not_tcp_is_read_but_answers_nothing() {
     let store = named_store(&dir);
     let (sender, _receiver) = unbounded_channel();
     let (to_relay, to_client) = (queue(), queue());
-    let mut relay = Relay::new(Pipe::new(&to_relay, &to_client));
+    let mut relay = Relay::new(Pipe::new(&to_relay, &to_client), this_device);
     locked(&to_relay).push_back(vec![
         0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 100, 77, 0, 0, 100, 77, 0, 1,
     ]);
@@ -520,10 +531,13 @@ fn the_interface_failing_fails_the_step() {
         .pop_front()
         .expect("the client's SYN");
     for failing_read in [true, false] {
-        let mut relay = Relay::new(Broken {
-            failing_read,
-            inbox: Some(syn.clone()),
-        });
+        let mut relay = Relay::new(
+            Broken {
+                failing_read,
+                inbox: Some(syn.clone()),
+            },
+            this_device,
+        );
         assert_eq!(
             relay
                 .step(&test.store, &test.sender)
@@ -758,4 +772,188 @@ fn a_pump_says_whether_it_moved_anything() {
     assert!(pumped(&mut test), "it moved the client's bytes to the node");
     assert!(!pumped(&mut test), "nothing more to move");
     assert_eq!(read_from(&mut stream, &mut test, 2), b"up");
+}
+
+fn from_source(mut packet: Vec<u8>, source: Ipv4Addr) -> Vec<u8> {
+    let mut ip = Ipv4Packet::new_unchecked(&mut packet);
+    ip.set_src_addr(source);
+    ip.fill_checksum();
+    let destination = IpAddress::from(ip.dst_addr());
+    let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
+    tcp.fill_checksum(&IpAddress::from(source), &destination);
+    packet
+}
+
+#[test]
+fn a_connection_from_an_address_that_is_not_this_devices_reaches_nothing() {
+    for address in [v4(), v6()] {
+        let mut test = Test::with_local(|_| (), |_| false);
+        test.connect(address);
+
+        assert!(
+            test.connection().is_none(),
+            "no connection reached the node: {address}"
+        );
+        assert!(!test.ever_established, "the client was never connected");
+        assert!(
+            !test.client().is_open(),
+            "the client's connection was refused: {address}"
+        );
+        assert_eq!(sockets(&test), 0, "{address}");
+    }
+}
+
+#[test]
+fn a_syn_forwarded_from_another_device_takes_no_socket() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let asking = asked.clone();
+    let mut test = Test::with_local(
+        |_| (),
+        move |address| {
+            asking
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(address);
+            this_device(address)
+        },
+    );
+    let syn = client_syn(&mut test);
+    let forwarded = Ipv4Addr::new(10, 9, 9, 2);
+    locked(&test.to_relay).push_back(from_source(syn.clone(), forwarded));
+
+    test.relay.step(&test.store, &test.sender).expect("step");
+
+    assert_eq!(sockets(&test), 0, "the forwarded SYN took no socket");
+    assert!(test.relay.pending.is_empty());
+    assert!(
+        test.receiver.try_recv().is_err(),
+        "nothing reached the node"
+    );
+
+    locked(&test.to_relay).push_back(syn);
+    test.relay.step(&test.store, &test.sender).expect("step");
+    assert_eq!(sockets(&test), 1, "the device's own SYN takes a socket");
+    assert_eq!(
+        *asked.lock().unwrap_or_else(PoisonError::into_inner),
+        [IpAddr::V4(forwarded), IpAddr::V4(DNS_INTERFACE_NET)]
+    );
+}
+
+#[test]
+fn a_client_that_writes_and_closes_before_the_node_takes_it_is_still_served() {
+    for address in [v4(), v6()] {
+        let mut test = Test::new();
+        test.connect(address);
+        test.step_client();
+        test.relay.step(&test.store, &test.sender).expect("step");
+        test.step_client();
+        assert_eq!(test.client().state(), State::Established, "{address}");
+        test.client().send_slice(b"request").expect("send");
+        test.client().close();
+        for _ in 0..3 {
+            test.step_client();
+        }
+        assert!(
+            locked(&test.to_relay).len() >= 2,
+            "the ACK, the request and the FIN wait for the relay together: {address}"
+        );
+
+        let mut stream = test
+            .connection()
+            .unwrap_or_else(|| panic!("the connection reaches the node: {address}"))
+            .stream;
+        let mut got = Vec::new();
+        assert!(
+            test.until(|_| take(&mut stream, &mut got)),
+            "the node sees the end of the stream: {address}"
+        );
+        assert_eq!(got, b"request", "{address}");
+        stream.write_all(b"answer").expect("answer");
+        assert_eq!(test.received(6), b"answer", "{address}");
+    }
+}
+
+#[test]
+fn local_addresses_are_read_from_the_local_route_table() {
+    let nets = local_nets(
+        "local 10.9.9.9 dev uplink0 proto kernel scope host src 10.9.9.9 \n\
+         local 127.0.0.0/8 dev lo proto kernel scope host src 127.0.0.1 \n\
+         100.77.0.0 dev noos0 proto kernel scope host src 100.77.0.0 \n\
+         local ::1 dev lo proto kernel metric 0 pref medium\n\
+         local fd6e:6f6f:7300:77:: dev noos0 proto kernel metric 0 pref medium\n\
+         broadcast 10.9.9.255 dev uplink0 proto kernel scope link src 10.9.9.9\n\
+         local not-an-address dev eth0\n\
+         local 10.0.0.0/33 dev eth0\n",
+    );
+    assert_eq!(
+        nets,
+        [
+            ("10.9.9.9".parse().expect("an address"), 32),
+            ("127.0.0.0".parse().expect("an address"), 8),
+            ("100.77.0.0".parse().expect("an address"), 32),
+            ("::1".parse().expect("an address"), 128),
+            ("fd6e:6f6f:7300:77::".parse().expect("an address"), 128),
+        ]
+    );
+}
+
+#[test]
+fn an_address_is_local_when_a_local_route_covers_it() {
+    let mut local = LocalAddresses::new(
+        || {
+            "local 10.9.9.9 dev uplink0\nlocal 127.0.0.0/8 dev lo\nlocal fd6e:6f6f:7300:77:: dev noos0\n"
+            .to_owned()
+        },
+        Duration::from_secs(3600),
+    );
+    for address in [
+        "10.9.9.9",
+        "127.0.0.1",
+        "127.255.0.3",
+        "fd6e:6f6f:7300:77::",
+    ] {
+        assert!(local.has(address.parse().expect("an address")), "{address}");
+    }
+    for address in [
+        "10.9.9.2",
+        "10.9.9.8",
+        "128.0.0.1",
+        "100.77.0.0",
+        "fd6e:6f6f:7300:77::1",
+        "::ffff:10.9.9.9",
+    ] {
+        assert!(
+            !local.has(address.parse().expect("an address")),
+            "{address}"
+        );
+    }
+}
+
+#[test]
+fn local_addresses_are_read_again_only_after_a_while() {
+    let reads = Arc::new(Mutex::new(0));
+    let counting = reads.clone();
+    let mut texts = vec!["local 10.9.9.3 dev eth0\n", ""].into_iter();
+    let read = move || {
+        *counting.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        texts.next().unwrap_or_default().to_owned()
+    };
+    let count = || *reads.lock().unwrap_or_else(PoisonError::into_inner);
+
+    let mut slow = LocalAddresses::new(read, Duration::from_secs(3600));
+    assert!(slow.has("10.9.9.3".parse().expect("an address")));
+    assert_eq!(count(), 1, "the first question reads the table");
+    assert!(!slow.has("10.9.9.4".parse().expect("an address")));
+    assert_eq!(count(), 1, "an unknown address soon after reads nothing");
+
+    let mut texts = vec!["", "local 10.9.9.4 dev eth0\n"].into_iter();
+    let mut quick = LocalAddresses::new(
+        move || texts.next().unwrap_or_default().to_owned(),
+        Duration::ZERO,
+    );
+    assert!(!quick.has("10.9.9.4".parse().expect("an address")));
+    assert!(
+        quick.has("10.9.9.4".parse().expect("an address")),
+        "an address added since is found once the table is read again"
+    );
 }
