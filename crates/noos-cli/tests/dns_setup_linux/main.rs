@@ -376,6 +376,29 @@ fn links() -> BTreeSet<String> {
         .collect()
 }
 
+fn rules() -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for family in ["-4", "-6"] {
+        found.extend(
+            run("ip", &[family, "rule", "show"])
+                .1
+                .lines()
+                .filter(|line| line.contains("100.77.0.") || line.contains("fd6e:6f6f:7300:77:"))
+                .map(|line| (family.to_owned(), line.to_owned())),
+        );
+    }
+    found
+}
+
+fn delete_rule(family: &str, line: &str) {
+    let Some((pref, rule)) = line.split_once(':') else {
+        return;
+    };
+    let mut args = vec!["ip", family, "rule", "delete", "pref", pref.trim()];
+    args.extend(rule.split_whitespace());
+    sudo(&args);
+}
+
 fn routes() -> Vec<String> {
     let mut found = Vec::new();
     for family in ["-4", "-6"] {
@@ -400,6 +423,7 @@ struct Snapshot {
     resolved: (String, String),
     links: BTreeSet<String>,
     routes: Vec<String>,
+    rules: Vec<(String, String)>,
     files: BTreeMap<PathBuf, Entry>,
     folders: BTreeMap<String, BTreeSet<String>>,
     sysctls: BTreeMap<String, String>,
@@ -467,6 +491,7 @@ impl Device for Snapshot {
             ),
             links: links(),
             routes: routes(),
+            rules: rules(),
             files,
             folders: FOLDERS
                 .into_iter()
@@ -582,6 +607,11 @@ fn clean(before: &Snapshot) {
     for link in &now.links {
         if link.contains("noos") && !before.links.contains(link) {
             sudo(&["ip", "link", "delete", link]);
+        }
+    }
+    for (family, line) in &now.rules {
+        if !before.rules.contains(&(family.clone(), line.clone())) {
+            delete_rule(family, line);
         }
     }
     for (path, value) in &before.sysctls {
@@ -933,49 +963,136 @@ fn forwarded_reaches_nothing(namespace: &Namespace, url: &str) {
     );
 }
 
+struct Forwarding {
+    namespace: Namespace,
+    server: Http,
+    _net: Network,
+}
+
+impl Forwarding {
+    fn start(name: &'static str, link: &str, subnet: u8) -> Self {
+        let namespace = Namespace::add(name, link, subnet);
+        let (net, server, _expected) = shared::next_is_set_up("next for this device alone");
+        for args in [
+            &["sysctl", "-qw", "net.ipv4.ip_forward=1"][..],
+            &["sysctl", "-qw", "net.ipv6.conf.all.forwarding=1"],
+        ] {
+            assert!(sudo(args).0, "`sudo {}`", args.join(" "));
+        }
+        let (host, host6) = (namespace.host.to_string(), namespace.host6.to_string());
+        for args in [
+            &["ip", "route", "add", NET, "via", &host][..],
+            &["ip", "-6", "route", "add", NET6, "via", &host6],
+        ] {
+            assert!(
+                namespace.run(args).0,
+                "`{}` in the other network",
+                args.join(" ")
+            );
+        }
+        Self {
+            namespace,
+            server,
+            _net: net,
+        }
+    }
+
+    #[track_caller]
+    fn reaches_nothing(&self) {
+        for address in [FIRST.to_string(), format!("[{}]", v6(FIRST))] {
+            for port in [80, self.server.port, 22] {
+                forwarded_reaches_nothing(&self.namespace, &format!("http://{address}:{port}/"));
+            }
+        }
+    }
+
+    #[track_caller]
+    fn local_clients_reach_next(&self) {
+        let label = "next for this device alone";
+        let (host, host6) = (
+            self.namespace.host.to_string(),
+            self.namespace.host6.to_string(),
+        );
+        until_curl("http://next.reno.noos/", label);
+        until_curl_with(&["-6"], "http://next.reno.noos/", label);
+        until_curl_with(&["--interface", &host], "http://next.reno.noos/", label);
+        until_curl_with(
+            &["-6", "--interface", &host6],
+            "http://next.reno.noos/",
+            label,
+        );
+    }
+}
+
 #[test]
 fn connections_forwarded_from_another_network_reach_no_service() {
     let Some(_machine) = Snapshot::machine() else {
         return;
     };
-    let namespace = Namespace::add("noos-test-fwd", "noos-fwd0", 97);
-    let (_net, server, _expected) = shared::next_is_set_up("next for this device alone");
-    for args in [
-        &["sysctl", "-qw", "net.ipv4.ip_forward=1"][..],
-        &["sysctl", "-qw", "net.ipv6.conf.all.forwarding=1"],
-    ] {
-        assert!(sudo(args).0, "`sudo {}`", args.join(" "));
-    }
-    let (host, host6) = (namespace.host.to_string(), namespace.host6.to_string());
-    for args in [
-        &["ip", "route", "add", NET, "via", &host][..],
-        &["ip", "-6", "route", "add", NET6, "via", &host6],
-    ] {
-        assert!(
-            namespace.run(args).0,
-            "`{}` in the other network",
-            args.join(" ")
-        );
-    }
-    until_curl("http://next.reno.noos/", "next for this device alone");
+    let forwarding = Forwarding::start("noos-test-fwd", "noos-fwd0", 97);
+    forwarding.local_clients_reach_next();
 
-    for address in [FIRST.to_string(), format!("[{}]", v6(FIRST))] {
-        for port in [80, server.port, 22] {
-            forwarded_reaches_nothing(&namespace, &format!("http://{address}:{port}/"));
+    forwarding.reaches_nothing();
+
+    forwarding.local_clients_reach_next();
+}
+
+const MASQUERADE: &str = "noos_test_masquerade";
+
+#[test]
+fn connections_forwarded_and_masqueraded_from_another_network_reach_no_service() {
+    let Some(_machine) = Snapshot::machine() else {
+        return;
+    };
+    let forwarding = Forwarding::start("noos-test-nat", "noos-nat0", 96);
+    for family in ["ip", "ip6"] {
+        let source = if family == "ip" {
+            "10.77.96.0/30"
+        } else {
+            "fd00:77:96::/64"
+        };
+        let saddr = format!("{family} saddr {source} masquerade");
+        for args in [
+            vec!["nft", "add", "table", family, MASQUERADE],
+            vec![
+                "nft",
+                "add",
+                "chain",
+                family,
+                MASQUERADE,
+                "postrouting",
+                "{ type nat hook postrouting priority srcnat; }",
+            ],
+            vec![
+                "nft",
+                "add",
+                "rule",
+                family,
+                MASQUERADE,
+                "postrouting",
+                &saddr,
+            ],
+        ] {
+            assert!(sudo(&args).0, "`sudo {}`", args.join(" "));
         }
     }
+    forwarding.local_clients_reach_next();
 
-    until_curl("http://next.reno.noos/", "next for this device alone");
-    until_curl_with(
-        &["--interface", &host],
-        "http://next.reno.noos/",
-        "next for this device alone",
-    );
-    until_curl_with(
-        &["-6", "--interface", &host6],
-        "http://next.reno.noos/",
-        "next for this device alone",
-    );
+    forwarding.reaches_nothing();
+    forwarding.local_clients_reach_next();
+
+    sudo(&["systemctl", "stop", UNIT]);
+    sudo(&["ip", "link", "delete", INTERFACE]);
+    for (family, line) in rules() {
+        delete_rule(&family, &line);
+    }
+    assert!(sudo(&["systemctl", "start", UNIT]).0, "the unit runs");
+    interface_is_made_for_this_user();
+    forwarding.local_clients_reach_next();
+    forwarding.reaches_nothing();
+    for family in ["ip", "ip6"] {
+        sudo(&["nft", "delete", "table", family, MASQUERADE]);
+    }
 }
 
 #[test]

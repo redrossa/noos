@@ -957,3 +957,83 @@ fn local_addresses_are_read_again_only_after_a_while() {
         "an address added since is found once the table is read again"
     );
 }
+
+fn destinations(queue: &Queue) -> Vec<IpAddr> {
+    locked(queue)
+        .iter()
+        .filter_map(|packet| Ipv4Packet::new_checked(packet.as_slice()).ok())
+        .map(|ip| IpAddr::V4(ip.dst_addr()))
+        .collect()
+}
+
+#[test]
+fn a_forwarded_syn_before_a_local_one_in_one_batch_takes_nothing_from_it() {
+    let mut test = Test::new();
+    let syn = client_syn(&mut test);
+    let forwarded = Ipv4Addr::new(10, 9, 9, 2);
+    locked(&test.to_relay).extend([from_source(syn.clone(), forwarded), syn]);
+    let to_client = test.relay.device.tun.outbox.clone();
+
+    test.relay.step(&test.store, &test.sender).expect("step");
+
+    let answered = destinations(&to_client);
+    assert!(
+        !answered.contains(&IpAddr::V4(forwarded)),
+        "nothing was sent to the forwarded client: {answered:?}"
+    );
+    assert_eq!(
+        answered,
+        [IpAddr::V4(DNS_INTERFACE_NET)],
+        "the local client is answered"
+    );
+    assert_eq!(sockets(&test), 1);
+    let mut stream = test
+        .connection()
+        .expect("the local client's connection reaches the node")
+        .stream;
+    assert!(test.ever_established, "the local client is connected");
+    test.client().send_slice(b"mine").expect("send");
+    assert_eq!(read_from(&mut stream, &mut test, 4), b"mine");
+}
+
+#[test]
+fn a_connection_whose_client_is_no_longer_allowed_when_it_opens_is_not_handed_over() {
+    let calls = Arc::new(Mutex::new(0));
+    let counting = calls.clone();
+    let mut test = Test::with_local(
+        |_| (),
+        move |address| {
+            let mut calls = counting.lock().unwrap_or_else(PoisonError::into_inner);
+            *calls += 1;
+            *calls == 1 && this_device(address)
+        },
+    );
+    test.connect(v4());
+
+    assert!(
+        test.connection().is_none(),
+        "no connection reached the node"
+    );
+    assert!(
+        test.until(|test| !test.client().is_open()),
+        "the client's connection was closed"
+    );
+    assert!(
+        *calls.lock().unwrap_or_else(PoisonError::into_inner) >= 2,
+        "the client was checked again before the node took it"
+    );
+}
+
+#[test]
+fn a_local_address_that_goes_away_is_not_trusted_once_the_table_is_read_again() {
+    let mut texts = vec!["local 10.9.9.4 dev eth0\n", ""].into_iter();
+    let mut local = LocalAddresses::new(
+        move || texts.next().unwrap_or_default().to_owned(),
+        Duration::ZERO,
+    );
+    assert!(local.has("10.9.9.4".parse().expect("an address")));
+    assert!(
+        !local.has("10.9.9.4".parse().expect("an address")),
+        "an address another device took since is not this device's"
+    );
+}
