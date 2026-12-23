@@ -751,12 +751,18 @@ impl Namespace {
     }
 }
 
-impl Drop for Namespace {
-    fn drop(&mut self) {
+impl Namespace {
+    fn end_its_programs(&self) {
         let (_, pids) = sudo(&["ip", "netns", "pids", self.name]);
         for pid in pids.split_whitespace() {
             sudo(&["kill", "-9", pid]);
         }
+    }
+}
+
+impl Drop for Namespace {
+    fn drop(&mut self) {
+        self.end_its_programs();
         sudo(&["ip", "netns", "delete", self.name]);
     }
 }
@@ -798,7 +804,19 @@ threading.Thread(target=accept, args=servers[1], daemon=True).start()
 accept(*servers[0])
 "#;
 
-fn servers_on_22_and_3000(namespace: &Namespace) -> std::process::Child {
+struct Servers<'a> {
+    namespace: &'a Namespace,
+    child: std::process::Child,
+}
+
+impl Drop for Servers<'_> {
+    fn drop(&mut self) {
+        self.namespace.end_its_programs();
+        let _ = self.child.wait();
+    }
+}
+
+fn servers_on_22_and_3000(namespace: &Namespace) -> Servers<'_> {
     let all = namespace.inside(&["python3", "-c", SERVERS_ON_22_AND_3000]);
     let mut child = Command::new(&all[0])
         .args(&all[1..])
@@ -814,7 +832,7 @@ fn servers_on_22_and_3000(namespace: &Namespace) -> std::process::Child {
         .read_exact(&mut ready)
         .expect("the servers say they are ready");
     assert_eq!(&ready, b"ready\n");
-    child
+    Servers { namespace, child }
 }
 
 fn has_python() -> bool {
@@ -898,11 +916,11 @@ fn ssh_reaches_the_ssh_server_of_a_service_by_name() {
         &[("next", SECOND, 3000, true), ("ssh", FIRST, 22, true)],
     ));
     until_ssh_reaches("ssh.reno.noos", "noos_test_sshd_on_22");
-    let next = "next at 3000 in the namespace";
-    until_curl("http://next.reno.noos/", next);
-    until_curl("http://next.reno.noos:3000/", next);
+    let label = "next at 3000 in the namespace";
+    until_curl("http://next.reno.noos/", label);
+    until_curl("http://next.reno.noos:3000/", label);
     for port in other_ports() {
-        until_curl(&format!("http://next.reno.noos:{port}/"), next);
+        until_curl(&format!("http://next.reno.noos:{port}/"), label);
     }
 }
 
@@ -1979,29 +1997,32 @@ fn no_name_takes_an_address_another_interface_has_a_more_specific_route_for() {
 
 const LATER_PEER: &str = "noos-peer1";
 
-struct LaterPeer;
+struct LaterPeer {
+    link: &'static str,
+}
 
 impl LaterPeer {
     fn add() -> Self {
+        let peer = LaterPeer { link: LATER_PEER };
         for args in [
-            &["ip", "link", "add", LATER_PEER, "type", "dummy"][..],
-            &["ip", "link", "set", LATER_PEER, "up"],
+            &["ip", "link", "add", peer.link, "type", "dummy"][..],
+            &["ip", "link", "set", peer.link, "up"],
         ] {
             assert!(sudo(args).0, "`sudo {}`", args.join(" "));
         }
-        LaterPeer
+        peer
     }
 
     fn route(&self, address: Ipv4Addr) {
         let net = format!("{address}/32");
-        let args = ["ip", "route", "add", &net, "dev", LATER_PEER];
+        let args = ["ip", "route", "add", &net, "dev", self.link];
         assert!(sudo(&args).0, "`sudo {}`", args.join(" "));
     }
 }
 
 impl Drop for LaterPeer {
     fn drop(&mut self) {
-        sudo(&["ip", "link", "delete", LATER_PEER]);
+        sudo(&["ip", "link", "delete", self.link]);
     }
 }
 
