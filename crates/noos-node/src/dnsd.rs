@@ -23,10 +23,11 @@ use tokio::{
 #[cfg(target_os = "linux")]
 use crate::dns_interface;
 use crate::{
-    Config, DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT_FILE, DNS_SETUP_LAST_ADDRESS,
-    DNS_SETUP_LINUX_INTERFACE_FILE, DNS_SETUP_LINUX_PORT_FILE, DNS_SETUP_PLIST,
-    DNS_SETUP_PORT_FILE, DNS_SETUP_UNIT_FILE, Dns, DnsAddress, DnsService, NodeId, Result,
-    SocketName, dns_interface_address, dns_interface_address6, dns_setup_port,
+    Config, DNS_INTERFACE, DNS_INTERFACE_NET_PREFIX, DNS_SETUP_FIRST_ADDRESS,
+    DNS_SETUP_FIRST_PORT_FILE, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_LINUX_INTERFACE_FILE,
+    DNS_SETUP_LINUX_PORT_FILE, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DNS_SETUP_UNIT_FILE, Dns,
+    DnsAddress, DnsService, NodeId, Result, SocketName, dns_interface_address,
+    dns_interface_address6, dns_setup_port,
     forward::{self, FORWARD_ALPN},
     fs,
     key_exchange::Dialled,
@@ -421,7 +422,10 @@ impl DnsServing {
         if matches!(setup, Some(Setup::Interface { .. })) {
             let names: Vec<SocketName> =
                 report.iter().map(|service| service.name.clone()).collect();
-            let _ = self.store.assign_interface(&names, routed_elsewhere);
+            let routes = std::cell::OnceCell::new();
+            let _ = self.store.assign_interface(&names, |address| {
+                routed_elsewhere(routes.get_or_init(system_routes), address)
+            });
         }
 
         let mut desired: BTreeMap<SocketName, (Ipv4Addr, u16)> = BTreeMap::new();
@@ -1113,40 +1117,57 @@ fn above_mac_limit(address: Ipv4Addr) -> bool {
     cfg!(target_os = "macos") && address > DNS_SETUP_LAST_ADDRESS
 }
 
-fn routed_elsewhere(address: Ipv4Addr) -> bool {
-    let text = address.to_string();
-    let looked_up = Command::new("ip").args(["route", "get", &text]).output();
-    if !looked_up.is_ok_and(|output| output.status.success()) {
-        return false;
-    }
-    let mut tables = vec!["local".to_owned(), "main".to_owned()];
-    if let Ok(rules) = Command::new("ip").args(["rule", "show"]).output()
-        && rules.status.success()
-    {
-        for line in String::from_utf8_lossy(&rules.stdout).lines() {
-            if let Some((_, table)) = line.rsplit_once("lookup ") {
-                tables.push(table.trim().to_owned());
-            }
+fn system_routes() -> String {
+    ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"]
+        .into_iter()
+        .find_map(|ip| {
+            Command::new(ip)
+                .args(["-4", "route", "show", "table", "all"])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+        })
+        .map_or_else(String::new, |output| {
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        })
+}
+
+fn routed_elsewhere(routes: &str, address: Ipv4Addr) -> bool {
+    routes.lines().any(|line| {
+        let mut words = line.split_whitespace().peekable();
+        if words.peek().is_some_and(|word| ROUTE_TYPES.contains(word)) {
+            words.next();
         }
-    }
-    tables.into_iter().any(|table| {
-        Command::new("ip")
-            .args(["route", "show", "table", &table])
-            .output()
-            .is_ok_and(|output| {
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .any(|line| route_is_address(line, address))
-            })
+        let Some((net, prefix)) = words.next().and_then(route_net) else {
+            return false;
+        };
+        let dev = line
+            .split_whitespace()
+            .skip_while(|word| *word != "dev")
+            .nth(1);
+        prefix > DNS_INTERFACE_NET_PREFIX
+            && dev != Some(DNS_INTERFACE)
+            && u32::from(address) >> (32 - u32::from(prefix))
+                == u32::from(net) >> (32 - u32::from(prefix))
     })
 }
 
-fn route_is_address(line: &str, address: Ipv4Addr) -> bool {
-    let line = line.trim().strip_prefix("local ").unwrap_or(line.trim());
-    let first = line.split_whitespace().next().unwrap_or_default();
-    let text = address.to_string();
-    first == text || first == format!("{text}/32")
+const ROUTE_TYPES: [&str; 9] = [
+    "unicast",
+    "local",
+    "broadcast",
+    "multicast",
+    "anycast",
+    "blackhole",
+    "unreachable",
+    "prohibit",
+    "throw",
+];
+
+fn route_net(text: &str) -> Option<(Ipv4Addr, u8)> {
+    let (net, prefix) = text.split_once('/').unwrap_or((text, "32"));
+    let prefix: u8 = prefix.parse().ok()?;
+    (prefix <= 32).then_some((net.parse().ok()?, prefix))
 }
 
 async fn read_query(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
@@ -1801,5 +1822,45 @@ mod tests {
 
         assert!(Query::parse(&name([63, 63, 63, 61])).is_some(), "255 bytes");
         assert!(Query::parse(&name([63, 63, 63, 62])).is_none(), "256 bytes");
+    }
+
+    const PEER: Ipv4Addr = Ipv4Addr::new(100, 77, 0, 5);
+
+    #[test]
+    fn an_address_another_interface_has_a_more_specific_route_for_is_routed_elsewhere() {
+        for routes in [
+            "local 100.77.0.5 dev noos-peer0 table local proto kernel scope host src 100.77.0.5",
+            "100.77.0.5 dev noos-peer0 scope link",
+            "100.77.0.5/32 dev noos-peer0 table 5277",
+            "unicast 100.77.0.4/30 dev tailscale0 table 52",
+            "100.77.0.0/25 via 10.0.0.1 dev eth0",
+        ] {
+            assert!(routed_elsewhere(routes, PEER), "{routes}");
+        }
+    }
+
+    #[test]
+    fn routes_no_more_specific_than_noos0_or_through_it_leave_an_address_free() {
+        for routes in [
+            "",
+            "default via 10.0.0.1 dev eth0 proto dhcp",
+            "100.64.0.0/10 dev tailscale0 table 52",
+            "100.77.0.0/24 dev noos0 scope link",
+            "local 100.77.0.5 dev noos0 table local proto kernel scope host src 100.77.0.5",
+            "100.77.0.6 dev noos-peer0 scope link",
+            "100.77.0.128/25 dev eth0",
+            "broadcast 10.0.0.255 dev eth0 table local proto kernel scope link src 10.0.0.2",
+            "100.77.0.5/33 dev eth0",
+            "not-an-address dev eth0",
+        ] {
+            assert!(!routed_elsewhere(routes, PEER), "{routes}");
+        }
+    }
+
+    #[test]
+    fn any_line_of_the_routes_can_take_an_address() {
+        let routes = "default via 10.0.0.1 dev eth0\n100.77.0.5 dev noos-peer0\n";
+        assert!(routed_elsewhere(routes, PEER));
+        assert!(!routed_elsewhere(routes, Ipv4Addr::new(100, 77, 0, 6)));
     }
 }
