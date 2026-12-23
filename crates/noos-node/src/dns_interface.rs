@@ -306,14 +306,11 @@ impl LocalAddresses {
     }
 
     pub(crate) fn has(&mut self, address: IpAddr) -> bool {
-        if self.covers(address) {
-            return true;
-        }
-        if self
+        let fresh = self
             .read_at
-            .is_some_and(|read_at| read_at.elapsed() < self.reread_after)
-        {
-            return false;
+            .is_some_and(|read_at| read_at.elapsed() < self.reread_after);
+        if fresh {
+            return self.covers(address);
         }
         self.nets = local_nets(&(self.read)());
         self.read_at = Some(std::time::Instant::now());
@@ -430,10 +427,13 @@ impl<P: Packets + 'static> Relay<P> {
         sender: &UnboundedSender<Connection>,
     ) -> io::Result<bool> {
         let mut work = self.device.read(&mut self.buffer)?;
+        let local = &mut *self.local;
+        self.device
+            .incoming
+            .retain(|packet| syn_tuple(packet).is_none_or(|tuple| local(tuple.source)));
         add_listeners(
             store,
             &self.device.incoming,
-            &mut *self.local,
             &mut self.sockets,
             &mut self.pending,
         );
@@ -441,7 +441,13 @@ impl<P: Packets + 'static> Relay<P> {
             .poll(Instant::now(), &mut self.device, &mut self.sockets);
         work |= self.device.flush()?;
         remove_closed(&mut self.sockets, &mut self.pending);
-        attach(store, sender, &mut self.sockets, &mut self.pending);
+        attach(
+            store,
+            sender,
+            &mut *self.local,
+            &mut self.sockets,
+            &mut self.pending,
+        );
         for connection in self.pending.values_mut() {
             let socket = self.sockets.get_mut::<tcp::Socket>(connection.handle);
             work |= pump(socket, connection, &mut self.buffer);
@@ -471,7 +477,6 @@ fn remove_closed(sockets: &mut SocketSet<'_>, pending: &mut BTreeMap<Tuple, Pend
 fn add_listeners(
     store: &DnsStore,
     packets: &VecDeque<Vec<u8>>,
-    local: &mut dyn FnMut(IpAddr) -> bool,
     sockets: &mut SocketSet<'_>,
     pending: &mut BTreeMap<Tuple, Pending>,
 ) {
@@ -480,7 +485,6 @@ fn add_listeners(
             || pending.len() >= MAX_PENDING
             || pending.contains_key(&tuple)
             || store.name_at_interface(tuple.destination).is_none()
-            || !local(tuple.source)
         {
             continue;
         }
@@ -531,10 +535,11 @@ fn syn_tuple(packet: &[u8]) -> Option<Tuple> {
 fn attach(
     store: &DnsStore,
     sender: &UnboundedSender<Connection>,
+    local: &mut dyn FnMut(IpAddr) -> bool,
     sockets: &mut SocketSet<'_>,
     pending: &mut BTreeMap<Tuple, Pending>,
 ) {
-    for (tuple, connection) in pending.iter_mut() {
+    for connection in pending.values_mut() {
         let socket = sockets.get_mut::<tcp::Socket>(connection.handle);
         if !store.on() {
             socket.abort();
@@ -545,8 +550,13 @@ fn attach(
         {
             continue;
         }
-        let handed = store
-            .name_at_interface(tuple.destination)
+        let allowed = socket
+            .remote_endpoint()
+            .is_some_and(|remote| local(remote.addr.into()));
+        let handed = socket
+            .local_endpoint()
+            .filter(|_| allowed)
+            .and_then(|at| store.name_at_interface(at.addr.into()))
             .and_then(|name| hand_over(sender, name));
         match handed {
             Some(stream) => connection.stream = Some(stream),
