@@ -28,6 +28,9 @@ const OLD_LINK: &str = "noos-dns";
 const MTU: &str = "65535";
 const RESOLVER_ADDRESS: &str = "127.77.255.255/32";
 const INTERFACE_FILE: &str = DNS_SETUP_LINUX_INTERFACE_FILE;
+const RULE_THIS_DEVICE: &str = "32763";
+const RULE_MORE_SPECIFIC: &str = "32764";
+const RULE_UNREACHABLE: &str = "32765";
 
 const STATE_DIR: &str = "/var/lib/noos";
 const STATE_FILE: &str = "/var/lib/noos/dns-setup.state";
@@ -264,6 +267,14 @@ fn undo_work() -> Result<(), Failure> {
     if link_exists().at(true)? {
         checked(ip(), &["link", "delete", LINK]).at(true)?;
     }
+    remove_rules(
+        "-4",
+        &format!("{DNS_INTERFACE_NET}/{DNS_INTERFACE_NET_PREFIX}"),
+    );
+    remove_rules(
+        "-6",
+        &format!("{DNS_INTERFACE_NET6}/{DNS_INTERFACE_NET6_PREFIX}"),
+    );
     if link_exists_named(OLD_LINK).at(true)? {
         checked(ip(), &["link", "delete", OLD_LINK]).at(true)?;
     }
@@ -542,6 +553,13 @@ fn set_up_interface(server: &str, owner: u32, ipv6: bool) -> io::Result<()> {
             ],
         )?;
     }
+    set_rules("-4", &net, &DNS_INTERFACE_NET_PREFIX.to_string())?;
+    let net6 = format!("{DNS_INTERFACE_NET6}/{DNS_INTERFACE_NET6_PREFIX}");
+    if ipv6 {
+        set_rules("-6", &net6, &DNS_INTERFACE_NET6_PREFIX.to_string())?;
+    } else {
+        remove_rules("-6", &net6);
+    }
     for args in [
         ["dns", LINK, server],
         ["domain", LINK, "~noos"],
@@ -554,6 +572,59 @@ fn set_up_interface(server: &str, owner: u32, ipv6: bool) -> io::Result<()> {
         checked(RESOLVECTL, &args)?;
     }
     Ok(())
+}
+
+fn rules<'a>(net: &'a str, prefix: &'a str) -> [Vec<&'a str>; 3] {
+    [
+        vec![
+            "pref",
+            RULE_THIS_DEVICE,
+            "to",
+            net,
+            "iif",
+            "lo",
+            "lookup",
+            "main",
+        ],
+        vec![
+            "pref",
+            RULE_MORE_SPECIFIC,
+            "to",
+            net,
+            "lookup",
+            "main",
+            "suppress_prefixlength",
+            prefix,
+        ],
+        vec!["pref", RULE_UNREACHABLE, "to", net, "unreachable"],
+    ]
+}
+
+fn set_rules(family: &str, net: &str, prefix: &str) -> io::Result<()> {
+    for rule in rules(net, prefix) {
+        delete_rule(family, &rule);
+        let mut args = vec![family, "rule", "add"];
+        args.extend(rule);
+        checked(ip(), &args)?;
+    }
+    Ok(())
+}
+
+fn delete_rule(family: &str, rule: &[&str]) {
+    let mut args = vec![family, "rule", "delete"];
+    args.extend_from_slice(rule);
+    for _ in 0..16 {
+        if !quiet_status(ip(), &args).is_ok_and(|status| status.success()) {
+            break;
+        }
+    }
+}
+
+fn remove_rules(family: &str, net: &str) {
+    let prefix = net.rsplit('/').next().unwrap_or_default();
+    for rule in rules(net, prefix) {
+        delete_rule(family, &rule);
+    }
 }
 
 fn write_interface_file(ipv6: bool) -> io::Result<()> {
