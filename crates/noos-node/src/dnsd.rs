@@ -298,6 +298,7 @@ pub(crate) struct DnsServing {
     stopping: watch::Sender<bool>,
     running: Arc<AtomicUsize>,
     drained: watch::Sender<bool>,
+    refreshing: Arc<tokio::sync::Mutex<()>>,
     #[cfg(target_os = "linux")]
     interface: Arc<InterfaceShared>,
 }
@@ -335,6 +336,7 @@ impl DnsServing {
             stopping,
             running: Arc::new(AtomicUsize::new(0)),
             drained,
+            refreshing: Arc::default(),
             #[cfg(target_os = "linux")]
             interface,
         }
@@ -372,6 +374,7 @@ impl DnsServing {
     }
 
     pub(crate) async fn refresh(&self) {
+        let _refreshing = self.refreshing.lock().await;
         let wanting = self.retire_and_want();
         #[cfg(target_os = "linux")]
         self.refresh_interface();
