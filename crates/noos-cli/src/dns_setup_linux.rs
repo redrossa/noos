@@ -25,6 +25,7 @@ pub const ENV_TEST_DNS_SETUP_SYSTEM: &str = "NOOS_TEST_DNS_SETUP_SYSTEM";
 
 const LINK: &str = DNS_INTERFACE;
 const OLD_LINK: &str = "noos-dns";
+const MTU: &str = "65535";
 const INTERFACE_FILE: &str = DNS_SETUP_LINUX_INTERFACE_FILE;
 
 const STATE_DIR: &str = "/var/lib/noos";
@@ -485,7 +486,7 @@ fn set_up_interface(server: &str, owner: u32, ipv6: bool) -> io::Result<()> {
         std::fs::write(&disable, if ipv6 { "0" } else { "1" })
             .map_err(|err| io::Error::other(format!("{disable}: {err}")))?;
     }
-    checked(ip(), &["link", "set", LINK, "up"])?;
+    checked(ip(), &["link", "set", LINK, "mtu", MTU, "up"])?;
     let source = format!("{DNS_INTERFACE_NET}/32");
     checked(ip(), &["address", "replace", &source, "dev", LINK])?;
     let net = format!("{DNS_INTERFACE_NET}/{DNS_INTERFACE_NET_PREFIX}");

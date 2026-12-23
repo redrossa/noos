@@ -26,7 +26,11 @@ use crate::{
 };
 
 const BUFFER: usize = 65_536;
+const MTU: usize = 65_535;
+const WINDOW: usize = 1 << 20;
 const MAX_PENDING: usize = 256;
+const IDLE: Duration = Duration::from_millis(10);
+const BUSY: Duration = Duration::from_millis(1);
 
 #[derive(Debug)]
 pub(crate) struct Connection {
@@ -97,67 +101,74 @@ impl Drop for InterfaceTask {
     }
 }
 
-struct TunDevice {
-    tun: tun_rs::SyncDevice,
+pub(crate) trait Packets {
+    fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize>;
+    fn send(&mut self, packet: &[u8]) -> io::Result<usize>;
+}
+
+impl Packets for tun_rs::SyncDevice {
+    fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        tun_rs::SyncDevice::recv(self, buffer)
+    }
+
+    fn send(&mut self, packet: &[u8]) -> io::Result<usize> {
+        tun_rs::SyncDevice::send(self, packet)
+    }
+}
+
+fn open_tun(name: &str) -> io::Result<tun_rs::SyncDevice> {
+    let sysfs = std::path::Path::new("/sys/class/net").join(name);
+    if !sysfs.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("TUN interface {name} does not exist"),
+        ));
+    }
+    let tun = DeviceBuilder::new()
+        .name(name)
+        .inherit_enable_state()
+        .build_sync()?;
+    tun.set_nonblocking(true)?;
+    Ok(tun)
+}
+
+struct TunDevice<P> {
+    tun: P,
     incoming: VecDeque<Vec<u8>>,
     outgoing: VecDeque<Vec<u8>>,
 }
 
-impl TunDevice {
-    fn open(name: &str) -> io::Result<Self> {
-        let sysfs = std::path::Path::new("/sys/class/net").join(name);
-        if !sysfs.exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("TUN interface {name} does not exist"),
-            ));
-        }
-        let tun = DeviceBuilder::new()
-            .name(name)
-            .inherit_enable_state()
-            .build_sync()?;
-        if !std::fs::read_to_string(sysfs.join("owner")).is_ok_and(|value| value.trim() != "-1") {
-            return Err(io::Error::other(format!(
-                "TUN interface {name} has no persistent owner"
-            )));
-        }
-        tun.set_nonblocking(true)?;
-        Ok(Self {
+impl<P: Packets> TunDevice<P> {
+    fn new(tun: P) -> Self {
+        Self {
             tun,
             incoming: VecDeque::new(),
             outgoing: VecDeque::new(),
-        })
+        }
     }
 
-    fn read(&mut self) -> io::Result<bool> {
-        let mut buffer = vec![0; BUFFER];
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<bool> {
         let mut read = false;
         loop {
-            match self.tun.recv(&mut buffer) {
-                Ok(0) => break,
+            match self.tun.recv(buffer) {
+                Ok(0) => return Ok(read),
                 Ok(size) => {
                     self.incoming.push_back(buffer[..size].to_vec());
                     read = true;
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(read),
                 Err(error) => return Err(error),
             }
         }
-        Ok(read)
     }
 
     fn flush(&mut self) -> io::Result<bool> {
         let mut written = false;
-        while let Some(packet) = self.outgoing.front_mut() {
+        while let Some(packet) = self.outgoing.front() {
             match self.tun.send(packet) {
-                Ok(0) => break,
-                Ok(size) => {
-                    let sent = size.min(packet.len());
-                    packet.drain(..sent);
+                Ok(_) => {
+                    self.outgoing.pop_front();
                     written = true;
-                    if packet.is_empty() {
-                        self.outgoing.pop_front();
-                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error),
@@ -167,7 +178,7 @@ impl TunDevice {
     }
 }
 
-impl Device for TunDevice {
+impl<P: Packets + 'static> Device for TunDevice<P> {
     type RxToken<'a> = RxToken;
     type TxToken<'a> = TxToken<'a>;
 
@@ -190,7 +201,7 @@ impl Device for TunDevice {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.medium = Medium::Ip;
-        capabilities.max_transmission_unit = BUFFER;
+        capabilities.max_transmission_unit = MTU;
         capabilities
     }
 }
@@ -281,46 +292,82 @@ fn serve_interface(
     stop: &AtomicBool,
     listening: &AtomicBool,
 ) -> io::Result<()> {
-    let mut device = TunDevice::open(name)?;
-    let mut interface = Interface::new(
-        Config::new(HardwareAddress::Ip),
-        &mut device,
-        Instant::now(),
-    );
-    interface.set_any_ip(true);
-    interface.update_ip_addrs(|addresses| {
-        let _ = addresses.push(IpCidr::new(
-            IpAddress::from(DNS_INTERFACE_NET),
-            DNS_INTERFACE_NET_PREFIX,
-        ));
-        let _ = addresses.push(IpCidr::new(
-            IpAddress::from(DNS_INTERFACE_NET6),
-            DNS_INTERFACE_NET6_PREFIX,
-        ));
-    });
-    let mut sockets = SocketSet::new(Vec::new());
-    let mut pending = BTreeMap::<Tuple, Pending>::new();
-    let mut buffer = vec![0; BUFFER];
+    let mut relay = Relay::new(open_tun(name)?);
     listening.store(true, Ordering::SeqCst);
     while !stop.load(Ordering::SeqCst) {
-        let mut work = device.read()?;
-        add_listeners(store, &device.incoming, &mut sockets, &mut pending);
-        interface.poll(Instant::now(), &mut device, &mut sockets);
-        work |= device.flush()?;
-        attach(store, sender, &mut sockets, &mut pending);
-        for connection in pending.values_mut() {
-            let socket = sockets.get_mut::<tcp::Socket>(connection.handle);
-            work |= pump(socket, connection, &mut buffer);
+        if !relay.step(store, sender)? {
+            thread::sleep(relay.idle());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct Relay<P> {
+    device: TunDevice<P>,
+    interface: Interface,
+    sockets: SocketSet<'static>,
+    pending: BTreeMap<Tuple, Pending>,
+    buffer: Vec<u8>,
+}
+
+impl<P: Packets + 'static> Relay<P> {
+    pub(crate) fn new(packets: P) -> Self {
+        let mut device = TunDevice::new(packets);
+        let mut interface = Interface::new(
+            Config::new(HardwareAddress::Ip),
+            &mut device,
+            Instant::now(),
+        );
+        interface.set_any_ip(true);
+        interface.update_ip_addrs(|addresses| {
+            let _ = addresses.push(IpCidr::new(
+                IpAddress::from(DNS_INTERFACE_NET),
+                DNS_INTERFACE_NET_PREFIX,
+            ));
+            let _ = addresses.push(IpCidr::new(
+                IpAddress::from(DNS_INTERFACE_NET6),
+                DNS_INTERFACE_NET6_PREFIX,
+            ));
+        });
+        Self {
+            device,
+            interface,
+            sockets: SocketSet::new(Vec::new()),
+            pending: BTreeMap::new(),
+            buffer: vec![0; BUFFER],
+        }
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        store: &DnsStore,
+        sender: &UnboundedSender<Connection>,
+    ) -> io::Result<bool> {
+        let mut work = self.device.read(&mut self.buffer)?;
+        add_listeners(
+            store,
+            &self.device.incoming,
+            &mut self.sockets,
+            &mut self.pending,
+        );
+        self.interface
+            .poll(Instant::now(), &mut self.device, &mut self.sockets);
+        work |= self.device.flush()?;
+        attach(store, sender, &mut self.sockets, &mut self.pending);
+        for connection in self.pending.values_mut() {
+            let socket = self.sockets.get_mut::<tcp::Socket>(connection.handle);
+            work |= pump(socket, connection, &mut self.buffer);
             if connection.failed {
                 socket.abort();
             }
         }
-        remove_closed(&mut sockets, &mut pending);
-        if !work {
-            thread::sleep(Duration::from_millis(1));
-        }
+        remove_closed(&mut self.sockets, &mut self.pending);
+        Ok(work)
     }
-    Ok(())
+
+    pub(crate) fn idle(&self) -> Duration {
+        if self.pending.is_empty() { IDLE } else { BUSY }
+    }
 }
 
 fn remove_closed(sockets: &mut SocketSet<'_>, pending: &mut BTreeMap<Tuple, Pending>) {
@@ -352,8 +399,8 @@ fn add_listeners(
             continue;
         }
         let socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; BUFFER]),
-            tcp::SocketBuffer::new(vec![0; BUFFER]),
+            tcp::SocketBuffer::new(vec![0; WINDOW]),
+            tcp::SocketBuffer::new(vec![0; WINDOW]),
         );
         let handle = sockets.add(socket);
         let endpoint = SocketAddr::new(tuple.destination, tuple.destination_port);
@@ -501,4 +548,279 @@ fn pump(socket: &mut tcp::Socket<'_>, connection: &mut Pending, buffer: &mut [u8
         work = true;
     }
     work
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, net::Ipv6Addr, rc::Rc};
+
+    use tempfile::TempDir;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+    use super::*;
+
+    type Queue = Rc<RefCell<VecDeque<Vec<u8>>>>;
+
+    struct Pipe {
+        inbox: Queue,
+        outbox: Queue,
+    }
+
+    impl Packets for Pipe {
+        fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let packet = self
+                .inbox
+                .borrow_mut()
+                .pop_front()
+                .ok_or(io::ErrorKind::WouldBlock)?;
+            buffer[..packet.len()].copy_from_slice(&packet);
+            Ok(packet.len())
+        }
+
+        fn send(&mut self, packet: &[u8]) -> io::Result<usize> {
+            self.outbox.borrow_mut().push_back(packet.to_vec());
+            Ok(packet.len())
+        }
+    }
+
+    const CLIENT_PORT: u16 = 50_000;
+
+    struct Test {
+        _dir: TempDir,
+        store: DnsStore,
+        relay: Relay<Pipe>,
+        sender: UnboundedSender<Connection>,
+        receiver: UnboundedReceiver<Connection>,
+        device: TunDevice<Pipe>,
+        interface: Interface,
+        sockets: SocketSet<'static>,
+        client: SocketHandle,
+        buffer: Vec<u8>,
+    }
+
+    impl Test {
+        fn new() -> Self {
+            let dir = TempDir::new().expect("a temp dir");
+            let store = DnsStore::open(dir.path().join("dns.json"), Ipv4Addr::new(127, 77, 0, 1));
+            let names: Vec<SocketName> = vec!["web".parse().expect("a name")];
+            store.assign(&names).expect("assign the name");
+            store
+                .assign_interface(&names, |_| false)
+                .expect("give the name an address on the interface");
+            store.set_on(true).expect("turn dns on");
+            let (to_relay, to_client): (Queue, Queue) = Default::default();
+            let relay = Relay::new(Pipe {
+                inbox: to_relay.clone(),
+                outbox: to_client.clone(),
+            });
+            let mut device = TunDevice::new(Pipe {
+                inbox: to_client,
+                outbox: to_relay,
+            });
+            let mut interface = Interface::new(
+                Config::new(HardwareAddress::Ip),
+                &mut device,
+                Instant::now(),
+            );
+            interface.update_ip_addrs(|addresses| {
+                let _ = addresses.push(IpCidr::new(IpAddress::from(DNS_INTERFACE_NET), 24));
+                let _ = addresses.push(IpCidr::new(IpAddress::from(DNS_INTERFACE_NET6), 64));
+            });
+            let mut sockets = SocketSet::new(Vec::new());
+            let client = sockets.add(tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; WINDOW]),
+                tcp::SocketBuffer::new(vec![0; WINDOW]),
+            ));
+            let (sender, receiver) = unbounded_channel();
+            Self {
+                _dir: dir,
+                store,
+                relay,
+                sender,
+                receiver,
+                device,
+                interface,
+                sockets,
+                client,
+                buffer: vec![0; BUFFER],
+            }
+        }
+
+        fn connect(&mut self, address: IpAddr) {
+            let socket = self.sockets.get_mut::<tcp::Socket>(self.client);
+            socket
+                .connect(
+                    self.interface.context(),
+                    (IpAddress::from(address), 4242),
+                    CLIENT_PORT,
+                )
+                .expect("connect");
+        }
+
+        fn client(&mut self) -> &mut tcp::Socket<'static> {
+            self.sockets.get_mut::<tcp::Socket>(self.client)
+        }
+
+        fn step(&mut self) {
+            self.device.read(&mut self.buffer).expect("client reads");
+            self.interface
+                .poll(Instant::now(), &mut self.device, &mut self.sockets);
+            self.device.flush().expect("client writes");
+            self.relay
+                .step(&self.store, &self.sender)
+                .expect("the relay steps");
+        }
+
+        fn until(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> bool {
+            for _ in 0..2000 {
+                self.step();
+                if done(self) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            false
+        }
+
+        fn connection(&mut self) -> Option<Connection> {
+            let mut found = None;
+            self.until(|test| {
+                found = test.receiver.try_recv().ok();
+                found.is_some()
+            });
+            found
+        }
+
+        fn received(&mut self, expected: &[u8]) -> Vec<u8> {
+            let mut got = Vec::new();
+            self.until(|test| {
+                let socket = test.client();
+                if socket.can_recv() {
+                    let mut buffer = [0; 64];
+                    let size = socket.recv_slice(&mut buffer).expect("receive");
+                    got.extend_from_slice(&buffer[..size]);
+                }
+                got.len() >= expected.len()
+            });
+            got
+        }
+    }
+
+    fn read_from(stream: &mut TcpStream, test: &mut Test, expected: &[u8]) -> Vec<u8> {
+        let mut got = Vec::new();
+        test.until(|_| {
+            let mut buffer = [0; 64];
+            match stream.read(&mut buffer) {
+                Ok(size) => got.extend_from_slice(&buffer[..size]),
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+            }
+            got.len() >= expected.len()
+        });
+        got
+    }
+
+    fn v4() -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(100, 77, 0, 1))
+    }
+
+    fn v6() -> IpAddr {
+        IpAddr::V6(Ipv6Addr::new(0xfd6e, 0x6f6f, 0x7300, 0x77, 0, 0, 0, 1))
+    }
+
+    #[test]
+    fn a_connection_to_either_address_of_a_name_carries_bytes_both_ways() {
+        for address in [v4(), v6()] {
+            let mut test = Test::new();
+            test.connect(address);
+
+            let mut connection = test.connection().expect("the connection reaches the node");
+            assert_eq!(connection.name.as_str(), "web", "{address}");
+            assert!(test.client().may_send(), "{address}");
+
+            test.client().send_slice(b"hello").expect("send");
+            assert_eq!(
+                read_from(&mut connection.stream, &mut test, b"hello"),
+                b"hello",
+                "{address}"
+            );
+            connection.stream.write_all(b"world").expect("answer");
+            assert_eq!(test.received(b"world"), b"world", "{address}");
+        }
+    }
+
+    #[test]
+    fn the_service_closing_its_end_closes_the_connection() {
+        let mut test = Test::new();
+        test.connect(v4());
+        let mut connection = test.connection().expect("the connection reaches the node");
+        connection.stream.write_all(b"bye").expect("answer");
+        drop(connection);
+
+        assert_eq!(test.received(b"bye"), b"bye");
+        assert!(
+            test.until(|test| !test.client().may_recv()),
+            "the client sees the end of the stream"
+        );
+    }
+
+    #[test]
+    fn the_client_closing_its_end_ends_the_stream_to_the_service() {
+        let mut test = Test::new();
+        test.connect(v6());
+        let mut connection = test.connection().expect("the connection reaches the node");
+        test.client().send_slice(b"last").expect("send");
+        test.client().close();
+
+        assert_eq!(
+            read_from(&mut connection.stream, &mut test, b"last"),
+            b"last"
+        );
+        let mut ended = false;
+        test.until(|_| {
+            let mut buffer = [0; 8];
+            ended = matches!(connection.stream.read(&mut buffer), Ok(0));
+            ended
+        });
+        assert!(ended, "the service reads the end of the stream");
+    }
+
+    #[test]
+    fn a_connection_to_an_address_without_a_name_reaches_nothing() {
+        let mut test = Test::new();
+        test.connect(IpAddr::V4(Ipv4Addr::new(100, 77, 0, 9)));
+
+        assert!(
+            test.connection().is_none(),
+            "no connection reached the node"
+        );
+        assert!(
+            !test.client().is_open(),
+            "the client's connection was refused"
+        );
+    }
+
+    #[test]
+    fn while_dns_is_off_a_connection_is_closed() {
+        let mut test = Test::new();
+        test.store.set_on(false).expect("turn dns off");
+        test.connect(v4());
+
+        assert!(
+            test.connection().is_none(),
+            "no connection reached the node"
+        );
+        assert!(
+            test.until(|test| !test.client().is_open()),
+            "the client's connection was closed"
+        );
+    }
+
+    #[test]
+    fn the_relay_waits_longer_with_no_connections() {
+        let mut test = Test::new();
+        assert_eq!(test.relay.idle(), Duration::from_millis(10));
+        test.connect(v4());
+        test.connection().expect("the connection reaches the node");
+        assert_eq!(test.relay.idle(), Duration::from_millis(1));
+    }
 }

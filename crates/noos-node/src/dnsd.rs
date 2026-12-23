@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -191,12 +191,13 @@ impl DnsStore {
         self.lock().interface.get(name).copied().map(Ipv4Addr::from)
     }
 
-    pub(crate) fn name_at_interface(&self, address: IpAddr) -> Option<SocketName> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn name_at_interface(&self, address: std::net::IpAddr) -> Option<SocketName> {
         self.lock().interface.iter().find_map(|(name, value)| {
             let candidate = Ipv4Addr::from(*value);
             let matches = match address {
-                IpAddr::V4(address) => candidate == address,
-                IpAddr::V6(address) => dns_interface_address6(candidate) == Some(address),
+                std::net::IpAddr::V4(address) => candidate == address,
+                std::net::IpAddr::V6(address) => dns_interface_address6(candidate) == Some(address),
             };
             matches.then(|| name.clone())
         })
@@ -463,7 +464,7 @@ impl DnsServing {
                 .map(|(name, address, port)| {
                     let interface = matches!(setup, Some(Setup::Interface { .. }));
                     let listening = if interface {
-                        self.interface_listening()
+                        Self::interface_listening(self)
                     } else if let Some(at) = proxy_at(setup, address, port) {
                         self.proxies
                             .lock()
@@ -510,8 +511,9 @@ impl DnsServing {
     }
 
     #[cfg(target_os = "linux")]
-    fn interface_listening(&self) -> bool {
-        self.interface
+    fn interface_listening(serving: &Self) -> bool {
+        serving
+            .interface
             .task
             .lock()
             .expect("dns interface lock")
@@ -520,7 +522,7 @@ impl DnsServing {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn interface_listening(&self) -> bool {
+    fn interface_listening(_: &Self) -> bool {
         false
     }
 
