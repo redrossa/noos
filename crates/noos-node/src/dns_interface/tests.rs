@@ -370,7 +370,12 @@ fn the_client_closing_its_end_ends_the_stream_to_the_node() {
     test.client().send_slice(b"last").expect("send");
     test.client().close();
 
-    assert_eq!(read_from(&mut stream, &mut test, usize::MAX), b"last");
+    let mut got = Vec::new();
+    assert!(
+        test.until(|_| take(&mut stream, &mut got)),
+        "the node sees the end of the stream"
+    );
+    assert_eq!(got, b"last");
     stream
         .write_all(b"after")
         .expect("the node may still answer");
@@ -425,6 +430,7 @@ fn while_dns_is_off_a_connection_is_closed() {
         test.until(|test| !test.client().is_open()),
         "the client's connection was closed"
     );
+    assert!(!test.ever_established, "the client was never connected");
 }
 
 #[test]
@@ -605,4 +611,168 @@ fn an_interface_that_is_not_there_is_not_opened() {
         error.to_string(),
         "the interface noos-absent9 does not exist"
     );
+}
+
+#[test]
+fn a_client_that_reads_late_still_gets_everything() {
+    let mut test = Test::new();
+    let stream = test.connected(v4());
+    let down = pattern(4 << 20);
+    let writer = {
+        let mut stream = stream.try_clone().expect("a second handle");
+        let down = down.clone();
+        thread::spawn(move || {
+            let mut at = 0;
+            while at < down.len() {
+                match stream.write(&down[at..]) {
+                    Ok(size) => at += size,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_micros(100));
+                    }
+                    Err(error) => panic!("writing to the client: {error}"),
+                }
+            }
+        })
+    };
+    let waiting = Clock::now() + Duration::from_secs(1);
+    test.until(|_| Clock::now() > waiting);
+
+    assert!(
+        test.received(down.len()) == down,
+        "the client got it all in order"
+    );
+    writer.join().expect("the writer");
+}
+
+#[test]
+fn the_node_resetting_its_end_resets_the_connection() {
+    let mut test = Test::new();
+    let stream = test.connected(v4());
+    test.client().send_slice(b"unread").expect("send");
+    test.settled();
+    drop(stream);
+
+    assert!(
+        test.until(|test| test.client().state() == State::Closed),
+        "the client's connection is reset"
+    );
+}
+
+#[test]
+fn bytes_the_client_sends_after_the_node_closed_its_end_reset_the_connection() {
+    let mut test = Test::new();
+    let stream = test.connected(v6());
+    drop(stream);
+    assert!(
+        test.until(|test| !test.client().may_recv()),
+        "the client sees the end of the stream"
+    );
+    for _ in 0..3 {
+        let _ = test.client().send_slice(b"more");
+        test.settled();
+    }
+
+    assert!(
+        test.until(|test| test.client().state() == State::Closed),
+        "the client's connection is reset"
+    );
+}
+
+#[test]
+fn a_connection_the_node_cannot_take_is_closed_and_freed() {
+    let mut test = Test::new();
+    test.sender = unbounded_channel().0;
+    test.connect(v4());
+
+    assert!(
+        test.until(|test| !test.client().is_open()),
+        "the client's connection was closed"
+    );
+    assert!(
+        test.until(|test| test.relay.idle() == IDLE),
+        "the relay frees the connection"
+    );
+}
+
+fn client_syn(test: &mut Test) -> Vec<u8> {
+    test.connect(v4());
+    test.step_client();
+    locked(&test.to_relay)
+        .pop_front()
+        .expect("the client's SYN")
+}
+
+fn with_flags(mut packet: Vec<u8>, syn: bool, ack: bool, rst: bool) -> Vec<u8> {
+    let mut ip = Ipv4Packet::new_unchecked(&mut packet);
+    let (source, destination) = (
+        IpAddress::from(ip.src_addr()),
+        IpAddress::from(ip.dst_addr()),
+    );
+    let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
+    tcp.set_syn(syn);
+    tcp.set_ack(ack);
+    tcp.set_rst(rst);
+    tcp.fill_checksum(&source, &destination);
+    packet
+}
+
+fn sockets(test: &Test) -> usize {
+    test.relay.sockets.iter().count()
+}
+
+#[test]
+fn a_syn_that_comes_twice_takes_one_socket() {
+    let mut test = Test::new();
+    let syn = client_syn(&mut test);
+    locked(&test.to_relay).extend([syn.clone(), syn]);
+
+    test.relay.step(&test.store, &test.sender).expect("step");
+
+    assert_eq!(sockets(&test), 1);
+    assert_eq!(test.relay.pending.len(), 1);
+}
+
+#[test]
+fn a_tcp_packet_that_does_not_open_a_connection_takes_no_socket() {
+    let mut test = Test::new();
+    let syn = client_syn(&mut test);
+    for (ack, rst) in [(true, false), (false, true), (true, true)] {
+        locked(&test.to_relay).push_back(with_flags(syn.clone(), false, ack, rst));
+        test.relay.step(&test.store, &test.sender).expect("step");
+
+        assert_eq!(sockets(&test), 0, "ack {ack}, rst {rst}");
+        assert_eq!(test.relay.idle(), IDLE, "ack {ack}, rst {rst}");
+    }
+    locked(&test.to_relay).push_back(with_flags(syn, true, true, false));
+    test.relay.step(&test.store, &test.sender).expect("step");
+    assert_eq!(sockets(&test), 0, "a SYN-ACK takes no socket");
+}
+
+#[test]
+fn a_pump_says_whether_it_moved_anything() {
+    let mut test = Test::new();
+    let mut stream = test.connected(v4());
+    test.settled();
+    let pumped = |test: &mut Test| {
+        let relay = &mut test.relay;
+        let connection = relay.pending.values_mut().next().expect("the connection");
+        let socket = relay.sockets.get_mut::<tcp::Socket>(connection.handle);
+        pump(socket, connection, &mut relay.buffer)
+    };
+    assert!(!pumped(&mut test), "nothing to move");
+
+    test.client().send_slice(b"up").expect("send");
+    test.step_client();
+    test.relay
+        .device
+        .read(&mut test.relay.buffer)
+        .expect("read");
+    test.relay.interface.poll(
+        Instant::now(),
+        &mut test.relay.device,
+        &mut test.relay.sockets,
+    );
+    assert!(pumped(&mut test), "it moved the client's bytes to the node");
+    assert!(!pumped(&mut test), "nothing more to move");
+    assert_eq!(read_from(&mut stream, &mut test, 2), b"up");
 }

@@ -466,20 +466,22 @@ fn pump(socket: &mut tcp::Socket<'_>, connection: &mut Pending, buffer: &mut [u8
     let mut work = false;
     if socket.can_recv() {
         match socket.recv(|data| match stream.write(data) {
-            Ok(size) => (size, Ok(size)),
+            Ok(size) => (size, Ok(())),
             Err(error) => (0, Err(error)),
         }) {
-            Ok(Ok(size)) => work = size > 0,
+            Ok(Ok(())) => work = true,
             Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
             _ => connection.failed = true,
         }
     } else if !socket.may_recv() && !connection.passed_end_on {
         connection.passed_end_on = true;
-        connection.failed |= stream.shutdown(Shutdown::Write).is_err();
+        if stream.shutdown(Shutdown::Write).is_err() {
+            connection.failed = true;
+        }
         work = true;
     }
     let room = socket.send_capacity() - socket.send_queue();
-    if !connection.read_end && socket.may_send() && room > 0 {
+    if !connection.read_end && room > 0 {
         let limit = room.min(buffer.len());
         match stream.read(&mut buffer[..limit]) {
             Ok(0) => {
@@ -488,7 +490,9 @@ fn pump(socket: &mut tcp::Socket<'_>, connection: &mut Pending, buffer: &mut [u8
                 work = true;
             }
             Ok(size) => {
-                connection.failed |= socket.send_slice(&buffer[..size]).is_err();
+                if socket.send_slice(&buffer[..size]).is_err() {
+                    connection.failed = true;
+                }
                 work = true;
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
