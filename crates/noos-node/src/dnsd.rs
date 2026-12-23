@@ -1846,6 +1846,7 @@ mod tests {
             "default via 10.0.0.1 dev eth0 proto dhcp",
             "100.64.0.0/10 dev tailscale0 table 52",
             "100.77.0.0/24 dev noos0 scope link",
+            "100.77.0.0/24 dev eth0 scope link",
             "local 100.77.0.5 dev noos0 table local proto kernel scope host src 100.77.0.5",
             "100.77.0.6 dev noos-peer0 scope link",
             "100.77.0.128/25 dev eth0",
