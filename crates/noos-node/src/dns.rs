@@ -36,26 +36,27 @@ pub const DNS_INTERFACE_NET6: Ipv6Addr = Ipv6Addr::new(0xfd6e, 0x6f6f, 0x7300, 0
 
 pub const DNS_INTERFACE_NET6_PREFIX: u8 = 64;
 
-/// The address a new name takes on the interface `noos dns setup` makes on Linux: the lowest
-/// from 100.77.0.1 to 100.77.0.254 that is neither in `taken` nor one `routed_elsewhere` says
-/// another interface has a more specific route for, such as a Tailscale peer's address, or
-/// `None` when every one is. `routed_elsewhere` is asked only about addresses in that range.
 #[must_use]
 pub fn dns_interface_address(
     taken: &BTreeSet<Ipv4Addr>,
     routed_elsewhere: impl Fn(Ipv4Addr) -> bool,
 ) -> Option<Ipv4Addr> {
-    let _ = (taken, routed_elsewhere);
-    todo!()
+    (1..=254)
+        .map(|last| Ipv4Addr::new(100, 77, 0, last))
+        .find(|address| !taken.contains(address) && !routed_elsewhere(*address))
 }
 
-/// The IPv6 address that goes with an IPv4 address of the interface: for 100.77.0.N, from 1
-/// to 254, the address N of `DNS_INTERFACE_NET6`, `fd6e:6f6f:7300:77::N`, and `None` for any
-/// other address.
 #[must_use]
 pub fn dns_interface_address6(address: Ipv4Addr) -> Option<Ipv6Addr> {
-    let _ = address;
-    todo!()
+    let [100, 77, 0, last] = address.octets() else {
+        return None;
+    };
+    if last == 0 || last == 255 {
+        return None;
+    }
+    let mut octets = DNS_INTERFACE_NET6.octets();
+    octets[15] = last;
+    Some(Ipv6Addr::from(octets))
 }
 
 pub const DNS_SETUP_JOB: &str = "com.github.redrossa.noos.loopback";
