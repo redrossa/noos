@@ -60,6 +60,8 @@ rustix = { version = "1.1.6", default-features = false, features = ["fs", "proce
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "alloc", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
+tun-rs = { version = "2.8.21", default-features = false }
 # Already in the tree through iroh. The hashes `noos run --here` tells changed files by, and the
 # release tests' check of the Windows zip's checksum.
 sha2 = { version = "0.11.2", default-features = false }

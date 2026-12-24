@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, net::Ipv4Addr};
+use std::{
+    collections::BTreeSet,
+    net::{Ipv4Addr, Ipv6Addr},
+};
 
 use crate::{DnsAddress, SocketName};
 
@@ -20,6 +23,41 @@ pub const DNS_SETUP_UNIT: &str = "noos-dns.service";
 pub const DNS_SETUP_UNIT_FILE: &str = "/etc/systemd/system/noos-dns.service";
 
 pub const DNS_SETUP_LINUX_PORT_FILE: &str = "/var/lib/noos/dns-setup-port";
+
+pub const DNS_SETUP_LINUX_INTERFACE_FILE: &str = "/var/lib/noos/dns-setup-interface";
+
+pub const DNS_INTERFACE: &str = "noos0";
+
+pub const DNS_INTERFACE_NET: Ipv4Addr = Ipv4Addr::new(100, 77, 0, 0);
+
+pub const DNS_INTERFACE_NET_PREFIX: u8 = 24;
+
+pub const DNS_INTERFACE_NET6: Ipv6Addr = Ipv6Addr::new(0xfd6e, 0x6f6f, 0x7300, 0x77, 0, 0, 0, 0);
+
+pub const DNS_INTERFACE_NET6_PREFIX: u8 = 64;
+
+#[must_use]
+pub fn dns_interface_address(
+    taken: &BTreeSet<Ipv4Addr>,
+    routed_elsewhere: impl Fn(Ipv4Addr) -> bool,
+) -> Option<Ipv4Addr> {
+    (1..=254)
+        .map(|last| Ipv4Addr::new(100, 77, 0, last))
+        .find(|address| !taken.contains(address) && !routed_elsewhere(*address))
+}
+
+#[must_use]
+pub fn dns_interface_address6(address: Ipv4Addr) -> Option<Ipv6Addr> {
+    let [100, 77, 0, last] = address.octets() else {
+        return None;
+    };
+    if last == 0 || last == 255 {
+        return None;
+    }
+    let mut octets = DNS_INTERFACE_NET6.octets();
+    octets[15] = last;
+    Some(Ipv6Addr::from(octets))
+}
 
 pub const DNS_SETUP_JOB: &str = "com.github.redrossa.noos.loopback";
 
@@ -90,6 +128,7 @@ pub struct Dns {
 pub struct DnsService {
     pub name: SocketName,
     pub address: Ipv4Addr,
+    pub address6: Option<Ipv6Addr>,
     pub port: u16,
     pub listening: bool,
 }

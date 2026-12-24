@@ -1,6 +1,6 @@
 use std::{
     io::{self, Write as _},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::IpAddr,
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Stdio},
@@ -12,7 +12,12 @@ use tokio::{
     signal::unix::{SignalKind, signal},
 };
 
-use noos_node::{DNS_SETUP_FIRST_PORT, DNS_SETUP_LAST_PORT, DnsAddress};
+#[cfg(target_os = "macos")]
+use std::net::{Ipv4Addr, SocketAddr};
+
+use noos_node::{DNS_INTERFACE, DNS_SETUP_LINUX_INTERFACE_FILE, DnsAddress};
+#[cfg(target_os = "macos")]
+use noos_node::{DNS_SETUP_FIRST_PORT, DNS_SETUP_LAST_PORT};
 
 pub const ENV_TEST_DNS_SETUP_FAIL: &str = "NOOS_TEST_DNS_SETUP_FAIL";
 
@@ -109,6 +114,7 @@ pub(crate) fn fails(step: &str) -> bool {
     std::env::var(ENV_TEST_DNS_SETUP_FAIL).is_ok_and(|named| named == step)
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn pick_ports(count: u16) -> io::Result<(u16, tokio::net::TcpSocket)> {
     let mut first = DNS_SETUP_FIRST_PORT;
     let mut port = first;
@@ -127,6 +133,7 @@ pub(crate) fn pick_ports(count: u16) -> io::Result<(u16, tokio::net::TcpSocket)>
     }
 }
 
+#[cfg(target_os = "macos")]
 fn reserve(port: u16) -> io::Result<Option<tokio::net::TcpSocket>> {
     let socket = tokio::net::TcpSocket::new_v4()?;
     socket.set_reuseaddr(false)?;
@@ -136,6 +143,7 @@ fn reserve(port: u16) -> io::Result<Option<tokio::net::TcpSocket>> {
         .then_some(socket))
 }
 
+#[cfg(target_os = "macos")]
 fn no_free_ports(count: u16) -> io::Error {
     io::Error::other(if count == 1 {
         format!(
@@ -199,16 +207,6 @@ pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn setup(
-    runtime: &Runtime,
-    address: &DnsAddress,
-    port_file: &str,
-    left: &str,
-) -> io::Result<()> {
-    setup_inner(runtime, address, port_file, left, None)
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) fn setup_with_home(
     runtime: &Runtime,
@@ -220,7 +218,8 @@ pub(crate) fn setup_with_home(
     setup_inner(runtime, address, port_file, left, Some(home))
 }
 
-fn setup_inner(
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn setup_inner(
     runtime: &Runtime,
     address: &DnsAddress,
     port_file: &str,
@@ -241,12 +240,22 @@ fn setup_inner(
         args.push(home);
     }
     run(runtime, sudo(&args)?, "setup")?;
+    let interface = port_file == DNS_SETUP_LINUX_INTERFACE_FILE;
     match std::fs::read_to_string(port_file) {
-        Ok(text) if text.trim().parse::<u16>().is_ok() => Ok(()),
-        Ok(text) => Err(io::Error::other(format!(
-            "{port_file} has no port: {:?}; {left}",
-            text.trim()
-        ))),
+        Ok(text)
+            if interface
+                && text
+                    .lines()
+                    .any(|line| line == format!("interface {DNS_INTERFACE}")) =>
+        {
+            Ok(())
+        }
+        Ok(text) if !interface && text.trim().parse::<u16>().is_ok() => Ok(()),
+        Ok(text) => Err(io::Error::other(if interface {
+            format!("{port_file} has no interface: {:?}; {left}", text.trim())
+        } else {
+            format!("{port_file} has no port: {:?}; {left}", text.trim())
+        })),
         Err(err) => Err(io::Error::other(format!("{port_file}: {err}; {left}"))),
     }
 }
@@ -347,6 +356,7 @@ pub(crate) fn lock_at(
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn feed(program: &str, args: &[&str], input: &str) -> io::Result<()> {
     let mut child = Command::new(program)
         .args(args)

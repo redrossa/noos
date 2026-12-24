@@ -1445,29 +1445,36 @@ impl Handler for App {
                     }
                 )?;
                 if dns.on {
-                    let width = dns
+                    let entries: Vec<(&noos_node::DnsService, String)> = dns
                         .services
                         .iter()
-                        .map(|service| service.name.as_str().len())
+                        .flat_map(|service| {
+                            let mut entries =
+                                vec![(service, format!("{}:{}", service.address, service.port))];
+                            if let Some(address) = service.address6 {
+                                entries.push((service, format!("[{address}]:{}", service.port)));
+                            }
+                            entries
+                        })
+                        .collect();
+                    let width = entries
+                        .iter()
+                        .map(|(service, _)| service.name.as_str().len())
                         .max()
                         .unwrap_or(0)
                         + 2;
-                    let address = |service: &noos_node::DnsService| -> String {
-                        format!("{}:{}", service.address, service.port)
-                    };
-                    let address_width = dns
-                        .services
+                    let address_width = entries
                         .iter()
-                        .map(|service| address(service).len())
+                        .map(|(_, address)| address.len())
                         .max()
                         .unwrap_or(0)
                         + 2;
-                    for service in &dns.services {
+                    for (service, address) in entries {
                         writeln!(
                             out,
                             "{:width$}{:address_width$}{}",
                             service.name.as_str(),
-                            address(service),
+                            address,
                             if service.listening {
                                 "listening"
                             } else {

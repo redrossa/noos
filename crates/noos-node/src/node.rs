@@ -1091,6 +1091,7 @@ async fn dns_reply(requests: &LocalRequests) -> Reply {
             .map(|service| ReportedDnsService {
                 name: service.name.to_string(),
                 address: service.address.octets(),
+                address6: service.address6.map(|address| address.octets()),
                 port: service.port,
                 listening: service.listening,
             })

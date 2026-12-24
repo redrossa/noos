@@ -123,7 +123,7 @@ fn listing(server: &str, lines: &[Line]) -> String {
     crate::support::outputs::dns_listing(server, lines)
 }
 
-fn until_dns(noos: &mut Noos, expected: &str) {
+pub(crate) fn until_dns(noos: &mut Noos, expected: &str) {
     let deadline = Instant::now() + WAIT;
     loop {
         let shown = dns(noos);

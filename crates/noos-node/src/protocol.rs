@@ -184,6 +184,7 @@ pub(crate) enum Reply {
 pub(crate) struct ReportedDnsService {
     pub(crate) name: String,
     pub(crate) address: [u8; 4],
+    pub(crate) address6: Option<[u8; 16]>,
     pub(crate) port: u16,
     pub(crate) listening: bool,
 }

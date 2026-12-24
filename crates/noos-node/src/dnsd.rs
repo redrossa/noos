@@ -1,8 +1,9 @@
 use std::{
     collections::BTreeMap,
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
+    process::Command,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -19,10 +20,14 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(target_os = "linux")]
+use crate::dns_interface;
 use crate::{
-    Config, DNS_SETUP_FIRST_ADDRESS, DNS_SETUP_FIRST_PORT_FILE, DNS_SETUP_LAST_ADDRESS,
+    Config, DNS_INTERFACE, DNS_INTERFACE_NET_PREFIX, DNS_SETUP_FIRST_ADDRESS,
+    DNS_SETUP_FIRST_PORT_FILE, DNS_SETUP_LAST_ADDRESS, DNS_SETUP_LINUX_INTERFACE_FILE,
     DNS_SETUP_LINUX_PORT_FILE, DNS_SETUP_PLIST, DNS_SETUP_PORT_FILE, DNS_SETUP_UNIT_FILE, Dns,
-    DnsAddress, DnsService, NodeId, Result, SocketName, dns_setup_port,
+    DnsAddress, DnsService, NodeId, Result, SocketName, dns_interface_address,
+    dns_interface_address6, dns_setup_port,
     forward::{self, FORWARD_ALPN},
     fs,
     key_exchange::Dialled,
@@ -51,6 +56,10 @@ struct StoredFile {
     version: u32,
     on: bool,
     assigned: Vec<StoredAssignment>,
+    #[serde(default)]
+    interface: Vec<StoredAssignment>,
+    #[serde(default)]
+    learned: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +72,8 @@ struct StoredAssignment {
 struct Kept {
     on: bool,
     assigned: BTreeMap<SocketName, u32>,
+    interface: BTreeMap<SocketName, u32>,
+    learned: Vec<SocketName>,
 }
 
 #[derive(Debug)]
@@ -103,6 +114,10 @@ impl DnsStore {
         let mut given = false;
         let mut taken: Vec<u32> = changed.assigned.values().copied().collect();
         for name in names {
+            if !changed.learned.contains(name) {
+                changed.learned.push(name.clone());
+                given = true;
+            }
             if changed.assigned.contains_key(name) {
                 continue;
             }
@@ -128,8 +143,70 @@ impl DnsStore {
         written
     }
 
+    pub(crate) fn assign_interface(
+        &self,
+        names: &[SocketName],
+        routed_elsewhere: impl Fn(Ipv4Addr) -> bool,
+    ) -> Result<()> {
+        let mut kept = self.lock();
+        let mut changed = kept.clone();
+        let mut ordered = changed.learned.clone();
+        let mut given = false;
+        for name in names {
+            if !ordered.contains(name) {
+                ordered.push(name.clone());
+                changed.learned.push(name.clone());
+                given = true;
+            }
+        }
+        let before = changed.interface.len();
+        changed
+            .interface
+            .retain(|_, address| !routed_elsewhere(Ipv4Addr::from(*address)));
+        given |= changed.interface.len() != before;
+        let mut taken: std::collections::BTreeSet<Ipv4Addr> = changed
+            .interface
+            .values()
+            .copied()
+            .map(Ipv4Addr::from)
+            .collect();
+        for name in ordered {
+            if !names.contains(&name) || changed.interface.contains_key(&name) {
+                continue;
+            }
+            let Some(address) = dns_interface_address(&taken, &routed_elsewhere) else {
+                continue;
+            };
+            changed.interface.insert(name, u32::from(address));
+            taken.insert(address);
+            given = true;
+        }
+        if !given {
+            return Ok(());
+        }
+        let written = write_file(&self.path, &changed);
+        *kept = changed;
+        written
+    }
+
     pub(crate) fn address(&self, name: &SocketName) -> Option<Ipv4Addr> {
         self.lock().assigned.get(name).copied().map(Ipv4Addr::from)
+    }
+
+    pub(crate) fn interface_address(&self, name: &SocketName) -> Option<Ipv4Addr> {
+        self.lock().interface.get(name).copied().map(Ipv4Addr::from)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn name_at_interface(&self, address: std::net::IpAddr) -> Option<SocketName> {
+        self.lock().interface.iter().find_map(|(name, value)| {
+            let candidate = Ipv4Addr::from(*value);
+            let matches = match address {
+                std::net::IpAddr::V4(address) => candidate == address,
+                std::net::IpAddr::V6(address) => dns_interface_address6(candidate) == Some(address),
+            };
+            matches.then(|| name.clone())
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, Kept> {
@@ -186,6 +263,26 @@ static NEXT_PROXY_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Default)]
 struct Serving(BTreeMap<SocketName, Served>);
 
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct InterfaceShared {
+    sender: tokio::sync::mpsc::UnboundedSender<dns_interface::Connection>,
+    receiver: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<dns_interface::Connection>>,
+    task: Mutex<Option<dns_interface::InterfaceTask>>,
+}
+
+#[cfg(target_os = "linux")]
+impl InterfaceShared {
+    fn new() -> Self {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            sender,
+            receiver: tokio::sync::Mutex::new(receiver),
+            task: Mutex::new(None),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct DnsServing {
     store: Arc<DnsStore>,
@@ -206,6 +303,9 @@ pub(crate) struct DnsServing {
     stopping: watch::Sender<bool>,
     running: Arc<AtomicUsize>,
     drained: watch::Sender<bool>,
+    refreshing: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(target_os = "linux")]
+    interface: Arc<InterfaceShared>,
 }
 
 impl DnsServing {
@@ -220,6 +320,8 @@ impl DnsServing {
         let dns_on = watch::channel(store.on()).0;
         let (stopping, _) = watch::channel(false);
         let (drained, _) = watch::channel(false);
+        #[cfg(target_os = "linux")]
+        let interface = Arc::new(InterfaceShared::new());
         DnsServing {
             store,
             services,
@@ -239,6 +341,9 @@ impl DnsServing {
             stopping,
             running: Arc::new(AtomicUsize::new(0)),
             drained,
+            refreshing: Arc::default(),
+            #[cfg(target_os = "linux")]
+            interface,
         }
     }
 
@@ -247,6 +352,8 @@ impl DnsServing {
         if !on {
             let _ = self.dns_on.send(false);
             self.stop_query_listeners();
+            #[cfg(target_os = "linux")]
+            self.stop_interface();
         }
         Ok(())
     }
@@ -262,6 +369,8 @@ impl DnsServing {
     pub(crate) async fn stop_queries(&self) {
         let _ = self.stopping.send(true);
         self.stop_query_listeners();
+        #[cfg(target_os = "linux")]
+        self.stop_interface();
 
         let mut drained = self.drained.subscribe();
         while self.running.load(Ordering::SeqCst) > 0 && !*drained.borrow_and_update() {
@@ -270,7 +379,10 @@ impl DnsServing {
     }
 
     pub(crate) async fn refresh(&self) {
+        let _refreshing = self.refreshing.lock().await;
         let wanting = self.retire_and_want();
+        #[cfg(target_os = "linux")]
+        self.refresh_interface();
 
         for (name, address, port) in wanting {
             let bound = timeout(BIND_LIMIT, TcpListener::bind((address, port))).await;
@@ -314,12 +426,21 @@ impl DnsServing {
             .store
             .assign(&fresh.into_iter().map(|(_, name)| name).collect::<Vec<_>>());
 
-        let mut desired: BTreeMap<SocketName, (Ipv4Addr, u16)> = BTreeMap::new();
         let setup = self.setup();
+        if matches!(setup, Some(Setup::Interface { .. })) {
+            let names: Vec<SocketName> =
+                report.iter().map(|service| service.name.clone()).collect();
+            let routes = std::cell::OnceCell::new();
+            let _ = self.store.assign_interface(&names, |address| {
+                routed_elsewhere(routes.get_or_init(system_routes), address)
+            });
+        }
+
+        let mut desired: BTreeMap<SocketName, (Ipv4Addr, u16)> = BTreeMap::new();
         if self.store.on() {
             for service in &report {
                 if let Some(port) = service.port
-                    && let Some(address) = self.store.address(&service.name)
+                    && let Some(address) = self.address_for(&service.name, setup)
                     && !above_mac_limit(address)
                     && (serves_directly(setup, address, port)
                         || matches!(setup, Some(Setup::Localhost(_))))
@@ -353,7 +474,10 @@ impl DnsServing {
             self.listed()
                 .into_iter()
                 .map(|(name, address, port)| {
-                    let listening = if let Some(at) = proxy_at(setup, address, port) {
+                    let interface = matches!(setup, Some(Setup::Interface { .. }));
+                    let listening = if interface {
+                        Self::interface_listening(self)
+                    } else if let Some(at) = proxy_at(setup, address, port) {
                         self.proxies
                             .lock()
                             .expect("dns proxies lock")
@@ -368,9 +492,14 @@ impl DnsServing {
                             .get(&name)
                             .is_some_and(|served| served.address == address && served.port == port)
                     };
+                    let address6 = match setup {
+                        Some(Setup::Interface { ipv6: true }) => dns_interface_address6(address),
+                        _ => None,
+                    };
                     DnsService {
                         name,
                         address,
+                        address6,
                         port,
                         listening,
                     }
@@ -393,6 +522,71 @@ impl DnsServing {
         read_setup(setup_os()?, |path| self.inside(path))
     }
 
+    #[cfg(target_os = "linux")]
+    fn interface_listening(serving: &Self) -> bool {
+        serving
+            .interface
+            .task
+            .lock()
+            .expect("dns interface lock")
+            .as_ref()
+            .is_some_and(dns_interface::InterfaceTask::listening)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn interface_listening(_: &Self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stop_interface(&self) {
+        if let Some(task) = self
+            .interface
+            .task
+            .lock()
+            .expect("dns interface lock")
+            .take()
+        {
+            drop(task);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refresh_interface(&self) {
+        let desired = match self.setup() {
+            Some(Setup::Interface { .. }) if self.store.on() => self.interface_name(),
+            _ => None,
+        };
+        let mut slot = self.interface.task.lock().expect("dns interface lock");
+        let replace = slot.as_mut().is_some_and(|task| {
+            if desired.as_deref() == Some(task.name.as_str()) && !task.finished() {
+                false
+            } else {
+                task.stop();
+                true
+            }
+        });
+        if replace {
+            *slot = None;
+        }
+        if slot.is_none()
+            && let Some(name) = desired
+            && let Ok(task) = dns_interface::InterfaceTask::start(
+                name,
+                self.store.clone(),
+                self.interface.sender.clone(),
+            )
+        {
+            *slot = Some(task);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn interface_name(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.inside(DNS_SETUP_LINUX_INTERFACE_FILE)).ok()?;
+        interface_settings(&text).map(|(name, _)| name)
+    }
+
     fn inside(&self, path: &str) -> PathBuf {
         match &self.test_root {
             Some(root) => root.join(path.trim_start_matches('/')),
@@ -400,19 +594,57 @@ impl DnsServing {
         }
     }
 
+    fn address_for(&self, name: &SocketName, setup: Option<Setup>) -> Option<Ipv4Addr> {
+        match setup {
+            Some(Setup::Interface { .. }) => self.store.interface_address(name),
+            _ => self.store.address(name),
+        }
+    }
+
     fn listed(&self) -> Vec<(SocketName, Ipv4Addr, u16)> {
+        let setup = self.setup();
         self.services
             .report(&self.network)
             .into_iter()
             .filter_map(|service| {
                 let port = service.port?;
-                let address = self.store.address(&service.name)?;
+                let address = self.address_for(&service.name, setup)?;
                 Some((service.name, address, port))
             })
             .collect()
     }
 
     pub(crate) async fn run(self) {
+        #[cfg(target_os = "linux")]
+        {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let mut stopping = me.stopping.subscribe();
+                if *stopping.borrow_and_update() {
+                    return;
+                }
+                let mut receiver = me.interface.receiver.lock().await;
+                loop {
+                    let connection = tokio::select! {
+                        changed = stopping.changed() => {
+                            let _ = changed;
+                            break;
+                        }
+                        connection = receiver.recv() => connection,
+                    };
+                    let Some(connection) = connection else {
+                        break;
+                    };
+                    let me = me.clone();
+                    tokio::spawn(async move {
+                        let Ok(stream) = tokio::net::TcpStream::from_std(connection.stream) else {
+                            return;
+                        };
+                        me.serve(connection.name, stream).await;
+                    });
+                }
+            });
+        }
         loop {
             self.refresh().await;
             tokio::time::sleep(TICK).await;
@@ -449,6 +681,9 @@ impl DnsServing {
     }
 
     async fn serve(&self, name: SocketName, stream: TcpStream) {
+        if !self.store.on() {
+            return;
+        }
         let nodes: Vec<NodeId> = self
             .services
             .report(&self.network)
@@ -717,10 +952,16 @@ impl DnsServing {
         let Some((_, address, _)) = listed else {
             return Outcome::NxDomain;
         };
-        if question.qtype != A {
-            return Outcome::NoRecords;
+        match question.qtype {
+            A => Outcome::A(address),
+            AAAA => match self.setup() {
+                Some(Setup::Interface { ipv6: true }) => {
+                    dns_interface_address6(address).map_or(Outcome::NoRecords, Outcome::Aaaa)
+                }
+                _ => Outcome::NoRecords,
+            },
+            _ => Outcome::NoRecords,
         }
-        Outcome::A(address)
     }
 
     fn retire_query(&self, id: u64) {
@@ -796,6 +1037,7 @@ impl DnsServing {
 enum Setup {
     Localhost(u16),
     Aliases(u16),
+    Interface { ipv6: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -827,10 +1069,33 @@ fn read_setup(os: SetupOs, inside: impl Fn(&str) -> PathBuf) -> Option<Setup> {
             .map(Setup::Localhost)
             .or_else(|| port(DNS_SETUP_PORT_FILE).map(Setup::Aliases)),
         SetupOs::Linux if inside(DNS_SETUP_UNIT_FILE).exists() => {
-            port(DNS_SETUP_LINUX_PORT_FILE).map(Setup::Aliases)
+            if inside(DNS_SETUP_LINUX_INTERFACE_FILE).exists() {
+                std::fs::read_to_string(inside(DNS_SETUP_LINUX_INTERFACE_FILE))
+                    .ok()
+                    .and_then(|text| interface_settings(&text))
+                    .map(|(_, ipv6)| Setup::Interface { ipv6 })
+            } else {
+                port(DNS_SETUP_LINUX_PORT_FILE).map(Setup::Aliases)
+            }
         }
         _ => None,
     }
+}
+
+fn interface_settings(text: &str) -> Option<(String, bool)> {
+    let mut name = None;
+    let mut ipv4_route = false;
+    let mut ipv6_route = false;
+    for line in text.lines() {
+        match line.split_once(' ') {
+            Some(("interface", value)) if !value.is_empty() => name = Some(value.to_owned()),
+            Some(("route", "100.77.0.0/24")) => ipv4_route = true,
+            Some(("route", "fd6e:6f6f:7300:77::/64")) => ipv6_route = true,
+            _ => {}
+        }
+    }
+    let name = name?;
+    ipv4_route.then_some((name, ipv6_route))
 }
 
 fn proxy_at(setup: Option<Setup>, address: Ipv4Addr, port: u16) -> Option<SocketAddr> {
@@ -844,18 +1109,73 @@ fn proxy_at(setup: Option<Setup>, address: Ipv4Addr, port: u16) -> Option<Socket
                 (DNS_SETUP_FIRST_ADDRESS..=Ipv4Addr::from(LAST_ADDRESS)).contains(&address);
             (in_range && port != setup_port).then(|| SocketAddr::from((address, setup_port)))
         }
+        Setup::Interface { .. } => None,
     }
 }
 
 fn serves_directly(setup: Option<Setup>, address: Ipv4Addr, port: u16) -> bool {
     match setup {
         Some(Setup::Localhost(_)) => proxy_at(setup, address, port).is_none(),
+        Some(Setup::Interface { .. }) => false,
         _ => true,
     }
 }
 
 fn above_mac_limit(address: Ipv4Addr) -> bool {
     cfg!(target_os = "macos") && address > DNS_SETUP_LAST_ADDRESS
+}
+
+fn system_routes() -> String {
+    ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"]
+        .into_iter()
+        .find_map(|ip| {
+            Command::new(ip)
+                .args(["-4", "route", "show", "table", "all"])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+        })
+        .map_or_else(String::new, |output| {
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        })
+}
+
+fn routed_elsewhere(routes: &str, address: Ipv4Addr) -> bool {
+    routes.lines().any(|line| {
+        let mut words = line.split_whitespace().peekable();
+        if words.peek().is_some_and(|word| ROUTE_TYPES.contains(word)) {
+            words.next();
+        }
+        let Some((net, prefix)) = words.next().and_then(route_net) else {
+            return false;
+        };
+        let dev = line
+            .split_whitespace()
+            .skip_while(|word| *word != "dev")
+            .nth(1);
+        prefix > DNS_INTERFACE_NET_PREFIX
+            && dev != Some(DNS_INTERFACE)
+            && u32::from(address) >> (32 - u32::from(prefix))
+                == u32::from(net) >> (32 - u32::from(prefix))
+    })
+}
+
+const ROUTE_TYPES: [&str; 9] = [
+    "unicast",
+    "local",
+    "broadcast",
+    "multicast",
+    "anycast",
+    "blackhole",
+    "unreachable",
+    "prohibit",
+    "throw",
+];
+
+fn route_net(text: &str) -> Option<(Ipv4Addr, u8)> {
+    let (net, prefix) = text.split_once('/').unwrap_or((text, "32"));
+    let prefix: u8 = prefix.parse().ok()?;
+    (prefix <= 32).then_some((net.parse().ok()?, prefix))
 }
 
 async fn read_query(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
@@ -979,6 +1299,7 @@ impl Reader<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     A(Ipv4Addr),
+    Aaaa(Ipv6Addr),
     NoRecords,
     NxDomain,
     Refused,
@@ -994,18 +1315,20 @@ const REFUSED: u16 = 5;
 
 const A: u16 = 1;
 
+const AAAA: u16 = 28;
+
 const IN: u16 = 1;
 
 fn encode(query: &Query, outcome: Outcome) -> Vec<u8> {
     let (authoritative, rcode) = match &outcome {
-        Outcome::A(_) | Outcome::NoRecords => (AA, NOERROR),
+        Outcome::A(_) | Outcome::Aaaa(_) | Outcome::NoRecords => (AA, NOERROR),
         Outcome::NxDomain => (AA, NXDOMAIN),
         Outcome::Refused => (0, REFUSED),
     };
     let flags = QR | authoritative | rcode | if query.rd { RD } else { 0 };
 
     let answers = match &outcome {
-        Outcome::A(_) => 1,
+        Outcome::A(_) | Outcome::Aaaa(_) => 1,
         _ => 0,
     };
     let mut bytes = Vec::new();
@@ -1015,13 +1338,18 @@ fn encode(query: &Query, outcome: Outcome) -> Vec<u8> {
     encode_name(&query.question.labels, &mut bytes);
     bytes.extend_from_slice(&query.question.qtype.to_be_bytes());
     bytes.extend_from_slice(&query.question.class.to_be_bytes());
-    if let Outcome::A(address) = outcome {
+    let record = match outcome {
+        Outcome::A(address) => Some((A, address.octets().to_vec())),
+        Outcome::Aaaa(address) => Some((AAAA, address.octets().to_vec())),
+        _ => None,
+    };
+    if let Some((rtype, data)) = record {
         encode_name(&query.question.labels, &mut bytes);
-        bytes.extend_from_slice(&A.to_be_bytes());
+        bytes.extend_from_slice(&rtype.to_be_bytes());
         bytes.extend_from_slice(&IN.to_be_bytes());
         bytes.extend_from_slice(&TTL.to_be_bytes());
-        bytes.extend_from_slice(&4u16.to_be_bytes());
-        bytes.extend_from_slice(&address.octets());
+        bytes.extend_from_slice(&u16::try_from(data.len()).unwrap_or(u16::MAX).to_be_bytes());
+        bytes.extend_from_slice(&data);
     }
     bytes
 }
@@ -1098,15 +1426,42 @@ fn read_file(path: &Path) -> Option<Kept> {
         let name: SocketName = entry.name.parse().ok()?;
         assigned.insert(name, entry.address);
     }
+    let mut interface = BTreeMap::new();
+    for entry in stored.interface {
+        let name: SocketName = entry.name.parse().ok()?;
+        interface.insert(name, entry.address);
+    }
+    let mut learned = Vec::new();
+    for name in stored.learned {
+        let name: SocketName = name.parse().ok()?;
+        if !learned.contains(&name) {
+            learned.push(name);
+        }
+    }
+    let mut by_address: Vec<_> = assigned.iter().collect();
+    by_address.sort_by_key(|(_, address)| **address);
+    for (name, _) in by_address {
+        if !learned.contains(name) {
+            learned.push(name.clone());
+        }
+    }
+    for name in interface.keys() {
+        if !learned.contains(name) {
+            learned.push(name.clone());
+        }
+    }
 
     Some(Kept {
         on: stored.on,
         assigned,
+        interface,
+        learned,
     })
 }
 
 fn write_file(path: &Path, kept: &Kept) -> Result<()> {
-    if !kept.on && kept.assigned.is_empty() {
+    if !kept.on && kept.assigned.is_empty() && kept.interface.is_empty() && kept.learned.is_empty()
+    {
         return fs::remove_if_present(path);
     }
 
@@ -1121,6 +1476,15 @@ fn write_file(path: &Path, kept: &Kept) -> Result<()> {
                 address: *address,
             })
             .collect(),
+        interface: kept
+            .interface
+            .iter()
+            .map(|(name, address)| StoredAssignment {
+                name: name.to_string(),
+                address: *address,
+            })
+            .collect(),
+        learned: kept.learned.iter().map(ToString::to_string).collect(),
     };
     fs::write_json(path, &stored)
 }
@@ -1466,5 +1830,124 @@ mod tests {
 
         assert!(Query::parse(&name([63, 63, 63, 61])).is_some(), "255 bytes");
         assert!(Query::parse(&name([63, 63, 63, 62])).is_none(), "256 bytes");
+    }
+
+    const PEER: Ipv4Addr = Ipv4Addr::new(100, 77, 0, 5);
+
+    #[test]
+    fn an_address_another_interface_has_a_more_specific_route_for_is_routed_elsewhere() {
+        for routes in [
+            "local 100.77.0.5 dev noos-peer0 table local proto kernel scope host src 100.77.0.5",
+            "100.77.0.5 dev noos-peer0 scope link",
+            "100.77.0.5/32 dev noos-peer0 table 5277",
+            "unicast 100.77.0.4/30 dev tailscale0 table 52",
+            "100.77.0.0/25 via 10.0.0.1 dev eth0",
+        ] {
+            assert!(routed_elsewhere(routes, PEER), "{routes}");
+        }
+    }
+
+    #[test]
+    fn routes_no_more_specific_than_noos0_or_through_it_leave_an_address_free() {
+        for routes in [
+            "",
+            "default via 10.0.0.1 dev eth0 proto dhcp",
+            "100.64.0.0/10 dev tailscale0 table 52",
+            "100.77.0.0/24 dev noos0 scope link",
+            "100.77.0.0/24 dev eth0 scope link",
+            "local 100.77.0.5 dev noos0 table local proto kernel scope host src 100.77.0.5",
+            "100.77.0.6 dev noos-peer0 scope link",
+            "100.77.0.128/25 dev eth0",
+            "broadcast 10.0.0.255 dev eth0 table local proto kernel scope link src 10.0.0.2",
+            "100.77.0.5/33 dev eth0",
+            "not-an-address dev eth0",
+        ] {
+            assert!(!routed_elsewhere(routes, PEER), "{routes}");
+        }
+    }
+
+    #[test]
+    fn any_line_of_the_routes_can_take_an_address() {
+        let routes = "default via 10.0.0.1 dev eth0\n100.77.0.5 dev noos-peer0\n";
+        assert!(routed_elsewhere(routes, PEER));
+        assert!(!routed_elsewhere(routes, Ipv4Addr::new(100, 77, 0, 6)));
+    }
+
+    fn on_interface(n: u8) -> Ipv4Addr {
+        Ipv4Addr::new(100, 77, 0, n)
+    }
+
+    #[test]
+    fn a_name_whose_address_another_interface_takes_a_route_for_moves_to_a_free_one() {
+        let dir = TempDir::new().expect("a temp dir");
+        let store = store(&dir, Ipv4Addr::new(127, 77, 0, 1));
+        let names = names(&["web", "db"]);
+        store
+            .assign_interface(&names, |_| false)
+            .expect("give the names addresses");
+        assert_eq!(store.interface_address(&names[0]), Some(on_interface(1)));
+        assert_eq!(store.interface_address(&names[1]), Some(on_interface(2)));
+
+        store
+            .assign_interface(&names, |address| address == on_interface(1))
+            .expect("look at the routes again");
+
+        assert_eq!(
+            store.interface_address(&names[0]),
+            Some(on_interface(3)),
+            "web leaves the address the peer has a route for"
+        );
+        assert_eq!(
+            store.interface_address(&names[1]),
+            Some(on_interface(2)),
+            "db keeps its address"
+        );
+    }
+
+    #[test]
+    fn a_name_moves_off_a_routed_address_after_the_node_restarts() {
+        let dir = TempDir::new().expect("a temp dir");
+        let names = names(&["web", "db"]);
+        {
+            let store = store(&dir, Ipv4Addr::new(127, 77, 0, 1));
+            store
+                .assign_interface(&names, |_| false)
+                .expect("give the names addresses");
+        }
+
+        let store = store(&dir, Ipv4Addr::new(127, 77, 0, 1));
+        assert_eq!(store.interface_address(&names[1]), Some(on_interface(2)));
+        store
+            .assign_interface(&names, |address| address == on_interface(2))
+            .expect("look at the routes after the restart");
+
+        assert_eq!(store.interface_address(&names[0]), Some(on_interface(1)));
+        assert_eq!(store.interface_address(&names[1]), Some(on_interface(3)));
+        let again = self::store(&dir, Ipv4Addr::new(127, 77, 0, 1));
+        assert_eq!(
+            again.interface_address(&names[1]),
+            Some(on_interface(3)),
+            "the move is kept"
+        );
+    }
+
+    #[test]
+    fn a_name_not_served_now_leaves_a_routed_address_too() {
+        let dir = TempDir::new().expect("a temp dir");
+        let store = store(&dir, Ipv4Addr::new(127, 77, 0, 1));
+        let both = names(&["web", "db"]);
+        store
+            .assign_interface(&both, |_| false)
+            .expect("give the names addresses");
+
+        store
+            .assign_interface(&both[1..], |address| address == on_interface(1))
+            .expect("look at the routes with web gone");
+
+        assert_eq!(store.interface_address(&both[0]), None);
+        store
+            .assign_interface(&both, |address| address == on_interface(1))
+            .expect("web comes back");
+        assert_eq!(store.interface_address(&both[0]), Some(on_interface(3)));
     }
 }
