@@ -110,7 +110,7 @@ fn run<P: Packets + 'static>(
 ) {
     if let Ok(packets) = open() {
         let mut local = LocalAddresses::system();
-        let mut relay = Relay::new(packets, move |address| local.has(address));
+        let mut relay = Relay::new(packets, move |client: SocketAddr, _| local.has(client.ip()));
         listening.store(true, Ordering::SeqCst);
         while !stop.load(Ordering::SeqCst) {
             match relay.step(store, sender) {
@@ -383,9 +383,17 @@ fn system_local_routes() -> String {
     text
 }
 
+pub(crate) fn opened_sockets(_text: &str) -> Vec<(SocketAddr, SocketAddr)> {
+    Vec::new()
+}
+
+pub(crate) fn opened_here(_tables: &str, _client: SocketAddr, _service: SocketAddr) -> bool {
+    false
+}
+
 pub(crate) struct Relay<P> {
     device: TunDevice<P>,
-    local: Box<dyn FnMut(IpAddr) -> bool>,
+    local: Box<dyn FnMut(SocketAddr, SocketAddr) -> bool>,
     interface: Interface,
     sockets: SocketSet<'static>,
     pending: BTreeMap<Tuple, Pending>,
@@ -393,7 +401,10 @@ pub(crate) struct Relay<P> {
 }
 
 impl<P: Packets + 'static> Relay<P> {
-    pub(crate) fn new(packets: P, local: impl FnMut(IpAddr) -> bool + 'static) -> Self {
+    pub(crate) fn new(
+        packets: P,
+        local: impl FnMut(SocketAddr, SocketAddr) -> bool + 'static,
+    ) -> Self {
         let mut device = TunDevice::new(packets);
         let mut interface = Interface::new(
             Config::new(HardwareAddress::Ip),
@@ -428,9 +439,14 @@ impl<P: Packets + 'static> Relay<P> {
     ) -> io::Result<bool> {
         let mut work = self.device.read(&mut self.buffer)?;
         let local = &mut *self.local;
-        self.device
-            .incoming
-            .retain(|packet| syn_tuple(packet).is_none_or(|tuple| local(tuple.source)));
+        self.device.incoming.retain(|packet| {
+            syn_tuple(packet).is_none_or(|tuple| {
+                local(
+                    SocketAddr::new(tuple.source, tuple.source_port),
+                    SocketAddr::new(tuple.destination, tuple.destination_port),
+                )
+            })
+        });
         add_listeners(
             store,
             &self.device.incoming,
@@ -535,7 +551,7 @@ fn syn_tuple(packet: &[u8]) -> Option<Tuple> {
 fn attach(
     store: &DnsStore,
     sender: &UnboundedSender<Connection>,
-    local: &mut dyn FnMut(IpAddr) -> bool,
+    local: &mut dyn FnMut(SocketAddr, SocketAddr) -> bool,
     sockets: &mut SocketSet<'_>,
     pending: &mut BTreeMap<Tuple, Pending>,
 ) {
@@ -552,7 +568,13 @@ fn attach(
         }
         let allowed = socket
             .remote_endpoint()
-            .is_some_and(|remote| local(remote.addr.into()));
+            .zip(socket.local_endpoint())
+            .is_some_and(|(remote, at)| {
+                local(
+                    SocketAddr::new(remote.addr.into(), remote.port),
+                    SocketAddr::new(at.addr.into(), at.port),
+                )
+            });
         let handed = socket
             .local_endpoint()
             .filter(|_| allowed)

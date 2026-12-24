@@ -1039,17 +1039,57 @@ fn connections_forwarded_from_another_network_reach_no_service() {
 
 const MASQUERADE: &str = "noos_test_masquerade";
 
+const TUNNEL: &str = "noos-wg0";
+
+const TUNNEL_TABLE: &str = "51820";
+
 struct FullTunnel;
 
 impl FullTunnel {
-    const RULE: [&str; 5] = ["rule", "add", "table", "main", "suppress_prefixlength"];
-
-    fn add() -> Self {
+    fn up() -> Self {
+        for args in [
+            &["ip", "link", "add", TUNNEL, "type", "dummy"][..],
+            &["ip", "link", "set", TUNNEL, "up"],
+        ] {
+            assert!(sudo(args).0, "`sudo {}`", args.join(" "));
+        }
         for family in ["-4", "-6"] {
-            let mut args = vec!["ip", family];
-            args.extend(Self::RULE);
-            args.push("0");
-            assert!(sudo(&args).0, "`sudo {}`", args.join(" "));
+            for args in [
+                &[
+                    "ip",
+                    family,
+                    "route",
+                    "add",
+                    "default",
+                    "dev",
+                    TUNNEL,
+                    "table",
+                    TUNNEL_TABLE,
+                ][..],
+                &[
+                    "ip",
+                    family,
+                    "rule",
+                    "add",
+                    "not",
+                    "fwmark",
+                    TUNNEL_TABLE,
+                    "table",
+                    TUNNEL_TABLE,
+                ],
+                &[
+                    "ip",
+                    family,
+                    "rule",
+                    "add",
+                    "table",
+                    "main",
+                    "suppress_prefixlength",
+                    "0",
+                ],
+            ] {
+                assert!(sudo(args).0, "`sudo {}`", args.join(" "));
+            }
         }
         FullTunnel
     }
@@ -1068,8 +1108,92 @@ impl Drop for FullTunnel {
                 "suppress_prefixlength",
                 "0",
             ]);
+            sudo(&[
+                "ip",
+                family,
+                "rule",
+                "delete",
+                "not",
+                "fwmark",
+                TUNNEL_TABLE,
+                "table",
+                TUNNEL_TABLE,
+            ]);
+        }
+        sudo(&["ip", "link", "delete", TUNNEL]);
+    }
+}
+
+const LAN: &str = "noos-lan0";
+
+struct Lan;
+
+impl Lan {
+    fn add() -> Self {
+        for args in [
+            &["ip", "link", "add", LAN, "type", "dummy"][..],
+            &["ip", "link", "set", LAN, "up"],
+            &["ip", "address", "add", "10.77.95.1/24", "dev", LAN],
+            &[
+                "ip",
+                "-6",
+                "address",
+                "add",
+                "fd00:77:95::1/64",
+                "dev",
+                LAN,
+                "nodad",
+            ],
+            &["ip", "route", "add", "100.77.0.200/32", "dev", LAN],
+            &[
+                "ip",
+                "-6",
+                "route",
+                "add",
+                "fd6e:6f6f:7300:77::c8/128",
+                "dev",
+                LAN,
+            ],
+        ] {
+            assert!(sudo(args).0, "`sudo {}`", args.join(" "));
+        }
+        Lan
+    }
+}
+
+impl Drop for Lan {
+    fn drop(&mut self) {
+        sudo(&["ip", "link", "delete", LAN]);
+    }
+}
+
+#[track_caller]
+fn goes_through(address: &str, link: &str) {
+    let address: IpAddr = address.parse().expect("an address");
+    let shown = route_get(address);
+    assert!(
+        shown.contains(&format!(" dev {link} ")),
+        "`ip route get {address}` shows it going through {link}: {shown}"
+    );
+}
+
+#[track_caller]
+fn routes_go_where_they_did(forwarding: &Forwarding, tunnel_up: bool) {
+    for address in [
+        "10.77.95.5",
+        "fd00:77:95::5",
+        "100.77.0.200",
+        "fd6e:6f6f:7300:77::c8",
+    ] {
+        goes_through(address, LAN);
+    }
+    if tunnel_up {
+        for address in ["192.0.2.1", "2001:db8::1"] {
+            goes_through(address, TUNNEL);
         }
     }
+    forwarding.local_clients_reach_next();
+    forwarding.reaches_nothing();
 }
 
 #[test]
@@ -1114,12 +1238,13 @@ fn connections_forwarded_and_masqueraded_from_another_network_reach_no_service()
     forwarding.reaches_nothing();
     forwarding.local_clients_reach_next();
 
-    let tunnel = FullTunnel::add();
-    forwarding.reaches_nothing();
-    forwarding.local_clients_reach_next();
+    let _lan = Lan::add();
+    routes_go_where_they_did(&forwarding, false);
+
+    let tunnel = FullTunnel::up();
+    routes_go_where_they_did(&forwarding, true);
     forwarding.net.this.setup();
-    forwarding.reaches_nothing();
-    forwarding.local_clients_reach_next();
+    routes_go_where_they_did(&forwarding, true);
 
     sudo(&["systemctl", "stop", UNIT]);
     sudo(&["ip", "link", "delete", INTERFACE]);
@@ -1127,12 +1252,12 @@ fn connections_forwarded_and_masqueraded_from_another_network_reach_no_service()
         delete_rule(&family, &line);
     }
     drop(tunnel);
-    let _before_noos = FullTunnel::add();
+    let _tunnel = FullTunnel::up();
     assert!(sudo(&["systemctl", "start", UNIT]).0, "the unit runs");
-    let _after_noos = FullTunnel::add();
     interface_is_made_for_this_user();
-    forwarding.local_clients_reach_next();
-    forwarding.reaches_nothing();
+    routes_go_where_they_did(&forwarding, true);
+    forwarding.net.this.setup();
+    routes_go_where_they_did(&forwarding, true);
     for family in ["ip", "ip6"] {
         sudo(&["nft", "delete", "table", family, MASQUERADE]);
     }

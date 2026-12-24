@@ -91,6 +91,10 @@ fn this_device(address: IpAddr) -> bool {
     address == IpAddr::V4(DNS_INTERFACE_NET) || address == IpAddr::V6(DNS_INTERFACE_NET6)
 }
 
+fn from_this_device(client: SocketAddr, _service: SocketAddr) -> bool {
+    this_device(client.ip())
+}
+
 struct Test {
     _dir: TempDir,
     store: DnsStore,
@@ -112,12 +116,12 @@ impl Test {
     }
 
     fn with(change: impl FnOnce(&mut Pipe)) -> Self {
-        Self::with_local(change, this_device)
+        Self::with_local(change, from_this_device)
     }
 
     fn with_local(
         change: impl FnOnce(&mut Pipe),
-        local: impl FnMut(IpAddr) -> bool + 'static,
+        local: impl FnMut(SocketAddr, SocketAddr) -> bool + 'static,
     ) -> Self {
         let dir = TempDir::new().expect("a temp dir");
         let store = named_store(&dir);
@@ -506,7 +510,7 @@ fn a_packet_that_is_not_tcp_is_read_but_answers_nothing() {
     let store = named_store(&dir);
     let (sender, _receiver) = unbounded_channel();
     let (to_relay, to_client) = (queue(), queue());
-    let mut relay = Relay::new(Pipe::new(&to_relay, &to_client), this_device);
+    let mut relay = Relay::new(Pipe::new(&to_relay, &to_client), from_this_device);
     locked(&to_relay).push_back(vec![
         0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 100, 77, 0, 0, 100, 77, 0, 1,
     ]);
@@ -540,7 +544,7 @@ fn the_interface_failing_fails_the_step() {
                 failing_read,
                 inbox: Some(syn.clone()),
             },
-            this_device,
+            from_this_device,
         );
         assert_eq!(
             relay
@@ -791,7 +795,7 @@ fn from_source(mut packet: Vec<u8>, source: Ipv4Addr) -> Vec<u8> {
 #[test]
 fn a_connection_from_an_address_that_is_not_this_devices_reaches_nothing() {
     for address in [v4(), v6()] {
-        let mut test = Test::with_local(|_| (), |_| false);
+        let mut test = Test::with_local(|_| (), |_, _| false);
         test.connect(address);
 
         assert!(
@@ -814,7 +818,8 @@ fn a_syn_forwarded_from_another_device_takes_no_socket() {
     let asking = asked.clone();
     let mut test = Test::with_local(
         |_| (),
-        move |address| {
+        move |client: SocketAddr, _: SocketAddr| {
+            let address = client.ip();
             asking
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1007,7 +1012,8 @@ fn a_connection_whose_client_is_no_longer_allowed_when_it_opens_is_not_handed_ov
     let counting = calls.clone();
     let mut test = Test::with_local(
         |_| (),
-        move |address| {
+        move |client: SocketAddr, _: SocketAddr| {
+            let address = client.ip();
             let mut calls = counting.lock().unwrap_or_else(PoisonError::into_inner);
             *calls += 1;
             *calls == 1 && this_device(address)
@@ -1034,4 +1040,73 @@ fn a_local_address_that_goes_away_is_not_trusted_once_the_table_is_read_again() 
         !local.has("10.9.9.4".parse().expect("an address")),
         "an address another device took since is not this device's"
     );
+}
+
+const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 18797 1 0000000000000000 100 0 0 10 0
+   1: 00004D64:C350 01004D64:0050 02 00000001:00000000 01:00000064 00000002  1000        0 0 1 0000000000000000 100 0 0 10 -1
+   2: 1604A8C0:CD98 6E00C8C0:0050 01 00000000:00000000 02:000003F7 00000000     0        0 22930 2 0000000000000000 33 4 30 10 -1
+";
+
+const TCP6: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 18797 1 0000000000000000 100 0 0 10 0
+   1: 6F6F6EFD770000730000000000000000:C351 6F6F6EFD770000730000000001000000:01BB 02 00000001:00000000 01:00000064 00000002  1000        0 0 1 0000000000000000 100 0 0 10 -1
+   2: 0000000000000000FFFF00001604A8C0:C352 0000000000000000FFFF000001004D64:0016 02 00000001:00000000 01:00000064 00000002  1000        0 0 1 0000000000000000 100 0 0 10 -1
+   3: not-a-socket
+";
+
+fn at(text: &str) -> SocketAddr {
+    text.parse().expect("a socket address")
+}
+
+#[test]
+fn the_sockets_of_this_device_are_read_from_its_tcp_tables() {
+    assert_eq!(
+        opened_sockets(TCP),
+        [
+            (at("0.0.0.0:22"), at("0.0.0.0:0")),
+            (at("100.77.0.0:50000"), at("100.77.0.1:80")),
+            (at("192.168.4.22:52632"), at("192.168.0.110:80")),
+        ]
+    );
+    assert_eq!(
+        opened_sockets(TCP6),
+        [
+            (at("[::]:22"), at("[::]:0")),
+            (
+                at("[fd6e:6f6f:7300:77::]:50001"),
+                at("[fd6e:6f6f:7300:77::1]:443")
+            ),
+            (at("192.168.4.22:50002"), at("100.77.0.1:22")),
+        ],
+        "an IPv6 socket's IPv4 connection is read as IPv4"
+    );
+}
+
+#[test]
+fn a_connection_was_opened_here_only_when_a_socket_of_this_device_has_its_ends() {
+    let tables = format!("{TCP}{TCP6}");
+    for (client, service) in [
+        ("100.77.0.0:50000", "100.77.0.1:80"),
+        ("[fd6e:6f6f:7300:77::]:50001", "[fd6e:6f6f:7300:77::1]:443"),
+        ("192.168.4.22:50002", "100.77.0.1:22"),
+    ] {
+        assert!(
+            opened_here(&tables, at(client), at(service)),
+            "{client} to {service}"
+        );
+    }
+    for (client, service) in [
+        ("100.77.0.0:50001", "100.77.0.1:80"),
+        ("100.77.0.0:50000", "100.77.0.1:81"),
+        ("100.77.0.0:50000", "100.77.0.2:80"),
+        ("192.168.4.22:50000", "100.77.0.1:80"),
+        ("10.9.9.2:50000", "100.77.0.1:80"),
+        ("0.0.0.0:22", "0.0.0.0:0"),
+    ] {
+        assert!(
+            !opened_here(&tables, at(client), at(service)),
+            "{client} to {service}: a device address alone is not enough"
+        );
+    }
 }
