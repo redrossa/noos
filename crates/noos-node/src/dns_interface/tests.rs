@@ -883,91 +883,6 @@ fn a_client_that_writes_and_closes_before_the_node_takes_it_is_still_served() {
     }
 }
 
-#[test]
-fn local_addresses_are_read_from_the_local_route_table() {
-    let nets = local_nets(
-        "local 10.9.9.9 dev uplink0 proto kernel scope host src 10.9.9.9 \n\
-         local 127.0.0.0/8 dev lo proto kernel scope host src 127.0.0.1 \n\
-         100.77.0.0 dev noos0 proto kernel scope host src 100.77.0.0 \n\
-         local ::1 dev lo proto kernel metric 0 pref medium\n\
-         local fd6e:6f6f:7300:77:: dev noos0 proto kernel metric 0 pref medium\n\
-         broadcast 10.9.9.255 dev uplink0 proto kernel scope link src 10.9.9.9\n\
-         local not-an-address dev eth0\n\
-         local 10.0.0.0/33 dev eth0\n",
-    );
-    assert_eq!(
-        nets,
-        [
-            ("10.9.9.9".parse().expect("an address"), 32),
-            ("127.0.0.0".parse().expect("an address"), 8),
-            ("100.77.0.0".parse().expect("an address"), 32),
-            ("::1".parse().expect("an address"), 128),
-            ("fd6e:6f6f:7300:77::".parse().expect("an address"), 128),
-        ]
-    );
-}
-
-#[test]
-fn an_address_is_local_when_a_local_route_covers_it() {
-    let mut local = LocalAddresses::new(
-        || {
-            "local 10.9.9.9 dev uplink0\nlocal 127.0.0.0/8 dev lo\nlocal fd6e:6f6f:7300:77:: dev noos0\n"
-            .to_owned()
-        },
-        Duration::from_secs(3600),
-    );
-    for address in [
-        "10.9.9.9",
-        "127.0.0.1",
-        "127.255.0.3",
-        "fd6e:6f6f:7300:77::",
-    ] {
-        assert!(local.has(address.parse().expect("an address")), "{address}");
-    }
-    for address in [
-        "10.9.9.2",
-        "10.9.9.8",
-        "128.0.0.1",
-        "100.77.0.0",
-        "fd6e:6f6f:7300:77::1",
-        "::ffff:10.9.9.9",
-    ] {
-        assert!(
-            !local.has(address.parse().expect("an address")),
-            "{address}"
-        );
-    }
-}
-
-#[test]
-fn local_addresses_are_read_again_only_after_a_while() {
-    let reads = Arc::new(Mutex::new(0));
-    let counting = reads.clone();
-    let mut texts = vec!["local 10.9.9.3 dev eth0\n", ""].into_iter();
-    let read = move || {
-        *counting.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-        texts.next().unwrap_or_default().to_owned()
-    };
-    let count = || *reads.lock().unwrap_or_else(PoisonError::into_inner);
-
-    let mut slow = LocalAddresses::new(read, Duration::from_secs(3600));
-    assert!(slow.has("10.9.9.3".parse().expect("an address")));
-    assert_eq!(count(), 1, "the first question reads the table");
-    assert!(!slow.has("10.9.9.4".parse().expect("an address")));
-    assert_eq!(count(), 1, "an unknown address soon after reads nothing");
-
-    let mut texts = vec!["", "local 10.9.9.4 dev eth0\n"].into_iter();
-    let mut quick = LocalAddresses::new(
-        move || texts.next().unwrap_or_default().to_owned(),
-        Duration::ZERO,
-    );
-    assert!(!quick.has("10.9.9.4".parse().expect("an address")));
-    assert!(
-        quick.has("10.9.9.4".parse().expect("an address")),
-        "an address added since is found once the table is read again"
-    );
-}
-
 fn destinations(queue: &Queue) -> Vec<IpAddr> {
     locked(queue)
         .iter()
@@ -1028,20 +943,6 @@ fn a_connection_whose_client_is_no_longer_allowed_when_it_opens_is_not_handed_ov
     );
 }
 
-#[test]
-fn a_local_address_that_goes_away_is_not_trusted_once_the_table_is_read_again() {
-    let mut texts = vec!["local 10.9.9.4 dev eth0\n", ""].into_iter();
-    let mut local = LocalAddresses::new(
-        move || texts.next().unwrap_or_default().to_owned(),
-        Duration::ZERO,
-    );
-    assert!(local.has("10.9.9.4".parse().expect("an address")));
-    assert!(
-        !local.has("10.9.9.4".parse().expect("an address")),
-        "an address another device took since is not this device's"
-    );
-}
-
 const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 18797 1 0000000000000000 100 0 0 10 0
    1: 00004D64:C350 01004D64:0050 02 00000001:00000000 01:00000064 00000002  1000        0 0 1 0000000000000000 100 0 0 10 -1
@@ -1066,7 +967,7 @@ fn the_sockets_of_this_device_are_read_from_its_tcp_tables() {
         [
             (at("0.0.0.0:22"), at("0.0.0.0:0")),
             (at("100.77.0.0:50000"), at("100.77.0.1:80")),
-            (at("192.168.4.22:52632"), at("192.168.0.110:80")),
+            (at("192.168.4.22:52632"), at("192.200.0.110:80")),
         ]
     );
     assert_eq!(

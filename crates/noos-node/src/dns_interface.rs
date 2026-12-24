@@ -31,7 +31,6 @@ const WINDOW: usize = 1 << 20;
 const MAX_PENDING: usize = 256;
 const IDLE: Duration = Duration::from_millis(10);
 const BUSY: Duration = Duration::from_millis(1);
-const REREAD_LOCAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub(crate) struct Connection {
@@ -109,8 +108,9 @@ fn run<P: Packets + 'static>(
     listening: &AtomicBool,
 ) {
     if let Ok(packets) = open() {
-        let mut local = LocalAddresses::system();
-        let mut relay = Relay::new(packets, move |client: SocketAddr, _| local.has(client.ip()));
+        let mut relay = Relay::new(packets, |client, service| {
+            opened_here(&tcp_tables(), client, service)
+        });
         listening.store(true, Ordering::SeqCst);
         while !stop.load(Ordering::SeqCst) {
             match relay.step(store, sender) {
@@ -284,111 +284,50 @@ impl Pending {
     }
 }
 
-pub(crate) struct LocalAddresses {
-    read: Box<dyn FnMut() -> String>,
-    reread_after: Duration,
-    nets: Vec<(IpAddr, u8)>,
-    read_at: Option<std::time::Instant>,
-}
-
-impl LocalAddresses {
-    fn system() -> Self {
-        Self::new(system_local_routes, REREAD_LOCAL)
-    }
-
-    pub(crate) fn new(read: impl FnMut() -> String + 'static, reread_after: Duration) -> Self {
-        Self {
-            read: Box::new(read),
-            reread_after,
-            nets: Vec::new(),
-            read_at: None,
-        }
-    }
-
-    pub(crate) fn has(&mut self, address: IpAddr) -> bool {
-        let fresh = self
-            .read_at
-            .is_some_and(|read_at| read_at.elapsed() < self.reread_after);
-        if fresh {
-            return self.covers(address);
-        }
-        self.nets = local_nets(&(self.read)());
-        self.read_at = Some(std::time::Instant::now());
-        self.covers(address)
-    }
-
-    fn covers(&self, address: IpAddr) -> bool {
-        self.nets
-            .iter()
-            .any(|(net, prefix)| within(address, *net, *prefix))
-    }
-}
-
-fn within(address: IpAddr, net: IpAddr, prefix: u8) -> bool {
-    let (address, net, bits) = match (address, net) {
-        (IpAddr::V4(address), IpAddr::V4(net)) => (
-            u128::from(u32::from(address)),
-            u128::from(u32::from(net)),
-            32,
-        ),
-        (IpAddr::V6(address), IpAddr::V6(net)) => (u128::from(address), u128::from(net), 128),
-        _ => return false,
-    };
-    let shift = bits - u32::from(prefix);
-    address.checked_shr(shift).unwrap_or(0) == net.checked_shr(shift).unwrap_or(0)
-}
-
-pub(crate) fn local_nets(text: &str) -> Vec<(IpAddr, u8)> {
+pub(crate) fn opened_sockets(text: &str) -> Vec<(SocketAddr, SocketAddr)> {
     text.lines()
         .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let first = words.next()?;
-            let net = if first == "local" {
-                words.next()?
-            } else {
-                first
-            };
-            let (address, prefix) = net
-                .split_once('/')
-                .map_or((net, None), |(address, prefix)| (address, Some(prefix)));
-            let address: IpAddr = address.parse().ok()?;
-            let most = if address.is_ipv4() { 32 } else { 128 };
-            let prefix = match prefix {
-                Some(prefix) => prefix.parse().ok().filter(|prefix| *prefix <= most)?,
-                None => most,
-            };
-            Some((address, prefix))
+            let mut words = line.split_whitespace().skip(1);
+            Some((table_address(words.next()?)?, table_address(words.next()?)?))
         })
         .collect()
 }
 
-fn system_local_routes() -> String {
-    let mut text = String::new();
-    for family in ["-4", "-6"] {
-        if let Some(output) = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"]
-            .into_iter()
-            .find_map(|ip| {
-                std::process::Command::new(ip)
-                    .args([family, "route", "show", "table", "local", "type", "local"])
-                    .stdin(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .output()
-                    .ok()
-                    .filter(|output| output.status.success())
-            })
-        {
-            text.push_str(&String::from_utf8_lossy(&output.stdout));
+fn table_address(text: &str) -> Option<SocketAddr> {
+    let (address, port) = text.split_once(':')?;
+    let port = u16::from_str_radix(port, 16).ok()?;
+    let words = (0..address.len())
+        .step_by(8)
+        .map(|at| {
+            address
+                .get(at..at + 8)
+                .and_then(|word| u32::from_str_radix(word, 16).ok())
+                .map(u32::to_ne_bytes)
+        })
+        .collect::<Option<Vec<[u8; 4]>>>()?;
+    let address = match words.as_slice() {
+        [word] => IpAddr::V4(Ipv4Addr::from(*word)),
+        [_, _, _, _] => {
+            let bytes: [u8; 16] = words.concat().try_into().ok()?;
+            let address = std::net::Ipv6Addr::from(bytes);
+            address
+                .to_ipv4_mapped()
+                .map_or(IpAddr::V6(address), IpAddr::V4)
         }
-    }
-    text
+        _ => return None,
+    };
+    Some(SocketAddr::new(address, port))
 }
 
-pub(crate) fn opened_sockets(_text: &str) -> Vec<(SocketAddr, SocketAddr)> {
-    Vec::new()
+pub(crate) fn opened_here(tables: &str, client: SocketAddr, service: SocketAddr) -> bool {
+    !service.ip().is_unspecified() && opened_sockets(tables).contains(&(client, service))
 }
 
-pub(crate) fn opened_here(_tables: &str, _client: SocketAddr, _service: SocketAddr) -> bool {
-    false
+fn tcp_tables() -> String {
+    ["/proc/net/tcp", "/proc/net/tcp6"]
+        .into_iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .collect()
 }
 
 pub(crate) struct Relay<P> {
