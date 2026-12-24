@@ -1204,9 +1204,9 @@ fn connections_forwarded_and_masqueraded_from_another_network_reach_no_service()
     let forwarding = Forwarding::start("noos-test-nat", "noos-nat0", 96);
     for family in ["ip", "ip6"] {
         let source = if family == "ip" {
-            "10.77.96.0/30"
+            "10.77.96.2"
         } else {
-            "fd00:77:96::/64"
+            "fd00:77:96::2"
         };
         let saddr = format!("{family} saddr {source} masquerade");
         for args in [
